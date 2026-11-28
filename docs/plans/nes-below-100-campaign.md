@@ -356,6 +356,27 @@ ares paints **index 15 (backdrop)** across a region where unko draws actual tile
 drawing content ares leaves blank, not the other way round. That is a different failure from a
 wrong CHR bank (which would show wrong tiles on both sides) and from a scroll shift.
 
+**Nametable comparison at frame 61 (2026-11-28): byte-identical.** Dumped all 1,024 bytes of
+CIRAM from both engines at frame 61 (`ARES_CIRAM_DUMP` in the local ares build, and an
+`UNKO_CIRAM_DUMP` probe in `System::run_frame`):
+
+```
+bytes differing: 0
+row 10 unko: 75 75 75 75 75 75 75 75
+row 10 ares: 75 75 75 75 75 75 75 75
+```
+
+Zero differences. **This overturns the previous entry's claim that it is not a CHR-bank
+problem.** With identical nametables the engines are fetching the same tile indices, so pixels
+can only differ through the **pattern data (CHR bank / CHR contents)** or, in principle, the
+palette — but palette cannot change a colour *index*, only its RGB, so CHR is the live
+candidate. The remaining difference is that ares renders tile `$75` as blank (backdrop 15)
+while unko renders non-zero bits (indices 12/1).
+
+So Dynamite Bowl is back to being a CHR-bank/pattern question after all, and the earlier
+"wrong CHR bank would show wrong tiles on both sides" reasoning was wrong: a wrong bank makes
+*one* engine draw different art, which is exactly the observed signature.
+
 **Repository incident (same session).** A server restart truncated four loose git objects and
 left `docs/plans/nes-below-100-campaign.md` at 0 bytes. The commit was already pushed, so
 recovery was: delete the empty objects, `git fetch --refetch --filter=blob:none origin main`,
