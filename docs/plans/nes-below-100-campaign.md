@@ -377,6 +377,33 @@ So Dynamite Bowl is back to being a CHR-bank/pattern question after all, and the
 "wrong CHR bank would show wrong tiles on both sides" reasoning was wrong: a wrong bank makes
 *one* engine draw different art, which is exactly the observed signature.
 
+**CHR and nametable both identical — the difference is where content appears (2026-11-28).**
+Dumped tile `$75`'s pattern bytes through the mapped CHR from both engines at frame 61:
+
+```
+unko tile75:    7f ff ff ff ff ff ff 7f 7f ff ff ff ff 7f 1f 00
+ares tile75:    7f ff ff ff ff ff ff 7f 7f ff ff ff ff 7f 1f 00
+identical: True
+```
+
+So nametable (0/1024 differing) **and** CHR are identical. Yet the rendered frames differ, and the
+row profile explains how:
+
+```
+ares content rows: 137..166   (30 rows)
+unko content rows:  48..166   (105 rows)
+```
+
+Both engines **agree exactly on rows 137–166** and differ only where **ares is blank (index 15)
+on rows 48–136 while unko draws**. With identical nametables and identical CHR, that is not a
+tilemap, CHR-bank or palette error — the two are showing the same screen at a **different
+vertical scroll/animation phase**, and the ±3 global shift does not compensate for it because
+the content is moving upward over time.
+
+This supersedes both earlier framings for this title ("wrong CHR bank" and "unko draws a region
+ares considers empty"). Dynamite Bowl is a **scroll-phase** difference, which is why no shift
+search over a single frame and no CHR/nametable comparison could settle it.
+
 **Repository incident (same session).** A server restart truncated four loose git objects and
 left `docs/plans/nes-below-100-campaign.md` at 0 bytes. The commit was already pushed, so
 recovery was: delete the empty objects, `git fetch --refetch --filter=blob:none origin main`,
