@@ -576,6 +576,25 @@ that are measured against an oracle convention rather than a hardware-defined va
 restores the retail intros (Terminator 2 75.5-75.9 -> 99.99-100; Minna no Taabou 0 -> 100;
 Mickey Mousecapade/Fushigi 87.2-87.5 -> 100) while the Super Pitfall rows stay at 41.5.
 
+## RAM-default measurements do not reproduce (2026-11-28) — OPEN
+
+Re-measuring two titles whose ledger rows justified merge `6229793` (random power-on RAM):
+
+```
+ledger:   Terminator 2 (USA)  99.9931      Minna no Taabou (Japan)  100.000
+measured: Terminator 2 (USA)  75.9120      Minna no Taabou (Japan)    0.000
+```
+
+Reproduced with **two** independently built binaries (current `main` and the original
+`unko-ramsweep-target` binary from 09:25), so it is not a stale-binary artefact, and the ares
+tree carries only env-gated dumps. The likely cause is the **seed change**: the justifying
+measurements were taken with the constant seed, while commit `6229793` shipped
+`cart.fingerprint() ^ 0x5EED...`, which produces different bytes and different behaviour.
+
+Consequence: the RAM-cluster rows (T2 ×2-3, Minna, Mickey ×2) and therefore the campaign count
+derived from them are **not trustworthy** as recorded. They need re-measurement, and the random
+default needs re-justifying on its shipped seed (or reverting).
+
 ## Phase B baseline re-verified (2026-11-28)
 
 On current `main`, before any further `$2002`/NMI work:
