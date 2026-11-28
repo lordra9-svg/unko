@@ -338,6 +338,31 @@ was committed. The likely reason is bus phase: ares' `openBus` at that instant i
 pre-write value unko supplied. Resolving it is a bus-ordering question, not a PPU one — do not
 re-attempt the quirk without settling what the CPU bus holds at a dot-257 write.
 
+### Dynamite Bowl — no scroll shift, ares renders backdrop where unko draws (2026-11-28)
+
+Frame 61 at the best global shift (+3): 6,058 differing pixels across rows 48–122. A search over
+±16 px in x and y finds **no alignment that improves it** (every offset stays at 31.55% of the
+band), so this is not a scroll or tilemap-offset error.
+
+The differing pixels are not tile-shaped either — they are distributed evenly across every
+column-mod-8 and row-mod-8 class — and the palette pairs are decisive:
+
+```
+(ours 12, ares 15) x4375
+(ours  1, ares 15) x1683
+```
+
+ares paints **index 15 (backdrop)** across a region where unko draws actual tiles. So unko is
+drawing content ares leaves blank, not the other way round. That is a different failure from a
+wrong CHR bank (which would show wrong tiles on both sides) and from a scroll shift.
+
+**Repository incident (same session).** A server restart truncated four loose git objects and
+left `docs/plans/nes-below-100-campaign.md` at 0 bytes. The commit was already pushed, so
+recovery was: delete the empty objects, `git fetch --refetch --filter=blob:none origin main`,
+then `git checkout origin/main -- <file>`. `git fsck --full` is clean afterwards and the ledger
+reads 7,101 records / 351 / 36 / 4,859, unchanged. No `git reset --hard` was used (destructive,
+needs approval); the safe checkout restored the file.
+
 ### Dynamite Bowl is not the same defect
 
 Its residual is **broad bands**, not one scanline: frame 61 touches 75 rows (48–122), frames 64
