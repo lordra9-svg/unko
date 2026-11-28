@@ -246,6 +246,52 @@ provably changes — so `unko trace` does not route CPU writes through that meth
 build. Any further write-level comparison must first find the bus path the trace core actually
 uses; the worktree was restored clean.
 
+**Disassembly correction (2026-11-28): `$03D7` is not a flag — it is a 32-byte nametable row
+buffer.** Around the write site:
+
+```
+E2D8  A9 0F        LDA #$0F
+E2DA  9D D7 03     STA $03D7,X      ; fill buffer
+E2DD  E8           INX
+E2DE  A0 00        LDY #0
+E2E0  B1 BB        LDA ($BB),Y
+E2E2  9D D7 03     STA $03D7,X
+...
+FA00  A0 00        LDY #0
+FA02  B9 D7 03     LDA $03D7,Y     ; flush buffer to VRAM
+FA05  8D 07 20     STA $2007
+FA08  C8           INY
+FA09  C0 20        CPY #$20
+FA0B  90 F5        BCC $FA02
+FA0D  20 E1 FA     JSR $FAE1
+FA10  8D D7 03     STA $03D7        ; clear first byte
+FA13  60           RTS
+```
+
+So `$F912 LDA $03D7 / BEQ` is testing **"is the row buffer empty?"**, not a persistent game
+state. That makes the earlier "$03D7 differs between ares and unko" attribution **pairing
+artefact**: at an NMI where the buffer holds a pending row, ares would also take `$F9F3`. The
+buffer explanation supersedes that reading.
+
+The one difference that does survive the disassembly is the sleep call itself:
+
+```
+E50B  8D 0D 03   STA $030D      ; A = 0x80 -> sleep 128
+E50E  F0 0D      BEQ ...
+E510  20 69 FD   JSR $FD69      ; yield to scheduler
+E513  AD 0B 03   LDA $030B
+E516  D0 05      BNE ...
+E518  CE 0D 03   DEC $030D
+E51B  D0 F3      BNE ...
+E51D  60        RTS
+```
+
+unko's write log shows `pc=E2E2 $03D7=0F`, `pc=E50B $030D=80`, `pc=FA10 $03D7=00` — i.e. it
+takes the sleep. ares writes `$03D7` at `E2E5/FA13` on the same schedule but **never** writes
+`$030D`. So the live question is narrower than "$03D7": why the `JSR $E50B` (with A=0x80) is
+reached in unko and not in ares. There are 40 `JSR $E50B` call sites, so the next step is
+pinning which caller runs.
+
 Not yet determined: **what sets `$03D7`**. The ROM has 38 `STA $03D7` sites plus 7 indexed
 writes, so the next step is logging writes to `$03D7` in both engines from the clear onward and
 finding the first one whose value differs. That is a targeted follow-up, not another hunt.
