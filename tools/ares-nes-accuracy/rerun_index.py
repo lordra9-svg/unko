@@ -16,6 +16,11 @@ using the best +/-3 frame alignment. In the leading warm-up run, uniform frames
 whose colours differ between engines are excluded from the score (see
 agreement). The final frame and the fraction of frames with byte-identical
 index hashes are kept as diagnostics.
+
+A secondary scroll-phase diagnostic (phase_metrics) is printed alongside the
+primary score. It lets each scored frame take its own small spatial offset so a
+content-identical frame with a vertical/horizontal phase difference can be told
+apart from a genuinely wrong frame. It never feeds back into video_pct.
 """
 
 import csv
@@ -30,6 +35,7 @@ import sys
 import tempfile
 import zipfile
 from array import array
+from functools import lru_cache
 from operator import eq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -144,6 +150,181 @@ def index_metrics(ours, ref, mask=None, start=30, end=None):
     }
 
 
+PHASE_DX = range(-8, 9)
+PHASE_DY = range(-16, 17)
+PHASE_MIN_OVERLAP = 0.5
+PHASE_MIN_GAIN_PP = 5.0
+
+# One 16-bit lane per pixel, packed little-endian. Reading a row as a big
+# integer and XORing shifted rows lets the whole row be compared in C, which
+# keeps the full dx/dy search affordable in pure Python.
+ALL_LANES = ((1 << (16 * WIDTH)) - 1) // 0xFFFF
+LOW8_LANES = ALL_LANES * 0xFF
+
+
+@lru_cache(maxsize=4096)
+def _lane_range(lo, hi):
+    if lo > hi:
+        return 0
+    return ((1 << (16 * (hi + 1))) - (1 << (16 * lo))) // 0xFFFF
+
+
+def _row_int(frame, y):
+    row = frame[y * WIDTH:(y + 1) * WIDTH]
+    return int.from_bytes(row.tobytes(), 'little')
+
+
+def _frame_rows(frame):
+    return [_row_int(frame, y) for y in range(HEIGHT)]
+
+
+def _included_lanes(mask):
+    """One bit per included lane for every row."""
+    if mask is None:
+        return [ALL_LANES] * HEIGHT
+    included = [0] * HEIGHT
+    for offset in mask:
+        y, x = divmod(offset, WIDTH)
+        included[y] |= 1 << (16 * x)
+    return included
+
+
+def _collapse8(value):
+    value |= value >> 1
+    value |= value >> 2
+    value |= value >> 4
+    return value & ALL_LANES
+
+
+def _nonzero_lanes(xor):
+    """Bit0 set per 16-bit lane that is non-zero."""
+    low = _collapse8(xor & LOW8_LANES)
+    high = _collapse8((xor >> 8) & LOW8_LANES)
+    return low | high
+
+
+def _offset_agreement(ours_rows, ref_rows, included, dx, dy, total_pixels):
+    """Matches and overlap for ``ours[y, x]`` vs ``ref[y + dy, x + dx]``.
+
+    Returns ``None`` when the overlap is under half of the compared area.
+    """
+    lo_y = max(0, -dy)
+    hi_y = min(HEIGHT, HEIGHT - dy)
+    lo_x = max(0, -dx)
+    hi_x = min(WIDTH, WIDTH - dx)
+    lane_range = _lane_range(lo_x, hi_x - 1)
+    diff = total = 0
+    shift = 16 * abs(dx)
+    for y in range(lo_y, hi_y):
+        lanes = included[y] & lane_range
+        if not lanes:
+            continue
+        total += lanes.bit_count()
+        row = ref_rows[y + dy]
+        row = row >> shift if dx >= 0 else row << shift
+        diff += (_nonzero_lanes(ours_rows[y] ^ row) & lanes).bit_count()
+    if total < total_pixels * PHASE_MIN_OVERLAP:
+        return None
+    return total - diff, total
+
+
+def _median(values):
+    if not values:
+        return 0
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[middle])
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _percentile(ordered, fraction):
+    """Linear-interpolation percentile over an already sorted list."""
+    if not ordered:
+        return 0.0
+    if len(ordered) == 1:
+        return float(ordered[0])
+    position = fraction * (len(ordered) - 1)
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    weight = position - lower
+    return ordered[lower] * (1 - weight) + ordered[upper] * weight
+
+
+def phase_metrics(ours, ref, shift, mask=None, start=30, end=None):
+    """Scroll-phase diagnostic: per-frame spatial agreement.
+
+    Frames are first aligned with the primary metric's global frame *shift*,
+    then each scored frame may take its own small integer spatial offset
+    (``dx in -8..=8``, ``dy in -16..=16``) within the overlapping region. This
+    reports "same content, N pixels of scroll phase" separately from the
+    primary score.
+
+    Anti-inflation rules, all enforced here:
+    - the same PAL *mask* as the primary metric;
+    - frames where either side is uniform are ignored;
+    - a non-zero offset is only accepted when it improves the frame by at
+      least ``PHASE_MIN_GAIN_PP`` percentage points over offset (0, 0);
+    - candidates whose overlap falls under half the compared area are ignored.
+    """
+    if end is None:
+        end = FRAMES
+    included = _included_lanes(mask)
+    total_pixels = PIXELS if mask is None else len(mask)
+    available = len(ref) // PIXELS
+    same = total = scored = skipped = 0
+    dy_values, dx_values = [], []
+    for index in range(start, end):
+        other = index + shift
+        if not 0 <= other < available:
+            continue
+        x = ours[index * PIXELS:(index + 1) * PIXELS]
+        y = ref[other * PIXELS:(other + 1) * PIXELS]
+        if is_uniform(x, mask) or is_uniform(y, mask):
+            continue
+        ours_rows = _frame_rows(x)
+        ref_rows = _frame_rows(y)
+        # Base agreement at the frame's own (0, 0) offset.
+        base = _offset_agreement(ours_rows, ref_rows, included, 0, 0, total_pixels)
+        if base is None:
+            skipped += 1
+            continue
+        base_same, base_total = base
+        base_pct = base_same / base_total
+        best_off = (0, 0)
+        best_same, best_total, best_pct = base_same, base_total, base_pct
+        for dy in PHASE_DY:
+            for dx in PHASE_DX:
+                result = _offset_agreement(
+                    ours_rows, ref_rows, included, dx, dy, total_pixels)
+                if result is None:
+                    continue
+                cand_same, cand_total = result
+                cand_pct = cand_same / cand_total
+                if cand_pct > best_pct:
+                    best_off = (dx, dy)
+                    best_same, best_total, best_pct = cand_same, cand_total, cand_pct
+        if best_off != (0, 0) and (best_pct - base_pct) * 100 >= PHASE_MIN_GAIN_PP:
+            chosen_same, chosen_total, chosen = best_same, best_total, best_off
+        else:
+            chosen_same, chosen_total, chosen = base_same, base_total, (0, 0)
+        scored += 1
+        same += chosen_same
+        total += chosen_total
+        dx_values.append(chosen[0])
+        dy_values.append(chosen[1])
+    ordered_dy = sorted(dy_values)
+    iqr = _percentile(ordered_dy, 0.75) - _percentile(ordered_dy, 0.25)
+    return {
+        'phase_pct': round(same / total * 100, 4) if total else None,
+        'phase_dy': round(_median(dy_values), 2),
+        'phase_dx': round(_median(dx_values), 2),
+        'phase_shift_dy_iqr': round(iqr, 2),
+        'phase_frames': scored,
+        'phase_frames_skipped': skipped,
+    }
+
+
 def parse_trace(path):
     frames = []
     for line in open(path):
@@ -213,6 +394,9 @@ def process(title, rom, sha, region, tmp):
             f'index sequences are incomplete ({len(ours)} / {len(ref)} of {expected})'
         )
     metrics = index_metrics(ours, ref, PAL_MASK if region == 'PAL' else None)
+    # Diagnostic only: computed after (and never folded into) video_pct.
+    metrics.update(phase_metrics(
+        ours, ref, metrics['index_shift'], PAL_MASK if region == 'PAL' else None))
     last = ref[(FRAMES - 1) * PIXELS:FRAMES * PIXELS]
     ours_last = ours[(FRAMES - 1) * PIXELS:FRAMES * PIXELS]
     if len(set(last)) == 1 and len(set(ours_last)) > 1:
@@ -278,6 +462,22 @@ def target_titles(letter, all_games, explicit, mappers=None, zero=False):
             and strip_article(row['title'])[:1].upper() == letter.upper()]
 
 
+def _fmt_offset(value):
+    if value is None:
+        return 'n/a'
+    if float(value).is_integer():
+        return f"{int(value):+d}"
+    return f"{value:+.2f}"
+
+
+def _fmt_iqr(value):
+    if value is None:
+        return 'n/a'
+    if float(value).is_integer():
+        return f"{int(value)}"
+    return f"{value:.2f}"
+
+
 def main():
     args = [arg for arg in sys.argv[1:] if not arg.startswith('--')]
     flags = {arg for arg in sys.argv[1:] if arg.startswith('--')}
@@ -327,10 +527,17 @@ def main():
                       else f"{metrics['video_pct']:8.3f}")
             final = ('    n/a' if metrics['final_video_pct'] is None
                      else f"{metrics['final_video_pct']:8.3f}")
+            phase = ('    n/a' if metrics.get('phase_pct') is None
+                     else f"{metrics['phase_pct']:8.2f}")
             print(f"{steady} steady {final} final "
                   f"{metrics.get('frame_seq_pct', 0):7.2f} seq "
                   f"shift {metrics['index_shift']:+d} "
-                  f"skip {metrics['excluded_frames']:3d}  {title}", flush=True)
+                  f"skip {metrics['excluded_frames']:3d} "
+                  f"phase {phase} "
+                  f"dy {_fmt_offset(metrics.get('phase_dy'))} "
+                  f"dx {_fmt_offset(metrics.get('phase_dx'))} "
+                  f"iqr {_fmt_iqr(metrics.get('phase_shift_dy_iqr'))}  {title}",
+                  flush=True)
         except Exception as error:  # noqa: BLE001 - report and continue the batch
             print('ERROR', title, str(error)[:200], flush=True)
         with open(LEDGER, 'w') as handle:
