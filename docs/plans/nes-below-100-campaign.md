@@ -404,6 +404,25 @@ This supersedes both earlier framings for this title ("wrong CHR bank" and "unko
 ares considers empty"). Dynamite Bowl is a **scroll-phase** difference, which is why no shift
 search over a single frame and no CHR/nametable comparison could settle it.
 
+**Per-frame top-content-row (2026-11-28), which settles the shape of it:**
+
+```
+frame  unko_top  ares_top  delta
+   48      137       137     0
+   52      137       137     0
+   56      137       137     0
+   60      137       137     0
+   64       48       137   -89   <- only this frame differs
+   68       48        48     0
+   72..116  48        48     0
+```
+
+The two engines agree on every sampled frame except the **transition**: unko switches screens at
+frame 64, ares at ~68. So the 94.5% score comes from a handful of transition frames, not from a
+persistent band (my earlier "105 vs 30 content rows" reading was a single-frame snapshot taken
+mid-transition). This is a **~4-frame screen-change phase offset** — the same class as Zelda PAL
+and Terminator 2, and not fixable by a mapper/CHR/nametable change.
+
 **Repository incident (same session).** A server restart truncated four loose git objects and
 left `docs/plans/nes-below-100-campaign.md` at 0 bytes. The commit was already pushed, so
 recovery was: delete the empty objects, `git fetch --refetch --filter=blob:none origin main`,
