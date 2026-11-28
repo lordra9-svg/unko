@@ -292,6 +292,25 @@ takes the sleep. ares writes `$03D7` at `E2E5/FA13` on the same schedule but **n
 reached in unko and not in ares. There are 40 `JSR $E50B` call sites, so the next step is
 pinning which caller runs.
 
+**Caller identified (2026-11-28).** Logging the stack return address at the `$030D` store:
+
+```
+WRITE pc=E50B a=030D v=80 ret=DC31
+WRITE pc=E518 a=030D v=80 ret=DC31
+```
+
+So the sleep is entered from **`$DC31`** — the script-engine region around `$DC27`/`$DC2E` that
+the earlier ares trace never executed at all (0 hits for `DC27`, `DC2B`, `DC31` across 20
+frames). The question is therefore not "why is `$030D` different" but **"why does the script
+engine dispatch this command in unko and not in ares"**, which is a script-pointer/state
+question in `$0300-$0317`.
+
+Method note: the probe only fires when placed at the top of `System::write`. Inserted inside
+the `if address < 0x2000` block it silently never ran, and a stale cargo fingerprint made a
+rebuild look successful (`strings` showed the old format string). If a probe appears to do
+nothing, verify the binary actually contains the new format string before concluding anything —
+that cost two wasted builds here.
+
 Not yet determined: **what sets `$03D7`**. The ROM has 38 `STA $03D7` sites plus 7 indexed
 writes, so the next step is logging writes to `$03D7` in both engines from the clear onward and
 finding the first one whose value differs. That is a targeted follow-up, not another hunt.
