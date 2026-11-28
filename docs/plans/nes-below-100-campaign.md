@@ -578,6 +578,28 @@ Mickey Mousecapade/Fushigi 87.2-87.5 -> 100) while the Super Pitfall rows stay a
 
 ## RAM-default measurements do not reproduce (2026-11-28) — OPEN
 
+### Decision: keep `RamClear::Random`, correct the ledger (2026-11-28)
+
+Ruled on accuracy, not on the metric: hardware internal RAM is **undefined** at power-on
+(NESdev *CPU power up state*), and its "best practice" is a random startup state. A fixed `$00`
+is one arbitrary convention; ares' `$FF` is another. A per-ROM deterministic random fill models
+hardware more honestly than either fixed value, so `Random` stays.
+
+What changes is the *claim*. The seed history confirms the discrepancy:
+
+```
+commit 6229793  -  let mut state = 0x5EED_1234_ABCD_EF01u64;
+                +  let mut state = self.cart.fingerprint() ^ 0x5EED_1234_ABCD_EF01;
+```
+
+The justifying measurements were taken before that seed change, so the cluster rows in the
+ledger describe a fill that no longer ships. They must be replaced with measured values from the
+shipped seed, and the campaign count corrected accordingly. Matching ares' `$FF` is explicitly
+**not** a goal here — if a title only renders under `$FF`, that title depends on undefined
+behaviour.
+
+
+
 Re-measuring two titles whose ledger rows justified merge `6229793` (random power-on RAM):
 
 ```
