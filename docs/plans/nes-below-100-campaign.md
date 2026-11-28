@@ -576,7 +576,32 @@ that are measured against an oracle convention rather than a hardware-defined va
 restores the retail intros (Terminator 2 75.5-75.9 -> 99.99-100; Minna no Taabou 0 -> 100;
 Mickey Mousecapade/Fushigi 87.2-87.5 -> 100) while the Super Pitfall rows stay at 41.5.
 
-## RAM-default measurements do not reproduce (2026-11-28) — OPEN
+## RETRACTED: "RAM-default measurements do not reproduce" (2026-11-28)
+
+That entry was **wrong**. A fresh build from `main` reproduces the ledger exactly:
+
+```
+Terminator 2 (USA)            99.993   (ledger 99.9931)
+Terminator 2 (Japan)          99.991
+Terminator 2 (Europe)        100.000
+Minna no Taabou (Japan)      100.000
+Mickey Mousecapade (USA)     100.000
+Mickey Fushigi (Japan) (En)  100.000
+```
+
+The 75.912 / 0.000 figures came from **stale build artefacts** — the same trap as the earlier
+"cargo said Finished but did not recompile". Two binaries I treated as current were not
+(`md5sum` of the `target/release/unko` used by the phase-metric worktree differed from the
+freshly built one). Re-measuring after replacing the symlink/hardlink produced the ledger
+values, so `6229793`'s justification stands and the campaign count of 351 is correct.
+
+Rule going forward: before trusting any measurement, `md5sum` the binary actually used against a
+fresh build in a clean worktree with its own `CARGO_TARGET_DIR`.
+
+The decision above still holds on its own merits (hardware RAM is undefined; random models it
+better than a fixed value), but it was **not** re-justified by a measurement failure.
+
+## RAM-default measurements do not reproduce (2026-11-28) — RETRACTED
 
 ### Decision: keep `RamClear::Random`, correct the ledger (2026-11-28)
 
