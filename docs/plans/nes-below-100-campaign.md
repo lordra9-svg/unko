@@ -576,6 +576,20 @@ that are measured against an oracle convention rather than a hardware-defined va
 restores the retail intros (Terminator 2 75.5-75.9 -> 99.99-100; Minna no Taabou 0 -> 100;
 Mickey Mousecapade/Fushigi 87.2-87.5 -> 100) while the Super Pitfall rows stay at 41.5.
 
+## Phase B baseline re-verified (2026-11-28)
+
+On current `main`, before any further `$2002`/NMI work:
+
+- `cargo test -p unko-nes vbl_nmi -- --nocapture` — **suite passes**. Per-ROM output shows all
+  12: six print `Passed` (`basics`, `control`, `even_odd_timing`, `off_timing`, `on_timing`,
+  `set_time`) and six report via `F8=01` (`clear_timing`, `disable`, `even_odd_frames`,
+  `frame_basics`, `suppression`, `timing`). 12/12 with ROMs present.
+- `Tokoro-san ... rerun_index.py` → `38.327 steady / 100.000 final / shift -3 / skip 6`.
+
+So the binodal acceptance target is exactly as recorded: 12/12 holds, Tokoro needs ≥ 99.99.
+Any change to `$2002`/NMI must be measured against both, and must be reverted if it trades one
+for the other (previous attempts: the deferred-latch change regressed Tokoro to 9.756).
+
 ## Phase B attempt — rejected (2026-11-28)
 
 A builder proposed consuming a deferred NMI latch inside `Cpu::sample_cycle`
