@@ -694,7 +694,28 @@ while unko's corresponding write has not yet been captured (the write hook still
 Working conclusion: the DDS II split is **which table `$6D/$6E` points at for the second dispatch**,
 not the fetch code, not RAM fill, and not the `$2002`/NMI path.
 
-### DDS II root cause: the `$F912` row-buffer branch, not the pointer (2026-11-29)
+#### `$03D7` write log: both engines fill the buffer, unko ~4 frames later (2026-11-29)
+
+| | ares | unko |
+|---|---|---|
+| buffer written `$0F` | f8 (`E2E5`), f11 (`E2E5`) | f12 (`E2E2`) |
+| buffer cleared after | f8 (`FA13`), f11 (`EE26`) | f12 (`FA10`) |
+| zero-fills before that | f5 (`FD80`) | f6 (`FD7E`), then `F9A3` f6-f9, `F9D3` f10 |
+
+So the row buffer **is** filled to `$0F` in both engines, with the same value, then cleared — the
+handling is equivalent. What differs is **when**: ares reaches the draw path at frame 8, unko at
+frame 12. Because the `$F912` branch runs before unko's first draw, unko sees an empty buffer and
+takes `$F9F3`, zeroing `$6D/$6E` and entering the sleep.
+
+That makes DDS II a **boot/draw-pacing offset of roughly 4 frames**, the same class as Bikkuriman
+(+23) and the Dynamite Bowl transitions — not a row-buffer defect. A 4-frame offset sits just
+outside the metric's ±3 shift window, which is why the score collapses instead of showing ~100 at a
+shift.
+
+Next step: measure DDS II with a wider shift (say ±8) to confirm the offset is uniform; if it is,
+record DDS II as a phase divergence like the others rather than continuing to chase it.
+
+## DDS II root cause: the `$F912` row-buffer branch, not the pointer (2026-11-29)
 
 Extending the write hook to `$006D/$006E` settles it:
 
