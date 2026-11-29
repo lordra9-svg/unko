@@ -752,6 +752,34 @@ DDS II status: **open, accepted as unresolved** for now. Five eliminations (RAM 
 buffer handling, uniform frame phase, and now the branch attribution) with no demonstrated cause.
 Re-open only with a cycle-accurate differential against ares' scheduler, not further hypothesis.
 
+### Follow-up attempt: open-bus window for mappers 16/159, measured and withheld (2026-11-29)
+
+Implemented the change described above (mappers 16 and 159 return `set_open_bus` at `$6000-$7FFF`,
+window writes dropped; 153 and 157 untouched) on branch `fix/fcg-open-bus` and measured it.
+
+Neutral, as intended: Dragon Ball Z II 100.0000 (both rows), Dragon Ball Z Gaiden 100.0000, Dragon
+Ball Z - Kyoushuu 98.6024/99.7101, and the unrelated controls unchanged (Battle Stadium 90.2915,
+Bikkuriman 83.0925, DDS II 45.3596, Just Breed 99.9336, Ultima 96.0938).
+
+**But three titles collapsed:**
+
+| title | before | after |
+|---|---:|---:|
+| Rokudenashi Blues (Japan) | 100.0000 | 0.0000 |
+| SD Gundam Gaiden - Knight Gundam Monogatari 3 (Japan) | 100.0000 | 0.0000 |
+| SD Gundam Gaiden - Knight Gundam Monogatari 2 (Japan) | 99.7192 | 0.0291 |
+
+**Why.** ares' "open bus" is the **address-high latch**: for a read of `$7F00` the reference core
+returns `data = 0x7F` (all 16,952 logged reads of that address in SD Gundam 2). unko's `open_bus`
+field is a last-value latch updated on writes and reads of other regions, so substituting it returns
+a different byte and the games take a different branch. The old hardcoded `0` happened to be close
+enough for them.
+
+**Conclusion: not merged.** Returning open bus is only correct once unko models the CPU bus latch
+(address high byte during a read), which is a core-level accuracy change with wide effects and was not
+attempted. Branch deleted; `main` unchanged. The real prerequisite for both this and the `0xFF` fill is
+that bus model, not another board-level substitution.
+
 ## Bandai FCG / LZ93D50 boards have no PRG RAM in ares (2026-11-29)
 
 Direct evidence from the reference core, instrumented at `readPRG`:
