@@ -626,6 +626,27 @@ mapping differs from ares in a way that reads a bogus vector.
 Next step: dump the mapped bank and the bytes read for `$FFFC/$FFFD` at reset, and compare with
 the ROM's actual vector location, before changing any decode.
 
+## MMC1 mid-range cluster is mixed (2026-11-29)
+
+Built a probe binary with `RamClear::Zero` as the default and re-measured the four MMC1 rows:
+
+| title | Random (shipped) | Zero (probe) |
+|---|---:|---:|
+| Xenophobe (USA) | 91.977 | **99.999** |
+| Iron Tank - The Invasion of Normandy (USA) | 93.956 | 93.956 |
+| Elite (Europe) | 93.113 | 93.113 |
+| Battle Stadium - Senbatsu Pro Yakyuu (Japan) | 90.291 | 90.291 |
+
+So **Xenophobe is a power-on-RAM dependency** (it was 99.999 before the random default landed),
+i.e. the settled policy class — not an MMC1 defect. The other three are **unaffected by RAM** and
+remain genuine unknowns.
+
+Note Iron Tank's `(Beta)` is 100.000 while the retail row is 93.956, and Elite/Battle Stadium both
+sit at a `+3` shift with `final 0.000` — the latter two look like frame-phase boundary cases
+rather than decode errors, consistent with the phase clusters.
+
+Probe reverted; nothing committed to the emulator.
+
 ## Mapper-hook audit exhausted (2026-11-29)
 
 Re-ran the audit over the 27 remaining sub-95% rows: mapper number → struct → whether the struct
