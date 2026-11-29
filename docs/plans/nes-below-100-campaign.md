@@ -626,6 +626,26 @@ mapping differs from ares in a way that reads a bogus vector.
 Next step: dump the mapped bank and the bytes read for `$FFFC/$FFFD` at reset, and compare with
 the ROM's actual vector location, before changing any decode.
 
+### T2 dot-257: accepted divergence after a third failed attempt (2026-11-29)
+
+Implemented the write-vs-copy ordering fix as well: track whether this dot's `copy_horizontal`
+already ran, and on a dot-257 `$2000` write apply the open-bus nametable X to `t` and, when the
+copy had already run, to `v` as well.
+
+Measured result: **identical to the previous attempt** — T2 USA 99.9772, Japan 99.8924, controls
+unchanged (SMB3 99.9961, Kirby 100, Battletoads 100). So neither application point reproduces ares'
+behaviour, which means the open-bus override is not the mechanism at all for these frames.
+
+Three attempts with different mechanisms have now each measured **worse** than the shipped code
+(99.9931 / 99.9913). Per the rule stated before the attempt — *"if it fails a third time, T2 should
+be recorded as an accepted 0.007% divergence"* — T2 stops here.
+
+**Status: accepted divergence.** 382 pixels over 6 frames, one scanline each, 0.007% of the
+scored area. Re-open only with a cycle-accurate PPU differential harness, not with further
+hypothesis-driven edits.
+
+Probe reverted; nothing committed.
+
 ## T2 dot-257: bus value matches, so the defect is the application point (2026-11-29)
 
 Instrumented both engines at the exact event — a `$2000` write while rendering on dot 257 — logging
