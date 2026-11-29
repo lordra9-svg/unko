@@ -626,6 +626,23 @@ mapping differs from ares in a way that reads a bogus vector.
 Next step: dump the mapped bank and the bytes read for `$FFFC/$FFFD` at reset, and compare with
 the ROM's actual vector location, before changing any decode.
 
+## Mapper-hook audit exhausted (2026-11-29)
+
+Re-ran the audit over the 27 remaining sub-95% rows: mapper number → struct → whether the struct
+implements `chr_mapping_write`.
+
+- Every remaining row whose mapper **banks CHR** already has the hook (`Mmc1`, `CnRom`, `Vrc`,
+  `Namco163`, `Mmc3`).
+- The only board that banks CHR without the hook is **GxRom (mapper 66)** — `Super Mario Bros. +
+  Duck Hunt` ×2 (92.6–92.7%) and `Doraemon` (0.00 / 42.49).
+- Tested it directly: added `chr_mapping_write` returning true for `$8000..` to `GxRom`, rebuilt,
+  re-measured. **No change** — SMB+Duck Hunt 92.733 → 92.733, Doraemon 42.488 → 42.488. Hypothesis
+  dead; the probe was reverted and nothing committed.
+- `Nrom`/`UxRom` rows do not bank CHR at all, so the hook is irrelevant there.
+
+So the mapper-hook seam that produced m48/m69/m96/MMC5/m68 is now **exhausted**: no remaining
+sub-95 row is explained by a missing CHR-window or in-frame signal.
+
 ## Bikkuriman is boot phase; mapper-68 titles never boot (2026-11-29)
 
 **Bikkuriman World — 83.09% is boot phase, not decode.** Best alignment over ±40 frames is
