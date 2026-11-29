@@ -6,8 +6,10 @@ resume, chunking, error-detection, merge, and ledger I/O logic directly.
 
 import json
 import os
+import queue
 import tempfile
 import unittest
+from unittest import mock
 
 import shard_run
 
@@ -160,6 +162,66 @@ class MergeTests(unittest.TestCase):
         measured = {'A': row('A', tested='2026-11-29', video_pct=99.0)}
         merged = shard_run.merge_rows(baseline, measured, overlay)
         self.assertEqual(merged[0], measured['A'])
+
+
+class CheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.baseline = [row('A', tested='2026-11-01'),
+                         row('B', tested='2026-11-01'),
+                         row('C', tested='2026-11-01')]
+        self.overlay = [row('A', tested='2026-11-28', video_pct=80.0)]
+
+    def test_partial_checkpoint_is_the_merge_and_reloads_as_overlay(self):
+        measured = {'B': row('B', tested='2026-11-29', video_pct=95.0)}
+        expected = shard_run.merge_rows(self.baseline, measured, self.overlay)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, 'out.jsonl')
+            progress = shard_run.Progress()
+            progress.measured = dict(measured)
+            shard_run.checkpoint(progress, self.baseline, self.overlay, out)
+            written = shard_run.read_rows(out)
+            self.assertEqual(written, expected)
+            # A restart treats --out as an overlay: merging it again with no new
+            # measurements must reproduce the same rows.
+            self.assertEqual(
+                shard_run.merge_rows(self.baseline, {}, written), expected)
+
+    def test_failed_chunk_still_writes_the_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, 'root')
+            os.makedirs(os.path.join(root, 'compatibility'))
+            ledger = os.path.join(root, 'compatibility', 'accuracy-ares.jsonl')
+            with open(ledger, 'w') as handle:
+                for entry in self.baseline:
+                    handle.write(json.dumps(entry) + '\n')
+            out = os.path.join(tmp, 'out.jsonl')
+            jobs = queue.Queue()
+            jobs.put((0, ['A', 'B']))
+            progress = shard_run.Progress()
+            failure = mock.Mock(returncode=1, stdout='', stderr='boom')
+            with mock.patch.object(shard_run, 'run_chunk', return_value=failure):
+                shard_run.worker_loop(0, root, 'unused', jobs, progress, 0, 0.0,
+                                      1, self.baseline, [], out)
+            self.assertEqual(progress.failed, ['A', 'B'])
+            self.assertTrue(os.path.exists(out))
+            self.assertEqual(shard_run.read_rows(out), self.baseline)
+
+    def test_growing_checkpoints_converge_without_duplication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, 'out.jsonl')
+            progress = shard_run.Progress()
+            progress.measured = {'B': row('B', tested='2026-11-29')}
+            shard_run.checkpoint(progress, self.baseline, self.overlay, out)
+            first = shard_run.read_rows(out)
+            progress.measured['C'] = row('C', tested='2026-11-29')
+            shard_run.checkpoint(progress, self.baseline, self.overlay, out)
+            second = shard_run.read_rows(out)
+            final = shard_run.merge_rows(self.baseline, progress.measured,
+                                         self.overlay)
+            self.assertEqual(second, final)
+            self.assertEqual(len(first), len(second))
+            titles = [entry['title'] for entry in second]
+            self.assertEqual(len(titles), len(set(titles)))
 
 
 class LedgerIoTests(unittest.TestCase):

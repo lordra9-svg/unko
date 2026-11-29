@@ -233,12 +233,30 @@ class Progress:
 
     def __init__(self):
         self.lock = threading.Lock()
+        self.checkpoint_lock = threading.Lock()
         self.measured = {}
         self.failed = []
         self.failures = []
         self.attempted = set()
         self.retried_chunks = 0
         self.retry_attempts = 0
+
+
+def checkpoint(progress, baseline_rows, overlay_rows, out):
+    """Atomically write the merged ledger for every chunk finished so far.
+
+    The snapshot of ``progress.measured`` is taken under the worker lock and the
+    merge (thousands of rows) runs outside it, so checkpointing does not stall
+    the workers measuring. ``checkpoint_lock`` serialises writers so two chunks
+    finishing together cannot interleave, and an older snapshot cannot overwrite
+    a newer one. Returns the number of merged rows written.
+    """
+    with progress.checkpoint_lock:
+        with progress.lock:
+            measured = dict(progress.measured)
+        merged = merge_rows(baseline_rows, measured, overlay_rows)
+        write_rows(out, merged)
+    return len(merged)
 
 
 def run_chunk(root, script, titles):
@@ -249,7 +267,7 @@ def run_chunk(root, script, titles):
 
 
 def worker_loop(worker_id, root, script, jobs, progress, retries, delay,
-                chunk_total):
+                chunk_total, baseline_rows, overlay_rows, out):
     """Consume chunks from *jobs* in the worker's own temporary tree.
 
     Only rows that the harness actually changed are recorded. An unchanged row
@@ -305,6 +323,11 @@ def worker_loop(worker_id, root, script, jobs, progress, retries, delay,
             status += f', {attempts} retry'
         print(f'worker {worker_id}: chunk {number + 1}/{chunk_total} {status}',
               flush=True)
+        # Every finished chunk is durable in --out, so a crash loses at most the
+        # chunks still in flight. A failed chunk is checkpointed too: the rows it
+        # did measure before failing must survive.
+        rows_written = checkpoint(progress, baseline_rows, overlay_rows, out)
+        print(f'checkpoint: {rows_written} rows', flush=True)
 
 
 def prepare_worker(index, tmp_base):
@@ -312,7 +335,8 @@ def prepare_worker(index, tmp_base):
     return root, check_run._prepare_tree(root)
 
 
-def measure(chunks, jobs, retries, delay, tmp_base):
+def measure(chunks, jobs, retries, delay, tmp_base, baseline_rows, overlay_rows,
+            out):
     """Run every chunk in parallel; return the populated Progress."""
     progress = Progress()
     work = queue.Queue()
@@ -327,7 +351,7 @@ def measure(chunks, jobs, retries, delay, tmp_base):
             thread = threading.Thread(
                 target=worker_loop,
                 args=(index, root, script, work, progress, retries, delay,
-                      len(chunks)),
+                      len(chunks), baseline_rows, overlay_rows, out),
                 daemon=True,
             )
             thread.start()
@@ -403,7 +427,8 @@ def main(argv=None):
     if chunks:
         tmp_base = os.environ.get('UNKO_ACC_TMP', DEFAULT_TMP)
         os.makedirs(tmp_base, exist_ok=True)
-        progress = measure(chunks, jobs, args.retries, 2.0, tmp_base)
+        progress = measure(chunks, jobs, args.retries, 2.0, tmp_base,
+                           baseline_rows, overlay_rows, args.out)
         measured, failed = progress.measured, progress.failed
         retried_chunks, retry_attempts = progress.retried_chunks, progress.retry_attempts
         failures = progress.failures
