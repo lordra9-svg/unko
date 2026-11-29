@@ -601,6 +601,28 @@ fresh build in a clean worktree with its own `CARGO_TARGET_DIR`.
 The decision above still holds on its own merits (hardware RAM is undefined; random models it
 better than a fixed value), but it was **not** re-justified by a measurement failure.
 
+## Bikkuriman is boot phase; mapper-68 titles never boot (2026-11-29)
+
+**Bikkuriman World — 83.09% is boot phase, not decode.** Best alignment over ±40 frames is
+**+23 (97.015%)**, matching the earlier MMC1 investigation (`ours[45] == ares[68]` etc.). Content
+is identical; the engines differ in how fast the boot runs. No mapper change can fix this.
+
+**`Nantettatte!! Baseball` ×2 (mapper 68, 0.00%) never boots at all.** Probe over 120 frames:
+`mask=00 ctrl=00 nmi=0` for every frame — the CPU never initialises, rendering is never enabled
+and no NMI is ever taken. That is a 0% row with a defect signature, not a phase.
+
+Source comparison (`Sunsoft4` vs ares `sunsoft-4.cpp`) found three divergences worth testing:
+
+| | ares | unko |
+|---|---|---|
+| `$F000` PRG bank | `data.bit(0,2)` — **3 bits** | `value & 0x0F` — 4 bits, then `% banks` (9 for a 144 KiB ROM) |
+| `$C000/$D000` nametable bank | `data \| 0x80` | `value & 0x7F` |
+| `$F000` option control | `optionDisable = data.bit(3)`, `$6000` write when `!ramEnable` arms `optionTimer = 1024*105` | neither modelled |
+
+The PRG bank width is the prime suspect for a reset-time failure (144 KiB = 9 banks, so 4-bit
++ modulo-9 maps differently from ares' 3-bit mask). Next step: log `$8000-$FFFF` writes and the
+resulting banks on this title, then fix the demonstrated difference with a fail-before test.
+
 ## Suikoden (MMC5) — recon, not a tilemap bug (2026-11-29)
 
 `Suikoden - Tenmei no Chikai (Japan)` measures 38.889% (best shift −3). The capture shows why
