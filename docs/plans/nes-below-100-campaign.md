@@ -717,6 +717,41 @@ DDS II therefore remains **open**, with two measured facts and no fix:
 - the `$F912` branch is taken by unko because its `$03D7` row buffer is empty at that moment;
 - an arbitrary frame shift cannot align the two engines' output, so content diverges beyond pacing.
 
+### Per-frame routine timeline, and a correction to the branch reading (2026-11-29)
+
+Counted hits of the key routines per frame in both engines' traces:
+
+| frame | ares | unko |
+|---|---|---|
+| 7 | `F970` x2 | `F9A3` x1050 |
+| 8 | `E2E5` x8 (draw), `F970` x1 | `F9A3` x2699 |
+| 10 | — | `F9A3` x1744 |
+| 11 | `E2E5` x8, `F970` x2 | — |
+| 12 | `F970` x1 | `F970` x2 |
+| 13 | — | `E2E2` x8 (draw), `F970` x1 |
+
+So the split is at **frame 7**: ares runs the `F970` draw path, unko runs `F9A3`.
+
+**Correction:** the `$F912` reading earlier in this file was backwards. Disassembly is
+
+```
+F90F  AD D7 03   LDA $03D7
+F912  F0 03      BEQ -> $F917
+F914  20 F3 F9   JSR $F9F3
+F917  20 70 F9   JSR $F970
+```
+
+so `BEQ` (buffer **zero**) jumps to **`$F917` / `$F970` (the draw path)**, while a **non-zero**
+buffer falls through to `$F9F3`. That is the opposite of what was written above, and it matters:
+both engines have `$03D7 == 0` at frame 7, so both *should* take `F970` — yet unko runs `F9A3`.
+
+That means unko is not taking the `$F912` branch into `$F9F3` at frame 7 at all; it reaches `F9A3`
+from a different caller. The branch attribution in the earlier entry is therefore **withdrawn**.
+
+DDS II status: **open, accepted as unresolved** for now. Five eliminations (RAM fill, script fetch,
+buffer handling, uniform frame phase, and now the branch attribution) with no demonstrated cause.
+Re-open only with a cycle-accurate differential against ares' scheduler, not further hypothesis.
+
 ## DDS II root cause: the `$F912` row-buffer branch, not the pointer (2026-11-29)
 
 Extending the write hook to `$006D/$006E` settles it:
