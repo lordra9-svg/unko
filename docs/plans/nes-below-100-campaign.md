@@ -601,6 +601,27 @@ fresh build in a clean worktree with its own `CARGO_TARGET_DIR`.
 The decision above still holds on its own merits (hardware RAM is undefined; random models it
 better than a fixed value), but it was **not** re-justified by a measurement failure.
 
+## Suikoden (MMC5) — recon, not a tilemap bug (2026-11-29)
+
+`Suikoden - Tenmei no Chikai (Japan)` measures 38.889% (best shift −3). The capture shows why
+this is not a rendering-content defect:
+
+```
+frame 35:  diff 0        unko colours 1  ares colours 1
+frame 60:  diff 0        unko colours 1  ares colours 1
+frame 90:  diff 61440    unko colours 1  ares colours 1   (both uniform, different palette entry)
+frame 119: diff 61440    unko colours 1  ares colours 1
+```
+
+Both engines render a **single uniform colour** for the whole 120-frame window; the score is
+measuring which palette entry a blank screen uses. Extending to 600 frames: unko stays at **one
+colour** all the way to frame 599, while ares reaches **two** colours from ~frame 200 — so unko
+never draws anything at all.
+
+Therefore MMC5's banking/split/EXRAM surface (all implemented and unit-tested) is not implicated
+at this stage: the question is why unko never enables rendering. Next step is an execution trace
+(mask/PC) rather than a mapper comparison.
+
 ## PAL oracle cannot be validated (2026-11-28)
 
 While investigating `Castelian (Europe)` I tried to capture the same ROM under both ares regions.
