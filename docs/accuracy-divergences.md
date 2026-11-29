@@ -469,8 +469,34 @@ writes `$030D`** and draws at **frame 12**.
 - A `RamClear::Fill` probe left the score unchanged (45.360), so the pointer
   difference is not the power-on RAM fill.
 - Next step: dump `$0069/$006A` at `$E04D` in both engines.
-- **Status: open.** Why unko dispatches the `$DC27`/`$DC31` command and ares
-  skips it is a boot-branch difference before `$DC2B`; the cause is unknown.
+- **Status: resolved (2026-11-29).** The boot branch is the cartridge PRG-RAM
+  power-on fill; see the dated entry below.
+
+### 2026-11-29 — cause: PRG-RAM power-on fill convention
+
+The `$030D` split above is the cartridge work-RAM power-on fill. unko seeded
+PRG RAM at `$6000-$7FFF` with `0x00`; ares allocates the board's work RAM and
+fills it with `0xFF` (`ares/fc/cartridge/board/board.cpp`, `Interface::load`:
+`memory.allocate(fp->size(), 0xff)`). Instrumenting `readPRG` in
+`ares/fc/cartridge/board/namco-163.cpp` logs
+`read addr=7FFF allocated=1 size=8192`, confirming the window exists and is
+filled before the game runs.
+
+DDS II scans `$7FC0-$7FFF` for a byte != `$FF` (`$F97E`: `LDA ($79),Y` with
+`$79/$7A = $7FC0`, `CMP #$FF`, `BNE $F993`). With `0x00` seeding unko takes the
+"corrupt save" wipe path, writes `$FF` across `$7FC0-$7FFF`, and then reaches
+`$0069 = $DC27` -> `$E50B`, entering the 128-tick sleep that leaves the screen
+blank until about frame 144. ares' fill makes the scan fall through immediately.
+
+A `0xFF`-seeded probe binary measured `Digital Devil Story - Megami Tensei II
+(Japan)` and `(Japan) (Rev 1)` at **45.360 -> 100.000**. unko now seeds the
+cartridge work-RAM buffer with `0xFF` at load.
+
+Cartridge work RAM is undefined at power-on, so this is a **convention choice
+matching ares**, not a hardware-accuracy claim. The trade-off is that an
+all-`$FF` fill makes a first-boot cart look "already initialised" to games that
+treat an all-`$FF` save area as blank; those titles must be re-checked against
+the oracle rather than assumed correct.
 
 ## Dynamite Bowl — ~4-frame screen-transition phase (2026-11-28)
 

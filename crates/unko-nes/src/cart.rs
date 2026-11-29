@@ -1063,7 +1063,7 @@ impl Cartridge {
             chr
         };
         let misc_rom = bytes[chr_end..].to_vec();
-        let prg_ram = vec![0; header.prg_ram_size.max(0x2000)];
+        let prg_ram = vec![0xFF; header.prg_ram_size.max(0x2000)];
         let mut mapper: Box<dyn Mapper> = match header.mapper {
             0 => Box::new(Nrom::new(prg_rom, chr, header)),
             99 => Box::new(VsSystem::new(prg_rom, chr, header.vs_system == 1)),
@@ -38717,7 +38717,11 @@ pub(crate) mod tests {
         // $7F7D and hangs forever when the read and write disagree).
         cart.cpu_write(0x7F7D, 0x5A);
         assert_eq!(cart.cpu_read(0x7F7D), 0x5A);
-        assert_eq!(cart.cpu_read(0x7F7E), 0x00);
+        assert_eq!(
+            cart.cpu_read(0x7F7E),
+            0xFF,
+            "adjacent byte keeps the power-on fill"
+        );
         // Register writes still use the swapped decode: $D001 addresses the
         // mapper's $D000+2 latch (CHR slot 2) and $D002 addresses slot 1.
         cart.cpu_write(0xD001, 3);
@@ -39482,7 +39486,7 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), rom[16 + 31 * 0x2000]);
         // Bit 4 of $A000 also disables writes to the $6000 work RAM.
         cart.cpu_write(0x6000, 0x5A);
-        assert_eq!(cart.cpu_read(0x6000), 0);
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
         cart.cpu_write(0xA000, 0x0F);
         cart.cpu_write(0x6000, 0x5A);
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
@@ -39981,7 +39985,7 @@ pub(crate) mod tests {
         cart.cpu_write(0x6000, 0x5A);
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
         cart.cpu_write(0xD000, 0x01);
-        assert_eq!(cart.cpu_read(0x6000), 0x00);
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
         cart.cpu_write(0x7000, 0x11);
         assert_eq!(cart.cpu_read(0x7000), 0x11);
         // Background CHR now comes from the Q-Ta shadow name table byte;
@@ -41223,7 +41227,7 @@ pub(crate) mod tests {
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
         assert_eq!(cart.mapper(), 539);
         // $6000-$60FF is the PRG-RAM overlay; the ROM bank starts at $6100.
-        assert_eq!(cart.cpu_read(0x6000), 0);
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
         assert_eq!(cart.cpu_read(0x6100), rom[16 + 13 * 0x2000]);
         assert_eq!(cart.cpu_read(0x8000), rom[16 + 12 * 0x2000]);
         assert_eq!(cart.cpu_read(0xA000), rom[16]);
@@ -42587,6 +42591,71 @@ pub(crate) mod tests {
             }
         }
         rom
+    }
+
+    /// NES 2.0 image with an explicit volatile PRG-RAM size (`64 << shift`
+    /// bytes). `synth_banked` writes a plain iNES header, which always reports
+    /// the 8 KiB default.
+    fn synth_nes2_prg_ram(mapper: u16, prg_kib: usize, chr_kib: usize, ram_shift: u8) -> Vec<u8> {
+        let prg_len = prg_kib * 1024;
+        let chr_len = chr_kib * 1024;
+        let mut rom = vec![0u8; 16 + prg_len + chr_len];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = (prg_len / (16 * 1024)) as u8;
+        rom[5] = (chr_len / (8 * 1024)) as u8;
+        rom[6] = ((mapper & 0x0F) << 4) as u8;
+        rom[7] = 0x08 | ((mapper & 0xF0) as u8);
+        rom[8] = ((mapper >> 8) & 0x0F) as u8;
+        rom[10] = ram_shift & 0x0F;
+        for bank in 0..prg_len / 0x2000 {
+            let start = 16 + bank * 0x2000;
+            for byte in &mut rom[start..start + 0x2000] {
+                *byte = bank as u8;
+            }
+        }
+        for bank in 0..chr_len / 0x400 {
+            let start = 16 + prg_len + bank * 0x400;
+            for byte in &mut rom[start..start + 0x400] {
+                *byte = 0x80 | (bank as u8 & 0x7F);
+            }
+        }
+        rom
+    }
+
+    #[test]
+    fn namco163_cartridge_seeds_prg_ram_with_ff() {
+        let rom = synth_banked(19, 128, 128);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 19);
+        assert_eq!(cart.prg_ram().len(), 0x2000);
+        assert_eq!(cart.prg_ram()[0], 0xFF);
+        assert_eq!(*cart.prg_ram().last().expect("work RAM"), 0xFF);
+    }
+
+    #[test]
+    fn namco163_prg_ram_reads_back_the_power_on_fill() {
+        // DDS II scans $7FC0-$7FFF for a byte != $FF; the fill must be visible
+        // to the CPU, not just to the mapper's buffer.
+        let rom = synth_banked(19, 128, 128);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        assert_eq!(cart.cpu_read(0x7FFF), 0xFF);
+    }
+
+    #[test]
+    fn mmc1_nes2_cartridge_seeds_its_larger_prg_ram_with_ff() {
+        // NES 2.0 shift 8 = 16 KiB volatile PRG-RAM, twice the default size.
+        let rom = synth_nes2_prg_ram(1, 256, 128, 8);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 1);
+        assert_eq!(cart.header().prg_ram_size, 0x4000);
+        assert_eq!(cart.prg_ram().len(), 0x4000);
+        assert_eq!(cart.prg_ram()[0], 0xFF);
+        assert_eq!(*cart.prg_ram().last().expect("work RAM"), 0xFF);
+        // MMC1's control register enables PRG-RAM by default (bit 4 clear);
+        // the read path honours that gate.
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        assert_eq!(cart.cpu_read(0x7FFF), 0xFF);
     }
 
     #[test]
@@ -44580,7 +44649,7 @@ pub(crate) mod tests {
 
         // WRAM is protected until $E000 bit 6.
         cart.cpu_write(0x6000, 0x11);
-        assert_eq!(cart.cpu_read(0x6000), 0);
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
         cart.cpu_write(0xE000, 0x80);
         cart.cpu_write(0x6000, 0x22);
         assert_eq!(cart.cpu_read(0x6000), 0x22);
