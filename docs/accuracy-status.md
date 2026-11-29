@@ -64,6 +64,12 @@ Core fixes landed during the A-Z pass, each with a regression test:
   the Joker controls held (100.000 / 100.000 / 99.999). A write trace over the
   first 120 frames showed no mid-frame CHR switching, so this was a decode
   bug, not the mapper-48/FME-7 pattern-window defect.
+- Sunsoft-4 (mapper 68) PRG banking was four bits wide and used the image's
+  bank count for the fixed window. The board's register is three bits, so only
+  eight 16 KiB banks are addressable and `$C000-$FFFF` is bank 7. On a 144 KiB
+  (9-bank) image unko selected bank 8 there, read a bogus reset vector and never
+  booted. Both Nantettatte!! Baseball + Ko-Game Cassette rows 0.000 -> 100.000;
+  the After Burner, Maharaja and plain Nantettatte!! controls held (100.000).
 - PPU warm-up no longer swallows `$2000`/`$2001`/`$2005` (Air Fortress).
 - VRC4 IRQ modes (Crisis Force); HVC-AxROM power-on/bus conflicts (Cobra
   Triangle); mapper 16 submapper 5 LZ93D50 window (Crayon Shin-chan).

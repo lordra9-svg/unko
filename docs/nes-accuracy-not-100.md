@@ -6,16 +6,16 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 - NES archives: **7101**
 - Measured: **7047**
-- Measured with the palette-index metric: **1396**
-- Below 100% by the relevant ares metric: **331**
-- Ignored tagged dumps below 100%: **1824**
+- Measured with the palette-index metric: **1402**
+- Below 100% by the relevant ares metric: **329**
+- Ignored tagged dumps below 100%: **1823**
 - No measurement / oracle error: **39**
 - Ignored tagged dumps with errors: **28**
-- Total needing attention: **370**
+- Total needing attention: **368**
 
 | Band | Games |
 |---|---:|
-| 0-50% | 11 |
+| 0-50% | 9 |
 | 50-90% | 4 |
 | 90-99% | 68 |
 | 99-100% | 248 |
@@ -28,8 +28,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 |---:|---|---|
 | 0.00% | index | Doraemon (Japan) (Rev 1) |
 | 0.00% | index | Kid Dracula (World) (Castlevania Anniversary Collection) |
-| 0.00% | index | Nantettatte!! Baseball + Nantettatte!! Baseball - Ko-Game Cassette - '91 Kaimaku Hen (Japan) |
-| 0.00% | index | Nantettatte!! Baseball + Nantettatte!! Baseball - Ko-Game Cassette - OB All Star Hen (Japan) |
 | 0.00% | index | Star Wars (USA) (Limited Run Games) |
 | 38.33% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
 | 41.49% | index | Super Pitfall (USA) |
@@ -76,6 +74,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 1) |
 | 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 2) |
 | 97.73% | index | Isolated Warrior (Europe) |
+| 97.84% | index | Wrath of the Black Manta (Europe) |
+| 97.86% | index | Kick Off (Europe) |
 
 ## No measurement / oracle errors
 

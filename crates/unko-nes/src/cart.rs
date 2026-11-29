@@ -2399,10 +2399,12 @@ impl Mapper for Mmc1 {
 /// | `$8000`/`$9000`/`$A000`/`$B000` | CHR 2 KiB banks for PPU `$0000`/`$0800`/`$1000`/`$1800` |
 /// | `$C000`/`$D000` | CHR nametable banks (ROM nametable mode) |
 /// | `$E000` | mirroring (bits 1:0), ROM nametables (bit 4) |
-/// | `$F000` | 16 KiB PRG bank (bits 3:0), PRG-RAM enable (bit 4) |
+/// | `$F000` | 16 KiB PRG bank (bits 2:0), PRG-RAM enable (bit 4) |
 ///
 /// `$8000-$BFFF` is the switchable 16 KiB bank; `$C000-$FFFF` is the fixed
-/// last 16 KiB bank. ROM nametable banking is recorded but the PPU currently
+/// last 16 KiB bank. The bank register is three bits wide, so only eight PRG
+/// banks are addressable; a 144 KiB image's ninth bank is unreachable, as on
+/// the ares board. ROM nametable banking is recorded but the PPU currently
 /// renders from CIRAM, so titles that rely on it show CIRAM contents.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Sunsoft4 {
@@ -2433,7 +2435,9 @@ impl Sunsoft4 {
     }
 
     fn prg_banks(&self) -> usize {
-        (self.prg.len() / 0x4000).max(1)
+        // The board's PRG bank register is three bits wide, so it can only
+        // address eight 16 KiB banks regardless of how many the image holds.
+        (self.prg.len() / 0x4000).clamp(1, 8)
     }
 
     fn chr_offset(&self, address: u16) -> usize {
@@ -2459,7 +2463,7 @@ impl Mapper for Sunsoft4 {
         }
         let banks = self.prg_banks();
         let bank = if address < 0xC000 {
-            usize::from(self.prg_bank & 0x0F) % banks
+            usize::from(self.prg_bank) % banks
         } else {
             banks - 1
         };
@@ -2494,7 +2498,7 @@ impl Mapper for Sunsoft4 {
                 self.rom_nametables = value & 0x10 != 0;
             }
             _ => {
-                self.prg_bank = value & 0x0F;
+                self.prg_bank = value & 0x07;
                 self.wram_enable = value & 0x10 != 0;
             }
         }
@@ -45071,6 +45075,29 @@ pub(crate) mod tests {
         cart.cpu_write(0x6000, 0x5A);
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
         assert_eq!(cart.prg_ram()[0], 0x5A);
+    }
+
+    #[test]
+    fn sunsoft4_prg_bank_is_three_bits_and_caps_at_eight() {
+        // 144 KiB PRG (9 x 16 KiB), 128 KiB CHR. ares' sunsoft-4 board uses an
+        // n3 PRG bank register and a fixed $C000 bank of ~0 (7), so the ninth
+        // 16 KiB bank is not addressable and $C000 maps bank 7 on this ROM.
+        let rom = synth_banked(68, 144, 128);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 68);
+
+        // $F000 selects a 16 KiB PRG bank at $8000 using only three bits.
+        cart.cpu_write(0xF000, 0x07);
+        assert_eq!(cart.cpu_read(0x8000), 14, "bank 7 starts at 8 KiB bank 14");
+        // Bit 3 is not connected, so $0F still selects bank 7.
+        cart.cpu_write(0xF000, 0x0F);
+        assert_eq!(cart.cpu_read(0x8000), 14, "$F000 is a 3-bit bank register");
+
+        // The reset vector lives at the end of the fixed $C000 bank (bank 7),
+        // not bank 8, which a 9-bank modulo/`banks - 1` mapping would select.
+        let bank7_vector = &rom[16 + 7 * 0x4000 + 0x3FFC..16 + 7 * 0x4000 + 0x3FFE];
+        assert_eq!(cart.cpu_read(0xFFFC), bank7_vector[0]);
+        assert_eq!(cart.cpu_read(0xFFFD), bank7_vector[1]);
     }
 
     #[test]
