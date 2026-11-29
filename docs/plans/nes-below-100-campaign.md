@@ -694,6 +694,28 @@ while unko's corresponding write has not yet been captured (the write hook still
 Working conclusion: the DDS II split is **which table `$6D/$6E` points at for the second dispatch**,
 not the fetch code, not RAM fill, and not the `$2002`/NMI path.
 
+### DDS II root cause: the `$F912` row-buffer branch, not the pointer (2026-11-29)
+
+Extending the write hook to `$006D/$006E` settles it:
+
+```
+unko: W006D pc=E00D val=1F f=6    W006E pc=E012 val=F8 f=6   -> table $F81F (same as ares)
+      W006D pc=F9A3 val=00 f=6..   W006E pc=F9A3 val=00 f=6..  -> pointer cleared every frame
+ares: W006D pc=E00F val=28 f=11   W006E pc=E014 val=EE f=11   -> table $EE28
+```
+
+Both engines set the same table `$F81F` at f6. Then **unko zeroes `$6D/$6E` from `$F9A3` on every
+frame**, while ares advances the pointer to `$EE28`. `$F9A3` is the routine reached from `$F912`,
+whose `BEQ` is taken when `$03D7` (the 32-byte row buffer) is empty. So:
+
+- unko: `$03D7 == 0` at `$F912` -> `JSR $F9F3` -> buffer-clear path -> `$6D/$6E` zeroed
+- ares: `$03D7 != 0` -> `JSR $F970` -> draw path -> pointer advances to `$EE28`
+
+**The DDS II divergence is therefore the row-buffer state at `$F912`**, i.e. an upstream question of
+whether the row buffer holds a pending nametable row. Everything downstream (pointer, script dispatch,
+sleep) follows from it. Not RAM fill, not `$2002`/NMI, not the fetch code — each was eliminated by
+measurement.
+
 ## DDS II: the divergence is the script pointer `$6D/$6E` (2026-11-29)
 
 Instrumented reads/writes of `$0069/$006A` in both engines at the `$E04D` dispatch.
