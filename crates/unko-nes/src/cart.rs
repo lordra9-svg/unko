@@ -26278,6 +26278,15 @@ impl Mapper for Fme7 {
         self.open_bus = value;
     }
 
+    /// Commands `$0-$7` latch a 1 KiB CHR bank at the parameter register.
+    ///
+    /// Games switch those banks mid-frame from the CPU-cycle IRQ (Hebereke
+    /// splits at scanline ~160), so the PPU's flat 8 KiB pattern copy has to
+    /// refresh on the write instead of once per frame.
+    fn chr_mapping_write(&self, address: u16) -> bool {
+        (0xA000..=0xBFFF).contains(&address) && self.command < 8
+    }
+
     fn mirroring(&self) -> Mirroring {
         self.mirroring
     }

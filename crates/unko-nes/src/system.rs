@@ -3635,6 +3635,47 @@ mod tests {
     }
 
     #[test]
+    fn fme7_chr_bank_write_refreshes_the_pattern_window_mid_frame() {
+        // Hebereke switches its eight 1 KiB CHR banks from a CPU-cycle IRQ at
+        // scanline ~160 so the playfield/logo below the split uses a different
+        // tile set. The FME-7 takes the bank number on the parameter register
+        // ($A000-$BFFF) after selecting command $0-$7, and the renderer reads
+        // its own `ppu.chr` copy, so that copy must refresh right away rather
+        // than once per frame.
+        let rom = crate::cart::tests::synth_banked(69, 128, 128);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 69);
+        // `synth_banked` fills 1 KiB CHR bank N with `0x80 | N`; all slots
+        // start at bank 0.
+        assert_eq!(system.ppu.chr[0], 0x80);
+        assert_eq!(system.ppu.chr[0x1000], 0x80);
+
+        // Command $0 selects CHR bank 0; the parameter lands in the PPU copy.
+        CpuBus::write(&mut system, 0x8000, 0x00);
+        CpuBus::write(&mut system, 0xA000, 0x05);
+        assert_eq!(
+            system.ppu.chr[0], 0x85,
+            "CHR bank 0 must be visible at once"
+        );
+
+        // Command $4 selects the PPU $1000 slot independently.
+        CpuBus::write(&mut system, 0x8000, 0x04);
+        CpuBus::write(&mut system, 0xA000, 0x09);
+        assert_eq!(
+            system.ppu.chr[0x1000], 0x89,
+            "CHR bank 4 must be visible at once"
+        );
+        assert_eq!(system.ppu.chr[0], 0x85, "earlier slot unchanged");
+
+        // A PRG-bank parameter must not be mistaken for a CHR change; it still
+        // leaves the pattern window intact.
+        CpuBus::write(&mut system, 0x8000, 0x09);
+        CpuBus::write(&mut system, 0xA000, 0x02);
+        assert_eq!(system.ppu.chr[0], 0x85);
+        assert_eq!(system.ppu.chr[0x1000], 0x89);
+    }
+
+    #[test]
     fn namco163_nametable_pages_select_ciram_and_chr_rom() {
         // 128 KiB PRG, 128 KiB CHR (128 x 1 KiB banks).
         let prg_len = 128 * 1024;
