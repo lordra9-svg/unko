@@ -128,6 +128,8 @@ pub struct Ppu {
     hybrid: Option<Rc<RefCell<HybridChr>>>,
     /// Shared MMC5 state (ExRAM/nametables/CHR map).
     mmc5_aux: Option<Rc<RefCell<Mmc5Aux>>>,
+    /// Cached MMC5 in-frame flag so the shared state is only touched on change.
+    mmc5_in_frame: bool,
     /// Shared Namco 163 nametable state (mapper 19).
     n163_nt: Option<Rc<RefCell<N163Nt>>>,
     /// Shared banked CHR-RAM state (VRC7).
@@ -375,6 +377,7 @@ impl Ppu {
             mmc2: None,
             hybrid: None,
             mmc5_aux: None,
+            mmc5_in_frame: false,
             n163_nt: None,
             vrc7_chr: None,
             oeka_chr: None,
@@ -479,7 +482,23 @@ impl Ppu {
 
     /// Shares the mapper's MMC5 state (ExRAM/nametables/CHR map).
     pub fn set_mmc5_aux(&mut self, aux: Rc<RefCell<Mmc5Aux>>) {
+        aux.borrow_mut().set_in_frame(false);
+        self.mmc5_in_frame = false;
         self.mmc5_aux = Some(aux);
+    }
+
+    /// Keeps the MMC5 `$5204` in-frame flag in step with the PPU: asserted
+    /// while rendering the visible frame, clear during vblank or with
+    /// rendering disabled (matches ares `inFrame`).
+    fn sync_mmc5_in_frame(&mut self) {
+        let in_frame = self.mask & 0x18 != 0 && self.scanline < 240;
+        if in_frame == self.mmc5_in_frame {
+            return;
+        }
+        self.mmc5_in_frame = in_frame;
+        if let Some(aux) = &self.mmc5_aux {
+            aux.borrow_mut().set_in_frame(in_frame);
+        }
     }
 
     /// Shares the mapper's Namco 163 nametable state (mapper 19).
@@ -747,6 +766,7 @@ impl Ppu {
         if self.io_bus_age > 1_500_000 {
             self.io_bus = 0;
         }
+        self.sync_mmc5_in_frame();
         // OAM corruption: disabling rendering during a rendered line seeds a
         // row; the next rendered dot copies OAM row 0 into that row.
         let rendering = self.mask & 0x18 != 0;
@@ -993,6 +1013,7 @@ impl Ppu {
             self.dot = 0;
             self.scanline = 0;
             self.frames += 1;
+            self.sync_mmc5_in_frame();
             return;
         }
         if self.dot == self.timing.dots_per_line {
@@ -1002,6 +1023,7 @@ impl Ppu {
                 self.scanline = 0;
                 self.frames += 1;
             }
+            self.sync_mmc5_in_frame();
         }
     }
 

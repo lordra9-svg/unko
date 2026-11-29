@@ -2834,6 +2834,61 @@ mod tests {
     }
 
     #[test]
+    fn mmc5_5204_reports_in_frame_and_clears_irq() {
+        // A mapper-5 frame whose PPU state we drive directly so the `$5204`
+        // status bits can be checked independently of the CPU.
+        let prg_len = 128 * 1024;
+        let mut rom = vec![0u8; 16 + prg_len];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 8;
+        rom[5] = 0; // CHR RAM.
+        rom[6] = 0x50; // Mapper 5.
+        for byte in &mut rom[16..] {
+            *byte = 0xEA;
+        }
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 5);
+
+        // Rendering enabled on a visible scanline: bit 6 asserts.
+        system.ppu.mask = 0x1E;
+        system.ppu.scanline = 0;
+        system.ppu.dot = 0;
+        system.ppu.step_dot();
+        assert_ne!(
+            CpuBus::read(&mut system, 0x5204) & 0x40,
+            0,
+            "in-frame bit clear while rendering the visible frame"
+        );
+
+        // Vblank: bit 6 clears.
+        system.ppu.scanline = 241;
+        system.ppu.step_dot();
+        assert_eq!(
+            CpuBus::read(&mut system, 0x5204) & 0x40,
+            0,
+            "in-frame bit set during vblank"
+        );
+
+        // Pending IRQ lives in bit 7 and a read clears it.
+        system.ppu.scanline = 0;
+        system.ppu.step_dot();
+        system.cart.cpu_write(0x5203, 0); // coincidence 0
+        system.cart.cpu_write(0x5204, 0x80); // enable, counter = 0
+        system.cart.clock_scanline();
+        assert!(system.cart.irq_line(), "IRQ did not fire");
+        assert_ne!(
+            CpuBus::read(&mut system, 0x5204) & 0x80,
+            0,
+            "pending IRQ not in bit 7"
+        );
+        assert_eq!(
+            CpuBus::read(&mut system, 0x5204) & 0x80,
+            0,
+            "reading $5204 did not clear the pending IRQ"
+        );
+    }
+
+    #[test]
     fn vrc7_chr_ram_banks_are_shared_with_the_ppu() {
         let prg_len = 128 * 1024;
         let mut rom = vec![0u8; 16 + prg_len];

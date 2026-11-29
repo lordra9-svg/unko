@@ -59,6 +59,8 @@ pub struct Mmc5Aux {
     split_threshold: u8,
     split_scroll: u8,
     split_bank: u8,
+    /// PPU in-frame state exposed through the `$5204` status read.
+    in_frame: bool,
 }
 
 impl Mmc5Aux {
@@ -79,7 +81,18 @@ impl Mmc5Aux {
             split_threshold: 0,
             split_scroll: 0,
             split_bank: 0,
+            in_frame: false,
         }
+    }
+
+    /// Sets the PPU in-frame flag exposed through `$5204`.
+    pub(crate) fn set_in_frame(&mut self, in_frame: bool) {
+        self.in_frame = in_frame;
+    }
+
+    /// PPU in-frame flag exposed through `$5204`.
+    pub(crate) fn in_frame(&self) -> bool {
+        self.in_frame
     }
 
     fn set_registers(
@@ -24626,9 +24639,11 @@ impl Mapper for Mmc5 {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
             0x5204 => {
-                // In-frame is not tracked without PPU integration; expose only
-                // the pending IRQ flag.
-                (u8::from(self.irq_pending)) << 6
+                // Bit 6 is the PPU's in-frame flag; bit 7 is the pending
+                // scanline IRQ. Reading it clears the IRQ in the system read
+                // path (`acknowledge_irq`).
+                let in_frame = self.aux.as_ref().is_some_and(|aux| aux.borrow().in_frame());
+                (u8::from(in_frame) << 6) | (u8::from(self.irq_pending) << 7)
             }
             0x5205 => (u16::from(self.mul_a) * u16::from(self.mul_b)) as u8,
             0x5206 => ((u16::from(self.mul_a) * u16::from(self.mul_b)) >> 8) as u8,
