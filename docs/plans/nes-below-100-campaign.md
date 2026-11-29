@@ -601,6 +601,31 @@ fresh build in a clean worktree with its own `CARGO_TARGET_DIR`.
 The decision above still holds on its own merits (hardware RAM is undefined; random models it
 better than a fixed value), but it was **not** re-justified by a measurement failure.
 
+### Mapper 68 follow-up: the CPU executes below cartridge space (2026-11-29)
+
+`exectrace` on the `Nantettatte!!` ROM (frame 2, 3, 6) shows the CPU running, but **not in
+cartridge space**:
+
+```
+frame 2: hot PCs 5DB4 5DB7 5DBA 5DBD
+frame 3: hot PCs 5EF8 5EFB 5EFE 5F01
+frame 6: hot PCs 5F52 5F55 5F58 5F5B
+```
+
+Those are `$5xxx` addresses, i.e. below `$8000` and outside the Sunsoft4 PRG-RAM window
+(`$6000-$7FFF`). The CPU is executing open-bus/garbage, which is why `mask`/`ctrl` stay `00` and
+no NMI is ever taken — the reset vector pointed into unmapped space.
+
+Header check: this is NES 2.0 with **PRG 9 × 16 KiB = 144 KiB** and CHR 128 KiB, confirmed from
+byte 4 and the file size (278,544 = 16 + 147,456 + 131,072). So the ROM has **nine** 16 KiB
+banks, while ares' `sunsoft-4.cpp` uses an `n3` bank (0–7) and `~0` for `$C000` — ares can only
+address eight. That asymmetry is the thing to resolve: either the 9th bank is the reset bank and
+unko maps it (in which case the vector should be valid and something else is wrong), or the
+mapping differs from ares in a way that reads a bogus vector.
+
+Next step: dump the mapped bank and the bytes read for `$FFFC/$FFFD` at reset, and compare with
+the ROM's actual vector location, before changing any decode.
+
 ## Bikkuriman is boot phase; mapper-68 titles never boot (2026-11-29)
 
 **Bikkuriman World — 83.09% is boot phase, not decode.** Best alignment over ±40 frames is
