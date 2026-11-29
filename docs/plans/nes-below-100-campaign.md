@@ -626,6 +626,37 @@ mapping differs from ares in a way that reads a bogus vector.
 Next step: dump the mapped bank and the bytes read for `$FFFC/$FFFD` at reset, and compare with
 the ROM's actual vector location, before changing any decode.
 
+## T2 dot-257: bus value matches, so the defect is the application point (2026-11-29)
+
+Instrumented both engines at the exact event — a `$2000` write while rendering on dot 257 — logging
+the written data, the CPU open bus, scanline and PC.
+
+```
+unko: D257 sl=99  dot=257 data=89 openBus=20 pc=C4C5
+ares: sl=109 dot=257 data=89 openBus=20 pc=C4C8   (also sl 92, 91, 73)
+```
+
+**Both report `openBus=0x20` and `data=0x89`.** ares overrides nametable X from `openBus.bit(0)`
+= **0**; unko takes it from `data.bit(0)` = **1** — which is exactly the one-scanline split. So the
+open-bus byte is *not* the missing piece; earlier attempts failed because they assumed it was.
+
+Implemented the override anyway with the now-correct bus value (bit 10 of `t` from `open_bus & 1`,
+gated on dot 257 + `mask & 0x18`), and re-measured:
+
+| title | shipped | with quirk |
+|---|---:|---:|
+| Terminator 2 (USA) | 99.9931 | **99.9772** |
+| Terminator 2 (Japan) | 99.9913 | **99.8924** |
+| SMB3 / Kirby / Battletoads | 99.9961 / 100 / 100 | unchanged |
+
+Still worse, with the correct bus byte. So the divergence is the **application point**: ares writes
+`var.nametableX` (the `t` latch) and its dot-257 `t → v` copy happens *after* the write, whereas in
+unko the CPU write at dot 257 lands after that dot's `copy_horizontal` has already run, so the
+override takes effect a copy late. Fixing this needs the write-vs-copy ordering at dot 257, not a
+bus value.
+
+Probe reverted; ares restored and rebuilt; nothing committed.
+
 ## Iron Tank is transition phase, not a decode defect (2026-11-29)
 
 `Iron Tank - The Invasion of Normandy (USA)` at 93.956% (best global shift +1). Per-frame map:
