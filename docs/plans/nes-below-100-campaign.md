@@ -752,6 +752,63 @@ DDS II status: **open, accepted as unresolved** for now. Five eliminations (RAM 
 buffer handling, uniform frame phase, and now the branch attribution) with no demonstrated cause.
 Re-open only with a cycle-accurate differential against ares' scheduler, not further hypothesis.
 
+## DDS II resolved: cartridge PRG-RAM power-on fill (2026-11-29)
+
+The `$030D` sleep was five eliminations deep with no cause. The cause was one initial-state byte.
+
+**How it was found.** Aligning unko's per-frame `exectrace` output to ares' continuous PC trace from
+reset showed frames 0-2 instruction-for-instruction identical, then a split at frame 5, instruction
+5164, inside the `$F97E` routine:
+
+```
+F986  A0 3F     LDY #$3F
+F988  B1 79     LDA ($79),Y      ; $79/$7A = $7FC0 -> scans $7FFF downward
+F98A  C9 FF     CMP #$FF
+F98C  D0 05     BNE -> $F993     ; non-$FF found -> "corrupt save" wipe path
+F98E  88        DEY
+F98F  10 F7     BPL -> $F988
+```
+
+unko's `$7FFF` was not `$FF`, so it took the wipe path, wrote `$FF` across `$7FC0-$7FFF`, reached
+`$0069 = $DC27` -> `$E50B`, and slept 128 ticks. ares' byte was `$FF`, so it fell through to `$F9C8`.
+
+**Cause.** `crates/unko-nes/src/cart.rs` seeded cartridge work RAM with `0x00`. ares allocates the
+board's work RAM and fills it `0xFF` (`ares/fc/cartridge/board/board.cpp`, `Interface::load`:
+`memory.allocate(fp->size(), 0xff)`), confirmed by instrumenting `readPRG` in
+`ares/fc/cartridge/board/namco-163.cpp`:
+
+```
+read addr=7FFF allocated=1 size=8192 data=7F
+```
+
+So `$FF` is a stated ares convention for the window, not open bus from a missing save file — the check
+that had blocked the previous turn.
+
+**Fix.** One documented `PRG_RAM_POWER_ON = 0xFF` constant used by every `$6000-$7FFF` work-RAM
+allocation (shared loader buffer, self-allocating board buffers for MMC3 and derived boards, MMC5,
+FME7, Daou, Nina, DxROM, Nanjing 163, SS88006, Vs. System, Bandai 153, Study Box, Taito 552, Waixing
+242, Fong Shen Bang, Multicart 15, mapper 169, MMC3 32K) and their resize fills. CHR RAM, ExRAM,
+expansion-audio RAM, the `$5000-$5FFF` windows and PRG-ROM buffers are deliberately excluded; FDS
+disk-system RAM is a separate BIOS-managed space and is unchanged.
+
+**Measured** (baseline main `e3eabe1c`, branch `ad910fc9`, both md5-matched, same `rerun_index.py`):
+
+| title | main (`0x00`) | `0xFF` |
+|---|---:|---:|
+| Digital Devil Story - Megami Tensei II (Japan) | 45.3596 | **100.0000** |
+| Digital Devil Story - Megami Tensei II (Japan) (Rev 1) | 45.3596 | **100.0000** |
+| Just Breed (Japan) | 99.9336 | 99.9956 |
+| Zelda, Zelda II, Dragon Warrior, Final Fantasy, Castlevania III, Kirby, SMB3, SMB2, Mega Man 3, Mega Man 4, Ninja Gaiden II, Crystalis, Metal Slader Glory, Uchuu Keibitai SDF, Mother, Battletoads, Xenophobe, Iron Tank (18 rows) | — | unchanged |
+
+Three improved, eighteen unchanged, zero regressions across eight mapper families. The sample cannot
+prove the absence of regressions for every `$6000-$7FFF` title; that limit is recorded in
+`docs/accuracy-divergences.md`.
+
+**Status.** Cartridge work RAM is undefined at power-on. `$FF` is a convention chosen to match ares
+and the erased-SRAM convention, not a hardware-accuracy claim — the same class of choice as
+`RamClear::Random` for CPU RAM, but resolved the other way because the reference core states its fill
+explicitly and because tests for an all-`$FF` "blank save" are common.
+
 ## DDS II root cause: the `$F912` row-buffer branch, not the pointer (2026-11-29)
 
 Extending the write hook to `$006D/$006E` settles it:
