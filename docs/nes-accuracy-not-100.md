@@ -7,16 +7,16 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - NES archives: **7101**
 - Measured: **7047**
 - Measured with the palette-index metric: **1379**
-- Below 100% by the relevant ares metric: **351**
+- Below 100% by the relevant ares metric: **349**
 - Ignored tagged dumps below 100%: **1824**
 - No measurement / oracle error: **39**
 - Ignored tagged dumps with errors: **28**
-- Total needing attention: **390**
+- Total needing attention: **388**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 12 |
-| 50-90% | 6 |
+| 50-90% | 4 |
 | 90-99% | 84 |
 | 99-100% | 249 |
 
@@ -42,8 +42,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 79.63% | index | Castelian (Europe) |
 | 83.09% | index | Bikkuriman World - Gekitou Sei Senshi (Japan) |
 | 84.08% | index | Super Turrican (Europe) |
-| 87.26% | index | Oeka Kids - Anpanman to Oekaki Shiyou!! (Japan) |
-| 89.06% | index | Oeka Kids - Anpanman no Hiragana Daisuki (Japan) |
 | 90.29% | index | Battle Stadium - Senbatsu Pro Yakyuu (Japan) |
 | 90.30% | index | Hebereke (Japan) |
 | 90.30% | index | Hebereke (Japan) (Virtual Console) |
@@ -76,6 +74,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.00% | index | Uncharted Waters (USA) |
 | 97.35% | index | Bubble Bobble (Europe) |
 | 97.35% | index | Bubble Bobble (Europe) (Virtual Console) |
+| 97.41% | index | Tenka no Goikenban - Mito Koumon (Japan) |
+| 97.43% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
 
 ## No measurement / oracle errors
 
