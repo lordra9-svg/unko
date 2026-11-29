@@ -4,6 +4,11 @@ No ROMs, ares, or network are needed: every case exercises the scoring,
 staleness, and repeat-comparison logic directly.
 """
 
+import contextlib
+import io
+import json
+import os
+import tempfile
 import unittest
 
 import check_run
@@ -77,6 +82,60 @@ class DiffScoringTests(unittest.TestCase):
         result = check_run.diff_rows(baseline, current)
         self.assertEqual(result['unscored'], ['A'])
         self.assertEqual(result['unchanged'], 0)
+
+
+def write_ledger(path, rows):
+    with open(path, 'w') as handle:
+        for record in rows:
+            handle.write(json.dumps(record) + '\n')
+
+
+class MigrationTests(unittest.TestCase):
+    def test_legacy_to_index_drop_is_migrated_not_regressed(self):
+        baseline = {'A': row('A', steady_geometry_pct=99.0)}
+        current = {'A': row('A', metric='nes-index', video_pct=60.0)}
+        result = check_run.diff_rows(baseline, current)
+        self.assertEqual(len(result['migrated']), 1)
+        self.assertEqual(result['migrated'][0][0], 'A')
+        self.assertEqual(result['migrated'][0][1:3], (99.0, 60.0))
+        self.assertEqual(result['regressed'], [])
+        self.assertEqual(result['unchanged'], 0)
+
+    def test_legacy_to_index_improvement_is_migrated_not_improved(self):
+        baseline = {'A': row('A', steady_geometry_pct=60.0)}
+        current = {'A': row('A', metric='nes-index', video_pct=99.0)}
+        result = check_run.diff_rows(baseline, current)
+        self.assertEqual(len(result['migrated']), 1)
+        self.assertEqual(result['improved'], [])
+        self.assertEqual(result['unchanged'], 0)
+
+    def test_index_to_index_drop_still_regresses(self):
+        baseline = {'A': row('A', metric='nes-index', video_pct=99.0)}
+        current = {'A': row('A', metric='nes-index', video_pct=60.0)}
+        result = check_run.diff_rows(baseline, current)
+        self.assertEqual(len(result['regressed']), 1)
+        self.assertEqual(result['migrated'], [])
+
+    def test_legacy_to_legacy_still_compares_scores(self):
+        baseline = {'A': row('A', steady_geometry_pct=95.0)}
+        current = {'A': row('A', steady_geometry_pct=90.0)}
+        result = check_run.diff_rows(baseline, current)
+        self.assertEqual(len(result['regressed']), 1)
+        self.assertEqual(result['migrated'], [])
+
+    def test_command_diff_migration_alone_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline_path = os.path.join(tmp, 'baseline.jsonl')
+            current_path = os.path.join(tmp, 'current.jsonl')
+            write_ledger(baseline_path, [row('A', steady_geometry_pct=99.0)])
+            write_ledger(current_path,
+                         [row('A', metric='nes-index', video_pct=60.0)])
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = check_run.command_diff(baseline_path, current_path, 0.0001)
+        self.assertEqual(code, 0)
+        self.assertIn('Migrated (1):', stdout.getvalue())
+        self.assertIn('Unchanged: 0', stdout.getvalue())
 
 
 class StalenessTests(unittest.TestCase):

@@ -172,13 +172,28 @@ def command_determinism(titles, repeat):
     return 0
 
 
+def is_migrated(baseline_row, current_row):
+    """True when a row moved from a legacy metric to the index metric.
+
+    Re-measuring a legacy row on the ``nes-index`` metric changes its score by
+    construction, so that move must not be read as an accuracy change.
+    """
+    return (baseline_row.get('metric') != 'nes-index'
+            and current_row.get('metric') == 'nes-index')
+
+
 def diff_rows(baseline_rows, current_rows, tolerance=0.0001):
     """Classify rows common to both ledgers and list added/removed titles."""
-    improved, regressed, unscored = [], [], []
+    improved, regressed, migrated, unscored = [], [], [], []
     unchanged = 0
     for title in sorted(set(baseline_rows) & set(current_rows)):
         before = score(baseline_rows[title])
         after = score(current_rows[title])
+        if is_migrated(baseline_rows[title], current_rows[title]):
+            delta = (after - before
+                     if before is not None and after is not None else None)
+            migrated.append((title, before, after, delta))
+            continue
         if before is None or after is None:
             unscored.append(title)
             continue
@@ -192,6 +207,7 @@ def diff_rows(baseline_rows, current_rows, tolerance=0.0001):
     return {
         'improved': improved,
         'regressed': regressed,
+        'migrated': migrated,
         'unchanged': unchanged,
         'unscored': unscored,
         'added': sorted(set(current_rows) - set(baseline_rows)),
@@ -202,13 +218,17 @@ def diff_rows(baseline_rows, current_rows, tolerance=0.0001):
 def _print_changes(label, rows):
     print(f'{label} ({len(rows)}):')
     for title, before, after, delta in rows:
-        print(f'  {title}: {before:.4f} -> {after:.4f} ({delta:+.4f})')
+        before_text = 'n/a' if before is None else f'{before:.4f}'
+        after_text = 'n/a' if after is None else f'{after:.4f}'
+        delta_text = 'n/a' if delta is None else f'{delta:+.4f}'
+        print(f'  {title}: {before_text} -> {after_text} ({delta_text})')
 
 
 def command_diff(baseline_path, current_path, tolerance):
     result = diff_rows(read_ledger(baseline_path), read_ledger(current_path), tolerance)
     _print_changes('Improved', result['improved'])
     _print_changes('Regressed', result['regressed'])
+    _print_changes('Migrated', result['migrated'])
     print(f'Unchanged: {result["unchanged"]}')
     if result['unscored']:
         print(f'Unscored (skipped): {len(result["unscored"])}')
