@@ -442,7 +442,7 @@ NMI takes and `$2002` reads at dot resolution over 120 frames produced only
   change was made. The earlier ares-pacing `+2`-dot delay (`a20b8b9`) was
   removed because accuracy outranks matching ares.
 
-## Digital Devil Story - Megami Tensei II — `$030D` sleep gate, cause open (2026-11-28)
+## Digital Devil Story - Megami Tensei II — `$030D` sleep gate (2026-11-28, resolved 2026-11-29)
 
 `Digital Devil Story - Megami Tensei II (Japan)` measures **45.36%** (both
 rows). The title screen is gated by a **128-tick sleep**, `$030D = 0x80`,
@@ -488,15 +488,45 @@ DDS II scans `$7FC0-$7FFF` for a byte != `$FF` (`$F97E`: `LDA ($79),Y` with
 `$0069 = $DC27` -> `$E50B`, entering the 128-tick sleep that leaves the screen
 blank until about frame 144. ares' fill makes the scan fall through immediately.
 
-A `0xFF`-seeded probe binary measured `Digital Devil Story - Megami Tensei II
-(Japan)` and `(Japan) (Rev 1)` at **45.360 -> 100.000**. unko now seeds the
-cartridge work-RAM buffer with `0xFF` at load.
+unko now uses one documented `PRG_RAM_POWER_ON = 0xFF` constant for every
+`$6000-$7FFF` work-RAM allocation: the shared loader buffer, the self-allocating
+board buffers (MMC3 and its derived boards, MMC5, FME7, Daou, Nina, DxROM,
+Nanjing 163, SS88006, Vs. System, Bandai 153, Study Box, Taito 552, Waixing
+242, Fong Shen Bang, Multicart 15, Mapper 169 and MMC3 32K), and their resize
+fills. CHR RAM, OAM, palette, nametable/shadow RAM, the `$5000-$5FFF` windows,
+expansion-audio RAM (Namco 163, VRC7, MMC5 ExRAM, APU) and PRG-ROM buffers are
+deliberately excluded; FDS disk-system RAM (`$6000-$DFFF`) is a separate
+BIOS-managed space and is unchanged.
 
-Cartridge work RAM is undefined at power-on, so this is a **convention choice
-matching ares**, not a hardware-accuracy claim. The trade-off is that an
-all-`$FF` fill makes a first-boot cart look "already initialised" to games that
-treat an all-`$FF` save area as blank; those titles must be re-checked against
-the oracle rather than assumed correct.
+A `0xFF`-seeded probe binary against an unmodified `main` binary, both
+md5-matched and run with the same `rerun_index.py` invocation:
+
+| title | main (`0x00`) | `0xFF` |
+|---|---:|---:|
+| Digital Devil Story - Megami Tensei II (Japan) | 45.3596 | **100.0000** |
+| Digital Devil Story - Megami Tensei II (Japan) (Rev 1) | 45.3596 | **100.0000** |
+| Just Breed (Japan) | 99.9336 | 99.9956 |
+| Castlevania III - Dracula's Curse (USA) | 100.0000 | 100.0000 |
+| Kirby's Adventure (USA) | 100.0000 | 100.0000 |
+| Super Mario Bros. 3 (USA) | 99.9961 | 99.9961 |
+| Legend of Zelda, The (USA) | 100.0000 | 100.0000 |
+| Zelda II - The Adventure of Link (USA) | 99.9991 | 99.9991 |
+| Dragon Warrior (USA) | 100.0000 | 100.0000 |
+| Final Fantasy (USA) | 99.8013 | 99.8013 |
+| Metal Slader Glory (Japan) | 100.0000 | 100.0000 |
+| Uchuu Keibitai SDF (Japan) | 100.0000 | 100.0000 |
+| Mother (Japan) | 100.0000 | 100.0000 |
+| Battletoads (USA) | 100.0000 | 100.0000 |
+| Xenophobe (USA) | 91.9770 | 91.9770 |
+| Iron Tank - The Invasion of Normandy (USA) | 93.9564 | 93.9564 |
+
+Three titles improved, fourteen were unchanged, and there were no regressions in
+the sample; the sample cannot prove the absence of regressions across all
+`$6000-$7FFF` titles. Cartridge work RAM is undefined at power-on, so this is a
+**convention choice matching ares**, not a hardware-accuracy claim. The
+trade-off is that an all-`$FF` fill makes a first-boot cart look "already
+initialised" to games that treat an all-`$FF` save area as blank; those titles
+must be re-checked against the oracle rather than assumed correct.
 
 ## Dynamite Bowl — ~4-frame screen-transition phase (2026-11-28)
 
