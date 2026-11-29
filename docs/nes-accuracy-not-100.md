@@ -6,16 +6,16 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 - NES archives: **7101**
 - Measured: **7047**
-- Measured with the palette-index metric: **1425**
-- Below 100% by the relevant ares metric: **327**
-- Ignored tagged dumps below 100%: **1824**
+- Measured with the palette-index metric: **1402**
+- Below 100% by the relevant ares metric: **329**
+- Ignored tagged dumps below 100%: **1823**
 - No measurement / oracle error: **39**
 - Ignored tagged dumps with errors: **28**
-- Total needing attention: **366**
+- Total needing attention: **368**
 
 | Band | Games |
 |---|---:|
-| 0-50% | 7 |
+| 0-50% | 9 |
 | 50-90% | 4 |
 | 90-99% | 68 |
 | 99-100% | 248 |
@@ -33,6 +33,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 41.49% | index | Super Pitfall (USA) |
 | 41.55% | index | Super Pitfall (Japan) |
 | 42.49% | index | Doraemon (Japan) |
+| 45.36% | index | Digital Devil Story - Megami Tensei II (Japan) |
+| 45.36% | index | Digital Devil Story - Megami Tensei II (Japan) (Rev 1) |
 | 77.97% | index | Nintendo NTF2 System Cartridge (USA) (v1.1) (Test Program) |
 | 79.63% | index | Castelian (Europe) |
 | 83.09% | index | Bikkuriman World - Gekitou Sei Senshi (Japan) |
@@ -74,8 +76,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.73% | index | Isolated Warrior (Europe) |
 | 97.84% | index | Wrath of the Black Manta (Europe) |
 | 97.86% | index | Kick Off (Europe) |
-| 97.86% | index | Kick Off (Europe) (En,Fr,De,It,Nl) |
-| 97.93% | index | Spy vs Spy (Europe) |
 
 ## No measurement / oracle errors
 

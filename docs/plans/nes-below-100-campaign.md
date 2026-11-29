@@ -752,9 +752,11 @@ DDS II status: **open, accepted as unresolved** for now. Five eliminations (RAM 
 buffer handling, uniform frame phase, and now the branch attribution) with no demonstrated cause.
 Re-open only with a cycle-accurate differential against ares' scheduler, not further hypothesis.
 
-## DDS II resolved: cartridge PRG-RAM power-on fill (2026-11-29)
+## DDS II cause found, fill change measured, then reverted (2026-11-29)
 
-The `$030D` sleep was five eliminations deep with no cause. The cause was one initial-state byte.
+The `$030D` sleep was five eliminations deep with no cause. The cause turned out to be the cartridge
+work-RAM power-on byte — but the change that exploits it turned out to be net negative, so it was
+reverted. Both halves of that are recorded here.
 
 **How it was found.** Aligning unko's per-frame `exectrace` output to ares' continuous PC trace from
 reset showed frames 0-2 instruction-for-instruction identical, then a split at frame 5, instruction
@@ -772,42 +774,75 @@ F98F  10 F7     BPL -> $F988
 unko's `$7FFF` was not `$FF`, so it took the wipe path, wrote `$FF` across `$7FC0-$7FFF`, reached
 `$0069 = $DC27` -> `$E50B`, and slept 128 ticks. ares' byte was `$FF`, so it fell through to `$F9C8`.
 
-**Cause.** `crates/unko-nes/src/cart.rs` seeded cartridge work RAM with `0x00`. ares allocates the
-board's work RAM and fills it `0xFF` (`ares/fc/cartridge/board/board.cpp`, `Interface::load`:
-`memory.allocate(fp->size(), 0xff)`), confirmed by instrumenting `readPRG` in
-`ares/fc/cartridge/board/namco-163.cpp`:
+unko seeded cartridge work RAM with `0x00`; ares allocates work RAM and fills it `0xFF`
+(`ares/fc/cartridge/board/board.cpp`, `Interface::load`: `memory.allocate(fp->size(), 0xff)`),
+confirmed by instrumenting `readPRG` in `ares/fc/cartridge/board/namco-163.cpp`
+(`read addr=7FFF allocated=1 size=8192`), so it was not open bus from a missing save file.
 
-```
-read addr=7FFF allocated=1 size=8192 data=7F
-```
+**The change that was tried.** A single `PRG_RAM_POWER_ON = 0xFF` constant used by every
+`$6000-$7FFF` work-RAM allocation (shared loader buffer, the self-allocating board buffers, and their
+resize fills). It was measured at 45.3596 -> 100.0000 on both DDS II rows and merged as
+`d1dc4082`, then swept.
 
-So `$FF` is a stated ares convention for the window, not open bus from a missing save file — the check
-that had blocked the previous turn.
+**Sweep design.** A probe reporting the *first* CPU access to `$6000-$7FFF` was run over all 2,889
+campaign-eligible titles: 2,292 never address the window (unaffected by construction, the byte is
+unobservable), 414 read first, 183 write first. Every title that touches the window was then measured
+in full against ares and diffed against the pre-change ledger, with each changed row re-run on the
+pre-change binary (`e3eabe1c`) to separate the fill's effect from stale-ledger drift.
 
-**Fix.** One documented `PRG_RAM_POWER_ON = 0xFF` constant used by every `$6000-$7FFF` work-RAM
-allocation (shared loader buffer, self-allocating board buffers for MMC3 and derived boards, MMC5,
-FME7, Daou, Nina, DxROM, Nanjing 163, SS88006, Vs. System, Bandai 153, Study Box, Taito 552, Waixing
-242, Fong Shen Bang, Multicart 15, mapper 169, MMC3 32K) and their resize fills. CHR RAM, ExRAM,
-expansion-audio RAM, the `$5000-$5FFF` windows and PRG-ROM buffers are deliberately excluded; FDS
-disk-system RAM is a separate BIOS-managed space and is unchanged.
+**What the sweep found — the change helps and hurts.**
 
-**Measured** (baseline main `e3eabe1c`, branch `ad910fc9`, both md5-matched, same `rerun_index.py`):
+Fixed by `0xFF` (pre-change binary reproduces the old score, shipped binary differs):
 
-| title | main (`0x00`) | `0xFF` |
+| title | `0x00` | `0xFF` |
 |---|---:|---:|
-| Digital Devil Story - Megami Tensei II (Japan) | 45.3596 | **100.0000** |
-| Digital Devil Story - Megami Tensei II (Japan) (Rev 1) | 45.3596 | **100.0000** |
+| Digital Devil Story - Megami Tensei II (Japan / Rev 1) | 45.3596 | 100.0000 |
+| Battle Stadium - Senbatsu Pro Yakyuu (Japan) | 90.2915 | 100.0000 |
+| Bikkuriman World - Gekitou Sei Senshi (Japan) | 83.0925 | 100.0000 |
+| Ultima - Warriors of Destiny (USA) | 96.0938 | 100.0000 |
 | Just Breed (Japan) | 99.9336 | 99.9956 |
-| Zelda, Zelda II, Dragon Warrior, Final Fantasy, Castlevania III, Kirby, SMB3, SMB2, Mega Man 3, Mega Man 4, Ninja Gaiden II, Crystalis, Metal Slader Glory, Uchuu Keibitai SDF, Mother, Battletoads, Xenophobe, Iron Tank (18 rows) | — | unchanged |
 
-Three improved, eighteen unchanged, zero regressions across eight mapper families. The sample cannot
-prove the absence of regressions for every `$6000-$7FFF` title; that limit is recorded in
-`docs/accuracy-divergences.md`.
+Broken by `0xFF`:
 
-**Status.** Cartridge work RAM is undefined at power-on. `$FF` is a convention chosen to match ares
-and the erased-SRAM convention, not a hardware-accuracy claim — the same class of choice as
-`RamClear::Random` for CPU RAM, but resolved the other way because the reference core states its fill
-explicitly and because tests for an all-`$FF` "blank save" are common.
+| title | `0x00` | `0xFF` |
+|---|---:|---:|
+| Dragon Ball Z II - Gekishin Freeza!! (Japan / Rev 1) | 100.0000 | **0.1447** |
+| Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) | 98.6024 | **0.0000** |
+| Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) | 99.7101 | **0.0000** |
+| Dragon Ball Z Gaiden - Saiya Jin Zetsumetsu Keikaku (Japan) | 100.0000 | **84.5115** |
+| Mega Man 2 (USA) (Virtual Console) | 99.795 | 99.4876 |
+| Mega Man 2 (World) (Mega Man Legacy Collection) | 99.942 | 99.7667 |
+| Mega Man 2 (Europe) (Virtual Console) | 99.940 | 99.8208 |
+| Rockman 2 (Japan) (Capcom Town) | 100.0000 | 99.9897 |
+| Rockman 2 - Dr. Wily no Nazo (Japan) | 100.0000 | 99.9959 |
+| Battle Formula (Japan) / (En) | 99.5118 | 99.5072 |
+| Super Spy Hunter (Europe) / (USA) | 99.4684 / 99.4634 | 99.4636 / 99.4629 |
+
+Five rows leave below-100, ten enter it: the fill is a net **+5 rows below 100**. That is why it was
+reverted rather than kept.
+
+**Why one fill cannot satisfy both sets.** `crates/unko-nes/src/cart.rs` fabricates at least 8 KiB of
+work RAM for every cartridge (`header.prg_ram_size.max(0x2000)`), while ares models some boards with
+no RAM at all — `ares/fc/cartridge/board/bandai-fcg.cpp` declares no `programRAM`, so mapper 16 reads
+return open bus there. unko's `0x00` fill happened to match that open bus, which is why the Dragon
+Ball Z titles scored 100 before. A global `0xFF` makes those reads `$FF` and the games take a wrong
+branch. The header is no guide: Dragon Ball Z II declares 640 KiB of PRG RAM, Battle Stadium declares
+zero, and both are lies.
+
+**The real follow-up.** The defect is not the fill value, it is exposing fabricated work RAM for
+boards that have none. Fixing that (per-board RAM presence, with open bus otherwise) would let a
+0xFF fill stand for boards that really do have RAM. That is a mapper-level change and was not
+attempted here.
+
+**Status.** Reverted in `revert:` commits; `crates/unko-nes` is byte-identical to the pre-change
+build (`e3eabe1c`). DDS II remains open at 45.3596, and the earlier "Battle Stadium / Bikkuriman are
+transition phase" classifications must now be read as *work-RAM-init dependency*, not phase — the
+phase explanation was withdrawn by measurement.
+
+**Ledger drift noted separately.** Re-measurement revealed rows whose committed scores no longer
+reproduce on *either* binary (Mega Man 2 (Virtual Console) 100 -> 99.795, Crystalis (Beta)
+100 -> 99.843, Marble Madness 100 -> 99.942, Argus 100 -> 95.54 on the palette-index metric). Those
+are stale ledger entries, independent of this change, and are not corrected here.
 
 ## DDS II root cause: the `$F912` row-buffer branch, not the pointer (2026-11-29)
 

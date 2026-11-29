@@ -990,14 +990,6 @@ impl VsSystemType {
     }
 }
 
-/// Power-on fill for cartridge work RAM (`$6000-$7FFF`).
-///
-/// The hardware value is undefined. `$FF` is used because it is the
-/// conventional erased state for cartridge save RAM and matches the ares
-/// reference core, which fills allocated cartridge RAM with `$FF`
-/// (`Interface::load` -> `memory.allocate(fp->size(), 0xff)`), not `0x00`.
-const PRG_RAM_POWER_ON: u8 = 0xFF;
-
 impl Cartridge {
     /// Builds a cartridge from a raw FDS disk image and its 8 KiB BIOS.
     pub fn from_fds(disk: &[u8], bios: &[u8]) -> Result<Self, CartError> {
@@ -1071,7 +1063,7 @@ impl Cartridge {
             chr
         };
         let misc_rom = bytes[chr_end..].to_vec();
-        let prg_ram = vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x2000)];
+        let prg_ram = vec![0; header.prg_ram_size.max(0x2000)];
         let mut mapper: Box<dyn Mapper> = match header.mapper {
             0 => Box::new(Nrom::new(prg_rom, chr, header)),
             99 => Box::new(VsSystem::new(prg_rom, chr, header.vs_system == 1)),
@@ -2012,7 +2004,7 @@ impl VsSystem {
             chr: if chr_ram { vec![0; 0x2000] } else { chr },
             chr_ram,
             dual,
-            wram: vec![PRG_RAM_POWER_ON; 0x800],
+            wram: vec![0; 0x800],
             select: 0,
             out1: false,
             open_bus: 0,
@@ -3338,7 +3330,7 @@ pub struct Kaiser303 {
 
 impl Kaiser303 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, _header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -4040,7 +4032,7 @@ impl FongShenBang {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; 0x800],
+            prg_ram: vec![0; 0x800],
             // $E000-$FFFF starts on the last bank so the reset vector points
             // into the boot code.
             prg_banks: [0, 0, 0, 0xFF],
@@ -6239,7 +6231,7 @@ pub struct Mapper106 {
 
 impl Mapper106 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         let last = ((prg.len() / 0x2000).max(1) - 1) as u8;
         Self {
             prg,
@@ -8349,7 +8341,7 @@ impl Supervisor446 {
             Inner446::Skrom(Mmc1::new(prg.clone(), Vec::new(), prg_ram.clone(), header))
         };
         let mut ram = prg_ram.clone();
-        ram.resize(0x2000, PRG_RAM_POWER_ON);
+        ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -9497,7 +9489,7 @@ pub struct Th2131 {
 
 impl Th2131 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             inner: Vrc::new(prg, chr, prg_ram.clone(), header),
             prg_ram,
@@ -10271,7 +10263,7 @@ pub struct KidIcarus539 {
 
 impl KidIcarus539 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -11106,7 +11098,7 @@ pub struct Dance2000 {
 
 impl Dance2000 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -11855,7 +11847,7 @@ pub struct Mapper547 {
 
 impl Mapper547 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, _header: Header) -> Self {
-        prg_ram.resize(0x40000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x40000, 0);
         Self {
             prg,
             chr,
@@ -12222,7 +12214,7 @@ pub struct Mapper594 {
 
 impl Mapper594 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             inner: Mmc3::new_as(prg, chr, header, 594),
             reg: [0; 4],
@@ -12561,7 +12553,7 @@ impl Mapper169 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, header: Header) -> Self {
         Self {
             mmc3: Mmc3::new_as(prg, chr, header, 169),
-            prg_ram: vec![PRG_RAM_POWER_ON; 0x80000],
+            prg_ram: vec![0; 0x80000],
             reg4800: 0,
             reg5500: 0,
             reg5501: 0,
@@ -13319,7 +13311,7 @@ pub struct Um6578 {
 
 impl Um6578 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             prg_ram,
@@ -13487,7 +13479,7 @@ pub struct SuborSango559 {
 
 impl SuborSango559 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -13774,7 +13766,7 @@ impl NeSEvent2_555 {
     const TIMER_TARGET: u32 = 0x2000_0000;
 
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2800, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2800, 0);
         Self {
             inner: Mmc3::new_as(prg, chr, header, 555),
             prg_ram,
@@ -13965,7 +13957,7 @@ pub struct Sangokushi330 {
 
 impl Sangokushi330 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, _header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         let mut chr_banks = [0u8; 8];
         for (i, bank) in chr_banks.iter_mut().enumerate() {
             *bank = i as u8;
@@ -14479,7 +14471,7 @@ pub struct StudyBox186 {
 
 impl StudyBox186 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut wram: Vec<u8>, header: Header) -> Self {
-        wram.resize(0x8000, PRG_RAM_POWER_ON);
+        wram.resize(0x8000, 0);
         Self {
             prg,
             chr,
@@ -14858,7 +14850,7 @@ pub struct Ks7012 {
 
 impl Ks7012 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -15049,7 +15041,7 @@ pub struct Ks7037 {
 
 impl Ks7037 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -15276,7 +15268,7 @@ pub struct Ks202 {
 
 impl Ks202 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -15460,7 +15452,7 @@ pub struct Vrc3_73 {
 
 impl Vrc3_73 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -15679,7 +15671,7 @@ pub struct Mapper103 {
 
 impl Mapper103 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x4000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x4000, 0);
         Self {
             prg,
             chr,
@@ -15943,7 +15935,7 @@ pub struct Lh32 {
 
 impl Lh32 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -16022,7 +16014,7 @@ pub struct Lh51 {
 
 impl Lh51 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -16108,7 +16100,7 @@ pub struct Lh10 {
 
 impl Lh10 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -17050,7 +17042,7 @@ pub struct Ks7030 {
 
 impl Ks7030 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -17318,7 +17310,7 @@ pub struct Lh53 {
 
 impl Lh53 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -17444,7 +17436,7 @@ pub struct Ctc15 {
 
 impl Ctc15 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -20342,7 +20334,7 @@ impl Taito552 {
             chr_mode: false,
             mirroring: header.mirroring,
             ram_permission: [0; 3],
-            ram: vec![PRG_RAM_POWER_ON; 0x1400],
+            ram: vec![0; 0x1400],
         }
     }
 
@@ -20983,7 +20975,7 @@ impl Multicart15 {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; 0x2000],
+            prg_ram: vec![0; 0x2000],
             mode: 0,
             prg_bank: 0,
             half: 0,
@@ -21655,7 +21647,7 @@ impl Mmc3 {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x2000)],
+            prg_ram: vec![0; header.prg_ram_size.max(0x2000)],
             chr_is_ram: header.chr_size == 0,
             mapper,
             txsrom: false,
@@ -24377,7 +24369,7 @@ impl Mmc5 {
         let mmc5 = Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; 64 * 1024],
+            prg_ram: vec![0; 64 * 1024],
             exram: [0; 1024],
             nt_map: [0; 4],
             fill_tile: 0,
@@ -24829,7 +24821,7 @@ impl Daou156 {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x2000)],
+            prg_ram: vec![0; header.prg_ram_size.max(0x2000)],
             prg_bank: 0,
             chr_lo: [0; 8],
             chr_hi: [0; 8],
@@ -25227,7 +25219,7 @@ impl Nina {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x2000)],
+            prg_ram: vec![0; header.prg_ram_size.max(0x2000)],
             prg_outer: 0,
             prg_mask: usize::MAX,
             nina001,
@@ -25414,7 +25406,7 @@ impl DxRom {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x2000)],
+            prg_ram: vec![0; header.prg_ram_size.max(0x2000)],
             select: 0,
             banks: [0; 8],
             mirroring: header.mirroring,
@@ -25651,7 +25643,7 @@ impl Nanjing163 {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x2000)],
+            prg_ram: vec![0; header.prg_ram_size.max(0x2000)],
             low: 0,
             high: 0,
             // Reset clears the mode, so A15/A16 are forced high: bank 3.
@@ -26153,7 +26145,7 @@ impl Fme7 {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x20000)],
+            prg_ram: vec![0; header.prg_ram_size.max(0x20000)],
             command: 0,
             chr_banks: [0; 8],
             prg_banks: [0; 3],
@@ -26457,7 +26449,7 @@ impl Ss88006 {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x2000)],
+            prg_ram: vec![0; header.prg_ram_size.max(0x2000)],
             // JF-24A/SS88006 powers on with PRG banks 0,1,2 and CHR 0..7.
             prg_banks: [0, 1, 2],
             chr_banks: [0, 1, 2, 3, 4, 5, 6, 7],
@@ -26672,7 +26664,7 @@ pub struct Fs305 {
 impl Fs305 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, _header: Header) -> Self {
         // The board always carries 8 KiB of work RAM at $6000.
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -26686,7 +26678,7 @@ impl Fs305 {
     /// Mapper 551: the same font/PRG core with hard-wired mirroring and a
     /// switchable CHR-ROM bank at `$4803`.
     fn new_551(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, header: Header) -> Self {
-        prg_ram.resize(0x2000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x2000, 0);
         Self {
             prg,
             chr,
@@ -28593,7 +28585,7 @@ impl BandaiFcg {
                 None
             },
             wram: if number == 153 {
-                vec![PRG_RAM_POWER_ON; 0x2000]
+                vec![0; 0x2000]
             } else {
                 Vec::new()
             },
@@ -29797,7 +29789,7 @@ impl Mmc3_32k {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; header.prg_ram_size.max(0x2000)],
+            prg_ram: vec![0; header.prg_ram_size.max(0x2000)],
             prg_outer: 0,
             prg_mask: usize::MAX,
             fused_latch: false,
@@ -30258,7 +30250,7 @@ impl Mmc3_176 {
         header: Header,
         board_523: bool,
     ) -> Self {
-        prg_ram.resize(0x8000, PRG_RAM_POWER_ON);
+        prg_ram.resize(0x8000, 0);
         let chr_is_ram = header.chr_size == 0;
         let chr_ram = if header.submapper == 2 {
             vec![0; 0x2000]
@@ -32399,7 +32391,7 @@ impl Waixing242 {
         Self {
             prg,
             chr,
-            prg_ram: vec![PRG_RAM_POWER_ON; 0x2000],
+            prg_ram: vec![0; 0x2000],
             prg_bank: 0,
             mirroring: Mirroring::Vertical,
         }
@@ -35813,7 +35805,7 @@ impl NesEvent105 {
             inner,
             prg,
             chr,
-            wram: vec![PRG_RAM_POWER_ON; 0x2000],
+            wram: vec![0; 0x2000],
             unlocked: false,
             seen_i_low: false,
             counter: 0,
@@ -38725,11 +38717,7 @@ pub(crate) mod tests {
         // $7F7D and hangs forever when the read and write disagree).
         cart.cpu_write(0x7F7D, 0x5A);
         assert_eq!(cart.cpu_read(0x7F7D), 0x5A);
-        assert_eq!(
-            cart.cpu_read(0x7F7E),
-            0xFF,
-            "adjacent byte keeps the power-on fill"
-        );
+        assert_eq!(cart.cpu_read(0x7F7E), 0x00);
         // Register writes still use the swapped decode: $D001 addresses the
         // mapper's $D000+2 latch (CHR slot 2) and $D002 addresses slot 1.
         cart.cpu_write(0xD001, 3);
@@ -39494,7 +39482,7 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), rom[16 + 31 * 0x2000]);
         // Bit 4 of $A000 also disables writes to the $6000 work RAM.
         cart.cpu_write(0x6000, 0x5A);
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        assert_eq!(cart.cpu_read(0x6000), 0);
         cart.cpu_write(0xA000, 0x0F);
         cart.cpu_write(0x6000, 0x5A);
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
@@ -39993,7 +39981,7 @@ pub(crate) mod tests {
         cart.cpu_write(0x6000, 0x5A);
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
         cart.cpu_write(0xD000, 0x01);
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        assert_eq!(cart.cpu_read(0x6000), 0x00);
         cart.cpu_write(0x7000, 0x11);
         assert_eq!(cart.cpu_read(0x7000), 0x11);
         // Background CHR now comes from the Q-Ta shadow name table byte;
@@ -40484,7 +40472,7 @@ pub(crate) mod tests {
         cart.cpu_write(0x6000, 0x11);
         assert_eq!(cart.cpu_read(0x6000), 0x11);
         cart.cpu_write(0x4200, 0x40);
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        assert_eq!(cart.cpu_read(0x6000), 0x00);
         cart.cpu_write(0x6000, 0x22);
         cart.cpu_write(0x4200, 0x00);
         assert_eq!(cart.cpu_read(0x6000), 0x11);
@@ -40527,7 +40515,7 @@ pub(crate) mod tests {
         // $A001 bit 6 makes PRG-RAM read-only while bit 7 keeps it mapped.
         cart.cpu_write(0xA001, 0xC0);
         cart.cpu_write(0x6000, 0x5A);
-        assert_eq!(cart.cpu_read(0x6000), 0xFF, "write must be ignored");
+        assert_eq!(cart.cpu_read(0x6000), 0x00, "write must be ignored");
         // Clearing the protect bit restores writes without touching the data.
         cart.cpu_write(0xA001, 0x80);
         cart.cpu_write(0x6000, 0x5A);
@@ -41235,7 +41223,7 @@ pub(crate) mod tests {
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
         assert_eq!(cart.mapper(), 539);
         // $6000-$60FF is the PRG-RAM overlay; the ROM bank starts at $6100.
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        assert_eq!(cart.cpu_read(0x6000), 0);
         assert_eq!(cart.cpu_read(0x6100), rom[16 + 13 * 0x2000]);
         assert_eq!(cart.cpu_read(0x8000), rom[16 + 12 * 0x2000]);
         assert_eq!(cart.cpu_read(0xA000), rom[16]);
@@ -42599,112 +42587,6 @@ pub(crate) mod tests {
             }
         }
         rom
-    }
-
-    /// NES 2.0 image with an explicit volatile PRG-RAM size (`64 << shift`
-    /// bytes). `synth_banked` writes a plain iNES header, which always reports
-    /// the 8 KiB default.
-    fn synth_nes2_prg_ram(mapper: u16, prg_kib: usize, chr_kib: usize, ram_shift: u8) -> Vec<u8> {
-        let prg_len = prg_kib * 1024;
-        let chr_len = chr_kib * 1024;
-        let mut rom = vec![0u8; 16 + prg_len + chr_len];
-        rom[0..4].copy_from_slice(b"NES\x1a");
-        rom[4] = (prg_len / (16 * 1024)) as u8;
-        rom[5] = (chr_len / (8 * 1024)) as u8;
-        rom[6] = ((mapper & 0x0F) << 4) as u8;
-        rom[7] = 0x08 | ((mapper & 0xF0) as u8);
-        rom[8] = ((mapper >> 8) & 0x0F) as u8;
-        rom[10] = ram_shift & 0x0F;
-        for bank in 0..prg_len / 0x2000 {
-            let start = 16 + bank * 0x2000;
-            for byte in &mut rom[start..start + 0x2000] {
-                *byte = bank as u8;
-            }
-        }
-        for bank in 0..chr_len / 0x400 {
-            let start = 16 + prg_len + bank * 0x400;
-            for byte in &mut rom[start..start + 0x400] {
-                *byte = 0x80 | (bank as u8 & 0x7F);
-            }
-        }
-        rom
-    }
-
-    #[test]
-    fn namco163_cartridge_seeds_prg_ram_with_ff() {
-        let rom = synth_banked(19, 128, 128);
-        let cart = Cartridge::from_ines(&rom).expect("cart");
-        assert_eq!(cart.mapper(), 19);
-        assert_eq!(cart.prg_ram().len(), 0x2000);
-        assert_eq!(cart.prg_ram()[0], 0xFF);
-        assert_eq!(*cart.prg_ram().last().expect("work RAM"), 0xFF);
-    }
-
-    #[test]
-    fn namco163_prg_ram_reads_back_the_power_on_fill() {
-        // DDS II scans $7FC0-$7FFF for a byte != $FF; the fill must be visible
-        // to the CPU, not just to the mapper's buffer.
-        let rom = synth_banked(19, 128, 128);
-        let cart = Cartridge::from_ines(&rom).expect("cart");
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
-        assert_eq!(cart.cpu_read(0x7FFF), 0xFF);
-    }
-
-    #[test]
-    fn mmc1_nes2_cartridge_seeds_its_larger_prg_ram_with_ff() {
-        // NES 2.0 shift 8 = 16 KiB volatile PRG-RAM, twice the default size.
-        let rom = synth_nes2_prg_ram(1, 256, 128, 8);
-        let cart = Cartridge::from_ines(&rom).expect("cart");
-        assert_eq!(cart.mapper(), 1);
-        assert_eq!(cart.header().prg_ram_size, 0x4000);
-        assert_eq!(cart.prg_ram().len(), 0x4000);
-        assert_eq!(cart.prg_ram()[0], 0xFF);
-        assert_eq!(*cart.prg_ram().last().expect("work RAM"), 0xFF);
-        // MMC1's control register enables PRG-RAM by default (bit 4 clear);
-        // the read path honours that gate.
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
-        assert_eq!(cart.cpu_read(0x7FFF), 0xFF);
-    }
-
-    #[test]
-    fn mmc3_self_allocated_prg_ram_seeds_with_ff() {
-        // Mapper 4 allocates its own work RAM in Mmc3::new_as instead of
-        // taking the loader's buffer.
-        let rom = synth_banked(4, 128, 128);
-        let cart = Cartridge::from_ines(&rom).expect("cart");
-        assert_eq!(cart.mapper(), 4);
-        assert_eq!(cart.prg_ram().len(), 0x2000);
-        assert_eq!(cart.prg_ram()[0], 0xFF);
-        assert_eq!(*cart.prg_ram().last().expect("work RAM"), 0xFF);
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
-        assert_eq!(cart.cpu_read(0x7FFF), 0xFF);
-    }
-
-    #[test]
-    fn audited_work_ram_sites_seed_with_ff() {
-        // Mapper 99 (Vs. System): 2 KiB WRAM mirrored across $6000-$7FFF.
-        let mut vs = Cartridge::from_ines(&synth_banked(99, 32, 8)).expect("cart");
-        vs.write_4016(0x02);
-        assert_eq!(vs.cpu_read(0x6000), 0xFF);
-        assert_eq!(vs.cpu_read(0x6800), 0xFF);
-
-        // Mapper 153 (Bandai FCG): separate 8 KiB WRAM enabled by $800D bit 5.
-        let mut bandai = Cartridge::from_ines(&synth_banked(153, 512, 0)).expect("cart");
-        bandai.cpu_write(0x800D, 0x20);
-        assert_eq!(bandai.cpu_read(0x6000), 0xFF);
-        assert_eq!(bandai.cpu_read(0x7FFF), 0xFF);
-
-        // Mapper 186 (Study Box): 32 KiB work RAM banked in 8 KiB units. Bank
-        // 1 is beyond the loader's 8 KiB seed and comes from the resize fill.
-        let mut study = Cartridge::from_ines(&synth_banked(186, 256, 0)).expect("cart");
-        assert_eq!(study.cpu_read(0x6000), 0xFF);
-        study.cpu_write(0x4200, 0x40);
-        assert_eq!(study.cpu_read(0x6000), 0xFF);
-
-        // Mapper 552: work RAM at $6000-$73FF.
-        let taito = Cartridge::from_ines(&synth_banked(552, 128, 128)).expect("cart");
-        assert_eq!(taito.cpu_read(0x6000), 0xFF);
-        assert_eq!(taito.cpu_read(0x73FF), 0xFF);
     }
 
     #[test]
@@ -44698,7 +44580,7 @@ pub(crate) mod tests {
 
         // WRAM is protected until $E000 bit 6.
         cart.cpu_write(0x6000, 0x11);
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        assert_eq!(cart.cpu_read(0x6000), 0);
         cart.cpu_write(0xE000, 0x80);
         cart.cpu_write(0x6000, 0x22);
         assert_eq!(cart.cpu_read(0x6000), 0x22);
@@ -45011,7 +44893,7 @@ pub(crate) mod tests {
 
         // PRG-RAM writes need $5102=2 and $5103=1.
         cart.cpu_write(0x6000, 0x11);
-        assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        assert_eq!(cart.cpu_read(0x6000), 0);
         cart.cpu_write(0x5102, 0x02);
         cart.cpu_write(0x5103, 0x01);
         cart.cpu_write(0x6000, 0x5A);
@@ -45575,7 +45457,7 @@ pub(crate) mod tests {
         cart.cpu_write(0x5114, 0x82); // bit 7 = ROM, bank 2
         assert_eq!(cart.cpu_read(0x8000), 2);
         cart.cpu_write(0x5114, 0x02); // bit 7 clear = PRG-RAM
-        assert_eq!(cart.cpu_read(0x8000), 0xFF);
+        assert_eq!(cart.cpu_read(0x8000), 0);
         cart.cpu_write(0x5101, 3); // 1 KiB CHR mode
         cart.cpu_write(0x5120, 3);
         assert_eq!(cart.ppu_read(0x0000), 0x83);
