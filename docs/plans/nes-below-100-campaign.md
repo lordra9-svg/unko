@@ -601,6 +601,20 @@ fresh build in a clean worktree with its own `CARGO_TARGET_DIR`.
 The decision above still holds on its own merits (hardware RAM is undefined; random models it
 better than a fixed value), but it was **not** re-justified by a measurement failure.
 
+## PAL oracle cannot be validated (2026-11-28)
+
+While investigating `Castelian (Europe)` I tried to capture the same ROM under both ares regions.
+`ARES_REGION=NTSC` **stalls the headless capture**; `PAL` always completes:
+
+```
+Castelian (Europe): PAL ok (14,745,600 bytes) ... NTSC: ares: capture stalled after 600s, killed
+Castelian (USA):    NTSC FAILED ... PAL ok (7,372,800 bytes)
+```
+
+So the PAL rows cannot currently be validated against a second region configuration, which is
+why the Castelian/Zelda PAL cluster is recorded as **oracle under suspicion** rather than as an
+emulator defect. This is the fact behind that ledger entry.
+
 ## RAM-default measurements do not reproduce (2026-11-28) — RETRACTED
 
 ### Decision: keep `RamClear::Random`, correct the ledger (2026-11-28)
