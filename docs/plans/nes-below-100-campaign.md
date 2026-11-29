@@ -707,13 +707,15 @@ handling is equivalent. What differs is **when**: ares reaches the draw path at 
 frame 12. Because the `$F912` branch runs before unko's first draw, unko sees an empty buffer and
 takes `$F9F3`, zeroing `$6D/$6E` and entering the sleep.
 
-That makes DDS II a **boot/draw-pacing offset of roughly 4 frames**, the same class as Bikkuriman
-(+23) and the Dynamite Bowl transitions — not a row-buffer defect. A 4-frame offset sits just
-outside the metric's ±3 shift window, which is why the score collapses instead of showing ~100 at a
-shift.
+**REFUTED in the same session.** A wider shift search (160-frame captures, ±24) tops out at
+**47.186% at shift −21** — not ~100 at any offset. So DDS II is *not* a uniform draw-pacing phase:
+the draw timing differs (ares draws at f8, unko at f12) **and** the rendered content differs
+independently. The pacing observation stands as a fact about the buffer, but it does not explain the
+score.
 
-Next step: measure DDS II with a wider shift (say ±8) to confirm the offset is uniform; if it is,
-record DDS II as a phase divergence like the others rather than continuing to chase it.
+DDS II therefore remains **open**, with two measured facts and no fix:
+- the `$F912` branch is taken by unko because its `$03D7` row buffer is empty at that moment;
+- an arbitrary frame shift cannot align the two engines' output, so content diverges beyond pacing.
 
 ## DDS II root cause: the `$F912` row-buffer branch, not the pointer (2026-11-29)
 
