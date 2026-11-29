@@ -677,6 +677,23 @@ bus value.
 
 Probe reverted; ares restored and rebuilt; nothing committed.
 
+### `$6D/$6E` matches at the first dispatch, diverges at the second (2026-11-29)
+
+Logged `$6D/$6E` and Y in both engines:
+
+| | `$6D/$6E` (first dispatch) | reads |
+|---|---|---|
+| unko | `$F81F` (`m6D=1F m6E=F8`), Y = 03/02/01 | E021/E026/E02B |
+| ares | `$F81F` (`W006D=1F W006E=F8`) | same table |
+
+So the table pointer and the Y sequence **match exactly** at the first dispatch — the two cores walk
+the same script table there. ares then rewrites the pointer at f11 to `$EE28` (`W006D=28 W006E=EE`),
+while unko's corresponding write has not yet been captured (the write hook still only records
+`$0069/$006A`; extending it to `$006D/$006E` is the next one-line change).
+
+Working conclusion: the DDS II split is **which table `$6D/$6E` points at for the second dispatch**,
+not the fetch code, not RAM fill, and not the `$2002`/NMI path.
+
 ## DDS II: the divergence is the script pointer `$6D/$6E` (2026-11-29)
 
 Instrumented reads/writes of `$0069/$006A` in both engines at the `$E04D` dispatch.
