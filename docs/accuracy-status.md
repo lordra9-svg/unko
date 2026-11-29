@@ -55,6 +55,15 @@ Core fixes landed during the A-Z pass, each with a regression test:
   pattern copy missed it and rendered the text with the previous banks.
   Flintstones (Japan) 90.42 -> 100.000; the Arkanoid II, Gimmick! and Batman -
   Return of the Joker controls held (100.000 / 100.000 / 99.999).
+- Taito X1-005 (mapper 80) nametable arrangement was inverted: `$7EF6` bit 0
+  was mapped to the wrong CIRAM select line, so a value of 1 selected the A11
+  arrangement (`$2000 == $2400`) instead of A10 (`$2000 == $2800`). The
+  Kyonshiizu 2 titles scroll a `$2800`-based nametable and rendered the empty
+  page. Kyonshiizu 2 (Japan) (Sample) 94.86 -> 100.000 and Kyonshiizu 2
+  (Japan) 95.04 -> 100.000; the Arkanoid II, Gimmick! and Batman - Return of
+  the Joker controls held (100.000 / 100.000 / 99.999). A write trace over the
+  first 120 frames showed no mid-frame CHR switching, so this was a decode
+  bug, not the mapper-48/FME-7 pattern-window defect.
 - PPU warm-up no longer swallows `$2000`/`$2001`/`$2005` (Air Fortress).
 - VRC4 IRQ modes (Crisis Force); HVC-AxROM power-on/bus conflicts (Cobra
   Triangle); mapper 16 submapper 5 LZ93D50 window (Crayon Shin-chan).

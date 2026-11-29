@@ -32197,10 +32197,15 @@ impl Mapper for Taito80 {
             match reg {
                 0..=5 => self.chr_banks[reg] = value,
                 6 => {
+                    // Mapper 80 bit 0 selects the nametable wiring: 0 drives
+                    // CIRAM A10 from PPU A11, 1 from PPU A10 (NESdev, Taito
+                    // X1-005). `Mirroring::Vertical` is the iNES "vertical
+                    // arrangement" that selects CIRAM A10 from PPU A10, so the
+                    // register bit maps directly: 1 -> Vertical, 0 -> Horizontal.
                     self.mirroring = if value & 1 != 0 {
-                        Mirroring::Horizontal
-                    } else {
                         Mirroring::Vertical
+                    } else {
+                        Mirroring::Horizontal
                     };
                 }
                 8 => self.ram_enabled = value != 0,
@@ -38521,7 +38526,9 @@ pub(crate) mod tests {
         assert_eq!(cart.ppu_read(0x0000), 0x82);
         assert_eq!(cart.ppu_read(0x1000), 0x85);
         cart.cpu_write(0x7EF6, 1);
-        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+        // $7EF6 bit 0 = 1 drives CIRAM A10 from PPU A10, the iNES "vertical
+        // arrangement" (`$2000` == `$2800`), not `Horizontal`.
+        assert_eq!(cart.mirroring(), Mirroring::Vertical);
         cart.cpu_write(0x7EF8, 1);
         cart.cpu_write(0x7F00, 0x5A);
         assert_eq!(cart.cpu_read(0x7F00), 0x5A);

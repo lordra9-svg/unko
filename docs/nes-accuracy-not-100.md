@@ -7,17 +7,17 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - NES archives: **7101**
 - Measured: **7047**
 - Measured with the palette-index metric: **1383**
-- Below 100% by the relevant ares metric: **346**
+- Below 100% by the relevant ares metric: **344**
 - Ignored tagged dumps below 100%: **1824**
 - No measurement / oracle error: **39**
 - Ignored tagged dumps with errors: **28**
-- Total needing attention: **385**
+- Total needing attention: **383**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 12 |
 | 50-90% | 4 |
-| 90-99% | 81 |
+| 90-99% | 79 |
 | 99-100% | 249 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -56,8 +56,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 94.15% | index | Nintendo NTF2 Test Cartridge (USA) (Test Program) |
 | 94.51% | index | Dynamite Bowl (Japan) |
 | 94.51% | index | Dynamite Bowl (Japan) (En) |
-| 94.86% | index | Kyonshiizu 2 (Japan) (Sample) |
-| 95.04% | index | Kyonshiizu 2 (Japan) |
 | 95.10% | index | Bakushou!! Jinsei Gekijou 2 (Japan) |
 | 95.27% | index | Back to the Future Part II & III (USA) |
 | 95.70% | index | Yoshi no Tamago (Japan) (En) |
@@ -76,6 +74,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.43% | index | Fantasy Zone (Japan) (Sunsoft) |
 | 97.43% | index | Romance of the Three Kingdoms II (USA) |
 | 97.44% | index | Legend of Zelda, The (Europe) |
+| 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) |
+| 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
 
 ## No measurement / oracle errors
 

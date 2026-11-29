@@ -3708,6 +3708,47 @@ mod tests {
     }
 
     #[test]
+    fn taito80_mirror_register_selects_the_ciram_line() {
+        // Taito X1-005 $7EF6 bit 0 selects the CIRAM address line: 0 drives
+        // CIRAM A10 from PPU A11 ($2000 == $2400), 1 drives it from PPU A10
+        // ($2000 == $2800) (NESdev, Taito X1-005). The register previously
+        // selected the opposite variant, so a title that scrolled a
+        // $2800-based nametable rendered the empty page.
+        let rom = crate::cart::tests::synth_banked(80, 128, 256);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 80);
+        system.ppu.end_warmup();
+
+        let write_nt = |system: &mut System, addr: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let read_nt = |system: &mut System, addr: u16| -> u8 {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            let _ = CpuBus::read(system, 0x2007); // start the buffered read
+            system.ppu.step_dots(8);
+            CpuBus::read(system, 0x2007)
+        };
+
+        // bit 0 = 1: A10 selects, so $2000 and $2800 alias; $2400 is separate.
+        CpuBus::write(&mut system, 0x7EF6, 0x01);
+        write_nt(&mut system, 0x2000, 0x11);
+        write_nt(&mut system, 0x2400, 0x22);
+        assert_eq!(read_nt(&mut system, 0x2800), 0x11, "$2800 aliases $2000");
+        assert_eq!(read_nt(&mut system, 0x2400), 0x22, "$2400 is independent");
+
+        // bit 0 = 0: A11 selects, so $2400 aliases $2000 and $2800 is separate.
+        CpuBus::write(&mut system, 0x7EF6, 0x00);
+        write_nt(&mut system, 0x2000, 0x33);
+        assert_eq!(read_nt(&mut system, 0x2400), 0x33, "$2400 aliases $2000");
+        write_nt(&mut system, 0x2800, 0x44);
+        assert_eq!(read_nt(&mut system, 0x2800), 0x44);
+        assert_ne!(read_nt(&mut system, 0x2000), 0x44, "$2800 is independent");
+    }
+
+    #[test]
     fn namco163_nametable_pages_select_ciram_and_chr_rom() {
         // 128 KiB PRG, 128 KiB CHR (128 x 1 KiB banks).
         let prg_len = 128 * 1024;
