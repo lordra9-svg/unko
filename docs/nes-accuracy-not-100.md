@@ -6,19 +6,19 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 - NES archives: **7101**
 - Measured: **7047**
-- Measured with the palette-index metric: **1383**
-- Below 100% by the relevant ares metric: **344**
+- Measured with the palette-index metric: **1396**
+- Below 100% by the relevant ares metric: **331**
 - Ignored tagged dumps below 100%: **1824**
 - No measurement / oracle error: **39**
 - Ignored tagged dumps with errors: **28**
-- Total needing attention: **383**
+- Total needing attention: **370**
 
 | Band | Games |
 |---|---:|
-| 0-50% | 12 |
+| 0-50% | 11 |
 | 50-90% | 4 |
-| 90-99% | 79 |
-| 99-100% | 249 |
+| 90-99% | 68 |
+| 99-100% | 248 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -32,7 +32,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 0.00% | index | Nantettatte!! Baseball + Nantettatte!! Baseball - Ko-Game Cassette - OB All Star Hen (Japan) |
 | 0.00% | index | Star Wars (USA) (Limited Run Games) |
 | 38.33% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
-| 38.89% | index | Suikoden - Tenmei no Chikai (Japan) |
 | 41.49% | index | Super Pitfall (USA) |
 | 41.55% | index | Super Pitfall (Japan) |
 | 42.49% | index | Doraemon (Japan) |
@@ -62,20 +61,21 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 95.81% | index | Yoshi (USA) |
 | 95.83% | index | America Daitouryou Senkyo (Japan) |
 | 96.54% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
-| 96.55% | index | Daikoukai Jidai (Japan) |
-| 96.66% | index | Sangokushi II (Japan) |
-| 96.83% | index | Sangokushi II (Japan) (Rev 1) |
 | 96.86% | index | NES Open Tournament Golf (Europe) |
-| 97.00% | index | Uncharted Waters (USA) |
 | 97.35% | index | Bubble Bobble (Europe) |
 | 97.35% | index | Bubble Bobble (Europe) (Virtual Console) |
 | 97.41% | index | Tenka no Goikenban - Mito Koumon (Japan) |
 | 97.43% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
 | 97.43% | index | Fantasy Zone (Japan) (Sunsoft) |
-| 97.43% | index | Romance of the Three Kingdoms II (USA) |
 | 97.44% | index | Legend of Zelda, The (Europe) |
 | 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) |
 | 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
+| 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
+| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 2) (Virtual Console) |
+| 97.66% | index | Zelda II - The Adventure of Link (Europe) |
+| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 1) |
+| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 2) |
+| 97.73% | index | Isolated Warrior (Europe) |
 
 ## No measurement / oracle errors
 
