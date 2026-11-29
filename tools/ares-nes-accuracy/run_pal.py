@@ -1,10 +1,12 @@
 import json, os, re, shutil, subprocess, sys, tempfile, zipfile, hashlib, time
+from datetime import date
 ROOT=os.getcwd()
 UNKO=os.path.join(ROOT,'target/release/unko')
 CAPTURE=os.path.join(ROOT,'tools/snes-oracle/ares-capture.sh')
 MANIFEST=os.environ.get('UNKO_PAL_MANIFEST','/var/home/Lordra/.cache/nes-pal-manifest.jsonl')
 LEDGER=os.path.join(ROOT,'compatibility/accuracy-ares-pal.jsonl')
 FRAMES=int(os.environ.get('UNKO_ACC_FRAMES','120'))
+TODAY=date.today().isoformat()
 TMP_ROOT=os.environ.get('UNKO_ACC_TMP','/var/home/Lordra/.cache/unko-nes-ares-pal')
 os.makedirs(TMP_ROOT,exist_ok=True)
 os.makedirs(os.path.dirname(LEDGER),exist_ok=True)
@@ -55,7 +57,7 @@ def main(limit=None):
         if limit is not None and processed>=limit: break
         if r['path'] in done: continue
         processed+=1
-        rec={'system':'nes','format':'Headered','title':r['title'],'path':r['path'],'oracle':'ares','region':'PAL','frames':FRAMES,'tested':'2026-11-27'}
+        rec={'system':'nes','format':'Headered','title':r['title'],'path':r['path'],'oracle':'ares','region':'PAL','frames':FRAMES,'tested':TODAY}
         try:
             rom,sha=extract(r['path'])
             if sha in done_shas:

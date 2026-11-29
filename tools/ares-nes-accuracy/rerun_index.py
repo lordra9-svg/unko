@@ -35,6 +35,7 @@ import sys
 import tempfile
 import zipfile
 from array import array
+from datetime import date
 from functools import lru_cache
 from operator import eq
 
@@ -48,6 +49,9 @@ NES_DIR = os.environ.get(
 LEDGER = os.path.join(ROOT, 'compatibility/accuracy-ares.jsonl')
 SHORTFALL = os.path.join(ROOT, 'docs/nes-accuracy-not-100.csv')
 FRAMES = int(os.environ.get('UNKO_ACC_FRAMES', '120'))
+# Snapshot the run date once so every row written by this process carries the
+# same day even if the batch crosses midnight.
+RUN_DATE = date.today().isoformat()
 WIDTH, HEIGHT = 256, 240
 PIXELS = WIDTH * HEIGHT
 # ares' RP2C07 (PAL) raster only draws PPU x=2..253 and y=1..239; the rest of
@@ -411,7 +415,7 @@ def process(title, rom, sha, region, tmp):
             ours_trace, os.path.join(ref_dir, 'trace.txt'), metrics['index_shift']
         )
     metrics.setdefault('status', 'ok')
-    metrics.update({'tested': '2026-11-28', 'metric': 'nes-index'})
+    metrics.update({'tested': RUN_DATE, 'metric': 'nes-index'})
     if region != 'NTSC':
         metrics['region'] = region
     return metrics
