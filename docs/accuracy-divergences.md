@@ -459,6 +459,16 @@ writes `$030D`** and draws at **frame 12**.
 - `$03D7` is a **32-byte nametable row buffer**, not a flag: `$E2D8` fills it
   and `$FA00` flushes it to `$2007`. The earlier "$03D7 differs" attribution
   was a trace-pairing artefact.
+- ares' env-gated PC trace over 60 frames (473,043 instructions) **never
+  executes `$DC2x`/`$DC3x` or `$E50B`**, while unko reaches `$DC27` at cycle
+  330,311 and calls `$E50B` from `$DC2E`.
+- The divergence point is `$E04D`: the instruction is **`6C 69 00` =
+  `JMP ($0069)`**, an indirect jump through zero page. Both engines execute
+  `$E04D` twice, but unko's `$0069/$006A` points at `$DC27` while ares' does
+  not — so the split is the value of that pointer, not the script code.
+- A `RamClear::Fill` probe left the score unchanged (45.360), so the pointer
+  difference is not the power-on RAM fill.
+- Next step: dump `$0069/$006A` at `$E04D` in both engines.
 - **Status: open.** Why unko dispatches the `$DC27`/`$DC31` command and ares
   skips it is a boot-branch difference before `$DC2B`; the cause is unknown.
 
@@ -475,7 +485,7 @@ writes `$030D`** and draws at **frame 12**.
   defect. It is the same class as the Zelda PAL and Terminator 2 phase rows, so
   no source change was made.
 
-## Terminator 2 — dot-257 open-bus nametable quirk, open (2026-11-28)
+## Terminator 2 — dot-257 open-bus nametable quirk, accepted divergence (2026-11-28)
 
 `Terminator 2 - Judgment Day (USA)` **99.9931** and `(Japan)` **99.9913**:
 382 differing pixels over 6 frames, **one scanline per frame** (rows 74, 81,
@@ -490,8 +500,17 @@ writes `$030D`** and draws at **frame 12**.
 - Implementing the quirk measured **worse**: 99.9931 → **99.9772** (USA) and
   99.9913 → **99.8924** (Japan), with the SMB3, Kirby and Battletoads controls
   unchanged. It was reverted and nothing was committed.
-- **Status: open.** The remaining ambiguity is the missing quirk versus a 1–3
-  cycle CPU path difference around dot 257.
+- Three mechanisms were tried and each measured **worse** than shipped: the bus
+  value override with the measured-correct `openBus=0x20` (**99.9772** USA /
+  **99.8924** Japan), and the write-vs-copy ordering variant (identical
+  numbers).
+- Shipped values remain **99.9931** / **99.9913**: 382 pixels over 6 frames,
+  one scanline each, **0.007%** of the scored area.
+- Both engines report `data=0x89 openBus=0x20` at the dot-257 `$2000` write, so
+  the bus byte is not the mechanism; ares' `var.nametableX` evidently is not the
+  same latch as unko's `t` bit 10.
+- **Status: accepted divergence.** Re-open only with a cycle-accurate PPU
+  differential harness, not hypothesis-driven edits.
 
 ## Titles depending on undefined power-on RAM (2026-11-28)
 
