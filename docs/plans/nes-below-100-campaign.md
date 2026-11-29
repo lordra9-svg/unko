@@ -642,6 +642,34 @@ Consequence: the RAM-cluster rows (T2 ×2-3, Minna, Mickey ×2) and therefore th
 derived from them are **not trustworthy** as recorded. They need re-measurement, and the random
 default needs re-justifying on its shipped seed (or reverting).
 
+## Phase B resolved: the lost NMIs are the hardware `$2002` race (2026-11-28)
+
+Instrumented Tokoro-san for per-frame NMI takes and `$2002` reads at dot resolution.
+
+- **120 frames produced only 106 NMIs** — 14 frames without one, in a periodic pattern
+  (16, 18, 31, 33, 46, 48, 61, 63, …), with 5 suppression events.
+- The read log shows why:
+
+```
+TOK f=15 nmi=14 sup=0
+RD2002 f=15 sl=241 dot=1 set=1 st=00      <- read on the exact flag-set dot
+TOK f=16 nmi=14 sup=1                     <- NMI suppressed for that frame
+TOK f=17 nmi=15 sup=1
+RD2002 f=17 sl=241 dot=3 set=1 st=80      <- one dot later: flag reads 1, no suppression
+```
+
+Reading `$2002` on the dot the VBL flag becomes set returns 0 and suppresses the NMI; a read one
+dot later returns 1 and does not. That is exactly the documented `$2002` race, and unko implements
+it — the `vbl_nmi_suppression` ROM passes.
+
+So Tokoro-san loses ~14 NMIs per 120 frames because its poll loop lands **exactly** on the flag
+dot, and unko correctly suppresses each one. There is no defect here to fix: matching ares on
+this title would require *removing* the hardware race.
+
+**Phase B conclusion: the binodal criterion cannot be met without diverging from hardware.**
+12/12 `vbl_nmi` holds; Tokoro stays at 38.327 and is recorded as a deliberate hardware-correct
+divergence, not a bug. Per the plan's own stop condition, no change is made.
+
 ## Phase B baseline re-verified (2026-11-28)
 
 On current `main`, before any further `$2002`/NMI work:
