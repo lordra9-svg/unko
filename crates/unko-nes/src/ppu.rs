@@ -1207,6 +1207,13 @@ impl Ppu {
             6 => {
                 if !self.write_latch {
                     self.t = (self.t & 0x00FF) | ((u16::from(value) & 0x3F) << 8);
+                    // Oeka Kids (mapper 96) watches the PPU address bus. The
+                    // first $2006 write puts the high byte on the bus, which
+                    // the game uses to select a 4 KiB CHR-RAM page ($21xx ->
+                    // page 1) before uploading through $2007.
+                    if let Some(aux) = &self.oeka_chr {
+                        aux.borrow_mut().note_address(u16::from(value) << 8);
+                    }
                 } else {
                     let old_low = self.v as u8;
                     self.t = (self.t & 0xFF00) | u16::from(value);
@@ -2959,6 +2966,30 @@ mod tests {
         let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x2000], true, false);
         ppu.end_warmup();
         ppu
+    }
+
+    #[test]
+    fn oeka_96_2006_high_byte_selects_chr_upload_page() {
+        // Mapper 96 has no CPU CHR page register: the game selects a 4 KiB
+        // CHR-RAM page by putting $2Nxx on the PPU address bus with $2006,
+        // then points $2006 back at $0000 to upload the page through $2007.
+        let aux = Rc::new(RefCell::new(OekaChr::new(Vec::new(), true)));
+        let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x8000], true, true);
+        ppu.set_oeka_chr(aux.clone());
+        ppu.write_register(6, 0x21); // first write: page 1 goes on the bus
+        ppu.write_register(6, 0x00); // second write: v = $2100
+        ppu.write_register(6, 0x00); // point v at $0000 for the upload
+        ppu.write_register(6, 0x00);
+        ppu.write_register(7, 0x5A); // lands in page 1
+
+        // Page 0 was never written.
+        aux.borrow_mut().note_address(0x0000);
+        aux.borrow_mut().note_address(0x2000);
+        assert_eq!(aux.borrow().read(0x0000), 0x00, "page 1 leaked into page 0");
+        // Page 1 holds the byte.
+        aux.borrow_mut().note_address(0x0000);
+        aux.borrow_mut().note_address(0x2100);
+        assert_eq!(aux.borrow().read(0x0000), 0x5A);
     }
 
     #[test]

@@ -17886,10 +17886,13 @@ pub struct OekaChr {
 }
 
 impl OekaChr {
-    fn new(rom: Vec<u8>, ram_pages: bool) -> Self {
+    pub(crate) fn new(rom: Vec<u8>, ram_pages: bool) -> Self {
         Self {
             ram: if ram_pages {
-                vec![0; 0x2000]
+                // The Oeka Kids board carries a full 32 KiB CHR-RAM chip: eight
+                // 4 KiB pages selected by the outer (bit 2) and inner ($2000
+                // nametable A9/A8) bank registers.
+                vec![0; 0x8000]
             } else {
                 Vec::new()
             },
@@ -41746,6 +41749,34 @@ pub(crate) mod tests {
         cart.oeka_chr().unwrap().borrow_mut().note_address(0x1000);
         cart.oeka_chr().unwrap().borrow_mut().note_address(0x2200);
         assert_eq!(cart.ppu_read(0x0000), 0x00);
+    }
+
+    #[test]
+    fn oeka_96_chr_ram_is_32k_with_distinct_pages() {
+        // 128 KiB PRG, CHR-RAM. The board carries a 32 KiB CHR-RAM chip, so
+        // the outer (bit 2) and inner ($2000 A9/A8) registers address eight
+        // independent 4 KiB pages.
+        let rom = synth_banked(96, 128, 0);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Outer half 1: pages 4-7. $0000 is page 4, $1000 is the fixed page 7.
+        cart.cpu_write(0x8000, 0x04);
+        cart.ppu_write(0x0000, 0x5A);
+        cart.ppu_write(0x1000, 0xA5);
+        assert_eq!(cart.ppu_read(0x0000), 0x5A);
+        assert_eq!(cart.ppu_read(0x1000), 0xA5);
+        // Outer half 0 selects pages 0-3; the bytes just written are not
+        // aliased into the other half.
+        cart.cpu_write(0x8000, 0x00);
+        assert_eq!(cart.ppu_read(0x0000), 0x00, "page 4 must not alias page 0");
+        assert_eq!(cart.ppu_read(0x1000), 0x00, "page 7 must not alias page 3");
+        // Every inner page inside one half is distinct.
+        for (page_x, value) in [(0x2100u16, 0x11u8), (0x2200, 0x22), (0x2300, 0x33)] {
+            let aux = cart.oeka_chr().unwrap();
+            aux.borrow_mut().note_address(0x0000);
+            aux.borrow_mut().note_address(page_x);
+            cart.ppu_write(0x0000, value);
+            assert_eq!(cart.ppu_read(0x0000), value);
+        }
     }
 
     #[test]
