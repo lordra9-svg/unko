@@ -626,6 +626,31 @@ mapping differs from ares in a way that reads a bogus vector.
 Next step: dump the mapped bank and the bytes read for `$FFFC/$FFFD` at reset, and compare with
 the ROM's actual vector location, before changing any decode.
 
+## Iron Tank is transition phase, not a decode defect (2026-11-29)
+
+`Iron Tank - The Invasion of Normandy (USA)` at 93.956% (best global shift +1). Per-frame map:
+
+```
+frame  diff
+   36  61440      42   3929      47   4101      54   7820
+   37  61440      44  61440      50  61440      55  61440
+   46  61440      53  61440
+```
+
+Frames 35, 60 and 90 are **identical**; the divergence is confined to a transition window (frames
+36-55) where both engines walk the same colour-count sequence 1 -> 2 -> 3 -> 5 -> 6 and land on
+6 colours, identical, by frame 60.
+
+Per-frame alignment settles it: **every differing frame is pixel-exact at some local shift** —
+
+```
+f36 best diff 0 at +0    f44 best diff 0 at +2    f50 best diff 0 at +2
+f42 best diff 0 at +0    f46 best diff 0 at +2    f53/54/55 best diff 0 at +0
+```
+
+So this is another frame-phase transition (same class as Dynamite Bowl and the Hebereke-style
+transitions), not a mapper or content defect. No code change is possible or warranted.
+
 ## MMC1 mid-range cluster is mixed (2026-11-29)
 
 Built a probe binary with `RamClear::Zero` as the default and re-measured the four MMC1 rows:
