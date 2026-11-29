@@ -32208,7 +32208,7 @@ impl Mapper for Taito80 {
                         Mirroring::Horizontal
                     };
                 }
-                8 => self.ram_enabled = value != 0,
+                8 => self.ram_enabled = value == 0xA3,
                 0xA => self.prg_banks[0] = value & 0x3F,
                 0xC => self.prg_banks[1] = value & 0x3F,
                 0xE => self.prg_banks[2] = value & 0x3F,
@@ -38529,10 +38529,46 @@ pub(crate) mod tests {
         // $7EF6 bit 0 = 1 drives CIRAM A10 from PPU A10, the iNES "vertical
         // arrangement" (`$2000` == `$2800`), not `Horizontal`.
         assert_eq!(cart.mirroring(), Mirroring::Vertical);
-        cart.cpu_write(0x7EF8, 1);
+        cart.cpu_write(0x7EF8, 0xA3);
         cart.cpu_write(0x7F00, 0x5A);
         assert_eq!(cart.cpu_read(0x7F00), 0x5A);
         assert_eq!(cart.cpu_read(0x7F80), 0x5A);
+    }
+
+    #[test]
+    fn taito80_prg_ram_enable_requires_a3() {
+        // Taito X1-005 $7EF8 enables the internal PRG RAM only when written
+        // with exactly $A3; every other value disables it (ares
+        // taito-x1-005.cpp, NESdev INES Mapper 080). The register previously
+        // treated any nonzero write as an enable.
+        let rom = synth_banked(80, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+
+        // Nothing enables the RAM until $A3 is written.
+        cart.cpu_write(0x7F00, 0x5A);
+        assert_eq!(cart.cpu_read(0x7F00), 0, "RAM disabled at power-on");
+
+        cart.cpu_write(0x7EF8, 0xA3);
+        cart.cpu_write(0x7F00, 0x5A);
+        assert_eq!(cart.cpu_read(0x7F00), 0x5A, "$A3 enables the RAM");
+
+        // A nonzero value other than $A3 disables it again and writes are
+        // ignored.
+        cart.cpu_write(0x7EF8, 0x01);
+        assert_eq!(cart.cpu_read(0x7F00), 0, "0x01 disables the RAM");
+        cart.cpu_write(0x7F00, 0x99);
+        assert_eq!(
+            cart.cpu_read(0x7F00),
+            0,
+            "writes are ignored while disabled"
+        );
+
+        cart.cpu_write(0x7EF8, 0xFF);
+        assert_eq!(cart.cpu_read(0x7F00), 0, "0xFF disables the RAM");
+
+        // Returning to $A3 re-enables the retained contents.
+        cart.cpu_write(0x7EF8, 0xA3);
+        assert_eq!(cart.cpu_read(0x7F00), 0x5A, "$A3 re-enables the RAM");
     }
 
     #[test]
