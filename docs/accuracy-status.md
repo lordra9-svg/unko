@@ -49,6 +49,12 @@ Core fixes landed during the A-Z pass, each with a regression test:
 
 - MMC1 mid-frame CHR refresh (Bayou Billy) and Bandai FCG mapper-16 banking
   (Akuma-kun).
+- Taito TC0690 (mapper 48) mid-frame CHR refresh: the Flintstones Japan title
+  screen switches the CHR registers from an IRQ at scanline ~120 so the logo
+  and copyright text use different tile sets, but the PPU's once-per-frame
+  pattern copy missed it and rendered the text with the previous banks.
+  Flintstones (Japan) 90.42 -> 100.000; the Arkanoid II, Gimmick! and Batman -
+  Return of the Joker controls held (100.000 / 100.000 / 99.999).
 - PPU warm-up no longer swallows `$2000`/`$2001`/`$2005` (Air Fortress).
 - VRC4 IRQ modes (Crisis Force); HVC-AxROM power-on/bus conflicts (Cobra
   Triangle); mapper 16 submapper 5 LZ93D50 window (Crayon Shin-chan).

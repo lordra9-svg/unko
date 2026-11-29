@@ -7,17 +7,17 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - NES archives: **7101**
 - Measured: **7047**
 - Measured with the palette-index metric: **1383**
-- Below 100% by the relevant ares metric: **347**
+- Below 100% by the relevant ares metric: **346**
 - Ignored tagged dumps below 100%: **1824**
 - No measurement / oracle error: **39**
 - Ignored tagged dumps with errors: **28**
-- Total needing attention: **386**
+- Total needing attention: **385**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 12 |
 | 50-90% | 4 |
-| 90-99% | 82 |
+| 90-99% | 81 |
 | 99-100% | 249 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -43,7 +43,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 83.09% | index | Bikkuriman World - Gekitou Sei Senshi (Japan) |
 | 84.08% | index | Super Turrican (Europe) |
 | 90.29% | index | Battle Stadium - Senbatsu Pro Yakyuu (Japan) |
-| 90.42% | index | Flintstones, The - The Rescue of Dino & Hoppy (Japan) |
 | 90.67% | index | Ice Hockey (Europe) (Virtual Console) |
 | 91.98% | index | Xenophobe (USA) |
 | 92.59% | index | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) |
@@ -76,6 +75,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.43% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
 | 97.43% | index | Fantasy Zone (Japan) (Sunsoft) |
 | 97.43% | index | Romance of the Three Kingdoms II (USA) |
+| 97.44% | index | Legend of Zelda, The (Europe) |
 
 ## No measurement / oracle errors
 

@@ -3676,6 +3676,38 @@ mod tests {
     }
 
     #[test]
+    fn taito48_chr_bank_write_refreshes_the_pattern_window_mid_frame() {
+        // The Flintstones title screen switches the CHR registers at scanline
+        // ~120 from an IRQ so the logo above the split and the copyright text
+        // below it use different tile sets. The renderer reads its own
+        // `ppu.chr` copy, so those writes must refresh it at once instead of
+        // once per frame.
+        let rom = crate::cart::tests::synth_banked(48, 128, 256);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 48);
+        // `synth_banked` fills 1 KiB CHR bank N with `0x80 | (N & 0x7F)`.
+        // Taito48 powers on with 2 KiB slots 0/1 and 1 KiB slots 4/5/6/7.
+        assert_eq!(system.ppu.chr[0x0000], 0x80);
+        assert_eq!(system.ppu.chr[0x1000], 0x84);
+
+        // $8002 selects the 2 KiB bank for $0000-$07FF: value 0x10 is 1 KiB
+        // bank 32, so both halves of the slot update immediately.
+        CpuBus::write(&mut system, 0x8002, 0x10);
+        assert_eq!(system.ppu.chr[0x0000], 0xA0);
+        assert_eq!(system.ppu.chr[0x0400], 0xA1);
+
+        // $A000 selects the 1 KiB bank at $1000.
+        CpuBus::write(&mut system, 0xA000, 0x20);
+        assert_eq!(system.ppu.chr[0x1000], 0xA0);
+        assert_eq!(system.ppu.chr[0x1400], 0x85, "other slot unchanged");
+
+        // A PRG-bank write ($8000/$8001) must not be treated as a CHR change.
+        CpuBus::write(&mut system, 0x8000, 0x02);
+        assert_eq!(system.ppu.chr[0x0000], 0xA0);
+        assert_eq!(system.ppu.chr[0x1000], 0xA0);
+    }
+
+    #[test]
     fn namco163_nametable_pages_select_ciram_and_chr_rom() {
         // 128 KiB PRG, 128 KiB CHR (128 x 1 KiB banks).
         let prg_len = 128 * 1024;

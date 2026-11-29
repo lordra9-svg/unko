@@ -35488,6 +35488,13 @@ impl Mapper for Taito48 {
         48
     }
 
+    /// The text/title split on the Flintstones title screen switches the CHR
+    /// registers at scanline 120 through an IRQ, so the PPU's 8 KiB pattern
+    /// window must be re-copied on the write rather than once per frame.
+    fn chr_mapping_write(&self, address: u16) -> bool {
+        matches!(address & 0xE003, 0x8002 | 0x8003 | 0xA000..=0xA003)
+    }
+
     fn irq_line(&self) -> bool {
         self.irq_pending
     }
