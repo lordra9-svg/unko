@@ -677,6 +677,41 @@ bus value.
 
 Probe reverted; ares restored and rebuilt; nothing committed.
 
+## DDS II: the divergence is the script pointer `$6D/$6E` (2026-11-29)
+
+Instrumented reads/writes of `$0069/$006A` in both engines at the `$E04D` dispatch.
+
+| | first dispatch | second dispatch |
+|---|---|---|
+| unko | `$D793` (f6) | **`$DC27`** (f12) → sleep |
+| ares | `$D793` (f5) | **`$C093`** (f11) → no sleep |
+
+The first dispatch **matches exactly**. The second differs, so everything before it is aligned and
+the divergence is the pointer value itself.
+
+Disassembly around the store:
+
+```
+E020  B1 6D     LDA ($6D),Y
+E022  88        DEY
+E023  85 6A     STA $6A
+E025  B1 6D     LDA ($6D),Y
+E027  88        DEY
+E028  85 69     STA $69
+```
+
+So `$0069/$006A` is a **little-endian value fetched from the table pointed at by `$6D/$6E`**, indexed
+by Y. unko's `$6D/$6E/Y` yields `$DC27`; ares' yields `$C093`. (The differing store PCs in the log,
+`E024/E029` vs `E026/E02B`, are just the two cores reporting PC at different points inside the same
+two instructions — not a different code path.)
+
+Next step: dump `$6D/$6E` and Y at `$E020` in both engines, then find the last write to `$6D/$6E`
+before that point. That is where the script pointer diverges.
+
+Note: a probe hook placed inside the `if address < 0x2000` block in `System::write` silently never
+runs — the earlier `$030D` lesson repeated here and cost a run. Hooks must go at the top of
+`fn write`.
+
 ## Iron Tank is transition phase, not a decode defect (2026-11-29)
 
 `Iron Tank - The Invasion of Normandy (USA)` at 93.956% (best global shift +1). Per-frame map:
