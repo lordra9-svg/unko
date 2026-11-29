@@ -752,6 +752,35 @@ DDS II status: **open, accepted as unresolved** for now. Five eliminations (RAM 
 buffer handling, uniform frame phase, and now the branch attribution) with no demonstrated cause.
 Re-open only with a cycle-accurate differential against ares' scheduler, not further hypothesis.
 
+## Bandai FCG / LZ93D50 boards have no PRG RAM in ares (2026-11-29)
+
+Direct evidence from the reference core, instrumented at `readPRG`:
+
+```
+MMC1 addr=6000 ram=1 size=8192 disable=0 data=60        <- Battle Stadium
+LZ   addr=6000 ram=0 size=0    enable=1 data=60         <- Dragon Ball Z II (mapper 16, sub 5)
+LZ   addr=6000 ram=0 size=0    enable=1 data=60         <- Dragon Ball Z - Kyoushuu (mapper 159)
+```
+
+`ares/fc/cartridge/board/bandai-lz93d50.cpp` holds `programRAM` but only allocates it when the pak
+provides a save image; for these carts it is unallocated (`ram=0 size=0`), so `readPRG` falls through
+to `return data` — the CPU open bus. `hvc-sxrom.cpp` by contrast has `ram=1 size=8192` and returns
+`$FF`-filled RAM, which is why Battle Stadium, Bikkuriman and Ultima want the `0xFF` fill while the
+Dragon Ball Z titles do not.
+
+unko fabricates at least 8 KiB of PRG RAM for every cartridge and lets `BandaiFcg` (mappers 16, 153,
+157) read it for `$6000-$7FFF`, returning `0` when the enable bit is clear. That is the structural
+inaccuracy behind the reverted fill: the Dragon Ball Z titles only matched ares because unko's `0x00`
+fill happened to equal the open bus they observed.
+
+Note the headers are worthless here: Dragon Ball Z II declares 640 KiB of PRG RAM, Dragon Ball Z -
+Kyoushuu declares 0, and ares allocates **nothing** for either.
+
+**Next:** `BandaiFcg` (mappers 16 and 159) should return the CPU open bus at `$6000-$7FFF` instead of a
+fabricated buffer, using the existing `Mapper::set_open_bus` seam. Mapper 153 keeps its own `wram`;
+mapper 157 keeps its Datach barcode path. The `0xFF` fill should only be reconsidered afterwards, and
+only for boards that really have RAM.
+
 ## DDS II cause found, fill change measured, then reverted (2026-11-29)
 
 The `$030D` sleep was five eliminations deep with no cause. The cause turned out to be the cartridge
