@@ -423,6 +423,117 @@ defect, and the geometry hash correctly ignores it.
 - `APU Register Activation`, `$2004 Stress`, `Implied Dummy Reads`,
   `Arbitrary Sprite zero`, `$2002 Flag Timing`, `Controller Strobing`.
 
+## Tokoro-san no Mamoru mo Semeru mo — the hardware `$2002` race (2026-11-28)
+
+`Tokoro-san no Mamoru mo Semeru mo (Japan)` measures **38.327% steady** with
+**100.000 final** (`index_shift -3`, 6 skipped frames). Instrumenting per-frame
+NMI takes and `$2002` reads at dot resolution over 120 frames produced only
+**106 NMIs** — 14 frames without one in a periodic pattern (16, 18, 31, 33, 46,
+48, 61, 63, …) and 5 suppression events.
+
+- `RD2002 f=15 sl=241 dot=1 set=1 st=00` — a read on the dot the VBL flag
+  becomes set returns 0 and suppresses the NMI for that frame.
+- `RD2002 f=17 sl=241 dot=3 set=1 st=80` — a read one dot later returns 1 and
+  does not suppress it.
+- That is the documented `$2002` race; unko implements it and the
+  `vbl_nmi_suppression` ROM passes (12/12 `vbl_nmi` with the ROMs present).
+- **Status: deliberate hardware-correct divergence.** Matching ares would
+  require removing hardware behaviour, so per the campaign's stop condition no
+  change was made. The earlier ares-pacing `+2`-dot delay (`a20b8b9`) was
+  removed because accuracy outranks matching ares.
+
+## Digital Devil Story - Megami Tensei II — `$030D` sleep gate, cause open (2026-11-28)
+
+`Digital Devil Story - Megami Tensei II (Japan)` measures **45.36%** (both
+rows). The title screen is gated by a **128-tick sleep**, `$030D = 0x80`,
+stored at `$E50B` and entered from `$DC31`; unko enters it, while ares **never
+writes `$030D`** and draws at **frame 12**.
+
+- unko takes exactly one NMI per frame from frame 12 and decrements `$030D`
+  once per frame (`0x80` at f13 → `0x0B` at f130), so the RLE loader lands
+  around frame 141, outside the scored window. Forcing `$030D → 0` makes unko
+  run `$DC31`, so the script and mapper path work.
+- ares' gated per-frame dump shows `$030D` going `FF` → `00` at the frame-5 RAM
+  clear and staying `00`; it never enters the sleep. The "ares ticks the script
+  ~10× faster" and dropped-NMI explanations are both refuted.
+- `$03D7` is a **32-byte nametable row buffer**, not a flag: `$E2D8` fills it
+  and `$FA00` flushes it to `$2007`. The earlier "$03D7 differs" attribution
+  was a trace-pairing artefact.
+- **Status: open.** Why unko dispatches the `$DC27`/`$DC31` command and ares
+  skips it is a boot-branch difference before `$DC2B`; the cause is unknown.
+
+## Dynamite Bowl — ~4-frame screen-transition phase (2026-11-28)
+
+`Dynamite Bowl (Japan)` ×4 measures **93.2–94.5%** (recorded 93.17 / 94.51).
+
+- Nametables are byte-identical (0 of 1,024 bytes differ at frame 61) and tile
+  `$75`'s CHR pattern bytes are identical.
+- The per-frame top-content-row trace shows the engines agreeing on every
+  sampled frame except the transition: unko switches screens at frame 64, ares
+  at ~68.
+- **Status: ~4-frame screen-transition phase**, not a mapper, CHR or nametable
+  defect. It is the same class as the Zelda PAL and Terminator 2 phase rows, so
+  no source change was made.
+
+## Terminator 2 — dot-257 open-bus nametable quirk, open (2026-11-28)
+
+`Terminator 2 - Judgment Day (USA)` **99.9931** and `(Japan)` **99.9913**:
+382 differing pixels over 6 frames, **one scanline per frame** (rows 74, 81,
+93, 98, 99, 110), full width.
+
+- The split is driven by a mid-frame `$2000` write, `0x89` → `0x88`, which
+  differs only in nametable X. The MMC3 IRQ fires on the same scanline in both
+  engines (`ly=108`), so the IRQ is not early or late.
+- ares carries the known dot-257 quirk
+  `if (io.lx==257 && rendering()) var.nametableX = cpu.io.openBus.bit(0)`;
+  unko has no open-bus handling in `ppu.rs`, so the quirk is not implemented.
+- Implementing the quirk measured **worse**: 99.9931 → **99.9772** (USA) and
+  99.9913 → **99.8924** (Japan), with the SMB3, Kirby and Battletoads controls
+  unchanged. It was reverted and nothing was committed.
+- **Status: open.** The remaining ambiguity is the missing quirk versus a 1–3
+  cycle CPU path difference around dot 257.
+
+## Titles depending on undefined power-on RAM (2026-11-28)
+
+Several titles depend on power-on RAM bytes that hardware leaves undefined.
+NESdev *CPU power up state* says internal RAM is unreliable at power-on; unko
+models this deliberately instead of reproducing ares' convention.
+
+- Under the retired fixed `$00` default unko withheld `$FF` while ares fills
+  `$FF`. `Minna no Taabou no Nakayoshi Daisakusen (Japan)` scans work RAM for a
+  `$FF` terminator, finds none, and scores **0.000** (its `(Rev 1)` release
+  scores **100.000**).
+- `Super Pitfall (USA/Japan)` **41.5%** is CHR-RAM power-on fill (unko `0x00`,
+  ares reads `0xFF`); a controlled `0x00 → 0xFF` experiment reached
+  99.955/100.000 but was not kept.
+- `Mickey Mousecapade (USA)` and `Mickey Mouse - Fushigi no Kuni no Daibouken`
+  **87.2–87.5%**, plus `Terminator 2` **75.5–75.9%**, were the same
+  nonzero-RAM dependency class.
+- The shipped default is `RamClear::Random`, a deterministic-per-ROM LCG fill
+  (explicitly not ares' `$FF`), with a soft reset leaving work RAM
+  byte-identical; CHR-RAM stays `0x00`.
+- **Status: not an emulator defect.** These games rely on undefined behaviour,
+  so matching ares would bake an oracle convention into truth. The post-`Random`
+  measurements (Minna 100.000, Mickey 100.000, T2 99.99–100, Super Pitfall
+  41.5) are recorded in the CNROM section above, not claimed as a fix here.
+
+## Castelian (Europe) and the Zelda PAL rows — oracle under suspicion (2026-11-28)
+
+`Castelian (Europe)` measures **79.63%** and the three `Legend of Zelda, The
+(Europe)` rows **97.44%** (Zelda PAL 92.031 → 97.444 after the PAL-mask
+warm-up fix; the rest is a real PAL content difference).
+
+- `Castelian (USA)` is 100.000 on the same code path and the screen is stable in
+  both engines from frame 9, and no integer shift aligns the castle region.
+- ares' Europe capture shows garbled font/alphabet tiles where unko shows
+  coherent art; ares-Europe is only **75.5%** similar to ares-USA while
+  unko-Europe is **97.5%** similar to unko-USA.
+- unko PAL output is near-identical to unko NTSC (only animated waterfall
+  sprites differ), while ares PAL differs from ares NTSC across the background.
+- **Status: unverified — oracle under suspicion.** The PAL oracle cannot
+  currently be validated, so the campaign's instruction is to treat it as
+  suspect before chasing these rows.
+
 ## How to add an entry
 
 1. Record the suite, test name, ROM version, emulator build/commit, and date.
