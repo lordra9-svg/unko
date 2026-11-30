@@ -113,8 +113,42 @@ mapper matters to the measurement gate.
 |---|---|---|---|---|
 | 67, 93 | `sunsoft-3.cpp` `readPRG`: `if(address < 0x6000) return data; if(address < 0x8000) { if(!programRAM) return data; return programRAM.read(address); }` — the whole window is WRAM when the cart supplies it | `Sunsoft3`/`Sunsoft3r` `prg_read` has no `$6000-$7FFF` arm and returns `0`; table entry is `None` | **D1** — unko implements no PRG RAM for Sunsoft-3 | Yes — table says `None`, so Phase C would expose open bus where ares exposes WRAM |
 | 159 | mia maps 159 to `bandai-lz93d50`; `readPRG` gates on `if(programRAM && ramEnable) return programRAM.read(...)` where `ramEnable = data.bit(5)` from `$800D` | `BandaiFcg` with `number == 159` now applies the same `ramEnable` gate (default disabled); table entry is `Gated { size: 0x2000 }` | **D2** — fixed (`1d3c3341`); seven mapper-159 rows unchanged, mapper-16 controls unchanged | No — gated in the mapper now |
-| 80, 207 | `taito-x1-005.cpp` `readPRG`: `if(address < 0x7f00) return data;` then `if(!ramEnable) return data; return programRAM.read((n7)address);` — 128 B at `$7F00-$7FFF`, gated, open bus below | maps `$7F00-$7FFF` gated by `ramEnable`, but returns `0` for `$6000-$7EFF`; table entry is `Gated { size: 0x80 }` (correct) | **D3** — below-window value should be open bus, not `0` | No — the table entry is correct; only the below-window read value is wrong |
+| 80, 207 | `taito-x1-005.cpp` `readPRG`: `if(address < 0x7f00) return data;` then `if(!ramEnable) return data; return programRAM.read((n7)address);` — 128 B at `$7F00-$7FFF`, gated, open bus below | cart level fixed in `3779f2f3` (open bus below the window and while disabled), **but inert**: `System::read` bypasses the mapper for this window | **D3 — fixed at cart level `3779f2f3`, not yet live** | Yes — Phase C's routing change is what makes it take effect |
 | 99 | `vs-unisystem.cpp` allocates `workRAM(0x0800, 0x00)` and `readPRG` does `if(address >= 0x6000 && address <= 0x7fff) return workRAM.read(address & 0x07ff);` — always present, no gate | `VsSystem::prg_read` returns `wram[...]` at `$6000-$7FFF` gated by `$4016` OUT1 (as is the write path); table entry is `Gated { size: 0x800 }` (correct) | **D4** — ares has no gate; unko's OUT1 gate is unverified | No — the table entry is correct; the gate itself is the open question |
+
+## Structural finding: System bypasses the mapper for `$6000-$7FFF` (2026-11-30)
+
+While fixing D3 the real blocker surfaced. `System::read`'s window arm is:
+
+```rust
+0x6000..=0x7FFF => {
+    if self.cart.prg_ram().is_empty() && !self.cart.prg_rom_at_6000() {
+        self.open_bus
+    } else {
+        self.cart.cpu_read(address)
+    }
+}
+```
+
+`Cartridge::prg_ram()` defaults to an empty slice, so **any mapper that keeps its window RAM in a
+private field and does not override `prg_ram()` is never consulted for `$6000-$7FFF`**. A scan of
+`cart.rs` finds **24 mapper impls** whose `prg_read` handles that window but which have no `prg_ram`
+override (Bandai188, Nina, Sunsoft1, Mapper43, Mmc3_115/121, the FDS mappers, several Kaiser and
+unlicensed boards, …), plus `Taito80` (mappers 80/207), whose arm is `$7F00-$7FFF` and whose
+`_ =>` fallback covers the rest.
+
+Consequences:
+
+- D3's cart-level fix (`3779f2f3`) is measured as **completely inert**: all nine mapper-80/207 rows
+  stay at exactly 100.000.
+- The 128-byte RAM window on mappers 80/207 is unreachable through the bus today, which is a live
+  correctness defect independent of any score.
+- Any Phase C wiring must therefore route the window **through the mapper** (for example by consulting
+  `work_ram()` instead of testing `prg_ram().is_empty()`), which fixes this class as a side effect.
+
+This makes Phase C larger and more valuable than "delete `max(0x2000)`": it also revives the window
+logic of 25 mapper implementations. It is also the reason Phase C needs the full revalidation rather
+than a spot check.
 
 ## Measurement gate (every behavioural phase)
 
