@@ -149,6 +149,18 @@ frames shows the vblank bit does arrive (`data=80` twice for MetaFight, 17 times
 "vblank never fires" is **not** the defect; unko simply polls far more before moving on, then takes the
 wrong path.
 
+**Read-value diff attempted, and one earlier claim withdrawn.** A per-read log was added to both
+engines and aligned from reset. The first apparent difference was a `$2002` read returning `0x20` in
+ares and `0x00` in unko — but that was a **probe artefact**: ares' log recorded the cartridge's
+contribution (`cartridge.readPRG`'s `data` argument) rather than the value the PPU returned. After
+correcting the probe, ares' `$2002` reads are mostly `0x00` with occasional `0x80` (7,886 x `00`,
+2 x `80`), the same distribution as unko (4,248 x `00`, 1 x `80`). **The `$2002`/sprite-overflow
+hypothesis is therefore refuted as well**, and the earlier "0x20" note in this file is withdrawn.
+
+The read-count comparison is not yet usable: the corrected ares probe does not log the cartridge-read
+path, so ares' log omits every read above `$4017` and the totals (ares 59,009 vs unko 29,777) cannot be
+attributed. Completing it needs a proper instrumented build rather than further ad-hoc patches.
+
 Status: **diagnosed but unfixed.** The confirmed facts are: unko draws nothing; both engines execute
 the same code at the same PCs through boot; both commit PRG bank 5; the first disagreeing commit is
 fed by a differing accumulator (`0xE9` vs `0xFF`) entering the same helper; and open bus, work RAM,
