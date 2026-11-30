@@ -119,9 +119,15 @@ So the accumulator differs while the bus value agrees: the source is a **memory 
 different byte**, or a register readback, not the bus latch. The earlier note that this "points at the
 open-bus model" was wrong and is withdrawn.
 
-Status: not fixed. Next measurement: log every read in `$4020-$7FFF` (cart window, PRG RAM, I/O
-registers) for cycles ~59180-59220 in both engines and diff the returned bytes — the first differing
-read is the cause.
+Status: not fixed. The planned next measurement — logging reads in `$4020-$7FFF` and diffing bytes —
+was run and produced **no reads in that window at all** during the first four frames, so the differing
+value does not come from the cartridge window, PRG RAM or I/O registers.
+
+What remains is the bank state itself: unko executes `$EF9F-$EFD1`, which is a data table at bank 7
+offset `$F9F` (the fixed `$C000-$FFFF` window), while ares at the same point executes `$BFE8-$BFF1`.
+The two engines are in different code regions because the `$8000` PRG slot already differs. Next
+measurement: log the resolved 16 KiB PRG page for `$8000` and `$C000` at every MMC1 commit in both
+engines, then line the two commit sequences up by order to find the first commit that disagrees.
 
 ## What the classes imply for the work
 
