@@ -166,6 +166,32 @@ Status: open, same shape as MetaFight — an early branch/code-path divergence, 
 and not RAM. Diagnosing it requires the same bank/branch comparison, so it is grouped with MetaFight
 rather than pursued title by title.
 
+### Phase 3 sample of the >=95% band (2026-11-30)
+
+The plan assumed the 324 rows at >=95% would be "sub-0.1% phase/edge effects" and that a sample would
+let us record a class ceiling. **The sample refutes that.** Twenty rows spread across the band,
+captured and tested for pixel-exactness under any local `(dx, dy)` in +/-3:
+
+| class | rows | examples |
+|---|---:|---|
+| pure phase (every frame exact at some local shift) | 1 | Daikoukai Jidai (99.999) |
+| near-exact, <=25 px differ | 2 | Challenger (4 px), Super Arabian (23 px) |
+| real content difference, 300-6,000 px | 17 | Battle Formula (339), Knight Rider (732), Hammerin' Harry (1,401), Snake Rattle n Roll (1,474) |
+
+So roughly 85% of the band has a genuine, if small, rendering difference — not frame jitter. A blanket
+"phase only" conclusion for the band would have been wrong, and the ledger's high percentages are
+partly the metric's global-shift scoring, not proof of phase.
+
+Two mid-band unknowns examined the same way:
+
+| title | verdict |
+|---|---|
+| Castelian (Europe) 79.629 | screen-wide, tile-aligned difference (rows 0-239, cols 0-255); the colour sets differ (unko 24/9 vs ares 25/24) — consistent with an attribute-table or CHR difference, not phase |
+| Super Turrican (Europe) 84.082 | screen-wide; same colour set on both sides but different placement — an object/sprite difference, not phase |
+
+Status: the >=95% band cannot be dismissed as a class; it needs per-cluster triage before any claim
+that it is unactionable. Not started.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
