@@ -28668,12 +28668,16 @@ pub struct BandaiFcg {
     shared153: Option<Rc<RefCell<Bandai153>>>,
     /// Mapper 153 battery-backed 8 KiB WRAM and its `$800D` enable bit.
     wram: Vec<u8>,
+    /// `$800D` bit 5 enable for the mapper 153/lz93d50 save RAM and the
+    /// mapper 159 PRG RAM at `$6000-$7FFF`.
     wram_enabled: bool,
     /// Datach barcode scanner state (mapper 157).
     datach: Option<Datach>,
     /// Mapper 16 submapper 5 uses the LZ93D50 register window at `$8000`,
     /// while submapper 4 (FCG) puts the same registers at `$6000`.
     lz93d50: bool,
+    /// CPU bus value returned by a gated-off `$6000-$7FFF` read (mapper 159).
+    open_bus: u8,
 }
 
 impl BandaiFcg {
@@ -28707,6 +28711,7 @@ impl BandaiFcg {
                 None
             },
             lz93d50: number == 16 && header.submapper == 5,
+            open_bus: 0,
         }
     }
 
@@ -28810,6 +28815,15 @@ impl Mapper for BandaiFcg {
             };
         }
         match address {
+            // Mapper 159 (Bandai LZ93D50) gates its PRG RAM on `$800D` bit 5;
+            // a disabled or absent window floats to the CPU open bus.
+            0x6000..=0x7FFF if self.number == 159 => {
+                if self.wram_enabled && !self.prg_ram.is_empty() {
+                    self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()]
+                } else {
+                    self.open_bus
+                }
+            }
             0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
             0x8000..=0xBFFF => {
                 let banks = self.prg_bank_count();
@@ -28995,6 +29009,14 @@ impl Mapper for BandaiFcg {
             return;
         }
         if (0x6000..=0x7FFF).contains(&address) {
+            if self.number == 159 {
+                // Mapper 159: writes are dropped while `$800D` bit 5 is clear.
+                if self.wram_enabled && !self.prg_ram.is_empty() {
+                    let index = usize::from(address - 0x6000) % self.prg_ram.len();
+                    self.prg_ram[index] = value;
+                }
+                return;
+            }
             let index = usize::from(address - 0x6000) % self.prg_ram.len();
             self.prg_ram[index] = value;
         }
@@ -29028,6 +29050,7 @@ impl Mapper for BandaiFcg {
                 self.irq_latch = (self.irq_latch & 0x00FF) | (u16::from(value) << 8);
                 self.irq_counter = self.irq_latch;
             }
+            0x0D if self.number == 159 => self.wram_enabled = value & 0x20 != 0,
             _ => {}
         }
     }
@@ -29105,6 +29128,10 @@ impl Mapper for BandaiFcg {
         } else {
             &self.prg_ram
         }
+    }
+
+    fn set_open_bus(&mut self, value: u8) {
+        self.open_bus = value;
     }
 
     fn bandai153(&self) -> Option<Rc<RefCell<Bandai153>>> {
@@ -42921,6 +42948,27 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), 6);
         cart.cpu_write(0x8000, 2);
         assert_eq!(cart.ppu_read(0x0000), 0x82);
+    }
+
+    #[test]
+    fn bandai_fcg_159_gates_prg_ram_on_800d_bit5() {
+        let rom = synth_banked(159, 64, 64);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Power-on: $800D bit 5 is clear, so $6000-$7FFF floats to open bus.
+        cart.set_open_bus(0xA5);
+        assert_eq!(cart.cpu_read(0x6000), 0xA5);
+        // A write while disabled is dropped, and a later read still floats.
+        cart.cpu_write(0x6000, 0x5A);
+        cart.set_open_bus(0xC3);
+        assert_eq!(cart.cpu_read(0x6000), 0xC3);
+        // Bit 5 of $800D enables the board's PRG RAM.
+        cart.cpu_write(0x800D, 0x20);
+        cart.cpu_write(0x6000, 0x5A);
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        // Clearing bit 5 gates the window off again.
+        cart.cpu_write(0x800D, 0x00);
+        cart.set_open_bus(0x3C);
+        assert_eq!(cart.cpu_read(0x6000), 0x3C);
     }
 
     #[test]
