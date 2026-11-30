@@ -258,6 +258,45 @@ changing the oracle, which is out of scope.
 Status: the >=95% band cannot be dismissed as a class; it needs per-cluster triage before any claim
 that it is unactionable. Not started.
 
+### Structural lever tested: PRG-RAM presence (2026-11-30)
+
+`crates/unko-nes/src/cart.rs` fabricates at least 8 KiB of cartridge work RAM for every cartridge
+(`header.prg_ram_size.max(0x2000)`). Since the work-RAM-fill and FCG results both implicated that
+fabrication, it was tested directly: a probe binary (`md5 e1a1ab02`) with
+`vec![0; header.prg_ram_size]` (no minimum), measured against 20 titles that score 100 and declare
+`prg_ram_units = 0`, spread across mappers 0/1/4/5/18/69/87/206.
+
+Result: **all 20 still score 100.000** — `Akumajou Densetsu` (VRC6, which really has 8 KiB) included.
+So dropping the minimum is neutral on that sample, not harmful.
+
+But it does **not** reach the rows this lever was supposed to unblock:
+
+| row | header `prg_ram_units` | effect of the change |
+|---|---:|---|
+| Digital Devil Story II | 48 (384 KiB) | none — buffer still allocated |
+| Dragon Ball Z II | 80 (640 KiB) | none — buffer still allocated |
+| Battle Stadium / Bikkuriman / Ultima | 0 | buffer removed, but their scores come from the *fill value*, not the presence |
+
+So "RAM present only where the header declares it" is a safe simplification on the evidence collected,
+but it is **not** a fix for any known below-100 row. Reaching those needs per-board knowledge (which
+boards physically have RAM, which do not) plus a correct bus latch — a multi-mapper project.
+
+### Campaign status
+
+At `ba15d2cb` the campaign stands at **357 rows below 100**, 52 errors/unmeasured, 7,049 measured, with
+2,965 rows on the palette-index metric. The remaining sub-95% rows are classified as follows:
+
+- **proven phase** (Thexder x2, Dynamite Bowl x4, Iron Tank): pixel-exact at a local shift; not defects.
+- **deliberate divergence** (Tokoro-san): hardware `$2002` race, decided.
+- **oracle-side inconsistency** (Castelian's 1,212-px border): ares contradicts its own palette.
+- **diagnosed but unfixed** (DDS II 45.36, MetaFight x4 at 0.000): causes localised, fixes need the
+  structural bus/RAM model.
+- **blank-screen cluster** (Satsui, Kid Dracula, Star Wars LRG, Doraemon Rev 1): early branch
+  divergence, causes not yet isolated.
+
+Every lever tried in this span was measured and either reverted (PRG-RAM `0xFF` fill), withheld (FCG
+open bus), or found neutral (no-minimum PRG RAM). No fix is pending.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
