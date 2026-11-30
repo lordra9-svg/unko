@@ -80,11 +80,22 @@ Items are ordered easiest to hardest; each is one reviewable change with its own
 
 | # | item | phase | difficulty | change |
 |---|---|---|---|---|
-| 1 | Commit the ares-side probe patches as reviewable files under `tools/ares-nes-accuracy/ares-probes/` with a README | A | easy | tooling only |
-| 2 | Add a `--trace-bus` hidden flag to `unko` that writes `R/W addr value pc` lines | A | easy | CLI + trace plumbing, off by default |
-| 3 | Add `tools/ares-nes-accuracy/bus_trace_diff.py` (align two traces, report first divergence, summary) with unit tests | A | easy-medium | new tool, pure Python |
-| 4 | Add unit tests for the CPU bus latch and for `$6000-$7FFF` returning open bus when the mapper reports no RAM | B | medium | **tests only, no behaviour change** |
-| 5 | Add `Mapper::work_ram()` with every mapper decided from the ares board table, plus a test asserting the table | B | hard | trait + ~100 impls, **no behaviour change** |
+| 1 | Commit the ares-side probe patches as reviewable files under `tools/ares-nes-accuracy/ares-probes/` with a README | A | easy | **done** `78941f50` |
+| 2 | Add a `--trace-bus` hidden flag to `unko` that writes `R/W addr value pc` lines | A | easy | **done** `4cd37dde` |
+| 3 | Add `tools/ares-nes-accuracy/bus_trace_diff.py` (align two traces, report first divergence, summary) with unit tests | A | easy-medium | **done** `e95f4494` |
+| 3b | Follow-up found by item 3: trace from reset, `ARES_WRITE_LOG` in the ares patch, `--reads-only` in the tool | A | easy-medium | **done** `ad519ddc` |
+| 4 | Add unit tests for the CPU bus latch and for `$6000-$7FFF` returning open bus when the mapper reports no RAM | B | medium | **done** `4f144366` — 7 tests, 508 lib tests, 0 ignored |
+| 5 | Add `Mapper::work_ram()` with every mapper decided from the ares board table, plus a test asserting the table | B | hard | **done** `0101c7e6` — trait default + one override (mapper 16), no call sites |
+
+Item 5 landed with **no per-impl edits**: `Mapper::work_ram()` is a default method delegating to a
+single `work_ram_for(mapper)` table, so the whole capability surface is one reviewable match. The only
+override is mapper 16, which is either plain FCG (no RAM) or LZ93D50 (save RAM) and cannot be
+distinguished from `number()` alone. Nothing consults the table yet — `.work_ram()` appears only in a
+different type (`unko-snes::St018`) and in the new tests.
+
+Entries that describe unko's current behaviour rather than ares' board are marked `UNVERIFIED:` in
+code: 67/93 (ares declares optional RAM, unko returns 0), 159, 80/207 (128-byte window only) and 99
+(VS 2 KiB behind `$4016`). Those are the ones to revisit before Phase C relies on the table.
 
 Item 5 must not alter any read path: it adds the capability query and the table only. Item 4 must come
 before it so the semantics being encoded are already pinned by tests.
