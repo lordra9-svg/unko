@@ -32314,6 +32314,9 @@ pub struct Taito80 {
     mirroring: Mirroring,
     single_screen: bool,
     mapper: u16,
+    /// CPU bus value returned below the RAM window and while the RAM is
+    /// disabled.
+    open_bus: u8,
 }
 
 impl Taito80 {
@@ -32328,6 +32331,7 @@ impl Taito80 {
             mirroring: header.mirroring,
             single_screen,
             mapper,
+            open_bus: 0,
         }
     }
 
@@ -32343,11 +32347,14 @@ impl Taito80 {
 impl Mapper for Taito80 {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
+            // ares taito-x1-005.cpp `readPRG`: everything below `$7F00` floats
+            // to the CPU open bus, and so does the 128-byte window while
+            // `ramEnable` is clear.
             0x7F00..=0x7FFF => {
                 if self.ram_enabled {
                     self.internal_ram[usize::from(address & 0x7F)]
                 } else {
-                    0
+                    self.open_bus
                 }
             }
             0x8000..=0xFFFF => {
@@ -32360,7 +32367,7 @@ impl Mapper for Taito80 {
                 };
                 self.prg[(bank % banks) * 0x2000 + usize::from(address & 0x1FFF)]
             }
-            _ => 0,
+            _ => self.open_bus,
         }
     }
 
@@ -32428,6 +32435,10 @@ impl Mapper for Taito80 {
         } else {
             self.mirroring
         }
+    }
+
+    fn set_open_bus(&mut self, value: u8) {
+        self.open_bus = value;
     }
 
     fn number(&self) -> u16 {
@@ -38850,6 +38861,42 @@ pub(crate) mod tests {
         // Returning to $A3 re-enables the retained contents.
         cart.cpu_write(0x7EF8, 0xA3);
         assert_eq!(cart.cpu_read(0x7F00), 0x5A, "$A3 re-enables the RAM");
+    }
+
+    #[test]
+    fn taito80_below_ram_window_reads_open_bus() {
+        let rom = synth_banked(80, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // ares taito-x1-005.cpp `readPRG`: `address < 0x7f00` returns `data`.
+        cart.set_open_bus(0x5A);
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert_eq!(cart.cpu_read(0x7EFF), 0x5A);
+    }
+
+    #[test]
+    fn taito80_disabled_ram_reads_open_bus() {
+        let rom = synth_banked(80, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Power-on: `ramEnable` is clear, so the window floats to open bus.
+        cart.set_open_bus(0x33);
+        assert_eq!(cart.cpu_read(0x7F00), 0x33);
+        // `$7EF8 = $A3` enables the 128-byte window.
+        cart.cpu_write(0x7EF8, 0xA3);
+        cart.cpu_write(0x7F00, 0x5A);
+        assert_eq!(cart.cpu_read(0x7F00), 0x5A);
+        // Any other value disables it again; reads float to open bus.
+        cart.cpu_write(0x7EF8, 0x00);
+        cart.set_open_bus(0x33);
+        assert_eq!(cart.cpu_read(0x7F00), 0x33);
+    }
+
+    #[test]
+    fn taito80_207_shares_open_bus_read() {
+        // Mapper 207 is the same `Taito80` struct, so it inherits the fix.
+        let rom = synth_banked(207, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        cart.set_open_bus(0x5A);
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
     }
 
     #[test]
