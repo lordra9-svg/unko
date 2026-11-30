@@ -60,6 +60,21 @@ PIXELS = WIDTH * HEIGHT
 PAL_MASK = [y * WIDTH + x for y in range(1, HEIGHT) for x in range(2, 254)]
 BAD = re.compile(r'(\((?:Unl|Pirate|Beta|Bios|Aftermarket|Proto|Demo)[^)]*\)|\[(?:BIOS|Bios)\])', re.I)
 
+# Every field that records a measurement. A failed run must not keep a value
+# from an earlier run: a score we did not measure this time is not a result.
+SCORE_FIELDS = (
+    'video_pct', 'final_video_pct', 'frame_seq_pct', 'palette_pct',
+    'steady_geometry_pct', 'geometry_pct', 'best_geometry_pct',
+    'same_index_geometry_pct', 'best_shift', 'index_shift',
+    'phase_pct', 'phase_dy', 'phase_dx', 'phase_shift_dy_iqr',
+    'excluded_frames', 'scored_frames', 'phase_frames',
+    'phase_frames_skipped',
+)
+# Legacy score fields are dropped before a fresh measurement is merged, as
+# they always have been. They are also in SCORE_FIELDS so a failure nulls them.
+LEGACY_SCORE_FIELDS = ('geometry_pct', 'best_geometry_pct', 'best_shift',
+                       'steady_geometry_pct', 'palette_pct')
+
 
 def strip_article(title):
     title = title.strip()
@@ -374,6 +389,24 @@ def detect_region(data):
     return 'PAL' if data[9] & 0x01 else 'NTSC'
 
 
+def build_record(base, metrics):
+    """Merge *metrics* into *base*, never keeping a score from a failed run.
+
+    On a non-``ok`` status every score-bearing field is written as ``None`` so
+    a failed measurement cannot inherit a value from an earlier run. Metadata
+    (``title``, ``sha256``, ``frames``, ``tested``, ``status``, ``error``) is
+    preserved. A successful measurement is merged exactly as before.
+    """
+    record = dict(base)
+    for key in LEGACY_SCORE_FIELDS:
+        record.pop(key, None)
+    record.update(metrics)
+    if record.get('status') != 'ok':
+        for key in SCORE_FIELDS:
+            record[key] = None
+    return record
+
+
 def process(title, rom, sha, region, tmp):
     ours_seq = os.path.join(tmp, 'ours.idxseq')
     ours_trace = os.path.join(tmp, 'ours.trace')
@@ -523,10 +556,9 @@ def main():
                 by_sha[sha] = record
                 targets = [record]
             for record in targets:
-                for key in ('geometry_pct', 'best_geometry_pct', 'best_shift',
-                            'steady_geometry_pct', 'palette_pct'):
-                    record.pop(key, None)
-                record.update(metrics)
+                merged = build_record(record, metrics)
+                record.clear()
+                record.update(merged)
             steady = ('    n/a' if metrics['video_pct'] is None
                       else f"{metrics['video_pct']:8.3f}")
             final = ('    n/a' if metrics['final_video_pct'] is None
