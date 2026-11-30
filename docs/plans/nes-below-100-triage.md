@@ -1,0 +1,126 @@
+# NES below-100 triage (2026-11-30)
+
+State after the full ROM-list revalidation (`07e82de2`). This is a plan, not a claim: every
+classification below is marked with the evidence behind it.
+
+## The list as measured
+
+| band | rows |
+|---|---:|
+| 99.9–100 | 149 |
+| 99–99.9 | 119 |
+| 98–99 | 25 |
+| 97–98 | 20 |
+| 95–97 | 11 |
+| 90–95 | 15 |
+| 75–90 | 4 |
+| < 50 | 14 |
+| **total below 100** | **357** |
+
+268 of the 357 (75%) are at or above 99%. Only **33 rows are below 95%**, and only **14 are below
+50%**. Almost all remaining work, if any is worth doing, sits in those 33.
+
+Metric caveat: 2,965 rows are now on the palette-index metric and 4,084 still carry legacy
+steady-geometry/final-frame values. The 357 is therefore a mixed-metric count; a row's number is only
+comparable with another row on the same metric.
+
+## Data-integrity items (do these before measuring anything)
+
+1. **Truncated ROM images — untested, no score.** Seven rows are unloadable dumps in the local set:
+   `Galaxian (Japan)`, `Galaxian (Japan) (En)`, `Galaxian (Japan) (En) (Rev 1)`,
+   `Galaxian (Japan) (Rev 1)`, `Galaxian (World) (Namcot Collection, Namco Museum Archives Vol 1)`,
+   `Galaxian (World) (Rev 1) (Evercade)`, `Controller Test Program (Japan) (En) (Test Program)`.
+   All are 16,400-byte files (16-byte header + 16 KiB payload) with a malformed NES 2.0 header
+   (`34 01 00 08 00 0f …`) claiming 860,176 bytes. unko refuses them
+   (`invalid ROM: image truncated`). They are `status: error` with **no score**, which is the correct
+   state and must stay that way. Decision taken: they remain untested; we do not pad the images to
+   manufacture a number.
+2. **Failed rows must not keep old scores.** 22 rows currently have `status: error` and still carry a
+   `video_pct` from an earlier run (e.g. `Ultima - Warriors of Destiny (USA)` = 96.0938, `New
+   Ghostbusters II (USA) (Proto)` = 100). Tool fix in progress (`rerun_index.py` will null every
+   score field on failure); the 22 existing rows get cleaned when it lands.
+
+## The 33 rows below 95%, classified
+
+Legend: **PROVEN** = measured cause; **DECIDED** = accepted deliberate divergence; **UNKNOWN** = not
+yet investigated.
+
+| score | mapper | title | class | evidence |
+|---:|---:|---|---|---|
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) | UNKNOWN | 4 rows, all 0.000 |
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) | UNKNOWN | |
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) (Virtual Console) | UNKNOWN | |
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) | UNKNOWN | |
+| 0.000 | 1 | Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan) | UNKNOWN | |
+| 0.000 | 23 | Kid Dracula (World) (Castlevania Anniversary Collection) | UNKNOWN | oracle may not model this re-release |
+| 0.000 | 12 | Star Wars (USA) (Limited Run Games) | UNKNOWN | |
+| 0.000 | 66 | Doraemon (Japan) (Rev 1) | UNKNOWN | sibling scores 42.488 |
+| 38.327 | 3 | Tokoro-san no Mamoru mo Semeru mo (Japan) | DECIDED | hardware `$2002` race; 12/12 `vbl_nmi` and ≥99.99 cannot both hold |
+| 41.490 | 2 | Super Pitfall (USA) | UNKNOWN (likely power-on RAM) | policy class |
+| 41.547 | 2 | Super Pitfall (Japan) | UNKNOWN (likely power-on RAM) | policy class |
+| 42.488 | 66 | Doraemon (Japan) | UNKNOWN (likely power-on RAM) | policy class |
+| 45.360 | 19 | Digital Devil Story - Megami Tensei II (Japan) | PROVEN cause, no fix | `$7FC0-$7FFF` scan; ares has no RAM for the board (`ram=0 size=0`), unko fabricates it |
+| 45.360 | 19 | Digital Devil Story - Megami Tensei II (Japan) (Rev 1) | PROVEN cause, no fix | same |
+| 77.975 | 1 | Nintendo NTF2 System Cartridge (USA) (v1.1) (Test Program) | LOW VALUE | test program |
+| 79.629 | 2 | Castelian (Europe) | UNKNOWN | |
+| 83.093 | 1 | Bikkuriman World - Gekitou Sei Senshi (Japan) | PROVEN | work-RAM fill; `0xFF` probe → 100.000 |
+| 84.082 | 4 | Super Turrican (Europe) | UNKNOWN | |
+| 90.291 | 1 | Battle Stadium - Senbatsu Pro Yakyuu (Japan) | PROVEN | work-RAM fill; `0xFF` probe → 100.000 |
+| 90.667 | 0 | Ice Hockey (Europe) (Virtual Console) | UNKNOWN | |
+| 91.977 | 1 | Xenophobe (USA) | PROVEN | work-RAM fill; `0xFF` probe → 99.999 |
+| 92.587 | 66 | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) | UNKNOWN | GxRom hook probe measured flat |
+| 92.733 | 66 | Super Mario Bros. + Duck Hunt (USA) | UNKNOWN | same |
+| 93.113 | 1 | Elite (Europe) (En,Fr,De) | UNKNOWN | reads `$6000` at frame 41; unaffected by the fill |
+| 93.165 | 3 | Dynamite Bowl (Japan) (En) (Rev 1) | PROVEN | transition phase; pixel-exact at local shifts |
+| 93.165 | 3 | Dynamite Bowl (Japan) (Rev 1) | PROVEN | same |
+| 93.651 | 0 | Thexder (Japan) | UNKNOWN | |
+| 93.651 | 0 | Thexder (Japan) (En) | UNKNOWN | |
+| 93.956 | 1 | Iron Tank - The Invasion of Normandy (USA) | PROVEN | transition phase; every differing frame pixel-exact at a local shift |
+| 94.155 | 0 | Nintendo NTF2 Test Cartridge (USA) (Test Program) | LOW VALUE | test program |
+| 94.508 | 3 | Dynamite Bowl (Japan) | PROVEN | transition phase |
+| 94.508 | 3 | Dynamite Bowl (Japan) (En) | PROVEN | same |
+| 94.701 | 3 | Hokuto no Ken (Japan) | UNKNOWN | ledger said 100 on 11-28; reproduces at 94.70 with the 11-28 scorer and with `RamClear::Zero` |
+
+## What the classes imply for the work
+
+- **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
+  `0xFF` fill fixes them but breaks Dragon Ball Z and others, because unko fabricates work RAM for
+  boards that ares models with none. The real fix is per-board RAM presence plus a CPU bus-latch
+  model (ares returns the address high byte as open bus: `0x7F` for a read of `$7F00`). That is
+  core-level and should be its own change, with the 597-title `$6000-$7FFF` sweep as the gate.
+- **PROVEN phase class (6 rows: Dynamite Bowl ×4, Iron Tank, and its neighbours).** Every differing
+  frame is pixel-exact at a local shift, so no mapper or content defect exists. Not fixable without
+  changing what the metric is for.
+- **DECIDED (1 row: Tokoro-san).** Deliberate hardware divergence. Do not chase.
+- **UNKNOWN (14 rows below 95, 8 of them at 0.000).** These are the only honest investigation
+  targets with real upside.
+- **LOW VALUE (2 test programs).** No user-visible behaviour; leave unless free.
+
+## Proposed order of work
+
+**Phase 0 — data integrity (before any measuring).** Land the score-nulling fix, clean the 22 rows,
+confirm the 7 truncated dumps stay untested with no score, rebuild the list. No accuracy claims.
+
+**Phase 1 — the 0.000 rows (8 rows, highest signal).** A score of exactly 0 with `seq 0.0` means unko
+and ares share no pixels. First question per title: does unko render *anything*? Method: capture both
+sides, count colours per frame, compare with `frame.raw`. MetaFight ×4 is a single root cause worth
+four rows. Exit criterion per title: either a demonstrated defect with a fail-before test, or a
+recorded reason it is unmeasurable.
+
+**Phase 2 — single unknown clusters with siblings.** Hokuto no Ken (ledger said 100 yesterday),
+Elite, Castelian, Super Turrican, Thexder ×2, SMB+Duck Hunt ×2, Ice Hockey VC. Method: frame-diff
+with local-shift alignment first (cheap, tells phase from content), then mapper trace only if the
+content genuinely differs.
+
+**Phase 3 — the 324 rows at or above 95%.** Do not work per title. Sample ~20 across mappers, classify
+by the same method, and if they are all sub-0.1% phase/edge-of-window effects, record that as the
+class ceiling and stop. Only escalate a cluster if the sample shows a repeated non-phase signature.
+
+**Not doing:** bending hardware behaviour to the metric, weakening the metric, accepting a change that
+trades one title for another (the `0xFF` fill lesson), or padding malformed ROM dumps to produce a
+score.
+
+## Re-triage rule
+
+A row moves out of UNKNOWN only when a measurement names the cause. A row does not move because a
+similar-looking row was explained.
