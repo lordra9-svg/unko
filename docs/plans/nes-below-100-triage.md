@@ -123,11 +123,28 @@ Status: not fixed. The planned next measurement — logging reads in `$4020-$7FF
 was run and produced **no reads in that window at all** during the first four frames, so the differing
 value does not come from the cartridge window, PRG RAM or I/O registers.
 
-What remains is the bank state itself: unko executes `$EF9F-$EFD1`, which is a data table at bank 7
-offset `$F9F` (the fixed `$C000-$FFFF` window), while ares at the same point executes `$BFE8-$BFF1`.
-The two engines are in different code regions because the `$8000` PRG slot already differs. Next
-measurement: log the resolved 16 KiB PRG page for `$8000` and `$C000` at every MMC1 commit in both
-engines, then line the two commit sequences up by order to find the first commit that disagrees.
+**Bank-state comparison run (2026-11-30).** ares' MMC1 log now carries the instruction PC per write.
+Aligned by instruction (ares' PC is the address after the store, unko's is the store itself), the two
+engines execute **identical code at identical PCs** through the whole boot sequence:
+
+```
+unko (cycle)                         ares (clk)
+FFFF 05 57291  ... FFFF 00 57315  ⇔  FFFF 05 611948 ... FFFF 00 611964   -> commit PRG = 5 (both)
+FFFF E9 59220, 74, 3A, 1D, 0E      ⇔  FFFF FF 615953, 7F, 3F, 1F, 0F      -> 5th write commits
+                                      unko bank 04, ares bank 15
+```
+
+Both then run the same helper at `$EFBE`-`$EFD1` (`STA $FFFF` / `LSR A`, four times). **So this is not
+a bank-selection bug.** The first disagreeing commit is the one fed by the **accumulator**, and the
+accumulator differs at the helper's entry: `0xE9` in unko, `0xFF` in ares. Everything downstream — the
+wrong `$8000` page, executing data as code, the JAM — follows from that byte.
+
+Refuted so far as the source of that byte: open bus (both `FF`), work RAM (`Fill` and `Zero` probes),
+PRG RAM (none declared; both return `00`), and reads in `$4020-$7FFF` (no such reads occur).
+
+Remaining candidate: a read of a **PPU/APU/IO register** (`$2000-$401F`), which has not been compared.
+Next measurement: log `$2000-$401F` reads on both engines for the first two frames and diff the
+returned values; the first differing read names the cause.
 
 ### Phase 2 batch: four titles classified by frame diff (2026-11-30)
 
