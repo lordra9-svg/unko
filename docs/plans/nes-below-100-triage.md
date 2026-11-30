@@ -157,9 +157,27 @@ correcting the probe, ares' `$2002` reads are mostly `0x00` with occasional `0x8
 2 x `80`), the same distribution as unko (4,248 x `00`, 1 x `80`). **The `$2002`/sprite-overflow
 hypothesis is therefore refuted as well**, and the earlier "0x20" note in this file is withdrawn.
 
-The read-count comparison is not yet usable: the corrected ares probe does not log the cartridge-read
-path, so ares' log omits every read above `$4017` and the totals (ares 59,009 vs unko 29,777) cannot be
-attributed. Completing it needs a proper instrumented build rather than further ad-hoc patches.
+**Read-count gap attributed — it is frame accounting, not missing dummy reads.** The ares probe had a
+second defect: each address-range branch opened its own `FILE*` static, mixing `"w"` and `"a"` handles
+on one file, which lost lines. Rewritten as a single shared logger, ares and unko then agree on the
+first **39 reads after the reset vector** and diverge only on a taken-branch dummy read (unko reads
+`$FB21`, ares goes straight to `$FB1C`).
+
+The totals are explained by how each engine counts `--frames`:
+
+| engine | reads |
+|---|---:|
+| ares `--frames 1` | 30,685 |
+| ares `--frames 2` | 63,358 (and 59,284 on an earlier run) |
+| unko `--frames 2` | 29,777 |
+
+unko's `--frames 2` executes one content frame (frame 1 is its first-frame-pending state), so its count
+matches ares `--frames 1` to within 3%. **The ~2x gap was frame accounting.** Caveat recorded: ares'
+own read count varied by ~4,000 between two identical runs, so ares is not perfectly reproducible here
+and no finer conclusion should be drawn from these counts.
+
+No fix is demonstrated by this diff: the only stream difference at the same address is a taken-branch
+dummy read, which is a bus-model detail, not a defect isolated to a title.
 
 Status: **diagnosed but unfixed.** The confirmed facts are: unko draws nothing; both engines execute
 the same code at the same PCs through boot; both commit PRG bank 5; the first disagreeing commit is
