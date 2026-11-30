@@ -6,7 +6,7 @@
 
 use crate::apu::Apu;
 use crate::bus::CpuBus;
-use crate::cart::{CartError, Cartridge, Mirroring};
+use crate::cart::{CartError, Cartridge, Mirroring, WorkRam};
 use crate::clock::Timing;
 use crate::cpu::Cpu;
 use crate::ppu::{Ppu, PpuModel};
@@ -2612,10 +2612,17 @@ impl CpuBus for System {
                 }
             }
             0x6000..=0x7FFF => {
-                if self.cart.prg_ram().is_empty() && !self.cart.prg_rom_at_6000() {
-                    self.open_bus
-                } else {
+                // Consult the mapper's work-RAM capability as well: boards
+                // that keep the window in a private field (and so expose no
+                // `prg_ram()`) still drive the bus. `WorkRam::None` boards keep
+                // today's behaviour exactly.
+                let drives_window = !self.cart.prg_ram().is_empty()
+                    || self.cart.prg_rom_at_6000()
+                    || self.cart.work_ram() != WorkRam::None;
+                if drives_window {
                     self.cart.cpu_read(address)
+                } else {
+                    self.open_bus
                 }
             }
             0x8000..=0xFFFF => {
@@ -5111,6 +5118,36 @@ mod tests {
             system.read(0x6000),
             0xAB,
             "a $6000 read with no PRG RAM must return the latched byte"
+        );
+    }
+
+    #[test]
+    fn taito80_window_ram_reaches_the_cpu_bus() {
+        // Mapper 80 keeps its 128-byte RAM in a private field and exposes no
+        // `prg_ram()`, so the window previously never reached the mapper.
+        let mut system = System::from_ines(&synthetic_mapper(80, 128)).expect("load");
+        // Taito X1-005 enables the window RAM only when $A3 is written to $7EF8.
+        system.write(0x7EF8, 0xA3);
+        system.write(0x7F00, 0x5A);
+        // Latch a different byte so a passing read cannot be the open bus.
+        system.write(0x0000, 0x33);
+        assert_eq!(
+            system.read(0x7F00),
+            0x5A,
+            "Taito80's 128-byte window RAM must drive $7F00"
+        );
+    }
+
+    #[test]
+    fn work_ram_none_keeps_the_window_on_open_bus() {
+        // NROM reports `WorkRam::None`, so the additive routing must be a
+        // no-op: $6000 still floats to the last byte on the CPU bus.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x0000, 0xAB);
+        assert_eq!(
+            system.read(0x6000),
+            0xAB,
+            "a WorkRam::None board must still return the open-bus latch"
         );
     }
 

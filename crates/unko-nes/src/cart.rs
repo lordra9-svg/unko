@@ -1801,6 +1801,13 @@ impl Cartridge {
         self.mapper.prg_ram()
     }
 
+    /// Which PRG work RAM the board provides at `$6000-$7FFF`.
+    #[inline]
+    #[must_use]
+    pub fn work_ram(&self) -> WorkRam {
+        self.mapper.work_ram()
+    }
+
     /// Per-quadrant CIRAM selection, if the mapper provides one.
     #[must_use]
     pub fn nametable_map(&self) -> Option<[u8; 4]> {
