@@ -145,6 +145,27 @@ Thexder ×2 moves to the phase class: no mapper or content defect, not fixable w
 the metric measures. The other three need probes: the SMB+Duck Hunt pair looks like a horizontal
 scroll-register difference, and Satsui looks like the game writing `$3F00` while unko keeps 0.
 
+### Blank-screen cluster: five titles, no shared cause found yet (2026-11-30)
+
+Five rows render a single colour in unko for all 120 frames: `MetaFight` x4 (see above), `Satsui no
+Kaisou`, `Kid Dracula (World) (Castlevania Anniversary Collection)`, `Star Wars (USA) (Limited Run
+Games)` and `Doraemon (Japan) (Rev 1)`. ares renders content for all of them except `Star Wars` (blank
+on both, different colour).
+
+`Doraemon (Japan) (Rev 1)` was traced to a concrete stall: unko spins in a two-instruction loop at
+`$8F5C`/`$8F5E` (`CMP $16`; `BEQ -4`) for ~4,849 iterations **every frame**, i.e. the whole frame.
+ares executes the same loop, but only from **frame 19 onward** and then leaves it — so unko reaches
+the loop far too early, through a different branch, and never exits.
+
+Hypotheses tested and **refuted**: `RamClear::Zero` (probe `md5 130d8168`) and `RamClear::Fill` (probe
+`md5 f8eaf155`) both leave the score at 0.000 on all five titles, so this is not the undefined-work-RAM
+class. unko does take exactly one NMI per frame (handler `$813C` appears once per frame), so NMI is not
+missing either.
+
+Status: open, same shape as MetaFight — an early branch/code-path divergence, not a missing interrupt
+and not RAM. Diagnosing it requires the same bank/branch comparison, so it is grouped with MetaFight
+rather than pursued title by title.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
