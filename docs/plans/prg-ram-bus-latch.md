@@ -149,6 +149,23 @@ Consequences:
 This makes Phase C larger and more valuable than "delete `max(0x2000)`": it also revives the window
 logic of 25 mapper implementations. It is also the reason Phase C needs the full revalidation rather
 than a spot check.
+**Routing fixed (2026-11-30, `bdc00e51`, amended `ddb5b0c2`).** `System::read` now routes the window to
+the mapper when `cart.work_ram() != WorkRam::None` in addition to the existing `prg_ram()` /
+`prg_rom_at_6000()` tests. The term is additive: for `work_ram() == None` mappers it is false and
+behaviour is unchanged, pinned by an NROM test.
+
+- Fail-before: mapper-80 RAM written via `System::write(0x7F00)` read back as the open-bus latch (`51`)
+  instead of the stored byte (`90`).
+- Measured: all **28 affected campaign rows** plus mapper-16 and NROM controls are unchanged — 26 at
+  100.000 and two at 99.982 stay 99.982.
+
+So the dead-window class is fixed without moving a score. What remains for Phase C is only the
+fabrication policy (`max(0x2000)`) and the fill value.
+
+**Follow-up not done:** `dma_read` still uses the old `prg_ram()` / `prg_rom_at_6000()` test, so DMA
+reads of `$6000-$7FFF` on private-field-RAM mappers still bypass the mapper.
+
+
 
 ## Measurement gate (every behavioural phase)
 
