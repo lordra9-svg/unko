@@ -638,24 +638,42 @@ pub(crate) fn work_ram_for(number: u16) -> WorkRam {
         | 534 | 539 | 544 | 547 | 548 | 551 | 552 | 555 | 557 | 558 | 559 | 563 => {
             Ram { size: 0x2000 }
         }
+        // RESOLVED: mia maps 159 to ares bandai-lz93d50, whose `readPRG` gates
+        // programRAM on `ramEnable` (`$800D` bit 5); unko's `BandaiFcg` for 159
+        // falls through to the generic tail that returns `prg_ram`
+        // unconditionally, so `Ram` (listed above) describes what unko provides.
+        // DEFECT D2: the `ramEnable` gate is missing for 159 — fix in its own
+        // task, not in the table.
         // Bandai 153: 8 KiB WRAM enabled by `$800D` bit 5.
         153 => Gated { size: 0x2000 },
         // Mapper 80/207: ares taito-x1-005/017 declare programRAM; unko maps
         // only the top 128 bytes at `$7F00-$7FFF`, gated by `$A3`-armed
         // ramEnable.
-        // UNVERIFIED: the rest of $6000-$7EFF returns 0, unlike the ares board.
+        // RESOLVED: ares taito-x1-005.cpp `readPRG` returns open bus below
+        // `$7F00` then `ramEnable`-gated programRAM at `$7F00-$7FFF`; unko maps
+        // the same 128 bytes and gate, so `Gated { size: 0x80 }` is correct
+        // (only the value below the window differs).
+        // DEFECT D3: unko returns `0` for `$6000-$7EFF` where ares returns open
+        // bus — fix in its own task, not in the table.
         80 | 207 => Gated { size: 0x80 },
         // Mapper 99: unko owns a 2 KiB wram in the mapper, exposed only while
         // `$4016` OUT1 is high.
-        // UNVERIFIED: ares vs-unisystem declares no programRAM.
+        // RESOLVED: ares vs-unisystem.cpp allocates a 2 KiB `workRAM` and
+        // returns it at `$6000-$7FFF` with no gate; unko's `VsSystem` also owns
+        // 2 KiB of WRAM, so `Gated { size: 0x800 }` is correct.
+        // DEFECT D4: ares has no enable gate, so unko's `$4016` OUT1 gate is
+        // unverified — fix in its own task, not in the table.
         99 => Gated { size: 0x800 },
         // Supported numbers whose `prg_read` returns PRG-ROM, a register, or a
         // constant at `$6000-$7FFF` (the ares boards that declare only optional
         // save.ram, such as hvc-nrom/cnrom/uxrom/axrom, fall here because unko
         // reads no RAM in the window).
-        // UNVERIFIED: 67/93 (Sunsoft-3) - ares sunsoft-3 declares optional
-        // programRAM, but unko returns 0 at $6000-$7FFF.
-        // UNVERIFIED: 159 - reuses BandaiFcg's un-gated prg_ram branch.
+        // RESOLVED: ares sunsoft-3.cpp `readPRG` decodes the whole
+        // `$6000-$7FFF` window to `programRAM` when the cart supplies it; unko's
+        // `Sunsoft3`/`Sunsoft3r` `prg_read` has no such arm, so this maps to
+        // `None`.
+        // DEFECT D1: unko implements no PRG RAM for Sunsoft-3 — fix in its own
+        // task, not in the table.
         0 | 2 | 3 | 7 | 11 | 13 | 16 | 28 | 30 | 31 | 32 | 33 | 36 | 38 | 40 | 41 | 42 | 43
         | 46 | 48 | 50 | 57 | 58 | 59 | 60 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 71 | 72 | 75
         | 77 | 78 | 79 | 81 | 86 | 87 | 89 | 91 | 92 | 93 | 94 | 96 | 97 | 101 | 104 | 107
