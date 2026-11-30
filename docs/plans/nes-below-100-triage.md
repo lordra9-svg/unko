@@ -219,10 +219,23 @@ Two mid-band unknowns examined the same way:
 | Super Turrican (Europe) 84.082 | screen-wide; same colour set at frame 60 (`0 6 7 15 18 22`), different placement |
 
 Both also carry a fixed **1,212-pixel border difference** — row 0, row 239 and columns 0-1 / 254-255 —
-where ares reports colour 63 and unko colour 15, present from the first frame. The count is identical
-in both titles, so it is a systematic backdrop/border difference (palette RAM power-on value), not
-game content. It is part of the already-documented boot-palette divergence class and worth keeping in
-mind when reading any score in the 98-100 range: it is ~2% of the frame.
+where ares reports colour 63 and unko colour 15.
+
+**The obvious explanation was tested and refuted.** unko initialises palette RAM to `0x00`
+(`palette: [0; 32]`); ares fills allocated RAM with `0xFF`. A probe binary with `palette: [0xFF; 32]`
+(`md5 e7c3b0b5`) leaves the scores unchanged — Castelian 79.629, Super Turrican 84.082, control
+`Super Mario Bros. (World)` still 100.000 — so this is **not** the palette power-on value.
+
+Nor is it a capture-wide artefact: a title that scores 100 shares its border with ares, so the border
+agrees whenever the backdrop does. That means the game ends up with `$3F00 = 0x0F` in unko and
+`$3F00 = 0x3F` (ares' power-on fill, unmasked to `0x3F`) in ares — i.e. **unko appears to receive a
+palette write that ares does not**, which would be a PPU `$2007` palette-write difference, not a
+power-on divergence.
+
+Status: unexplained and *not* recorded as an accepted divergence, because the power-on explanation
+failed. Next measurement if this is pursued: log writes to `$3F00`/`$3F10` (the `$2006`/`$2007` pair
+that reaches palette RAM) on both engines for Castelian, and compare the values and the PPU dot at
+which they land.
 
 Status: the >=95% band cannot be dismissed as a class; it needs per-cluster triage before any claim
 that it is unactionable. Not started.
