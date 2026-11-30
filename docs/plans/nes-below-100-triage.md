@@ -186,8 +186,14 @@ Two mid-band unknowns examined the same way:
 
 | title | verdict |
 |---|---|
-| Castelian (Europe) 79.629 | screen-wide, tile-aligned difference (rows 0-239, cols 0-255); the colour sets differ (unko 24/9 vs ares 25/24) — consistent with an attribute-table or CHR difference, not phase |
-| Super Turrican (Europe) 84.082 | screen-wide; same colour set on both sides but different placement — an object/sprite difference, not phase |
+| Castelian (Europe) 79.629 | screen-wide, tile-aligned difference; at frames 30/60 both sides use the **same** colour set (`6 8 9 15 22 24`), so it is arrangement/content, not palette |
+| Super Turrican (Europe) 84.082 | screen-wide; same colour set at frame 60 (`0 6 7 15 18 22`), different placement |
+
+Both also carry a fixed **1,212-pixel border difference** — row 0, row 239 and columns 0-1 / 254-255 —
+where ares reports colour 63 and unko colour 15, present from the first frame. The count is identical
+in both titles, so it is a systematic backdrop/border difference (palette RAM power-on value), not
+game content. It is part of the already-documented boot-palette divergence class and worth keeping in
+mind when reading any score in the 98-100 range: it is ~2% of the frame.
 
 Status: the >=95% band cannot be dismissed as a class; it needs per-cluster triage before any claim
 that it is unactionable. Not started.
