@@ -1,6 +1,0 @@
-# unko trace v1
-core nes_accuracy_core
-frames 2
-frame 0 0c799a4afe58e1d5 cbf29ce484222325 7114b9852317a325
-frame 1 89ee4c476c97a325 0f94919529300c43 7114b9852317a325
-state 7e397ec95e665889
