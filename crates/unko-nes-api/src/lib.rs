@@ -245,6 +245,19 @@ pub trait NesCore: Core {
         60.0988
     }
 
+    /// Starts a hidden diagnostic CPU bus trace in ares probe format.
+    ///
+    /// Cores with a compatible bus write `R ADDR VV pc=PC` and
+    /// `W ADDR VV pc=PC` lines to `writer`; others ignore it. This is a
+    /// tooling aid for diffing against ares probes, not a stable host
+    /// feature.
+    fn start_bus_trace(&mut self, _writer: Box<dyn std::io::Write>) {}
+
+    /// Flushes and stops the trace started by [`NesCore::start_bus_trace`].
+    fn finish_bus_trace(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Downcast hook for system-specific extension surfaces.
     fn as_any(&self) -> &dyn std::any::Any;
 

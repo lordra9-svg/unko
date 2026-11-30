@@ -756,48 +756,18 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         "trace" => {
             let path = args.next().ok_or_else(usage)?;
-            let mut frames = 600u32;
-            let mut core_id: Option<String> = None;
-            let mut out: Option<String> = None;
-            let mut with_state = true;
-            let mut bios: Option<String> = None;
-            let mut press_start: Option<u32> = None;
-            let mut audio_dir: Option<String> = None;
-            let mut indices_out: Option<String> = None;
-            let mut indices_seq: Option<String> = None;
-            while let Some(flag) = args.next() {
-                match flag.as_str() {
-                    "--audio-dir" => {
-                        audio_dir = Some(args.next().ok_or("--audio-dir needs a path")?);
-                    }
-                    "--indices-out" => {
-                        indices_out = Some(args.next().ok_or("--indices-out needs a path")?);
-                    }
-                    "--indices-seq" => {
-                        indices_seq = Some(args.next().ok_or("--indices-seq needs a path")?);
-                    }
-                    "--frames" => {
-                        frames = args
-                            .next()
-                            .ok_or("--frames needs a number")?
-                            .parse()
-                            .map_err(|_| "--frames needs a number")?;
-                    }
-                    "--core" => core_id = Some(args.next().ok_or("--core needs an id")?),
-                    "--out" => out = Some(args.next().ok_or("--out needs a path")?),
-                    "--no-state" => with_state = false,
-                    "--bios" => bios = Some(args.next().ok_or("--bios needs a path")?),
-                    "--press-start" => {
-                        press_start = Some(
-                            args.next()
-                                .ok_or("--press-start needs a frame")?
-                                .parse()
-                                .map_err(|_| "--press-start needs a frame")?,
-                        );
-                    }
-                    other => return Err(format!("unknown option {other}").into()),
-                }
-            }
+            let TraceArgs {
+                frames,
+                core_id,
+                out,
+                with_state,
+                bios,
+                press_start,
+                audio_dir,
+                indices_out,
+                indices_seq,
+                trace_bus,
+            } = parse_trace_args(&mut args)?;
             if let Some(dir) = &audio_dir {
                 fs::create_dir_all(dir)?;
             }
@@ -807,6 +777,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let mut system =
                     unko_nes::System::from_fds(&disk, &bios).map_err(|e| e.to_string())?;
                 system.ppu.set_index_recording(true);
+                if let Some(path) = &trace_bus {
+                    system.start_bus_trace(open_bus_trace(path)?);
+                }
                 let mut text = String::from("# unko trace v1\n");
                 text.push_str("core nes_accuracy_core\n");
                 text.push_str(&format!("frames {frames}\n"));
@@ -836,6 +809,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         "frame {frame} {video:016x} {audio:016x} {geometry:016x}\n"
                     ));
                 }
+                system.finish_bus_trace()?;
                 if let Some(path) = out {
                     fs::write(&path, &text)?;
                     println!("wrote {path} ({frames} frames)");
@@ -855,6 +829,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             };
             core.load(&rom, &options)?;
             core.set_index_recording(true);
+            if let Some(path) = &trace_bus {
+                core.start_bus_trace(open_bus_trace(path)?);
+            }
             let info = core.info();
             let mut indices_seq_file = match &indices_seq {
                 Some(path) => Some(std::io::BufWriter::new(fs::File::create(path)?)),
@@ -898,6 +875,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 core.save_state(&mut state)?;
                 text.push_str(&format!("state {:016x}\n", fnv1a(FNV_OFFSET, &state)));
             }
+            core.finish_bus_trace()?;
             if let Some(path) = out {
                 fs::write(&path, &text)?;
                 println!("wrote {path} ({frames} frames)");
@@ -1341,6 +1319,86 @@ fn cmd_snes<I: Iterator<Item = String>>(mut args: I) -> Result<(), Box<dyn Error
     println!("video     {}x{}", video.width, video.height);
     println!("hashes    video {video_hash:016x}  audio {audio_hash:016x}");
     Ok(())
+}
+
+/// Parsed options for the `trace` subcommand.
+struct TraceArgs {
+    frames: u32,
+    core_id: Option<String>,
+    out: Option<String>,
+    with_state: bool,
+    bios: Option<String>,
+    press_start: Option<u32>,
+    audio_dir: Option<String>,
+    indices_out: Option<String>,
+    indices_seq: Option<String>,
+    /// Hidden diagnostic: `--trace-bus <FILE>` logs every CPU bus access.
+    /// `-` selects stderr.
+    trace_bus: Option<String>,
+}
+
+fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs, Box<dyn Error>> {
+    let mut parsed = TraceArgs {
+        frames: 600,
+        core_id: None,
+        out: None,
+        with_state: true,
+        bios: None,
+        press_start: None,
+        audio_dir: None,
+        indices_out: None,
+        indices_seq: None,
+        trace_bus: None,
+    };
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--audio-dir" => {
+                parsed.audio_dir = Some(args.next().ok_or("--audio-dir needs a path")?);
+            }
+            "--indices-out" => {
+                parsed.indices_out = Some(args.next().ok_or("--indices-out needs a path")?);
+            }
+            "--indices-seq" => {
+                parsed.indices_seq = Some(args.next().ok_or("--indices-seq needs a path")?);
+            }
+            "--frames" => {
+                parsed.frames = args
+                    .next()
+                    .ok_or("--frames needs a number")?
+                    .parse()
+                    .map_err(|_| "--frames needs a number")?;
+            }
+            "--core" => parsed.core_id = Some(args.next().ok_or("--core needs an id")?),
+            "--out" => parsed.out = Some(args.next().ok_or("--out needs a path")?),
+            "--no-state" => parsed.with_state = false,
+            "--bios" => parsed.bios = Some(args.next().ok_or("--bios needs a path")?),
+            "--press-start" => {
+                parsed.press_start = Some(
+                    args.next()
+                        .ok_or("--press-start needs a frame")?
+                        .parse()
+                        .map_err(|_| "--press-start needs a frame")?,
+                );
+            }
+            "--trace-bus" => {
+                parsed.trace_bus = Some(args.next().ok_or("--trace-bus needs a path")?)
+            }
+            other if other.starts_with("--trace-bus=") => {
+                parsed.trace_bus = Some(other["--trace-bus=".len()..].to_string());
+            }
+            other => return Err(format!("unknown option {other}").into()),
+        }
+    }
+    Ok(parsed)
+}
+
+/// Opens the hidden `--trace-bus` destination (`-` is stderr).
+fn open_bus_trace(path: &str) -> Result<Box<dyn std::io::Write>, Box<dyn Error>> {
+    if path == "-" {
+        Ok(Box::new(std::io::BufWriter::new(std::io::stderr())))
+    } else {
+        Ok(Box::new(std::io::BufWriter::new(fs::File::create(path)?)))
+    }
 }
 
 fn usage() -> String {
@@ -1794,6 +1852,29 @@ fn share2(part: u64, total: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_args_default_to_no_trace_bus() {
+        let mut args = std::iter::empty::<String>();
+        let parsed = parse_trace_args(&mut args).expect("defaults");
+        assert_eq!(parsed.frames, 600);
+        assert!(parsed.with_state);
+        assert!(parsed.trace_bus.is_none());
+    }
+
+    #[test]
+    fn trace_bus_accepts_separate_and_joined_forms() {
+        let mut args = ["--frames", "2", "--trace-bus", "/tmp/x"]
+            .into_iter()
+            .map(String::from);
+        let parsed = parse_trace_args(&mut args).expect("separate form");
+        assert_eq!(parsed.frames, 2);
+        assert_eq!(parsed.trace_bus.as_deref(), Some("/tmp/x"));
+
+        let mut args = ["--trace-bus=-"].into_iter().map(String::from);
+        let parsed = parse_trace_args(&mut args).expect("joined form");
+        assert_eq!(parsed.trace_bus.as_deref(), Some("-"));
+    }
 
     #[test]
     fn registry_exposes_both_systems() {

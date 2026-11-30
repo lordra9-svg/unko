@@ -450,6 +450,18 @@ impl Core for AccuracyCore {
 }
 
 impl NesCore for AccuracyCore {
+    fn start_bus_trace(&mut self, writer: Box<dyn std::io::Write>) {
+        if let Some(system) = self.system.as_mut() {
+            system.start_bus_trace(writer);
+        }
+    }
+
+    fn finish_bus_trace(&mut self) -> std::io::Result<()> {
+        self.system
+            .as_mut()
+            .map_or(Ok(()), System::finish_bus_trace)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

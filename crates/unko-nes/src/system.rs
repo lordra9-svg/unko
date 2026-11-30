@@ -15,12 +15,31 @@ use crate::types::Cheat;
 #[cfg(feature = "debug")]
 use crate::types::DebugSpace;
 use crate::types::{AudioFilterModel, AudioQuality, AudioSource, PpuResetBehavior, RamClear};
+use std::io::Write;
 
 /// Largest accepted save-state blob.
 pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// CPU clock in Hz (NTSC).
 pub const CPU_HZ: f64 = 1_789_773.0;
+
+/// Diagnostic CPU bus logger using the ares probe line format.
+struct BusTrace {
+    writer: Box<dyn Write>,
+}
+
+impl BusTrace {
+    #[inline]
+    fn record_read(&mut self, address: u16, value: u8, pc: u16) {
+        // A diagnostic writer; a broken trace file must not stop emulation.
+        let _ = writeln!(self.writer, "R {address:04X} {value:02X} pc={pc:04X}");
+    }
+
+    #[inline]
+    fn record_write(&mut self, address: u16, value: u8, pc: u16) {
+        let _ = writeln!(self.writer, "W {address:04X} {value:02X} pc={pc:04X}");
+    }
+}
 
 /// Per-CPU-cycle APU debug trace: `(cycle, APU channels + mix, expansion
 /// channels)`.
@@ -59,6 +78,10 @@ pub struct System {
     /// `start_expansion_trace` and `take_expansion_trace`.
     #[cfg(feature = "apu-trace")]
     expansion_trace: Option<Vec<(u64, u16, u8)>>,
+    /// Diagnostic: every CPU bus access in ares probe format. `None` unless
+    /// [`System::start_bus_trace`] was called, so the disabled path is one
+    /// `Option` check per access.
+    bus_trace: Option<BusTrace>,
     strobe: bool,
     /// Famicom 3D shutter glasses attached (`$4016` bit 1 selects the field).
     stereo_enabled: bool,
@@ -874,6 +897,7 @@ impl System {
             exec_trace: None,
             #[cfg(feature = "apu-trace")]
             expansion_trace: None,
+            bus_trace: None,
             strobe: false,
             stereo_enabled: false,
             stereo_latch: false,
@@ -1680,6 +1704,25 @@ impl System {
     #[must_use]
     pub fn take_expansion_trace(&mut self) -> Vec<(u64, u16, u8)> {
         self.expansion_trace.take().unwrap_or_default()
+    }
+
+    /// Starts a diagnostic CPU bus trace in the ares probe format.
+    ///
+    /// Every CPU read writes `R ADDR VV pc=PC` (the value actually returned)
+    /// and every CPU write writes `W ADDR VV pc=PC` (the value written), all
+    /// uppercase hex. The PC is the instruction PC. Nothing is recorded until
+    /// this is called, so the disabled path costs one `Option` check per bus
+    /// access. Call [`System::finish_bus_trace`] to flush the writer.
+    pub fn start_bus_trace(&mut self, writer: Box<dyn Write>) {
+        self.bus_trace = Some(BusTrace { writer });
+    }
+
+    /// Flushes and stops the bus trace started by [`System::start_bus_trace`].
+    pub fn finish_bus_trace(&mut self) -> std::io::Result<()> {
+        if let Some(mut trace) = self.bus_trace.take() {
+            trace.writer.flush()?;
+        }
+        Ok(())
     }
 
     /// Current audio sample rate.
@@ -2492,6 +2535,9 @@ impl CpuBus for System {
             let value = self.ram[usize::from(address) & 0x07FF];
             self.open_bus = value;
             self.internal_bus = value;
+            if let Some(trace) = &mut self.bus_trace {
+                trace.record_read(address, value, self.cpu_pc);
+            }
             return value;
         }
         let mut drives_bus = true;
@@ -2553,6 +2599,9 @@ impl CpuBus for System {
             self.open_bus = value;
             self.internal_bus = value;
         }
+        if let Some(trace) = &mut self.bus_trace {
+            trace.record_read(address, value, self.cpu_pc);
+        }
         value
     }
 
@@ -2564,6 +2613,9 @@ impl CpuBus for System {
             self.ram[usize::from(address) & 0x07FF] = value;
             self.open_bus = value;
             self.internal_bus = value;
+            if let Some(trace) = &mut self.bus_trace {
+                trace.record_write(address, value, self.cpu_pc);
+            }
             return;
         }
         match address {
@@ -2683,6 +2735,9 @@ impl CpuBus for System {
         }
         self.open_bus = value;
         self.internal_bus = value;
+        if let Some(trace) = &mut self.bus_trace {
+            trace.record_write(address, value, self.cpu_pc);
+        }
     }
 
     fn tick(&mut self) {}
