@@ -1,0 +1,274 @@
+diff --git a/ares/fc/cartridge/board/bandai-fcg.cpp b/ares/fc/cartridge/board/bandai-fcg.cpp
+index c5c35ce..902aa09 100644
+--- a/ares/fc/cartridge/board/bandai-fcg.cpp
++++ b/ares/fc/cartridge/board/bandai-fcg.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ struct BandaiFCG : Interface {
+   static auto create(string id) -> Interface* {
+     if(id == "BANDAI-FCG") return new BandaiFCG;
+@@ -23,7 +25,14 @@ struct BandaiFCG : Interface {
+   }
+ 
+   auto readPRG(n32 address, n8 data) -> n8 override {
+-    if(address < 0x8000) return data;
++    if(address < 0x8000) {
++      if(getenv("ARES_WRAM_LOG")) {
++        static std::FILE* f = nullptr;
++        if(!f) f = std::fopen(getenv("ARES_WRAM_LOG"), "a");
++        if(f) std::fprintf(f, "FCG  addr=%04X openbus=%02X\n", (unsigned)address, (unsigned)data);
++      }
++      return data;
++    }
+     n4 bank = (address < 0xc000 ? programBank : (n4)0x0f);
+     return programROM.read(bank << 14 | (n14)address);
+   }
+diff --git a/ares/fc/cartridge/board/bandai-lz93d50.cpp b/ares/fc/cartridge/board/bandai-lz93d50.cpp
+index ae8d1c6..35dcb85 100644
+--- a/ares/fc/cartridge/board/bandai-lz93d50.cpp
++++ b/ares/fc/cartridge/board/bandai-lz93d50.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ struct BandaiLZ93D50 : Interface {
+   static auto create(string id) -> Interface* {
+     if(id == "BANDAI-LZ93D50") return new BandaiLZ93D50;
+@@ -43,6 +45,13 @@ struct BandaiLZ93D50 : Interface {
+   auto readPRG(n32 address, n8 data) -> n8 override {
+     if(address < 0x6000) return data;
+     if(address < 0x8000) {
++      if(getenv("ARES_WRAM_LOG")) {
++        static std::FILE* f = nullptr;
++        if(!f) f = std::fopen(getenv("ARES_WRAM_LOG"), "a");
++        if(f) std::fprintf(f, "LZ   addr=%04X ram=%d size=%u enable=%d data=%02X\n",
++          (unsigned)address, (int)(bool)programRAM, (unsigned)programRAM.size(),
++          (int)ramEnable, (unsigned)data);
++      }
+       if(programRAM && ramEnable) return programRAM.read((n13)address);
+       if(eeprom) data.bit(4) = eeprom.read();
+       return data;
+diff --git a/ares/fc/cartridge/board/hvc-sxrom.cpp b/ares/fc/cartridge/board/hvc-sxrom.cpp
+index a6d2878..c231719 100644
+--- a/ares/fc/cartridge/board/hvc-sxrom.cpp
++++ b/ares/fc/cartridge/board/hvc-sxrom.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ struct HVC_SxROM : Interface {  //MMC1
+   static auto create(string id) -> Interface* {
+     if(id == "HVC-SAROM"   ) return new HVC_SxROM(Revision::SAROM);
+@@ -133,6 +135,13 @@ struct HVC_SxROM : Interface {  //MMC1
+ 
+   auto readPRG(n32 address, n8 data) -> n8 override {
+     if((address & 0xe000) == 0x6000) {
++      if(getenv("ARES_WRAM_LOG")) {
++        static std::FILE* f = nullptr;
++        if(!f) f = std::fopen(getenv("ARES_WRAM_LOG"), "w");
++        if(f) std::fprintf(f, "MMC1 addr=%04X ram=%d size=%u disable=%d data=%02X\n",
++          (unsigned)address, (int)(bool)programRAM, (unsigned)programRAM.size(),
++          (int)ramDisable, (unsigned)data);
++      }
+       if(revision == Revision::SNROM) {
+         if(characterBank[0].bit(4)) return data;
+       }
+@@ -160,6 +169,13 @@ struct HVC_SxROM : Interface {  //MMC1
+   }
+ 
+   auto writeIO(n32 address, n8 data) -> void {
++    if(getenv("ARES_MMC1_LOG")) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_MMC1_LOG"), "w");
++      if(f) std::fprintf(f, "W %04X %02X delay=%d count=%d prg=%d clk=%llu pc=%04X\n",
++        (unsigned)address, (unsigned)data, (int)writeDelay, (int)shiftCount, (int)programBank,
++        (unsigned long long)clock(), (unsigned)cpu.PC);
++    }
+     if(writeDelay) return;
+     writeDelay = 2;
+ 
+diff --git a/ares/fc/cartridge/board/namco-163.cpp b/ares/fc/cartridge/board/namco-163.cpp
+index 2eae399..41e9d18 100644
+--- a/ares/fc/cartridge/board/namco-163.cpp
++++ b/ares/fc/cartridge/board/namco-163.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ struct Namco163 : Interface {
+   static auto create(string id) -> Interface* {
+     if(id == "NAMCO-163") return new Namco163;
+@@ -86,6 +88,12 @@ struct Namco163 : Interface {
+     }
+ 
+     if(address < 0x8000) {
++      if(getenv("ARES_N163_LOG")) {
++        static std::FILE* f = nullptr;
++        if(!f) f = std::fopen(getenv("ARES_N163_LOG"), "w");
++        if(f) std::fprintf(f, "read addr=%04X allocated=%d size=%u data=%02X\n",
++          (unsigned)address, (int)(bool)programRAM, (unsigned)programRAM.size(), (unsigned)data);
++      }
+       if(!programRAM) return data;
+       return programRAM.read((n13)address);
+     }
+diff --git a/ares/fc/cpu/cpu.cpp b/ares/fc/cpu/cpu.cpp
+index be47c16..5178916 100644
+--- a/ares/fc/cpu/cpu.cpp
++++ b/ares/fc/cpu/cpu.cpp
+@@ -1,7 +1,11 @@
++#include <cstdio>
++#include <cstdlib>
+ #include <fc/fc.hpp>
+ 
+ namespace ares::Famicom {
+ 
++extern u64 aresDbgFrame;
++
+ CPU cpu;
+ #include "memory.cpp"
+ #include "timing.cpp"
+@@ -37,6 +41,25 @@ auto CPU::main() -> void {
+     }
+   }
+ 
++  if(getenv("ARES_PC_TRACE")) {
++    static std::FILE* pcFile = nullptr;
++    static bool pcOpened = false;
++    if(!pcOpened) { pcOpened = true; pcFile = std::fopen(getenv("ARES_PC_TRACE"), "w"); }
++    if(pcFile) std::fprintf(pcFile, "%llu %llu %04X\n", (unsigned long long)aresDbgFrame, (unsigned long long)clock(), (unsigned)PC);
++  }
++  if(getenv("ARES_PTR_LOG") && PC == 0xE020) {
++    static std::FILE* f3 = nullptr;
++    if(!f3) f3 = std::fopen(getenv("ARES_PTR_LOG"), "a");
++    if(f3) std::fprintf(f3, "E020 f=%llu Y=%02X m6D=%02X m6E=%02X\n",
++      (unsigned long long)aresDbgFrame, (unsigned)Y, (unsigned)ram[0x6D], (unsigned)ram[0x6E]);
++  }
++  if(getenv("ARES_PTR_LOG") && PC == 0xE04D) {
++    static std::FILE* pf = nullptr;
++    if(!pf) pf = std::fopen(getenv("ARES_PTR_LOG"), "w");
++    if(pf) std::fprintf(pf, "E04D f=%llu clk=%llu ram69=%02X ram6A=%02X\n",
++      (unsigned long long)aresDbgFrame, (unsigned long long)clock(),
++      (unsigned)ram[0x69], (unsigned)ram[0x6A]);
++  }
+   debugger.instruction();
+   instruction();
+ }
+diff --git a/ares/fc/cpu/memory.cpp b/ares/fc/cpu/memory.cpp
+index 5ed4331..cea8ead 100644
+--- a/ares/fc/cpu/memory.cpp
++++ b/ares/fc/cpu/memory.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ //$0000-07ff = RAM (2KB)
+ //$0800-1fff = RAM (mirror)
+ //$2000-2007 = PPU
+@@ -6,13 +8,23 @@
+ //$4020-403f = FDS
+ //$4018-ffff = Cartridge
+ 
++static auto aresReadLog(n16 address, n8 value) -> void {
++  if(!getenv("ARES_READ_LOG")) return;
++  static std::FILE* f = nullptr;
++  static bool opened = false;
++  if(!opened) { opened = true; f = std::fopen(getenv("ARES_READ_LOG"), "w"); }
++  if(f) std::fprintf(f, "R %04X %02X pc=%04X\n", (unsigned)address, (unsigned)value, (unsigned)cpu.PC);
++}
++
+ inline auto CPU::readBus(n16 address) -> n8 {
+-  if(auto result = platform->cheat(address)) return *result;
++  if(auto result = platform->cheat(address)) { aresReadLog(address, *result); return *result; }
+   n8 data = cartridge.readPRG(address, io.openBus);
+-  if(address <= 0x1fff) return ram.read(address);
+-  if(address <= 0x3fff) return ppu.readIO(address);
+-  if(address <= 0x4017) return cpu.readIO(address);
+-  return data;
++  n8 value = data;
++  if(address <= 0x1fff) value = ram.read(address);
++  else if(address <= 0x3fff) value = ppu.readIO(address);
++  else if(address <= 0x4017) value = cpu.readIO(address);
++  aresReadLog(address, value);
++  return value;
+ }
+ 
+ inline auto CPU::writeBus(n16 address, n8 data) -> void {
+@@ -22,7 +34,21 @@ inline auto CPU::writeBus(n16 address, n8 data) -> void {
+   expansionPort.writeIO(address, data);
+ 
+   cartridge.writePRG(address, data);
+-  if(address <= 0x1fff) return ram.write(address, data);
++  if(address <= 0x1fff) {
++    if(getenv("ARES_PTRW_LOG") && (address == 0x0069 || address == 0x006A || address == 0x006D || address == 0x006E)) {
++      static std::FILE* wf2 = nullptr;
++      if(!wf2) wf2 = std::fopen(getenv("ARES_PTRW_LOG"), "w");
++      if(wf2) std::fprintf(wf2, "W%04X f=%llu data=%02X pc=%04X\n", (unsigned)address,
++        (unsigned long long)aresDbgFrame, (unsigned)data, (unsigned)PC);
++    }
++    if(getenv("ARES_03D7_LOG") && address == 0x03D7) {
++      static std::FILE* wf = nullptr;
++      if(!wf) wf = std::fopen(getenv("ARES_03D7_LOG"), "w");
++      if(wf) std::fprintf(wf, "%llu %llu %04X %02X\n", (unsigned long long)aresDbgFrame,
++        (unsigned long long)clock(), (unsigned)PC, (unsigned)data);
++    }
++    return ram.write(address, data);
++  }
+   if(address <= 0x3fff) return ppu.writeIO(address, data);
+   if(address <= 0x4017) return cpu.writeIO(address, data);
+ }
+diff --git a/ares/fc/ppu/memory.cpp b/ares/fc/ppu/memory.cpp
+index f4d8b4a..fd75cf7 100644
+--- a/ares/fc/ppu/memory.cpp
++++ b/ares/fc/ppu/memory.cpp
+@@ -170,6 +170,12 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+   //PPUDATA
+   case 7:
+     address = io.busAddress;
++    if(address >= 0x3f00 && getenv("ARES_PAL_LOG")) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_PAL_LOG"), "w");
++      if(f) std::fprintf(f, "W %04X %02X ly=%u lx=%u render=%d\n",
++        (unsigned)address, (unsigned)data, (unsigned)io.ly, (unsigned)io.lx, (int)rendering());
++    }
+     if (address >= 0x3f00)
+       writeCGRAM(address, data);
+     else
+diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
+index 741f88b..8bcb702 100644
+--- a/ares/fc/ppu/ppu.cpp
++++ b/ares/fc/ppu/ppu.cpp
+@@ -2,6 +2,8 @@
+ 
+ namespace ares::Famicom {
+ 
++u64 aresDbgFrame = 0;
++
+ PPU ppu;
+ #include "model.cpp"
+ #include "memory.cpp"
+@@ -95,6 +97,28 @@ auto PPU::scanline() -> void {
+ 
+ auto PPU::frame() -> void {
+   io.field++;
++  aresDbgFrame++;
++  if(getenv("ARES_CHR_DUMP")) {
++    static int ct = -1;
++    if(ct < 0) { auto t = getenv("ARES_CHR_FRAME"); ct = t ? atoi(t) : 61; }
++    if((int)(aresDbgFrame-1) == ct) {
++      if(auto fp = std::fopen(getenv("ARES_CHR_DUMP"), "wb")) {
++        for(u32 a = 0; a < 16; a++) std::fputc(cartridge.readCHR(0x750 + a), fp);
++        for(u32 a = 0; a < 16; a++) std::fputc(cartridge.readCHR(0x1750 + a), fp);
++        std::fclose(fp);
++      }
++    }
++  }
++  if(getenv("ARES_CIRAM_DUMP")) {
++    static int target = -1;
++    if(target < 0) { auto t = getenv("ARES_CIRAM_FRAME"); target = t ? atoi(t) : 61; }
++    if((int)(aresDbgFrame-1) == target) {
++      if(auto fp = std::fopen(getenv("ARES_CIRAM_DUMP"), "wb")) {
++        for(u32 i = 0; i < 0x400; i++) std::fputc(ciram[i], fp);
++        std::fclose(fp);
++      }
++    }
++  }
+ 
+   if(screen->overscan()) {
+     screen->setSize(283, displayHeight());

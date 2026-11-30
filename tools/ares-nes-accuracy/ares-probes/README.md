@@ -1,0 +1,100 @@
+# ares NES probes
+
+`ares-nes-probes.patch` is a unified diff against ares commit
+`5c989a5aded0672f67270c8e37199f93d616b7b5`. It touches **only `ares/fc/**`**
+(the NES/Famicom core); it contains no SNES, host, UI, or MIA changes.
+
+The instrumentation is **inert unless the relevant environment variable is
+set.** Every hook is a `getenv()` guard around a `fprintf`/`fwrite`; with the
+variables unset the emulator behaviour is unchanged.
+
+Each variable below is enumerated from the patch itself, not from memory.
+
+Note on the set: the patch actually contains 13 unique `getenv()` names.
+Two variables expected by the original brief, `ARES_WINREAD_LOG` and
+`ARES_IO_LOG`, are **not** present in this patch; the CHR/CIRAM dump and frame
+variables are present but were not in the expected list. Note also that the
+literal acceptance grep `getenv("[A-Z_]*")` silently omits the three names
+containing digits (`ARES_MMC1_LOG`, `ARES_N163_LOG`, `ARES_03D7_LOG`); use
+`getenv("[A-Z0-9_]*")` to enumerate the full set.
+
+## Probes
+
+### `ARES_WRAM_LOG`
+Work-RAM/cartridge-RAM read tracing for three boards (same variable, per-board
+format). Appends in most hooks; the MMC1 hook opens with `"w"` (truncates).
+- `ares/fc/cartridge/board/bandai-fcg.cpp` `BandaiFCG::readPRG` (address `< 0x8000`):
+  `FCG  addr=%04X openbus=%02X\n`
+- `ares/fc/cartridge/board/bandai-lz93d50.cpp` `BandaiLZ93D50::readPRG` (0x6000-0x7fff):
+  `LZ   addr=%04X ram=%d size=%u enable=%d data=%02X\n`
+- `ares/fc/cartridge/board/hvc-sxrom.cpp` `HVC_SxROM::readPRG` (0x6000-0x7fff):
+  `MMC1 addr=%04X ram=%d size=%u disable=%d data=%02X\n`
+- Question: is the game reading cart work RAM, with what board state and enable/disable flags?
+
+### `ARES_MMC1_LOG`
+- `ares/fc/cartridge/board/hvc-sxrom.cpp` `HVC_SxROM::writeIO`:
+  `W %04X %02X delay=%d count=%d prg=%d clk=%llu pc=%04X\n`
+- Question: what byte is written to the MMC1 serial port, and at what write-delay / shift state?
+
+### `ARES_N163_LOG`
+- `ares/fc/cartridge/board/namco-163.cpp` `Namco163` PRG read handler (address `< 0x8000`):
+  `read addr=%04X allocated=%d size=%u data=%02X\n`
+- Question: is the Namco 163 work RAM allocated, and what does a work-RAM read return?
+
+### `ARES_PC_TRACE`
+- `ares/fc/cpu/cpu.cpp` `CPU::main`:
+  `%llu %llu %04X\n` (frame counter, CPU clock, PC)
+- Question: what is the exact per-instruction PC/clock stream around a failure?
+
+### `ARES_PTR_LOG`
+- `ares/fc/cpu/cpu.cpp` `CPU::main` at `PC == 0xE020` (opens `"a"`):
+  `E020 f=%llu Y=%02X m6D=%02X m6E=%02X\n`
+- `ares/fc/cpu/cpu.cpp` `CPU::main` at `PC == 0xE04D` (opens `"w"`):
+  `E04D f=%llu clk=%llu ram69=%02X ram6A=%02X\n`
+- Question: what are the RAM/Y values at two specific code addresses in one test ROM?
+
+### `ARES_READ_LOG`
+- `ares/fc/cpu/memory.cpp` `aresReadLog()` called from `CPU::readBus`:
+  `R %04X %02X pc=%04X\n`
+- Question: what does every CPU bus read return, and from which PC?
+
+### `ARES_PTRW_LOG`
+- `ares/fc/cpu/memory.cpp` `CPU::writeBus` (writes to 0x0069, 0x006A, 0x006D, 0x006E):
+  `W%04X f=%llu data=%02X pc=%04X\n`
+- Question: who writes the four observer RAM bytes, when, and with what value?
+
+### `ARES_03D7_LOG`
+- `ares/fc/cpu/memory.cpp` `CPU::writeBus` (address 0x03D7):
+  `%llu %llu %04X %02X\n` (frame counter, CPU clock, PC, data)
+- Question: what is the timing and source of writes to the 0x03D7 RAM byte?
+
+### `ARES_CHR_DUMP`
+- `ares/fc/ppu/ppu.cpp` `PPU::frame` (frame selected by `ARES_CHR_FRAME`, default 61):
+  binary file, 32 bytes: 16 bytes from CHR 0x750-0x75F, then 16 from 0x1750-0x175F.
+- Question: what do two CHR tiles look like at a chosen frame (for visual/PPU comparison)?
+
+### `ARES_CIRAM_DUMP`
+- `ares/fc/ppu/ppu.cpp` `PPU::frame` (frame selected by `ARES_CIRAM_FRAME`, default 61):
+  binary file, 0x400 bytes of CIRAM (nametable RAM).
+- Question: what is the full nametable RAM contents at a chosen frame?
+
+### Companion variables
+`ARES_CHR_FRAME` and `ARES_CIRAM_FRAME` are read (via `getenv`) only to choose
+the dump frame in `PPU::frame`; they are not probes by themselves.
+
+## How to apply
+
+In a clean ares clone checked out at commit
+`5c989a5aded0672f67270c8e37199f93d616b7b5`:
+
+```sh
+git apply ares-nes-probes.patch
+```
+
+## How to verify
+
+Against a tree that already has the patch applied, this must exit 0:
+
+```sh
+git apply --reverse --check ares-nes-probes.patch
+```
