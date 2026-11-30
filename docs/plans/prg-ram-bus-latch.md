@@ -105,14 +105,14 @@ before it so the semantics being encoded are already pinned by tests.
 
 The `UNVERIFIED:` notes in the table are now resolved against the ares sources on disk. The table in
 `work_ram_for` describes **what unko's mappers currently provide**, not what ares provides, so Phase C
-can wire it without re-deriving each board. The four deltas below are mapper defects, not table
-defects; each is a separate fix to be done *before* Phase C if that mapper matters to the measurement
-gate.
+can wire it without re-deriving each board. The four deltas below were mapper defects, not table
+defects. D2 is fixed; the remaining three are each a separate fix to be done *before* Phase C if that
+mapper matters to the measurement gate.
 
 | mapper(s) | ares behaviour (file + function) | unko behaviour | delta | Phase C affected? |
 |---|---|---|---|---|
 | 67, 93 | `sunsoft-3.cpp` `readPRG`: `if(address < 0x6000) return data; if(address < 0x8000) { if(!programRAM) return data; return programRAM.read(address); }` — the whole window is WRAM when the cart supplies it | `Sunsoft3`/`Sunsoft3r` `prg_read` has no `$6000-$7FFF` arm and returns `0`; table entry is `None` | **D1** — unko implements no PRG RAM for Sunsoft-3 | Yes — table says `None`, so Phase C would expose open bus where ares exposes WRAM |
-| 159 | mia maps 159 to `bandai-lz93d50`; `readPRG` gates on `if(programRAM && ramEnable) return programRAM.read(...)` where `ramEnable = data.bit(5)` from `$800D` | `BandaiFcg` with `number == 159` falls through to the generic tail that returns `prg_ram` unconditionally; table entry is `Ram` | **D2** — the `ramEnable` gate is missing for 159 | Yes — table says `Ram`, so Phase C would expose WRAM where ares gates it off |
+| 159 | mia maps 159 to `bandai-lz93d50`; `readPRG` gates on `if(programRAM && ramEnable) return programRAM.read(...)` where `ramEnable = data.bit(5)` from `$800D` | `BandaiFcg` with `number == 159` now applies the same `ramEnable` gate (default disabled); table entry is `Gated { size: 0x2000 }` | **D2** — fixed (`1d3c3341`); seven mapper-159 rows unchanged, mapper-16 controls unchanged | No — gated in the mapper now |
 | 80, 207 | `taito-x1-005.cpp` `readPRG`: `if(address < 0x7f00) return data;` then `if(!ramEnable) return data; return programRAM.read((n7)address);` — 128 B at `$7F00-$7FFF`, gated, open bus below | maps `$7F00-$7FFF` gated by `ramEnable`, but returns `0` for `$6000-$7EFF`; table entry is `Gated { size: 0x80 }` (correct) | **D3** — below-window value should be open bus, not `0` | No — the table entry is correct; only the below-window read value is wrong |
 | 99 | `vs-unisystem.cpp` allocates `workRAM(0x0800, 0x00)` and `readPRG` does `if(address >= 0x6000 && address <= 0x7fff) return workRAM.read(address & 0x07ff);` — always present, no gate | `VsSystem::prg_read` returns `wram[...]` at `$6000-$7FFF` gated by `$4016` OUT1 (as is the write path); table entry is `Gated { size: 0x800 }` (correct) | **D4** — ares has no gate; unko's OUT1 gate is unverified | No — the table entry is correct; the gate itself is the open question |
 

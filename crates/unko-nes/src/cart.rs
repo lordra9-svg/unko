@@ -630,22 +630,19 @@ pub(crate) fn work_ram_for(number: u16) -> WorkRam {
         // unlicensed boards whose `prg_read` returns a `prg_ram`/`wram` byte.
         1 | 4 | 5 | 9 | 10 | 12 | 14 | 15 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 29
         | 34 | 35 | 37 | 45 | 47 | 52 | 56 | 68 | 69 | 73 | 74 | 76 | 83 | 85 | 88 | 90 | 95
-        | 103 | 105 | 106 | 116 | 118 | 119 | 123 | 126 | 134 | 154 | 155 | 156 | 159 | 162
-        | 163 | 165 | 169 | 176 | 177 | 178 | 186 | 187 | 189 | 191 | 192 | 194 | 195 | 196
-        | 197 | 198 | 199 | 205 | 206 | 208 | 209 | 210 | 211 | 215 | 219 | 224 | 240 | 241
-        | 242 | 245 | 246 | 249 | 252 | 254 | 258 | 262 | 263 | 268 | 303 | 307 | 308 | 309
-        | 313 | 330 | 334 | 346 | 347 | 374 | 394 | 405 | 422 | 446 | 512 | 516 | 523 | 525
-        | 534 | 539 | 544 | 547 | 548 | 551 | 552 | 555 | 557 | 558 | 559 | 563 => {
-            Ram { size: 0x2000 }
-        }
+        | 103 | 105 | 106 | 116 | 118 | 119 | 123 | 126 | 134 | 154 | 155 | 156 | 162 | 163
+        | 165 | 169 | 176 | 177 | 178 | 186 | 187 | 189 | 191 | 192 | 194 | 195 | 196 | 197
+        | 198 | 199 | 205 | 206 | 208 | 209 | 210 | 211 | 215 | 219 | 224 | 240 | 241 | 242
+        | 245 | 246 | 249 | 252 | 254 | 258 | 262 | 263 | 268 | 303 | 307 | 308 | 309 | 313
+        | 330 | 334 | 346 | 347 | 374 | 394 | 405 | 422 | 446 | 512 | 516 | 523 | 525 | 534
+        | 539 | 544 | 547 | 548 | 551 | 552 | 555 | 557 | 558 | 559 | 563 => Ram { size: 0x2000 },
         // RESOLVED: mia maps 159 to ares bandai-lz93d50, whose `readPRG` gates
-        // programRAM on `ramEnable` (`$800D` bit 5); unko's `BandaiFcg` for 159
-        // falls through to the generic tail that returns `prg_ram`
-        // unconditionally, so `Ram` (listed above) describes what unko provides.
-        // DEFECT D2: the `ramEnable` gate is missing for 159 — fix in its own
-        // task, not in the table.
-        // Bandai 153: 8 KiB WRAM enabled by `$800D` bit 5.
-        153 => Gated { size: 0x2000 },
+        // programRAM on `ramEnable` (`$800D` bit 5). Since 1d3c3341 unko's
+        // `BandaiFcg` for 159 applies the same gate, so the window is `Gated`.
+        // DEFECT D2: FIXED in 1d3c3341 — the `ramEnable` gate is now present for
+        // 159 (default disabled).
+        // Bandai 153/159: 8 KiB WRAM enabled by `$800D` bit 5.
+        153 | 159 => Gated { size: 0x2000 },
         // Mapper 80/207: ares taito-x1-005/017 declare programRAM; unko maps
         // only the top 128 bytes at `$7F00-$7FFF`, gated by `$A3`-armed
         // ramEnable.
@@ -29115,6 +29112,11 @@ impl Mapper for BandaiFcg {
             153 => WorkRam::Gated {
                 size: self.wram.len(),
             },
+            // 159 reuses BandaiFcg but its PRG-RAM is gated by `$800D` bit 5,
+            // so it must not fall through to the ungated `Ram` arm below.
+            159 => WorkRam::Gated {
+                size: self.prg_ram.len(),
+            },
             157 => WorkRam::None,
             _ => WorkRam::Ram {
                 size: self.prg_ram.len(),
@@ -38290,6 +38292,11 @@ pub(crate) mod tests {
             WorkRam::Gated { size: 0x2000 },
             "Bandai 153 $800D"
         );
+        assert_eq!(
+            work_ram_for(159),
+            WorkRam::Gated { size: 0x2000 },
+            "Bandai 159 $800D"
+        );
     }
 
     #[test]
@@ -38356,6 +38363,15 @@ pub(crate) mod tests {
         assert_eq!(cart.mapper.number(), 0);
         assert_eq!(cart.mapper.work_ram(), work_ram_for(0));
         assert_eq!(cart.mapper.work_ram(), WorkRam::None);
+    }
+
+    #[test]
+    fn work_ram_trait_reports_159_as_gated() {
+        let rom = synth_banked(159, 64, 64);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper.number(), 159);
+        assert_eq!(cart.mapper.work_ram(), work_ram_for(159));
+        assert!(matches!(cart.mapper.work_ram(), WorkRam::Gated { .. }));
     }
 
     #[test]
