@@ -1,0 +1,105 @@
+# Project scope: per-board PRG-RAM presence and CPU bus latch
+
+Status: **proposed**, awaiting approval. Nothing in this document is implemented.
+
+## Why
+
+Three separate investigations in the accuracy campaign converge on one gap: unko fabricates at least
+8 KiB of cartridge work RAM for every cartridge (`header.prg_ram_size.max(0x2000)` in
+`crates/unko-nes/src/cart.rs`) and exposes it at `$6000-$7FFF` even when the board has no RAM, where
+the reference core returns the CPU open bus.
+
+| symptom | evidence |
+|---|---|
+| DDS II at 45.3596 | the `$F97E` scan of `$7FC0-$7FFF` takes the "corrupt save" path because it sees a non-`$FF` byte from a buffer ares does not have; instrumented ares: `read addr=7FFF allocated=1 size=8192` for mapper 19 but `ram=0 size=0` for the FCG/LZ93D50 boards |
+| work-RAM-fill titles (Bikkuriman 83.09, Battle Stadium 90.29, Xenophobe 91.98) | a `0xFF` fill takes all three to ~100, but the same fill broke Dragon Ball Z II (100 -> 0.1447) and two other titles because boards without RAM received `0xFF` instead of open bus |
+| withheld FCG change | returning `set_open_bus` for mappers 16/159 broke Rokudenashi Blues and both SD Gundam Gaiden titles to 0 — because unko's bus latch value differs from ares' at those reads |
+
+So the fill and the open-bus substitution both fail for the same underlying reason: **unko does not
+model which boards have work RAM, and its bus latch does not hold what ares' holds.**
+
+## What the reference core does
+
+- 28 of 66 ares boards declare `Memory::Writable<n8> programRAM` and call
+  `Interface::load(programRAM, "save.ram")`. Allocation happens only when the pak supplies a save
+  image; otherwise `programRAM` is null and `readPRG` falls through to the `data` argument — the CPU
+  open bus.
+- `bandai-fcg.cpp` declares no `programRAM` at all, so mapper 16 reads there are *always* open bus.
+- ares' latch: `io.openBus = readBus(address)` after every read and `io.openBus = data` after every
+  write (`ares/fc/cpu/timing.cpp:7,15,55`), i.e. "last byte on the bus", which includes operand
+  fetches.
+
+## Corrected data (an earlier analysis in this repo misread NES 2.0 headers)
+
+PRG-RAM size is `h[8] * 8192` for iNES and `64 << (h[10] & 0x0F)` for NES 2.0 — **not** `h[8]` in
+both cases. Re-computed over the 2,863 campaign rows with ROMs present:
+
+| declared PRG RAM | rows |
+|---|---:|
+| zero | **2,707** |
+| non-zero | 156 |
+
+and **2,361 of the zero-declared rows currently score 100**. A header-only rule would therefore remove
+RAM from 2,361 rows that pass today. This is why the change must be board-capability driven, not
+header driven, and why the measurement gate below is not optional.
+
+## Proposed model
+
+1. **Board capability** — add `Mapper::work_ram() -> WorkRam` to the trait:
+   `None`, `Ram { size }`, or `RamGated { size, .. }`. Each mapper returns what its board physically
+   has, taken from the ares board table (VRC6/VRC7/N163/MMC5/MMC3-with-RAM yes; Bandai FCG no;
+   NROM/CNROM/GxROM no; UxROM/AxROM no). Default `None`, so every mapper must be decided explicitly.
+2. **Window behaviour** — `System`'s `$6000-$7FFF` arm returns `self.open_bus` when the mapper reports
+   `None`, otherwise the mapper's RAM. This removes the `max(0x2000)` fabrication.
+3. **Bus latch** — keep a single documented rule: the latch holds the byte most recently read or
+   written on the CPU bus, including operand fetches. Verify against the ares read trace (below); add
+   dummy-read parity only where a test demonstrates the difference.
+4. **Power-on fill** — once presence is correct, revisit the `0xFF` fill *only* for boards that have
+   RAM, as a separate, separately-measured change.
+
+## Phases and gates
+
+**Phase A — trustworthy instrumentation (no behaviour change).** Commit a per-read/per-write CPU trace
+in `unko-nes` behind a feature flag, with the same line format as the ares tool, plus `tools/` docs for
+the ares side. Gate: `cargo test -p unko-nes`, trace output byte-identical to today's frames when the
+flag is off, and one committed comparison script. This exists so later diffs are not ad-hoc patches.
+
+**Phase B — capability table, no behaviour change yet.** Implement `Mapper::work_ram()` with every
+mapper decided and a unit test asserting the table's contents. Behaviour unchanged (still fabricated)
+so the diff is reviewable in isolation. Gate: full test suite, no score movement.
+
+**Phase C — wire it up.** `System` honours `work_ram()`; `max(0x2000)` removed. Gate: the measurement
+gate below.
+
+**Phase D — optional fill revisit.** Only if Phase C lands cleanly.
+
+## Measurement gate (every behavioural phase)
+
+1. Pre-flight: `check_run.py binary` must pass (md5, clean tree, not stale).
+2. Re-measure the 2,863 campaign rows with `shard_run.py` (checkpointed, resumable) against the
+   current ledger.
+3. `check_run.py diff` must show **no regression**; metric migration is reported separately.
+4. Specifically confirm: DDS II 45.36 -> ?, Bikkuriman 83.09, Battle Stadium 90.29, Xenophobe 91.98,
+   Dragon Ball Z II 100.000, Rokudenashi Blues 100.000, SD Gundam Gaiden 2/3, and the 20 sampled
+   zero-declared titles that score 100 today.
+5. Any net-negative result reverts the phase, exactly as the `0xFF` fill was reverted.
+
+## Risks
+
+- **Regression surface is the whole library.** 2,361 passing rows depend on the fabricated buffer
+  today, even if a 20-title sample suggests many ignore it.
+- **Board table correctness.** A wrong capability entry silently breaks a mapper's saves.
+- **Bus-latch change is core-level.** It can shift timing-adjacent behaviour beyond the window.
+- **Cost.** Phase A ~1 session, B ~1, C ~1 plus a multi-hour revalidation, D open-ended.
+
+## Explicitly out of scope
+
+Changing the metric, chasing ares-only quirks, the blank-screen cluster (Satsui, Kid Dracula, Star Wars
+LRG, Doraemon Rev 1) and the MetaFight accumulator (both blocked on the same latch work but not part of
+this deliverable), and any title-specific special-casing.
+
+## Approval needed
+
+Approve Phase A+B only (instrumentation and a reviewable table with no behaviour change), or A–C with
+the revalidation gate. I will not start C without explicit confirmation, because it is the phase that
+can move 2,361 rows.
