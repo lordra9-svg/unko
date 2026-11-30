@@ -53,7 +53,7 @@ yet investigated.
 
 | score | mapper | title | class | evidence |
 |---:|---:|---|---|---|
-| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) | UNKNOWN | 4 rows, all 0.000 |
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) | PARTLY DIAGNOSED | see below; 4 rows share the cause |
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) | UNKNOWN | |
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) (Virtual Console) | UNKNOWN | |
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) | UNKNOWN | |
@@ -86,6 +86,31 @@ yet investigated.
 | 94.508 | 3 | Dynamite Bowl (Japan) | PROVEN | transition phase |
 | 94.508 | 3 | Dynamite Bowl (Japan) (En) | PROVEN | same |
 | 94.701 | 3 | Hokuto no Ken (Japan) | UNKNOWN | ledger said 100 on 11-28; reproduces at 94.70 with the 11-28 scorer and with `RamClear::Zero` |
+
+### MetaFight (4 rows at 0.000) — first Phase 1 result
+
+Measured, not guessed:
+
+- unko renders **one colour** for all 120 frames; ares renders 9 colours from frame 15. It is not a
+  scoring artefact, unko draws nothing.
+- Per-frame PC traces from reset are identical for two frames (8,509 and 8,525 instructions), then
+  diverge at frame 2, instruction 2552: both reach `$8000` from `$BFE5 = JMP $8000`, but **unko has
+  PRG bank 4 mapped and ares bank 5**. Bank 4's bytes at `$8000` are a data table, so unko executes
+  data as code: the sequence `08 80 A1 99 …` walks off into `$8014` and the CPU halts (one
+  instruction per frame thereafter) — a JAM.
+- MMC1 register writes logged on both sides agree through the bank-5 commit (unko cycle 57315,
+  `reg=3 bank=05`). They then differ in the byte shifted into the PRG register: **unko `E9`, ares
+  `FF`** (`E9>>1=74`, `74>>1=3A` … versus `FF>>1=7F` …). unko's final commit selects bank 4; ares
+  stays on 5.
+- `0xFF` is exactly ares' `cpu.io.openBus` at that write (`openbus=FF`, logged), i.e. the address-high
+  latch for a read in the `$FFxx` region. This points at the **open-bus model**, the same gap already
+  established for the Bandai FCG window and DDS II.
+- A `RamClear::Fill` probe binary does **not** change the score (still 0.000), so the byte does not
+  come from uninitialised work RAM.
+
+Status: not fixed. Remaining measurement: log unko's open-bus value at the source read to confirm it is
+`E9` and not an unrelated value. If confirmed, MetaFight ×4 joins the open-bus/bus-latch class and is
+blocked on the same core change as DDS II and the FCG boards.
 
 ## What the classes imply for the work
 
