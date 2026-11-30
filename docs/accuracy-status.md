@@ -37,6 +37,32 @@ Compatibility, local licensed 7,101-image NES library:
 Only mapper 308 (NTDEC Batman) does not draw headless at 120 or 240 frames
 without Start input.
 
+## Compatibility accuracy campaign — characterised (2026-11-30)
+
+`build_shortfall.py` at `c676c422`: **357 rows below 100** (of which 33 are below 95% and 14 below
+50%), 52 errors/unmeasured, 7,049 measured, 2,965 rows on the palette-index metric. The count is not
+directly comparable with earlier figures: it rose from 329 to 357 because 1,539 more rows were moved
+from the legacy steady-geometry score to the stricter index metric in the full revalidation, not
+because rendering regressed.
+
+Every remaining sub-95% row is classified in `docs/plans/nes-below-100-triage.md`:
+
+- **Proven phase** (Thexder x2, Dynamite Bowl x4, Iron Tank): every differing frame is pixel-exact at
+  a local shift; no mapper or content defect exists.
+- **Deliberate divergence** (Tokoro-san): the hardware `$2002` race, decided in favour of the
+  `vbl_nmi` test ROMs.
+- **Oracle-side** (Castelian's 1,212-pixel border): ares renders a border colour that contradicts its
+  own palette RAM; a 100%-scoring control shares its border normally.
+- **Diagnosed but unfixed** (DDS II 45.36; MetaFight x4 at 0.000): causes localised, but the fixes need
+  a per-board PRG-RAM plus CPU bus-latch model, which is a multi-mapper project.
+- **Blank-screen cluster** (Satsui no Kaisou, Kid Dracula, Star Wars LRG, Doraemon Rev 1): an early
+  branch divergence, cause not yet isolated.
+
+Levers measured and rejected in this campaign: the PRG-RAM `0xFF` power-on fill (fixed 5 rows, broke
+10 — reverted, build byte-identical to `e3eabe1c`), the Bandai FCG open-bus window (broke 3 titles —
+withheld), and removing the minimum PRG-RAM allocation (neutral on 20 sampled titles, does not reach
+the broken rows).
+
 ## Compatibility accuracy campaign (2026-11-27)
 
 The NES accuracy walk-through now compares the PPU's native 9-bit colour
