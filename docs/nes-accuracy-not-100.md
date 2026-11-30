@@ -6,9 +6,9 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 - NES archives: **7101**
 - Measured: **7049**
-- Measured with the palette-index metric: **2965**
+- Measured with the palette-index metric: **2967**
 - Below 100% by the relevant ares metric: **357**
-- Ignored tagged dumps below 100%: **1823**
+- Ignored tagged dumps below 100%: **1822**
 - No measurement / oracle error: **52**
 - Ignored tagged dumps with errors: **28**
 - Total needing attention: **409**

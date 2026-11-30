@@ -162,8 +162,16 @@ behaviour is unchanged, pinned by an NROM test.
 So the dead-window class is fixed without moving a score. What remains for Phase C is only the
 fabrication policy (`max(0x2000)`) and the fill value.
 
-**Follow-up not done:** `dma_read` still uses the old `prg_ram()` / `prg_rom_at_6000()` test, so DMA
-reads of `$6000-$7FFF` on private-field-RAM mappers still bypass the mapper.
+**DMA path also fixed (`ff3e70c4`).** `System::dma_read` now uses the same three-term gate
+(`prg_ram()` / `prg_rom_at_6000()` / `work_ram() != None`), with the `ram_read_window` /
+`latch_cpu_ram` step unchanged. Fail-before: `taito80_window_ram_reaches_dma_reads` failed with
+`left: 51` (open-bus latch) vs `right: 90` (stored byte). Measured: all 28 affected campaign rows and
+the mapper-16/NROM controls unchanged — again correctness-only.
+
+At this point the whole window-RAM routing surface (CPU and DMA, 25+ mappers) is correct and measured
+neutral. The only remaining lever with a demonstrated score effect in either direction is the
+fabrication policy (`max(0x2000)` plus the fill value), which the `0xFF` experiment previously measured
+as net-negative (5 fixed, 10 broken).
 
 
 
