@@ -102,15 +102,26 @@ Measured, not guessed:
   `reg=3 bank=05`). They then differ in the byte shifted into the PRG register: **unko `E9`, ares
   `FF`** (`E9>>1=74`, `74>>1=3A` … versus `FF>>1=7F` …). unko's final commit selects bank 4; ares
   stays on 5.
-- `0xFF` is exactly ares' `cpu.io.openBus` at that write (`openbus=FF`, logged), i.e. the address-high
-  latch for a read in the `$FFxx` region. This points at the **open-bus model**, the same gap already
-  established for the Bandai FCG window and DDS II.
-- A `RamClear::Fill` probe binary does **not** change the score (still 0.000), so the byte does not
-  come from uninitialised work RAM.
+**Hypotheses tested and refuted (all by measurement):**
 
-Status: not fixed. Remaining measurement: log unko's open-bus value at the source read to confirm it is
-`E9` and not an unrelated value. If confirmed, MetaFight ×4 joins the open-bus/bus-latch class and is
-blocked on the same core change as DDS II and the FCG boards.
+| hypothesis | test | result |
+|---|---|---|
+| the byte comes from uninitialised work RAM | `RamClear::Fill` probe binary (`md5 f8eaf155`) | score unchanged, still 0.000 |
+| the byte comes from PRG RAM | header check: `prg_ram_units = 0`, no battery | both engines return `0x00` for `$6000-$7FFF` |
+| the byte comes from the open bus | `UNKO_OPENBUS_LOG` probe | **refuted**: unko's `openbus=FF` at the `data=E9` write, identical to ares' |
+
+```
+W addr=FFFF data=E9 pc=EFBE openbus=FF cycle=59220     (unko)
+W FFFF FF ... openbus=FF                                (ares, same moment in its own run)
+```
+
+So the accumulator differs while the bus value agrees: the source is a **memory read that returns a
+different byte**, or a register readback, not the bus latch. The earlier note that this "points at the
+open-bus model" was wrong and is withdrawn.
+
+Status: not fixed. Next measurement: log every read in `$4020-$7FFF` (cart window, PRG RAM, I/O
+registers) for cycles ~59180-59220 in both engines and diff the returned bytes — the first differing
+read is the cause.
 
 ## What the classes imply for the work
 
