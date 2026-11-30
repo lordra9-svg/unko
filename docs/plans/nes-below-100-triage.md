@@ -57,7 +57,7 @@ yet investigated.
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) | UNKNOWN | |
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) (Virtual Console) | UNKNOWN | |
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) | UNKNOWN | |
-| 0.000 | 1 | Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan) | UNKNOWN | |
+| 0.000 | 1 | Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan) | PALETTE/BACKDROP | both blank; unko colour 0, ares 9 then 44 then 9 |
 | 0.000 | 23 | Kid Dracula (World) (Castlevania Anniversary Collection) | UNKNOWN | oracle may not model this re-release |
 | 0.000 | 12 | Star Wars (USA) (Limited Run Games) | UNKNOWN | |
 | 0.000 | 66 | Doraemon (Japan) (Rev 1) | UNKNOWN | sibling scores 42.488 |
@@ -72,15 +72,15 @@ yet investigated.
 | 83.093 | 1 | Bikkuriman World - Gekitou Sei Senshi (Japan) | PROVEN | work-RAM fill; `0xFF` probe → 100.000 |
 | 84.082 | 4 | Super Turrican (Europe) | UNKNOWN | |
 | 90.291 | 1 | Battle Stadium - Senbatsu Pro Yakyuu (Japan) | PROVEN | work-RAM fill; `0xFF` probe → 100.000 |
-| 90.667 | 0 | Ice Hockey (Europe) (Virtual Console) | UNKNOWN | |
+| 90.667 | 0 | Ice Hockey (Europe) (Virtual Console) | CONTENT | no frame exact under any (dx,dy) in ±3 |
 | 91.977 | 1 | Xenophobe (USA) | PROVEN | work-RAM fill; `0xFF` probe → 99.999 |
-| 92.587 | 66 | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) | UNKNOWN | GxRom hook probe measured flat |
-| 92.733 | 66 | Super Mario Bros. + Duck Hunt (USA) | UNKNOWN | same |
+| 92.587 | 66 | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) | CONTENT | no frame exact; ≈2 px horizontal offset |
+| 92.733 | 66 | Super Mario Bros. + Duck Hunt (USA) | CONTENT | no frame exact under any (dx,dy) in ±3 |
 | 93.113 | 1 | Elite (Europe) (En,Fr,De) | UNKNOWN | reads `$6000` at frame 41; unaffected by the fill |
 | 93.165 | 3 | Dynamite Bowl (Japan) (En) (Rev 1) | PROVEN | transition phase; pixel-exact at local shifts |
 | 93.165 | 3 | Dynamite Bowl (Japan) (Rev 1) | PROVEN | same |
-| 93.651 | 0 | Thexder (Japan) | UNKNOWN | |
-| 93.651 | 0 | Thexder (Japan) (En) | UNKNOWN | |
+| 93.651 | 0 | Thexder (Japan) | PROVEN phase | 37 of 46 differing frames pixel-exact at a local shift; the 3 others are transition boundaries |
+| 93.651 | 0 | Thexder (Japan) (En) | PROVEN phase | same |
 | 93.956 | 1 | Iron Tank - The Invasion of Normandy (USA) | PROVEN | transition phase; every differing frame pixel-exact at a local shift |
 | 94.155 | 0 | Nintendo NTF2 Test Cartridge (USA) (Test Program) | LOW VALUE | test program |
 | 94.508 | 3 | Dynamite Bowl (Japan) | PROVEN | transition phase |
@@ -128,6 +128,22 @@ offset `$F9F` (the fixed `$C000-$FFFF` window), while ares at the same point exe
 The two engines are in different code regions because the `$8000` PRG slot already differs. Next
 measurement: log the resolved 16 KiB PRG page for `$8000` and `$C000` at every MMC1 commit in both
 engines, then line the two commit sequences up by order to find the first commit that disagrees.
+
+### Phase 2 batch: four titles classified by frame diff (2026-11-30)
+
+Method: capture both engines, then for each scored frame ask whether it is pixel-exact under some
+local (frame shift, dx, dy). Exact somewhere = phase; exact nowhere = genuinely different content.
+
+| title | verdict | evidence |
+|---|---|---|
+| Thexder (Japan) / (En) | **PROVEN phase** | 37 of 46 differing frames pixel-exact at shift +6; the 3 non-exact frames (32, 109, 113) are single transition boundaries |
+| Ice Hockey (Europe) (Virtual Console) | content | 0 of 90 frames exact under any (dx,dy) in ±3; best 90.45% at (0,0); 58-row band differs |
+| Super Mario Bros. + Duck Hunt (USA) | content | 0 of 90 frames exact; best 93.85% at dx=+2, i.e. ≈2 px horizontally offset but never matching |
+| Satsui no Kaisou (Japan) | palette/backdrop | both engines blank (1 colour) but unko = 0, ares = 9 (and 44 on frames 5-15) |
+
+Thexder ×2 moves to the phase class: no mapper or content defect, not fixable without changing what
+the metric measures. The other three need probes: the SMB+Duck Hunt pair looks like a horizontal
+scroll-register difference, and Satsui looks like the game writing `$3F00` while unko keeps 0.
 
 ## What the classes imply for the work
 
