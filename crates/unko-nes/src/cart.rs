@@ -587,6 +587,91 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Which PRG work RAM a board physically provides at `$6000-$7FFF`.
+///
+/// This is a static capability description, not a live read result: `None`
+/// means the board has no work RAM in that window (reads there return ROM, a
+/// register, or open bus), `Ram` means the window is backed by the board's
+/// PRG-RAM, and `Gated` means the RAM exists but a board register (e.g. the
+/// Bandai 153 `$800D` enable or the VS `$4016` OUT1 latch) must first expose
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkRam {
+    /// No work RAM at `$6000-$7FFF`.
+    None,
+    /// PRG work RAM directly readable in the window.
+    Ram {
+        /// Size in bytes.
+        size: usize,
+    },
+    /// Present but gated by a board register (e.g. MMC1 RAM enable, Bandai 153 `$800D`).
+    Gated {
+        /// Size in bytes.
+        size: usize,
+    },
+}
+
+/// Static [`WorkRam`] capability for an unko mapper number.
+///
+/// Derived from unko's own `prg_read` behaviour at `$6000-$7FFF`: a number is
+/// `Ram`/`Gated` only when that mapper can return bytes from a PRG-RAM buffer
+/// in the window. ares is the reference for the licensed families: 28 of the
+/// 66 `ares/fc/cartridge/board/*.cpp` boards declare
+/// `Memory::Writable<n8> programRAM` and load it, while e.g. `bandai-fcg.cpp`
+/// declares none. Unlicensed, pirate, and homebrew boards with no ares board
+/// are decided from unko's code. Unknown numbers fall back to [`WorkRam::None`].
+pub(crate) fn work_ram_for(number: u16) -> WorkRam {
+    use WorkRam::{Gated, Ram};
+    match number {
+        // Boards that expose PRG-RAM directly at `$6000-$7FFF`. Covers the
+        // ares programRAM families (hvc-sxrom/txrom/pxrom/fxrom/hkrom/exrom,
+        // konami-vrc1..7, namco-163/340, sunsoft-3/4/5b, jaleco-jf23,
+        // irem-g101, bandai-lz93d50, ave-nina-001, unl-sc127) plus unko's
+        // unlicensed boards whose `prg_read` returns a `prg_ram`/`wram` byte.
+        1 | 4 | 5 | 9 | 10 | 12 | 14 | 15 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 29
+        | 34 | 35 | 37 | 45 | 47 | 52 | 56 | 68 | 69 | 73 | 74 | 76 | 83 | 85 | 88 | 90 | 95
+        | 103 | 105 | 106 | 116 | 118 | 119 | 123 | 126 | 134 | 154 | 155 | 156 | 159 | 162
+        | 163 | 165 | 169 | 176 | 177 | 178 | 186 | 187 | 189 | 191 | 192 | 194 | 195 | 196
+        | 197 | 198 | 199 | 205 | 206 | 208 | 209 | 210 | 211 | 215 | 219 | 224 | 240 | 241
+        | 242 | 245 | 246 | 249 | 252 | 254 | 258 | 262 | 263 | 268 | 303 | 307 | 308 | 309
+        | 313 | 330 | 334 | 346 | 347 | 374 | 394 | 405 | 422 | 446 | 512 | 516 | 523 | 525
+        | 534 | 539 | 544 | 547 | 548 | 551 | 552 | 555 | 557 | 558 | 559 | 563 => {
+            Ram { size: 0x2000 }
+        }
+        // Bandai 153: 8 KiB WRAM enabled by `$800D` bit 5.
+        153 => Gated { size: 0x2000 },
+        // Mapper 80/207: ares taito-x1-005/017 declare programRAM; unko maps
+        // only the top 128 bytes at `$7F00-$7FFF`, gated by `$A3`-armed
+        // ramEnable.
+        // UNVERIFIED: the rest of $6000-$7EFF returns 0, unlike the ares board.
+        80 | 207 => Gated { size: 0x80 },
+        // Mapper 99: unko owns a 2 KiB wram in the mapper, exposed only while
+        // `$4016` OUT1 is high.
+        // UNVERIFIED: ares vs-unisystem declares no programRAM.
+        99 => Gated { size: 0x800 },
+        // Supported numbers whose `prg_read` returns PRG-ROM, a register, or a
+        // constant at `$6000-$7FFF` (the ares boards that declare only optional
+        // save.ram, such as hvc-nrom/cnrom/uxrom/axrom, fall here because unko
+        // reads no RAM in the window).
+        // UNVERIFIED: 67/93 (Sunsoft-3) - ares sunsoft-3 declares optional
+        // programRAM, but unko returns 0 at $6000-$7FFF.
+        // UNVERIFIED: 159 - reuses BandaiFcg's un-gated prg_ram branch.
+        0 | 2 | 3 | 7 | 11 | 13 | 16 | 28 | 30 | 31 | 32 | 33 | 36 | 38 | 40 | 41 | 42 | 43
+        | 46 | 48 | 50 | 57 | 58 | 59 | 60 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 71 | 72 | 75
+        | 77 | 78 | 79 | 81 | 86 | 87 | 89 | 91 | 92 | 93 | 94 | 96 | 97 | 101 | 104 | 107
+        | 108 | 111 | 112 | 113 | 114 | 115 | 117 | 120 | 121 | 122 | 125 | 127 | 132 | 133
+        | 136 | 137 | 138 | 139 | 140 | 141 | 142 | 143 | 144 | 145 | 146 | 147 | 148 | 149
+        | 150 | 152 | 157 | 158 | 164 | 167 | 168 | 170 | 172 | 173 | 180 | 183 | 184 | 185
+        | 188 | 190 | 193 | 212 | 213 | 216 | 218 | 221 | 222 | 225 | 226 | 227 | 228 | 229
+        | 232 | 234 | 235 | 238 | 243 | 244 | 250 | 253 | 256 | 264 | 266 | 272 | 284 | 285
+        | 286 | 289 | 290 | 292 | 298 | 299 | 301 | 302 | 304 | 305 | 306 | 312 | 314 | 319
+        | 326 | 332 | 351 | 355 | 359 | 368 | 380 | 389 | 396 | 399 | 400 | 413 | 415 | 417
+        | 418 | 470 | 487 | 493 | 513 | 515 | 517 | 518 | 519 | 521 | 522 | 526 | 529 | 530
+        | 533 | 535 | 538 | 540 | 549 | 553 | 554 | 564 | 576 | 585 | 594 => WorkRam::None,
+        _ => WorkRam::None,
+    }
+}
+
 /// Serialization contract for a mapper's mutable state.
 ///
 /// Implemented for every concrete board (generated below). The mapper 446
@@ -620,6 +705,14 @@ pub trait Mapper: fmt::Debug + MapperState {
     /// Battery-backed PRG-RAM contents, if the mapper exposes any.
     fn prg_ram(&self) -> &[u8] {
         &[]
+    }
+
+    /// Which PRG work RAM the board physically provides at `$6000-$7FFF`.
+    ///
+    /// Defaults to the static table in [`work_ram_for`], so boards whose RAM
+    /// depends on a configuration bit (e.g. mapper 16 submapper 5) override it.
+    fn work_ram(&self) -> WorkRam {
+        work_ram_for(self.number())
     }
 
     /// Per-slot 1 KiB CHR-RAM bank map for boards that bank pattern RAM.
@@ -28969,6 +29062,25 @@ impl Mapper for BandaiFcg {
         self.number
     }
 
+    fn work_ram(&self) -> WorkRam {
+        // Mapper 16 is either plain FCG (register window at `$6000`, no RAM)
+        // or LZ93D50 (submapper 5: save RAM at `$6000`, registers at `$8000`);
+        // `number()` alone cannot tell them apart, so specialise here.
+        match self.number {
+            16 if self.lz93d50 => WorkRam::Ram {
+                size: self.prg_ram.len(),
+            },
+            16 => WorkRam::None,
+            153 => WorkRam::Gated {
+                size: self.wram.len(),
+            },
+            157 => WorkRam::None,
+            _ => WorkRam::Ram {
+                size: self.prg_ram.len(),
+            },
+        }
+    }
+
     fn prg_ram(&self) -> &[u8] {
         if self.number == 153 {
             &self.wram
@@ -38111,6 +38223,95 @@ pub(crate) mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn work_ram_table_spread_matches_board_capabilities() {
+        // No PRG work RAM in the window: read returns ROM/register/constant.
+        assert_eq!(work_ram_for(0), WorkRam::None, "NROM");
+        assert_eq!(work_ram_for(3), WorkRam::None, "CNROM");
+        assert_eq!(work_ram_for(7), WorkRam::None, "AxROM");
+        assert_eq!(work_ram_for(16), WorkRam::None, "Bandai FCG (plain)");
+        assert_eq!(work_ram_for(66), WorkRam::None, "GxROM");
+        // Directly readable PRG-RAM.
+        assert_eq!(work_ram_for(1), WorkRam::Ram { size: 0x2000 }, "MMC1/SXROM");
+        assert_eq!(work_ram_for(4), WorkRam::Ram { size: 0x2000 }, "MMC3");
+        assert_eq!(work_ram_for(5), WorkRam::Ram { size: 0x2000 }, "MMC5");
+        assert_eq!(work_ram_for(19), WorkRam::Ram { size: 0x2000 }, "Namco 163");
+        assert_eq!(work_ram_for(69), WorkRam::Ram { size: 0x2000 }, "FME-7");
+        assert_eq!(work_ram_for(85), WorkRam::Ram { size: 0x2000 }, "VRC7");
+        // Present but gated by a board register.
+        assert_eq!(
+            work_ram_for(153),
+            WorkRam::Gated { size: 0x2000 },
+            "Bandai 153 $800D"
+        );
+    }
+
+    #[test]
+    fn work_ram_table_falls_back_to_none_for_unknown_numbers() {
+        assert_eq!(work_ram_for(4095), WorkRam::None);
+        assert_eq!(work_ram_for(u16::MAX), WorkRam::None);
+    }
+
+    #[test]
+    fn work_ram_table_agrees_with_prg_read_at_6000() {
+        // Probe a representative subset: writing `$6000` then reading it back
+        // only round-trips when the board actually maps PRG-RAM there. Boards
+        // whose table entry is `None` must not reflect the written byte.
+        // This is a sample, not exhaustive: Gated entries (99/153/80/207) need
+        // per-board register setup before their RAM is visible, so they are
+        // asserted by exact table value above instead.
+        let ram_numbers: &[u16] = &[
+            4, 12, 15, 18, 19, 76, 88, 103, 156, 162, 209, 210, 211, 215, 240, 241, 242, 252, 303,
+            307, 308, 330, 405, 512, 544, 547, 548, 551, 552, 555, 558,
+        ];
+        for &number in ram_numbers {
+            assert!(
+                matches!(work_ram_for(number), WorkRam::Ram { .. }),
+                "table says mapper {number} has no PRG-RAM"
+            );
+            let rom = synth_banked(number, 256, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            cart.cpu_write(0x6000, 0x5A);
+            cart.cpu_write(0x6100, 0xA5);
+            assert_eq!(
+                cart.cpu_read(0x6000),
+                0x5A,
+                "mapper {number} table says Ram but $6000 did not read back"
+            );
+            assert_eq!(
+                cart.cpu_read(0x6100),
+                0xA5,
+                "mapper {number} table says Ram but $6100 did not read back"
+            );
+        }
+
+        let none_numbers: &[u16] = &[0, 3, 7, 16, 66, 67, 157, 302, 513];
+        for &number in none_numbers {
+            assert_eq!(
+                work_ram_for(number),
+                WorkRam::None,
+                "table says mapper {number} has PRG-RAM"
+            );
+            let rom = synth_banked(number, 256, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            cart.cpu_write(0x6000, 0x5A);
+            assert_ne!(
+                cart.cpu_read(0x6000),
+                0x5A,
+                "mapper {number} table says None but $6000 read back a written byte"
+            );
+        }
+    }
+
+    #[test]
+    fn work_ram_trait_default_delegates_to_table() {
+        let rom = synth_banked(0, 32, 8);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper.number(), 0);
+        assert_eq!(cart.mapper.work_ram(), work_ram_for(0));
+        assert_eq!(cart.mapper.work_ram(), WorkRam::None);
+    }
 
     #[test]
     fn j87_selects_chr_bank() {
