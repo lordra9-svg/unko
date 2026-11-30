@@ -35,10 +35,16 @@ comparable with another row on the same metric.
    (`invalid ROM: image truncated`). They are `status: error` with **no score**, which is the correct
    state and must stay that way. Decision taken: they remain untested; we do not pad the images to
    manufacture a number.
-2. **Failed rows must not keep old scores.** 22 rows currently have `status: error` and still carry a
+2. **Failed rows must not keep old scores — fixed.** 22 rows carried `status: error` together with a
    `video_pct` from an earlier run (e.g. `Ultima - Warriors of Destiny (USA)` = 96.0938, `New
-   Ghostbusters II (USA) (Proto)` = 100). Tool fix in progress (`rerun_index.py` will null every
-   score field on failure); the 22 existing rows get cleaned when it lands.
+   Ghostbusters II (USA) (Proto)` = 100). `rerun_index.py` now nulls every score field whenever the
+   status is not `ok` (`SCORE_FIELDS` / `build_record`, tests in `test_rerun_index.py`), and the 22
+   existing rows were cleaned with the same field list. Verification:
+   `remaining non-ok rows with a score: 0`.
+
+   Known gap, recorded not fixed: the truncated-ROM path raises before a record is built, so a row
+   whose ROM later becomes unreadable would keep an older score. All seven currently affected rows
+   have no score, so nothing is falsified today.
 
 ## The 33 rows below 95%, classified
 
