@@ -5079,6 +5079,119 @@ mod tests {
         }
     }
 
+    /// A mapper-N image whose PRG is a `JMP $8000` loop with a valid reset
+    /// vector, so the reset sequence settles without side effects. CHR is
+    /// 8 KiB of ROM, which keeps MMC1's SNROM PRG-RAM gate out of the way.
+    fn synthetic_mapper(mapper: u8, prg_kib: usize) -> Vec<u8> {
+        let prg_len = prg_kib * 1024;
+        let mut rom = vec![0u8; 16 + prg_len + 8 * 1024];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = (prg_len / (16 * 1024)) as u8;
+        rom[5] = 1;
+        rom[6] = mapper << 4;
+        rom[7] = mapper & 0xF0;
+        for byte in &mut rom[16..16 + prg_len] {
+            *byte = 0xEA;
+        }
+        rom[16] = 0x4C;
+        rom[17] = 0x00;
+        rom[18] = 0x80;
+        let vector = 16 + prg_len - 4;
+        rom[vector] = 0x00;
+        rom[vector + 1] = 0x80;
+        rom
+    }
+
+    #[test]
+    fn ram_write_sets_open_bus_latch_for_empty_prg_ram_window() {
+        // NROM has no PRG RAM, so $6000-$7FFF floats to the CPU open bus.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x0042, 0xAB);
+        assert_eq!(
+            system.read(0x6000),
+            0xAB,
+            "a $6000 read with no PRG RAM must return the latched byte"
+        );
+    }
+
+    #[test]
+    fn cartridge_write_sets_open_bus_latch() {
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        // NROM ignores writes to $8000, but the CPU bus still latches the byte.
+        system.write(0x8000, 0x5C);
+        assert_eq!(
+            system.read(0x6000),
+            0x5C,
+            "a cartridge write must update the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn a_driven_read_updates_open_bus_latch() {
+        // MMC1 exposes 8 KiB of PRG RAM, so $6000 is driven by the cartridge.
+        let mut system = System::from_ines(&synthetic_mapper(1, 32)).expect("load");
+        system.write(0x6000, 0x77); // PRG RAM[0] = 0x77
+        system.write(0x0042, 0x11); // latch is now 0x11, PRG RAM untouched
+        assert_eq!(system.read(0x6000), 0x77, "PRG RAM drives $6000");
+        assert_eq!(
+            system.open_bus, 0x77,
+            "a driven read must latch the byte it drove"
+        );
+    }
+
+    #[test]
+    fn sequential_reads_leave_last_byte_on_the_bus() {
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        let rom_byte = system.read(0x8000);
+        // The synthetic image starts $8000 with a JMP, but the test only
+        // requires that the next floating read returns whatever it just read.
+        assert_eq!(
+            system.read(0x6000),
+            rom_byte,
+            "$6000 must float to the last byte read"
+        );
+    }
+
+    #[test]
+    fn prg_ram_window_returns_ram_not_open_bus() {
+        let mut system = System::from_ines(&synthetic_mapper(1, 32)).expect("load");
+        system.write(0x6000, 0x33); // PRG RAM[0]
+        system.write(0x0042, 0xAB); // open-bus latch is now 0xAB
+        assert_eq!(
+            system.read(0x6000),
+            0x33,
+            "PRG RAM contents must win over the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn ppu_register_write_sets_open_bus_latch() {
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x2000, 0x3C);
+        assert_eq!(
+            system.read(0x6000),
+            0x3C,
+            "a $2000-$3FFF write must update the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn controller_read_characterisation_drives_the_latch() {
+        // CHARACTERISATION ONLY: this pins what the current code does. A real
+        // $4016 controller read only drives the low data bits; whether that
+        // should replace the whole open-bus latch is a hardware question this
+        // test does not settle. Do not treat this assertion as hardware fact.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x0042, 0xAB);
+        let pad = system.read(0x4016);
+        assert_eq!(
+            system.read(0x6000),
+            pad,
+            "current code lets $4016 update the open-bus latch"
+        );
+        assert_eq!(system.open_bus, pad, "and the latch holds the pad byte");
+    }
+
     #[cfg(feature = "save-states")]
     #[test]
     fn every_implemented_mapper_restores_functionally() {
