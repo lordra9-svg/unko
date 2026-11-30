@@ -232,10 +232,28 @@ agrees whenever the backdrop does. That means the game ends up with `$3F00 = 0x0
 palette write that ares does not**, which would be a PPU `$2007` palette-write difference, not a
 power-on divergence.
 
-Status: unexplained and *not* recorded as an accepted divergence, because the power-on explanation
-failed. Next measurement if this is pursued: log writes to `$3F00`/`$3F10` (the `$2006`/`$2007` pair
-that reaches palette RAM) on both engines for Castelian, and compare the values and the PPU dot at
-which they land.
+**Palette-write comparison run — the border is an oracle inconsistency, not an unko defect.**
+Instrumented ares' `PPUDATA` path to log every write that reaches palette RAM. For Castelian it writes
+exactly 22 entries, and the two writes to `$3F00` are:
+
+```
+W 3F00 3F ly=241 lx=314 render=0     <- frame 0: the game clears the palette
+W 3F00 0F ly=241 lx=137 render=0     <- frame 1: the real backdrop
+```
+
+No later write touches `$3F00`. So at frame 60 ares' backdrop **is** `0x0F`. Yet ares' own frame-60
+border renders colour `0x3F` (63) on row 0 and column 0, while its interior uses the correct palette.
+unko's border renders `0x0F` (15) — consistent with the palette.
+
+Control: `Super Mario Bros. (World)`, which scores 100, has **identical** borders in both engines
+(row 0 = colour 34 in each, total frame diff 0). So ares' border does follow the backdrop in general;
+for Castelian it does not.
+
+Conclusion: **the 1,212-pixel border is ares-side behaviour that contradicts its own palette RAM**, not
+a demonstrated unko defect. It is not recorded as an accepted divergence (that class does not fit) and
+not as an unko bug. Its practical effect is to add ~2% of frame disagreement to titles that hit it, so
+Castelian's 79.6% and Super Turrican's 84.1% are pessimistic by that much. Fixing it would mean
+changing the oracle, which is out of scope.
 
 Status: the >=95% band cannot be dismissed as a class; it needs per-cluster triage before any claim
 that it is unactionable. Not started.
