@@ -73,6 +73,22 @@ gate below.
 
 **Phase D — optional fill revisit.** Only if Phase C lands cleanly.
 
+## Approved work order (A+B), easiest first
+
+Approved 2026-11-30: Phases A and B only. Phase C is **not** approved and must not be started.
+Items are ordered easiest to hardest; each is one reviewable change with its own verification.
+
+| # | item | phase | difficulty | change |
+|---|---|---|---|---|
+| 1 | Commit the ares-side probe patches as reviewable files under `tools/ares-nes-accuracy/ares-probes/` with a README | A | easy | tooling only |
+| 2 | Add a `--trace-bus` hidden flag to `unko` that writes `R/W addr value pc` lines | A | easy | CLI + trace plumbing, off by default |
+| 3 | Add `tools/ares-nes-accuracy/bus_trace_diff.py` (align two traces, report first divergence, summary) with unit tests | A | easy-medium | new tool, pure Python |
+| 4 | Add unit tests for the CPU bus latch and for `$6000-$7FFF` returning open bus when the mapper reports no RAM | B | medium | **tests only, no behaviour change** |
+| 5 | Add `Mapper::work_ram()` with every mapper decided from the ares board table, plus a test asserting the table | B | hard | trait + ~100 impls, **no behaviour change** |
+
+Item 5 must not alter any read path: it adds the capability query and the table only. Item 4 must come
+before it so the semantics being encoded are already pinned by tests.
+
 ## Measurement gate (every behavioural phase)
 
 1. Pre-flight: `check_run.py binary` must pass (md5, clean tree, not stale).
