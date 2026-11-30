@@ -142,9 +142,21 @@ wrong `$8000` page, executing data as code, the JAM — follows from that byte.
 Refuted so far as the source of that byte: open bus (both `FF`), work RAM (`Fill` and `Zero` probes),
 PRG RAM (none declared; both return `00`), and reads in `$4020-$7FFF` (no such reads occur).
 
-Remaining candidate: a read of a **PPU/APU/IO register** (`$2000-$401F`), which has not been compared.
-Next measurement: log `$2000-$401F` reads on both engines for the first two frames and diff the
-returned values; the first differing read names the cause.
+**IO comparison run.** ares reads `$2002` 172 times in 10 frames plus `$4016`/`$4017` 32 times each
+(both returning `$40`). unko polls `$2002` **8,163** times in the same 10 frames and never touches
+`$4016`/`$4017` in that window — a real difference in boot flow. Probing unko's `$2002` values over 20
+frames shows the vblank bit does arrive (`data=80` twice for MetaFight, 17 times for Kid Dracula), so
+"vblank never fires" is **not** the defect; unko simply polls far more before moving on, then takes the
+wrong path.
+
+Status: **diagnosed but unfixed.** The confirmed facts are: unko draws nothing; both engines execute
+the same code at the same PCs through boot; both commit PRG bank 5; the first disagreeing commit is
+fed by a differing accumulator (`0xE9` vs `0xFF`) entering the same helper; and open bus, work RAM,
+PRG RAM and the `$4020-$7FFF` window are all excluded as the source. The IO-access pattern differs but
+no single read has been shown to cause the accumulator difference. Pursuing it further needs a
+read-by-read value diff across the whole boot, which is out of proportion to the four rows it affects.
+
+
 
 ### Phase 2 batch: four titles classified by frame diff (2026-11-30)
 
