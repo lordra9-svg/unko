@@ -791,6 +791,17 @@ impl System {
         Ok(Self::build(Cartridge::from_ines(rom)?, timing))
     }
 
+    /// Builds a system from an iNES image with a bus trace installed *before*
+    /// the reset sequence, so the trace begins with the reset reads.
+    pub fn from_ines_traced(rom: &[u8], trace: Box<dyn Write>) -> Result<Self, CartError> {
+        let timing = Self::header_timing(rom);
+        Ok(Self::build_traced(
+            Cartridge::from_ines(rom)?,
+            timing,
+            Some(trace),
+        ))
+    }
+
     /// Timing declared by an iNES / NES 2.0 header (NTSC when absent).
     fn header_timing(rom: &[u8]) -> Timing {
         if rom.len() >= 16 {
@@ -812,11 +823,29 @@ impl System {
         Ok(Self::from_cartridge(Cartridge::from_fds(image, bios)?))
     }
 
+    /// Builds a system from an FDS image with a bus trace installed *before*
+    /// the reset sequence, so the trace begins with the reset reads.
+    pub fn from_fds_traced(
+        image: &[u8],
+        bios: &[u8],
+        trace: Box<dyn Write>,
+    ) -> Result<Self, CartError> {
+        Ok(Self::build_traced(
+            Cartridge::from_fds(image, bios)?,
+            Timing::NTSC,
+            Some(trace),
+        ))
+    }
+
     fn from_cartridge(cart: Cartridge) -> Self {
         Self::build(cart, Timing::NTSC)
     }
 
     fn build(cart: Cartridge, timing: Timing) -> Self {
+        Self::build_traced(cart, timing, None)
+    }
+
+    fn build_traced(cart: Cartridge, timing: Timing, bus_trace: Option<Box<dyn Write>>) -> Self {
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
         let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
@@ -897,7 +926,7 @@ impl System {
             exec_trace: None,
             #[cfg(feature = "apu-trace")]
             expansion_trace: None,
-            bus_trace: None,
+            bus_trace: bus_trace.map(|writer| BusTrace { writer }),
             strobe: false,
             stereo_enabled: false,
             stereo_latch: false,
@@ -2807,6 +2836,49 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn traced_constructor_logs_the_reset_sequence() {
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system =
+            System::from_ines_traced(&synthetic_nrom(0), Box::new(sink)).expect("load");
+        system.finish_bus_trace().expect("flush");
+        let text = String::from_utf8(handle.0.lock().unwrap().clone()).expect("utf-8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() >= 7, "too few reset reads: {lines:?}");
+        assert!(
+            lines[0].starts_with("R 0000"),
+            "first record was not the reset read: {:?}",
+            lines[0]
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("R FFFC"))
+                .count(),
+            1,
+            "the reset vector read must appear exactly once: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("R FFFD")),
+            "the reset vector high byte read is missing: {lines:?}"
+        );
+    }
 
     #[test]
     fn boots_an_nrom_and_renders_a_frame() {

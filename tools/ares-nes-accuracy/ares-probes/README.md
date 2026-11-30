@@ -10,7 +10,7 @@ variables unset the emulator behaviour is unchanged.
 
 Each variable below is enumerated from the patch itself, not from memory.
 
-Note on the set: the patch actually contains 13 unique `getenv()` names.
+Note on the set: the patch actually contains 14 unique `getenv()` names.
 Two variables expected by the original brief, `ARES_WINREAD_LOG` and
 `ARES_IO_LOG`, are **not** present in this patch; the CHR/CIRAM dump and frame
 variables are present but were not in the expected list. Note also that the
@@ -57,6 +57,18 @@ format). Appends in most hooks; the MMC1 hook opens with `"w"` (truncates).
 - `ares/fc/cpu/memory.cpp` `aresReadLog()` called from `CPU::readBus`:
   `R %04X %02X pc=%04X\n`
 - Question: what does every CPU bus read return, and from which PC?
+
+### `ARES_WRITE_LOG`
+- `ares/fc/cpu/memory.cpp` `aresWriteLog()` called from `CPU::writeBus`:
+  `W %04X %02X pc=%04X\n` (the value written and `cpu.PC`).
+- Question: what does every CPU bus write store, and from which PC?
+
+`ARES_READ_LOG` and `ARES_WRITE_LOG` share one logger (`aresBusLog`) and one
+file handle. Point both variables at the **same path** to get a single
+interleaved read+write stream in bus order; that is the form the `unko trace
+--trace-bus` output can be diffed against. With only one variable set, only
+that direction is written. Two separate paths are not supported by the shared
+handle: everything goes to the `ARES_WRITE_LOG` path when both are set.
 
 ### `ARES_PTRW_LOG`
 - `ares/fc/cpu/memory.cpp` `CPU::writeBus` (writes to 0x0069, 0x006A, 0x006D, 0x006E):

@@ -84,6 +84,7 @@ pub struct AccuracyCore {
     bandai_microphone: bool,
     vs_input: (bool, u8, bool),
     cheats: Vec<NesCheat>,
+    pending_bus_trace: Option<Box<dyn std::io::Write>>,
 }
 
 impl AccuracyCore {
@@ -109,6 +110,7 @@ impl AccuracyCore {
             bandai_microphone: false,
             vs_input: (false, 0, true),
             cheats: Vec::new(),
+            pending_bus_trace: None,
         }
     }
 }
@@ -338,7 +340,10 @@ impl Core for AccuracyCore {
     }
 
     fn load(&mut self, rom: &[u8], options: &LoadOptions) -> Result<(), CoreError> {
-        let system = System::from_ines(rom).map_err(map_err)?;
+        let system = match self.pending_bus_trace.take() {
+            Some(trace) => System::from_ines_traced(rom, trace).map_err(map_err)?,
+            None => System::from_ines(rom).map_err(map_err)?,
+        };
         self.configure_system(system, options)
     }
 
@@ -453,10 +458,15 @@ impl NesCore for AccuracyCore {
     fn start_bus_trace(&mut self, writer: Box<dyn std::io::Write>) {
         if let Some(system) = self.system.as_mut() {
             system.start_bus_trace(writer);
+        } else {
+            // No system yet: hold the writer so the next `load` installs it
+            // before the reset sequence and captures the reset reads.
+            self.pending_bus_trace = Some(writer);
         }
     }
 
     fn finish_bus_trace(&mut self) -> std::io::Result<()> {
+        self.pending_bus_trace = None;
         self.system
             .as_mut()
             .map_or(Ok(()), System::finish_bus_trace)
@@ -476,7 +486,10 @@ impl NesCore for AccuracyCore {
         bios: &[u8],
         options: &LoadOptions,
     ) -> Result<(), CoreError> {
-        let system = System::from_fds(disk, bios).map_err(map_err)?;
+        let system = match self.pending_bus_trace.take() {
+            Some(trace) => System::from_fds_traced(disk, bios, trace).map_err(map_err)?,
+            None => System::from_fds(disk, bios).map_err(map_err)?,
+        };
         self.configure_system(system, options)
     }
 

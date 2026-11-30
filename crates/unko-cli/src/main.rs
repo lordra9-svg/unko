@@ -774,12 +774,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             if let Some(bios) = bios {
                 let disk = fs::read(&path)?;
                 let bios = fs::read(&bios)?;
-                let mut system =
-                    unko_nes::System::from_fds(&disk, &bios).map_err(|e| e.to_string())?;
+                let mut system = match &trace_bus {
+                    Some(path) => {
+                        unko_nes::System::from_fds_traced(&disk, &bios, open_bus_trace(path)?)
+                            .map_err(|e| e.to_string())?
+                    }
+                    None => unko_nes::System::from_fds(&disk, &bios).map_err(|e| e.to_string())?,
+                };
                 system.ppu.set_index_recording(true);
-                if let Some(path) = &trace_bus {
-                    system.start_bus_trace(open_bus_trace(path)?);
-                }
                 let mut text = String::from("# unko trace v1\n");
                 text.push_str("core nes_accuracy_core\n");
                 text.push_str(&format!("frames {frames}\n"));
@@ -827,11 +829,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 sample_rate: 44_100.0,
                 ..LoadOptions::default()
             };
-            core.load(&rom, &options)?;
-            core.set_index_recording(true);
+            // Install the trace before loading so the reset reads are the
+            // first records, matching the ares probe.
             if let Some(path) = &trace_bus {
                 core.start_bus_trace(open_bus_trace(path)?);
             }
+            core.load(&rom, &options)?;
+            core.set_index_recording(true);
             let info = core.info();
             let mut indices_seq_file = match &indices_seq {
                 Some(path) => Some(std::io::BufWriter::new(fs::File::create(path)?)),

@@ -152,7 +152,7 @@ index be47c16..5178916 100644
    instruction();
  }
 diff --git a/ares/fc/cpu/memory.cpp b/ares/fc/cpu/memory.cpp
-index 5ed4331..cea8ead 100644
+index 5ed4331..80761d4 100644
 --- a/ares/fc/cpu/memory.cpp
 +++ b/ares/fc/cpu/memory.cpp
 @@ -1,3 +1,5 @@
@@ -161,16 +161,32 @@ index 5ed4331..cea8ead 100644
  //$0000-07ff = RAM (2KB)
  //$0800-1fff = RAM (mirror)
  //$2000-2007 = PPU
-@@ -6,13 +8,23 @@
+@@ -6,23 +8,64 @@
  //$4020-403f = FDS
  //$4018-ffff = Cartridge
  
-+static auto aresReadLog(n16 address, n8 value) -> void {
-+  if(!getenv("ARES_READ_LOG")) return;
++static auto aresBusLog(char kind, n16 address, n8 value) -> void {
++  const char* readPath = getenv("ARES_READ_LOG");
++  const char* writePath = getenv("ARES_WRITE_LOG");
++  const char* path = writePath ? writePath : readPath;
++  if(!path) return;
++  // One shared handle keeps R and W records interleaved when both variables
++  // name the same file; separate handles used to clobber each other.
 +  static std::FILE* f = nullptr;
 +  static bool opened = false;
-+  if(!opened) { opened = true; f = std::fopen(getenv("ARES_READ_LOG"), "w"); }
-+  if(f) std::fprintf(f, "R %04X %02X pc=%04X\n", (unsigned)address, (unsigned)value, (unsigned)cpu.PC);
++  if(!opened) { opened = true; f = std::fopen(path, "w"); }
++  if(!f) return;
++  if(kind == 'R' && !readPath) return;
++  if(kind == 'W' && !writePath) return;
++  std::fprintf(f, "%c %04X %02X pc=%04X\n", kind, (unsigned)address, (unsigned)value, (unsigned)cpu.PC);
++}
++
++static auto aresReadLog(n16 address, n8 value) -> void {
++  aresBusLog('R', address, value);
++}
++
++static auto aresWriteLog(n16 address, n8 value) -> void {
++  aresBusLog('W', address, value);
 +}
 +
  inline auto CPU::readBus(n16 address) -> n8 {
@@ -190,7 +206,10 @@ index 5ed4331..cea8ead 100644
  }
  
  inline auto CPU::writeBus(n16 address, n8 data) -> void {
-@@ -22,7 +34,21 @@ inline auto CPU::writeBus(n16 address, n8 data) -> void {
++  aresWriteLog(address, data);
+   // The EPSM can be mapped via $4016 writes, but also using a "passthrough"
+   // cartridge mapping at f.e. $401C-$401F. This kludge allows both types of
+   // writes to go through, which is required for most EPSM software around.
    expansionPort.writeIO(address, data);
  
    cartridge.writePRG(address, data);

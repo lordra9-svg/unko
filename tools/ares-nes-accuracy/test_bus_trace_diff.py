@@ -163,6 +163,38 @@ class TraceDiffTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('kind W vs R', out)
 
+    def test_reads_only_drops_unilateral_writes(self):
+        left = [RESET, 'R 8000 78 pc=8000', 'W 8001 09 pc=8000']
+        right = [RESET, 'R 8000 78 pc=8000']
+        code, out = self.compare(left, right, '--reads-only')
+        self.assertEqual(code, 0)
+        self.assertIn('verdict: identical', out)
+        self.assertIn('1 writes-dropped', out)
+
+    def test_reads_only_drops_bilateral_writes_and_counts(self):
+        left = [RESET, 'W 2000 10 pc=8004', 'R 8000 78 pc=8000']
+        right = [RESET, 'W 2000 11 pc=8004', 'R 8000 78 pc=8000']
+        code, out = self.compare(left, right, '--reads-only')
+        self.assertEqual(code, 0)
+        self.assertIn('verdict: identical', out)
+        self.assertIn('2 writes-dropped', out)
+
+    def test_reads_only_still_detects_read_divergence(self):
+        left = [RESET, 'W 2000 10 pc=8004', 'R 8000 78 pc=8000']
+        right = [RESET, 'R 8000 79 pc=8000']
+        code, out = self.compare(left, right, '--reads-only')
+        self.assertEqual(code, 1)
+        self.assertIn('value 78 vs 79', out)
+        self.assertNotIn('kind R vs W', out)
+
+    def test_reads_only_summary_reports_dropped_writes(self):
+        left = [RESET, 'W 2000 10 pc=8004', 'R 8000 78 pc=8000']
+        right = [RESET, 'R 8000 78 pc=8000']
+        code, out = self.compare(left, right, '--reads-only', mode='summary')
+        self.assertEqual(code, 0)
+        self.assertIn('1 write line(s) dropped', out)
+        self.assertIn('verdict: identical', out)
+
     def test_truncated_stream_reports_end(self):
         left = [RESET, 'R 8000 78 pc=8000', 'R 8001 EA pc=8001']
         right = [RESET, 'R 8000 78 pc=8000']

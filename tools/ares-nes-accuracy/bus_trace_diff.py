@@ -7,9 +7,10 @@ record per CPU bus access::
     R 8000 78 pc=8000
     W 2000 10 pc=8004
 
-unko logs both reads and writes; the ares probe currently logs reads only, so
-a raw ares/unko comparison first diverges at the first unko write.  A read-only
-view of the unko trace can be compared on equal terms.
+unko logs both reads and writes; the ares probe logs reads, and newer patch
+builds can log writes too.  When only one side logs writes, pass
+``--reads-only`` to drop every ``W`` record from both traces before comparing
+and report how many were skipped.
 
 The ``pc`` field does **not** mean the same thing in the two engines: unko logs
 the instruction PC, while ares logs the address the bus was accessing.  It is
@@ -118,6 +119,12 @@ def filter_records(records, ignored_addr):
     return kept, skipped
 
 
+def filter_reads(records):
+    """Drop ``W`` records; return (kept, skipped)."""
+    kept = [record for record in records if record.kind == 'R']
+    return kept, len(records) - len(kept)
+
+
 def filtered_index(records, raw_index, ignored_addr):
     """Index in the filtered list of the first kept record at/after *raw_index*."""
     return sum(1 for record in records[:raw_index]
@@ -204,8 +211,10 @@ def masked_count(records, ignored_value):
     return sum(1 for record in records if record.addr in ignored_value)
 
 
-def common_verdict(counts, skipped, masked):
+def common_verdict(counts, skipped, masked, writes_skipped=0):
     parts = [f'{counts[0]} compared', f'{skipped} skipped']
+    if writes_skipped:
+        parts.append(f'{writes_skipped} writes-dropped')
     if masked:
         parts.append(f'{masked} value-ignored')
     return ', '.join(parts)
@@ -215,6 +224,12 @@ def load_and_prepare(args):
     """Parse both traces, apply ignores, and resolve the alignment starts."""
     left_raw = read_trace(args.left, args.max_lines)
     right_raw = read_trace(args.right, args.max_lines)
+
+    writes_skipped = 0
+    if args.reads_only:
+        left_raw, left_writes = filter_reads(left_raw)
+        right_raw, right_writes = filter_reads(right_raw)
+        writes_skipped = left_writes + right_writes
 
     if args.from_line is not None:
         start = args.from_line
@@ -231,9 +246,10 @@ def load_and_prepare(args):
                    ((args.left, left_anchor), (args.right, right_anchor))
                    if found is None]
         if missing and args.anchor is None:
-            # unko starts its bus trace after the reset sequence, so the reset
-            # vector read is often absent.  The default anchor falls back to
-            # the first record; an explicit --anchor is still an error.
+            # A trace that does not begin at reset (for example a read-only
+            # view produced by an older runner) often lacks the reset vector
+            # read.  The default anchor falls back to the first record; an
+            # explicit --anchor is still an error.
             print(f'note: default anchor R {anchor:04X} not found in '
                   + ', '.join(missing)
                   + '; starting at the first record')
@@ -252,11 +268,12 @@ def load_and_prepare(args):
 
     starts = (filtered_index(left_raw, raw_starts[0], ignored_addr),
               filtered_index(right_raw, raw_starts[1], ignored_addr))
-    return left, right, starts, left_skipped + right_skipped
+    return left, right, starts, left_skipped + right_skipped, writes_skipped
 
 
 def run_first(args):
-    left_all, right_all, (start_left, start_right), skipped = load_and_prepare(args)
+    left_all, right_all, (start_left, start_right), skipped, writes_skipped = \
+        load_and_prepare(args)
     left, right = align(left_all, right_all, start_left, start_right)
     ignored_value = set(args.ignore_value)
     masked = masked_count(left, ignored_value) + masked_count(right, ignored_value)
@@ -264,7 +281,8 @@ def run_first(args):
 
     index = first_divergence(left, right, ignored_value, args.check_pc)
     if index is None:
-        print(f'verdict: identical ({common_verdict(counts, skipped, masked)})')
+        print(f'verdict: identical ('
+              f'{common_verdict(counts, skipped, masked, writes_skipped)})')
         return 0
 
     left_record = record_at(left, index)
@@ -275,7 +293,7 @@ def run_first(args):
     print_window(left, right, index, ignored_value, args.check_pc)
     print(f'verdict: divergence at index {index} '
           f'({describe_difference(left_record, right_record, ignored_value, args.check_pc)}; '
-          f'{common_verdict(counts, skipped, masked)})')
+          f'{common_verdict(counts, skipped, masked, writes_skipped)})')
     return 1
 
 
@@ -299,7 +317,8 @@ def summarise_divergences(left, right, index, ignored_value, check_pc):
 
 
 def run_summary(args):
-    left_all, right_all, (start_left, start_right), skipped = load_and_prepare(args)
+    left_all, right_all, (start_left, start_right), skipped, writes_skipped = \
+        load_and_prepare(args)
     left, right = align(left_all, right_all, start_left, start_right)
     ignored_value = set(args.ignore_value)
     masked = masked_count(left, ignored_value) + masked_count(right, ignored_value)
@@ -312,13 +331,16 @@ def run_summary(args):
     print(f'aligned: {len(left)} vs {len(right)} records '
           f'(starts at line {start_left + 1} / {start_right + 1})')
     print(f'skipped: {skipped} ignored-address line(s)'
+          + (f', {writes_skipped} write line(s) dropped' if writes_skipped
+             else '')
           + (f', {masked} value-ignored line(s)' if masked else ''))
 
     index = first_divergence(left, right, ignored_value, args.check_pc)
     if index is None:
         print(f'matched: {len(left)} (all)')
         print('differing after first divergence: 0')
-        print(f'verdict: identical ({common_verdict(counts, skipped, masked)})')
+        print(f'verdict: identical ('
+              f'{common_verdict(counts, skipped, masked, writes_skipped)})')
         return 0
 
     matched = index
@@ -334,7 +356,7 @@ def run_summary(args):
         print('  (none)')
     print(f'verdict: divergence at index {index} '
           f'({matched} matched, {divergent} differing; '
-          f'{common_verdict(counts, skipped, masked)})')
+          f'{common_verdict(counts, skipped, masked, writes_skipped)})')
     return 1
 
 
@@ -366,6 +388,11 @@ def make_parser():
                         default=[], metavar='ADDR',
                         help='compare kind/address but not value at ADDR '
                              '(repeatable)')
+    parser.add_argument('--reads-only', action='store_true',
+                        help='drop every W record from both traces before '
+                             'comparison, so read streams can be compared '
+                             'when only one side logs writes; the number of '
+                             'dropped writes is reported')
     parser.add_argument('--check-pc', action='store_true',
                         help='also require the pc field to match')
     parser.add_argument('--max-lines', type=int, default=DEFAULT_MAX_LINES,
