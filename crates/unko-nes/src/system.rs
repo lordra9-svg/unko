@@ -2499,9 +2499,14 @@ impl System {
                 }
             }
             0x6000..=0x7FFF => {
-                if self.cart.prg_ram().is_empty() && !self.cart.prg_rom_at_6000() {
-                    self.open_bus
-                } else {
+                // Mirror the CPU read path: consult the mapper's work-RAM
+                // capability as well, so boards that keep the window in a
+                // private field still drive DMA reads. `WorkRam::None` boards
+                // keep today's behaviour exactly.
+                let drives_window = !self.cart.prg_ram().is_empty()
+                    || self.cart.prg_rom_at_6000()
+                    || self.cart.work_ram() != WorkRam::None;
+                if drives_window {
                     if self
                         .cart
                         .ram_read_window()
@@ -2511,6 +2516,8 @@ impl System {
                         self.cart.latch_cpu_ram(address, &ram);
                     }
                     self.cart.cpu_read(address)
+                } else {
+                    self.open_bus
                 }
             }
             0x8000..=0xFFFF => {
@@ -5148,6 +5155,35 @@ mod tests {
             system.read(0x6000),
             0xAB,
             "a WorkRam::None board must still return the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn taito80_window_ram_reaches_dma_reads() {
+        // Same dead window as the CPU path: mapper 80 keeps its RAM in a
+        // private field, so `dma_read` must route through the mapper too.
+        let mut system = System::from_ines(&synthetic_mapper(80, 128)).expect("load");
+        system.write(0x7EF8, 0xA3);
+        system.write(0x7F00, 0x5A);
+        // Latch a different byte so a passing read cannot be the open bus.
+        system.write(0x0000, 0x33);
+        assert_eq!(
+            system.dma_read(0x7F00),
+            0x5A,
+            "Taito80's window RAM must also drive DMA reads of $7F00"
+        );
+    }
+
+    #[test]
+    fn work_ram_none_keeps_the_dma_window_on_open_bus() {
+        // NROM reports `WorkRam::None`, so the DMA routing must stay a no-op
+        // and `$6000` still floats to the last byte on the CPU bus.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x0000, 0xAB);
+        assert_eq!(
+            system.dma_read(0x6000),
+            0xAB,
+            "a WorkRam::None board must still return the open-bus latch on DMA reads"
         );
     }
 
