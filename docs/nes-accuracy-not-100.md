@@ -5,20 +5,20 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 **Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.
 
 - NES archives: **7101**
-- Measured: **7047**
-- Measured with the palette-index metric: **1402**
-- Below 100% by the relevant ares metric: **329**
+- Measured: **7049**
+- Measured with the palette-index metric: **2965**
+- Below 100% by the relevant ares metric: **357**
 - Ignored tagged dumps below 100%: **1823**
-- No measurement / oracle error: **39**
+- No measurement / oracle error: **52**
 - Ignored tagged dumps with errors: **28**
-- Total needing attention: **368**
+- Total needing attention: **409**
 
 | Band | Games |
 |---|---:|
-| 0-50% | 9 |
+| 0-50% | 14 |
 | 50-90% | 4 |
-| 90-99% | 68 |
-| 99-100% | 248 |
+| 90-99% | 71 |
+| 99-100% | 268 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -26,8 +26,13 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
 | Accuracy | Metric | Game |
 |---:|---|---|
+| 0.00% | index | Chou-Wakusei Senki - MetaFight (Japan) |
+| 0.00% | index | Chou-Wakusei Senki - MetaFight (Japan) (En) |
+| 0.00% | index | Chou-Wakusei Senki - MetaFight (Japan) (En) (Virtual Console) |
+| 0.00% | index | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) |
 | 0.00% | index | Doraemon (Japan) (Rev 1) |
 | 0.00% | index | Kid Dracula (World) (Castlevania Anniversary Collection) |
+| 0.00% | index | Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan) |
 | 0.00% | index | Star Wars (USA) (Limited Run Games) |
 | 38.33% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
 | 41.49% | index | Super Pitfall (USA) |
@@ -53,12 +58,17 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 94.15% | index | Nintendo NTF2 Test Cartridge (USA) (Test Program) |
 | 94.51% | index | Dynamite Bowl (Japan) |
 | 94.51% | index | Dynamite Bowl (Japan) (En) |
+| 94.70% | index | Hokuto no Ken (Japan) |
 | 95.10% | index | Bakushou!! Jinsei Gekijou 2 (Japan) |
 | 95.27% | index | Back to the Future Part II & III (USA) |
+| 95.54% | index | Argus (Japan) |
+| 95.54% | index | Argus (Japan) (En) |
 | 95.70% | index | Yoshi no Tamago (Japan) (En) |
 | 95.81% | index | Yoshi (USA) |
 | 95.83% | index | America Daitouryou Senkyo (Japan) |
+| 96.07% | index | Bases Loaded II - Second Season (USA) |
 | 96.54% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
+| 96.68% | index | Moero!! Pro Yakyuu '88 - Ketteiban (Japan) |
 | 96.86% | index | NES Open Tournament Golf (Europe) |
 | 97.35% | index | Bubble Bobble (Europe) |
 | 97.35% | index | Bubble Bobble (Europe) (Virtual Console) |
@@ -66,16 +76,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.43% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
 | 97.43% | index | Fantasy Zone (Japan) (Sunsoft) |
 | 97.44% | index | Legend of Zelda, The (Europe) |
-| 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) |
-| 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
-| 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
-| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 2) (Virtual Console) |
-| 97.66% | index | Zelda II - The Adventure of Link (Europe) |
-| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 1) |
-| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 2) |
-| 97.73% | index | Isolated Warrior (Europe) |
-| 97.84% | index | Wrath of the Black Manta (Europe) |
-| 97.86% | index | Kick Off (Europe) |
 
 ## No measurement / oracle errors
 
@@ -89,7 +89,17 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Bionic Commando (USA) (Capcom Classics Mini Mix) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Bionic Commando (USA) (Capcom Classics Mini Mix) [b] | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Controller Test Program (Japan) (En) (Test Program) | ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400 |
+| Data East All-Star Collection (USA) (Retro-Bit) | no scored frames (all frames excluded) |
 | David Crane's A Boy and His Blob - Trouble on Blobolonia (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| Exploding Fist (USA) | no scored frames (all frames excluded) |
+| FamicomBox (Japan) (Menu Cart) | no scored frames (all frames excluded) |
+| FamicomStation (Japan) (Menu Cart) | no scored frames (all frames excluded) |
+| Family BASIC (Japan) | no scored frames (all frames excluded) |
+| Family BASIC (Japan) (v1.0) | no scored frames (all frames excluded) |
+| Family BASIC (Japan) (v2.0) | no scored frames (all frames excluded) |
+| Family BASIC (Japan) (v2.1) | no scored frames (all frames excluded) |
+| Family BASIC v2.0 (Japan) | no scored frames (all frames excluded) |
+| Family BASIC v2.1 (Japan) | no scored frames (all frames excluded) |
 | Fleet Commander (Japan) | no scored frames (all frames excluded) |
 | Galaxian (Japan) | ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400 |
 | Galaxian (Japan) (En) | ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400 |
@@ -103,21 +113,23 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Kyuukyoku Harikiri Stadium - Heisei Gannen Ban (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Kyuukyoku Harikiri Stadium III (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Maniac Mansion (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| Metal Storm (World) (Retro-Bit) | no scored frames (all frames excluded) |
 | Mighty Final Fight (USA) (Capcom Classics Mini Mix) | no scored frames (all frames excluded) |
 | NHK Gakuen - Space School - Sansu 5 Nen (Jou) (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | NHK Gakuen - Space School - Sansu 6 Nen (Ge) (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | NHK Gakuen - Space School - Sansu 6 Nen (Jou) (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| Ninja JaJaMaru - The Ninja Skill Book (USA, Europe) (Ninja JaJaMaru Retro Collection) (Switch) | no scored frames (all frames excluded) |
 | Nintendo Campus Challenge 1991 (USA) (Competition Cart) [b] | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Nintendo World Championships 1990 (USA) (Competition Cart) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| Playbox BASIC (Japan) | no scored frames (all frames excluded) |
+| Playbox BASIC (Japan) (Sample) | no scored frames (all frames excluded) |
 | Rod Land (World) (Retro-Bit) (256KiB) | no scored frames (all frames excluded) |
 | Rod Land (World) (Retro-Bit) (512KiB) | no scored frames (all frames excluded) |
 | S.C.A.T. - Special Cybernetic Attack Team (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | SD Keiji - Blader (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Shadow of the Ninja (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| Star Wars - The Empire Strikes Back (USA) (Limited Run Games) | no scored frames (all frames excluded) |
 | Strider (USA) (Capcom Classics Mini Mix) | no scored frames (all frames excluded) |
-| Target - Renegade (USA) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| Target - Renegade (World) (Evercade) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Thunderbolt Fighting Plane (World) (QUByte Classics) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| Total Recall (Europe) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| Ultima - Warriors of Destiny (USA) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| ... | 2 more in the CSV |
 

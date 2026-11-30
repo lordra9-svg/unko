@@ -780,6 +780,62 @@ enough for them.
 attempted. Branch deleted; `main` unchanged. The real prerequisite for both this and the `0xFF` fill is
 that bus model, not another board-level substitution.
 
+## Full ROM-list revalidation (2026-11-29/30)
+
+First complete re-measurement of the campaign list with the final tooling.
+
+Run: `shard_run.py --jobs 8 --chunk 25`, 2,889 campaign titles, 114 chunks, checkpointed per chunk.
+Result: **2,830 measured, 52 skipped (already current), 7 failed, 3 chunks retried** (all recovered).
+
+The pre-flight verified the harness binary (`md5 bf4202df`, clean tree at `9995b79c`), and a repeat
+measurement of every changed row reproduced each value, so the changes are stable, not capture noise.
+
+**Improved (5 rows, all confirmed at 100 on a repeat run):**
+
+| title | before | after |
+|---|---:|---:|
+| Target - Renegade (USA) / (World) (Evercade) | 87.0083 | 100.0000 |
+| Kyuukyoku Harikiri Stadium (Japan) / '88 Senshu Shin Data Version | 98.8855 | 100.0000 |
+| Mirai Shinwa Jarvas (Japan) | 99.7257 | 100.0000 |
+
+**Lower than the ledger recorded (4 rows), each reproduced on the current binary:**
+
+| title | ledger | now |
+|---|---:|---:|
+| Hokuto no Ken (Japan) | 100.0000 | 94.7005 |
+| Karate Champ (USA) (Rev 1) | 100.0000 | 99.3103 |
+| Bakushou!! Ai no Gekijou (Japan) | 100.0000 | 99.9964 |
+| Marble Madness (USA) | 100.0000 | 99.9418 |
+
+Attribution was checked and **excluded** for three of the four possible causes: the 2026-11-28 scorer
+produces the same numbers as today's, the `RamClear::Zero` probe produces the same numbers as
+`Random`, and the emulator binary is unchanged since the revert (`e3eabe1c`). What changed is the
+measurement stack between 11-28 and now, not the emulator. These rows are stale ledger entries.
+
+**7 failures — truncated ROM images, not emulator faults.** `unko trace` rejects them:
+
+```
+unko: invalid ROM: image truncated: expected 40976 bytes, got 16400
+```
+
+`Galaxian (Japan) (En)` and five sibling dumps (16,400-byte files whose headers claim far more). ares
+loads them; unko refuses. Whether to pad truncated images (matching common emulator behaviour) or keep
+rejecting them is a product decision, not an accuracy claim, so nothing was changed. The rows keep
+their previous values.
+
+**15 rows no longer produce a score** (they were legacy `steady_geometry` 100): compilations and BASIC
+carts such as `Family BASIC` (all revisions), `FamicomBox (Japan) (Menu Cart)`, `Playbox BASIC`,
+`Data East All-Star Collection`, `Metal Storm (World) (Retro-Bit)`. They are `status: ok` with no
+scored frames, so `build_shortfall.py` surfaces them as unmeasured. Follow-up: determine whether unko
+renders a blank screen where ares renders content, or whether both are blank menus.
+
+**Headline counts after the revalidation:** below 100 = **357** (was 329), errors/unmeasured = **52**
+(was 39), measured 7,049, rows on the palette-index metric **2,965** (was 1,426).
+
+The increase is a measurement-honesty effect, not an emulator regression: 1,539 more rows are now on
+the strict index metric, which is less forgiving than the legacy steady-geometry score. The 329 and the
+357 are not comparable headlines.
+
 ## Bandai FCG / LZ93D50 boards have no PRG RAM in ares (2026-11-29)
 
 Direct evidence from the reference core, instrumented at `readPRG`:

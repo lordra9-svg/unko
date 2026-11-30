@@ -1,6 +1,11 @@
 title,status,accuracy_pct,metric,steady_geometry_pct,video_pct,final_video_pct,frame_seq_pct,palette_pct,best_geometry_pct,same_index_geometry_pct,frames,error,sha256
+Chou-Wakusei Senki - MetaFight (Japan),ok,0.0,index,,0.0,0.0,0.0,,,,120,,f4e12449b411fab57f33b50a4e390ae0505a672ca1ebb3f59504d94fd2b829f9
+Chou-Wakusei Senki - MetaFight (Japan) (En),ok,0.0,index,,0.0,0.0,0.0,,,,120,,f4e12449b411fab57f33b50a4e390ae0505a672ca1ebb3f59504d94fd2b829f9
+Chou-Wakusei Senki - MetaFight (Japan) (En) (Virtual Console),ok,0.0,index,,0.0,0.0,0.0,,,,120,,39344d078cb1b38d27fe288d6f8e910d9dd42781b5eb2b06ac7d77661feb59c6
+Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console),ok,0.0,index,,0.0,0.0,0.0,,,,120,,39344d078cb1b38d27fe288d6f8e910d9dd42781b5eb2b06ac7d77661feb59c6
 Doraemon (Japan) (Rev 1),ok,0.0,index,,0.0,0.0,0.0,,,,120,,842318dbe28483982f6a67fad66cc3d82c7eaea517d37a1e7ef4501a80f0b7e5
 Kid Dracula (World) (Castlevania Anniversary Collection),ok,0.0,index,,0.0,0.0,0.0,,,,120,,da3981562721db98dbb306ccb9d22b49ce5f3be75f6a9be629298ef23f29df37
+Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan),ok,0.0,index,,0.0,0.0,0.0,,,,120,,534570d41c9b9a705848bf6b4e62f8e96f66a8934f859b98501269ed6685b2a9
 Star Wars (USA) (Limited Run Games),ok,0.0,index,,0.0,0.0,0.0,,,,120,,7dcf778d2efd8ac9ecb4995d865d39051ed0091257b902a2120d73aedf89ddef
 Tokoro-san no Mamoru mo Semeru mo (Japan),ok,38.3271,index,,38.3271,100.0,33.3333,,,,120,,4994d4be777dc60f131ed2c74e302485eb955af260055d2925fd999ca8f56dd0
 Super Pitfall (USA),ok,41.4903,index,,41.4903,0.0,30.0,,,,120,,e76fbb3c60152d45c734ddb81648ac328dd7783d18e2d308945db542f4881ca5
@@ -26,12 +31,17 @@ Iron Tank - The Invasion of Normandy (USA),ok,93.9564,index,,93.9564,0.0,87.7778
 Nintendo NTF2 Test Cartridge (USA) (Test Program),ok,94.1546,index,,94.1546,75.0,67.7778,,,,120,,e50f12a062613bc288a648c451ea80e5af0ff0c547cdf856ba705a82e711fd9b
 Dynamite Bowl (Japan),ok,94.5078,index,,94.5078,0.0,31.1111,,,,120,,4d62414bdac00f86b6ca4809ae3ef896f3a4003c1f39342217a9ce503b67341e
 Dynamite Bowl (Japan) (En),ok,94.5078,index,,94.5078,0.0,31.1111,,,,120,,4d62414bdac00f86b6ca4809ae3ef896f3a4003c1f39342217a9ce503b67341e
+Hokuto no Ken (Japan),ok,94.7005,index,,94.7005,94.7005,0.0,,,,120,,f2cc1d9b3ba0ce7ba69740cea4a66e68f14f1be76834f8606572c30d6d9cb665
 Bakushou!! Jinsei Gekijou 2 (Japan),ok,95.1033,index,,95.1033,0.0,0.0,,,,120,,33c362c20980c3d9546ca13efec57e1327c5b18d66af91a7848174ec821aed45
 Back to the Future Part II & III (USA),ok,95.2743,index,,95.2743,100.0,90.0,,,,120,,53f77cd22fa8b3951ca6235c027a6185079a6541dc39437f44499b5dd5abf32f
+Argus (Japan),ok,95.5409,index,,95.5409,92.8337,37.7778,,,,120,,c4174587a4598e0216d83e702e75ef82703018c6c6c24729169c77c88ed081ae
+Argus (Japan) (En),ok,95.5409,index,,95.5409,92.8337,37.7778,,,,120,,c4174587a4598e0216d83e702e75ef82703018c6c6c24729169c77c88ed081ae
 Yoshi no Tamago (Japan) (En),ok,95.6965,index,,95.6965,0.0,90.0,,,,120,,193a62f1da8f974e340dbe01fb95125c09a428fe3a0649a27d7692129886d4a6
 Yoshi (USA),ok,95.8079,index,,95.8079,0.0,87.7778,,,,120,,da1aac1a8360162cc80073d167a348606931368135d26243c1499a182f25b8e5
 America Daitouryou Senkyo (Japan),ok,95.8328,index,,95.8328,0.0,85.5556,,,,120,,14a99c1af0cd463e32619f2b44ac914f9c3c64f47dcafb5eb7848e29c9bdf5ab
+Bases Loaded II - Second Season (USA),ok,96.0723,index,,96.0723,100.0,64.4444,,,,120,,8fb48d4be73928a5bba48b5ef3a937417a7935f3bb7c0a74b124bd0c08fc1527
 Famicom Jump II - Saikyou no 7 Nin (Japan),ok,96.5392,index,,96.5392,95.2637,8.8889,,,,120,,e8914e73c2c2e6ddc2bd4021eaf215e446fba70e5561021cb83250adcfa949fe
+Moero!! Pro Yakyuu '88 - Ketteiban (Japan),ok,96.6752,index,,96.6752,100.0,45.5556,,,,120,,17bae5f960bb2e65a39d3a2a398b85c69623063653d98826b9f0963a3852a7f6
 NES Open Tournament Golf (Europe),ok,96.8586,index,,96.8586,95.9952,,,,,120,,c56cac5728c7a4cbbc35476b9832752e3fa28b62cc94df622d2e6b02e86520d1
 Bubble Bobble (Europe),ok,97.3523,index,,97.3523,97.2886,,,,,120,,5e7e049beb5c8404819c7ed270b9d6d217cfe390cfceb0236f35babca307bb36
 Bubble Bobble (Europe) (Virtual Console),ok,97.3523,index,,97.3523,97.2886,,,,,120,,640519eb068e6d1339cbf7b1d0703fd7160b843e0a4272a9140a2db96dc014b4
@@ -74,8 +84,6 @@ Nangoku Shirei!! - Spy vs Spy (Japan),ok,98.7979,index,,98.7979,0.0,8.8889,,,,12
 Snow Brothers (Europe),ok,98.8062,index,,98.8062,98.8062,,,,,120,,19ce3b13988736b650a9fbd74e6ded0467f3322bc247849583a8d5f4f6169b0a
 Side Pocket (Europe),ok,98.863,index,,98.863,98.0375,,,,,120,,06e17801d41f6f452001d97c61c519fbfbf533f080b7bdef3f4e7d40800b90e2
 Metroid (USA),ok,98.8798,index,,98.8798,90.2311,0.0,,,,120,,88ad02b0b53012712f3c773a62073847551cec191aeda5d3ec19b22b594640eb
-Kyuukyoku Harikiri Stadium (Japan),ok,98.8855,index,,98.8855,98.8704,0.0,,,,120,,02054ad883d7ae0879790d1f9d17233b69b713f186f44afbe7a36efd1b990ced
-Kyuukyoku Harikiri Stadium - '88 Senshu Shin Data Version (Japan),ok,98.8855,index,,98.8855,98.8704,0.0,,,,120,,5d85562d2b0d26b0ce158cb41d5f7bb2697527d956d62aac0a18c186c608005f
 Stadium Events (Europe),ok,98.8953,index,,98.8953,98.8975,,,,,120,,4b6876b04b5609402576aff52a83a430a52e4b4cd74238fd9c949cfd2f766f34
 "Kung Fu (Europe, Hong Kong) (En)",ok,98.9108,index,,98.9108,98.9108,,,,,120,,c0f77647578744c44f9d511520f3beaad233edf024b657694e6e769c3605f3eb
 Adventures in the Magic Kingdom (Europe),ok,98.9174,index,,98.9174,98.9174,0.0,,,,120,,97b83e9ca58cb3cd3b4abf85c95621e8d5b46301089a8ce42888b06af20b4e1a
@@ -114,6 +122,7 @@ Robin Hood - Prince of Thieves (USA),ok,99.2834,index,,99.2834,100.0,98.8889,,,,
 Robin Hood - Prince of Thieves (USA) (Rev 1),ok,99.2834,index,,99.2834,100.0,98.8889,,,,120,,7ee8f73e18c6cfa41348f900a2c09069aa3c4cbc2818ccfdbe599e8edcc8c2ed
 Solomon's Key 2 (Europe),ok,99.2935,index,,99.2935,98.8294,,,,,120,,767ef3a5a9c7ad0d3a3ff6d94f0c2055096d37e414b86a7ae9c870fe36c56435
 Shadow Warriors - Ninja Gaiden (Europe),ok,99.297,index,,99.297,99.2728,,,,,120,,45e88423cdb8135a8dcb9d370b77e85d8006fe324732d2740664f7fff127665b
+Karate Champ (USA) (Rev 1),ok,99.3103,index,,99.3103,98.2601,21.1111,,,,120,,76d3d06e577b2a9468529cbee18ce4d76f3ddc54a289c97094612888e2b49853
 Felix the Cat (Europe) (Hudson),ok,99.3162,index,,99.3162,99.3525,,,,,120,,711795468f8fd2e59dc570fecdcd24a122549fd05e70c5208624e4723917ab79
 Track & Field II (Europe),ok,99.3226,index,,99.3226,99.3226,,,,,120,,79395706376ca037c9d92fe02950a73400d0d46da2ce2b13152138f96711b34c
 Ghostbusters (Japan),ok,99.3493,index,,99.3493,100.0,97.7778,,,,120,,23b5922f4482de4d73bc153f44e13000f6a45c4b455afcdb9f5a49b4edac3e21
@@ -151,6 +160,8 @@ Kirby's Adventure (France),ok,99.6443,index,,99.6443,99.7078,,,,,120,,2b54f8cf59
 Kirby's Adventure (Germany),ok,99.6443,index,,99.6443,99.7078,,,,,120,,37ef7df4f5962dbde4a57a6401cbc153a04a609fa0715bdb5b3c45901e6933a3
 To the Earth (Europe),ok,99.6562,index,,99.6562,98.9523,,,,,120,,246437916059621deb399cf957745783c6737d364dfcfdadad167639c7e42598
 Adventure Island Classic (Europe),ok,99.6609,index,,99.6609,99.6181,0.0,,,,120,,8b25fa8283a926647baad1048a47967821b797873903731177ec507002d93a42
+Highway Star (Japan) (En) (Famicom 3D System),ok,99.6625,index,,99.6625,100.0,76.6667,,,,120,,10d959634397ef11af360782e15b31a8980cab866683fe01da10895a3d6b4972
+Highway Star (Japan) (Famicom 3D System),ok,99.6625,index,,99.6625,100.0,76.6667,,,,120,,10d959634397ef11af360782e15b31a8980cab866683fe01da10895a3d6b4972
 Ghostbusters (USA),ok,99.6643,index,,99.6643,100.0,97.7778,,,,120,,6c553820bd9b56b60362564257336e09896bd9a76c62f6e1aed75500874ab58a
 Final Fantasy (Japan) (Rev 1),ok,99.6684,index,,99.6684,0.0,50.0,,,,120,,3991995d99ada6bd2f9a9c9abf522d1d890c5f1df55b051c90f1e71e2fd5b5af
 McDonaldland (Europe),ok,99.6804,index,,99.6804,99.5119,,,,,120,,cf5618a66ccf284300612a07ca080e12a7b6c659eb3d7ae1779d5d4ec72cae6f
@@ -164,13 +175,13 @@ Final Fantasy (Japan) (Rev 1) (3DS Virtual Console),ok,99.7145,index,,99.7145,10
 Shin Moero!! Pro Yakyuu (Japan),ok,99.7174,index,,99.7174,99.5345,33.3333,,,,120,,85b517abb2c584555b6289df5b350d3877c3d2bd8e4b6410363873e4cb151f74
 SD Gundam Gaiden - Knight Gundam Monogatari 2 - Hikari no Knight (Japan),ok,99.7192,index,,99.7192,0.0,60.0,,,,120,,7b01e9f433e47f82fdc1aca41c9e3e192ba2c28366d165010fdde6c5a739674b
 Eliminator Boat Duel (USA),ok,99.7201,index,,99.7201,100.0,95.5556,,,,120,,64eb235324a3ea404eee3260f4f8bc7e8e7ba48cd3e1e0d88befc5c2cbf6edc5
-Mirai Shinwa Jarvas (Japan),ok,99.7257,index,,99.7257,87.6562,97.7778,,,,120,,f43b1fb5efe1940807cb1d4cfa61ba90e4fc8cdc2323a6daf77ef3cc4ec00c32
 Mighty Bomb Jack (Europe),ok,99.7277,index,,99.7277,99.7277,,,,,120,,8f83c71d30c871c1eb4d1b22268ab311952d19ae33ff5ec61bf8b0ba67ca7b2c
 "Adventures of Bayou Billy, The (USA)",ok,99.7314,index,,99.7314,99.6419,0.0,,,,120,,3ea11f1d4df0ed63aabec579c01b5e9cb12cfe7c3b40028cab317cbf23567ca5
 "Adventures of Bayou Billy, The (USA) (Virtual Console)",ok,99.7314,index,,99.7314,99.6419,0.0,,,,120,,4174612b9a01a65811cb081d530f3acff7529347595464dbfec18838d5fc92dc
 Mario & Yoshi (Europe),ok,99.7446,index,,99.7446,0.0,,,,,120,,eaa0f715696fe3767ceb7a18a6772af0a4a8883663c24f2108b66c67c20f800f
 Double Dragon II - The Revenge (Europe),ok,99.745,index,,99.745,99.1001,,,,,120,,e2b6c1cbd8d9fd0318c76cacbda1b47fce1e4cade38ab775df62810f1eeaa57f
 Bakushou!! Jinsei Gekijou (Japan),ok,99.7828,index,,99.7828,0.0,82.2222,,,,120,,014e6e20385eae9479a3d3a5f35c1bc81a85a75b491bd0dc1563112743cd41bc
+Mega Man 2 (USA) (Virtual Console),ok,99.795,index,,99.795,100.0,93.3333,,,,120,,70c530a45bc09d52674b3b60da8097e556c31c7140ae456434530120994d79c0
 Overlord (USA),ok,99.7964,index,,99.7964,100.0,98.8889,,,,120,,e531bb2f88870c328708decc2eb687ff064a44749208767bbf3bdab8363bccf9
 Super Mario Bros. (Europe),ok,99.7999,index,,99.7999,99.7908,,,,,120,,ff69421b584ce898b3d4b3ab57202900c079c45cdface84d654d0368ad796ffe
 Super Mario Bros. - 25th Anniversary (Australia) (Virtual Console),ok,99.7999,index,,99.7999,99.7908,,,,,120,,cac8c06d9058442c6a2183f742276635b7509606068a72979f0fba454d538709
@@ -220,6 +231,13 @@ Turbo Racing (Europe),ok,99.9342,index,,99.9342,99.9203,,,,,120,,afd1dcc0886ad16
 Golf (Europe),ok,99.9386,index,,99.9386,99.9386,,,,,120,,be298e3a3c693dec7779087f14070dad5e5d7e90ed6bc1245f4353a6080ed995
 Golf (Europe) (Animal Crossing),ok,99.9386,index,,99.9386,99.9386,,,,,120,,295a507fe84ef03b58a4039fb71d532d906b5795985a99ee2a2e6a61b9554d65
 Golf (Europe) (GameCube Edition),ok,99.9386,index,,99.9386,99.9386,,,,,120,,295a507fe84ef03b58a4039fb71d532d906b5795985a99ee2a2e6a61b9554d65
+Days of Thunder (USA),ok,99.9391,index,,99.9391,0.0,94.4444,,,,120,,206e1781c684dc46c3f0561a7ac2c40992560d600c36662497b262148ec509d5
+Pac-Man (Japan) (En),ok,99.9398,index,,99.9398,99.9398,0.0,,,,120,,69887e4bbec540e1c1946a0d4b7263fc45c2e1822ce265339bbee3b2c7eb0a3b
+Pac-Man (Japan) (En) (Rev 1),ok,99.9398,index,,99.9398,99.9398,0.0,,,,120,,31f1cbd45f465cfdacd1f7f8c6c960472710b3b7f494c513e3ee8a319d07b547
+"Pac-Man (World) (Rev 1) (Namcot Collection, Namco Museum Archives Vol 1)",ok,99.9398,index,,99.9398,99.9398,0.0,,,,120,,9c1bca9a4b2cf8c980d9b21b46413f1a85b8b3b15e2ca8d3629a96f076957226
+Mega Man 2 (Europe) (Virtual Console),ok,99.9403,index,,99.9403,100.0,,,,,120,,b93381a55e8703b01e964ddf4af3a1fc1e43b3be7ebd0baab768f8a25f7c10a1
+Mega Man 2 (World) (Mega Man Legacy Collection),ok,99.9417,index,,99.9417,100.0,96.6667,,,,120,,c3eb636aafc683616fede944e0365da7e69147edaa53608f3138aab19036fbe0
+Marble Madness (USA),ok,99.9418,index,,99.9418,100.0,86.6667,,,,120,,1cb316770b2127666b412034a508f8209c1f1520a2bf751fea8fb300628cd91d
 Snake's Revenge (Europe),ok,99.9469,index,,99.9469,99.9469,,,,,120,,d221b4c7d16d2f7943713b9f72876d239d37b22c0bd798e5ca4fee9c6c6e5015
 Skate or Die 2 - The Search for Double Trouble (USA),ok,99.9479,index,,99.9479,99.9479,0.0,,,,120,,8268cfc29f1be3fa7cf2ade7d9aedf04a6af7ba03019faf44a97305e285f32a8
 Super Spike V'Ball (Europe),ok,99.9499,index,,99.9499,0.0,,,,,120,,7259828c1f14ebaf1116538886a6a675293945a9ae74722ccecb1a37ab0ba980
@@ -234,6 +252,8 @@ Sangokushi (Japan),ok,99.9584,index,,99.9584,100.0,95.5556,,,,120,,e77a1bfb16aa8
 Final Fantasy (USA) (Virtual Console),ok,99.96,index,,99.96,100.0,92.2222,,,,120,,d252340651ea0c3ef1917f01b18c8569dd77561c21c39b0b97856b52c4d98275
 Faxanadu (Europe),ok,99.9602,index,,99.9602,99.9602,,,,,120,,e0ea389edb0a38c9a33567a759ca0eee36c3caf3e0107ecc39d4012d838bdb4f
 Power Blade (Europe),ok,99.9602,index,,99.9602,99.9602,,,,,120,,f5981f98175bb053e0cb33c01ab04a72e24fcc1d461d6c2af654c02b876f75c2
+Super Arabian (Japan),ok,99.9626,index,,99.9626,99.9626,0.0,,,,120,,ded5347d6c3e3b40eefc3513f8048295db00a2cb09a06834ce6d8105b5d98c68
+Super Arabian (Japan) (En),ok,99.9626,index,,99.9626,99.9626,0.0,,,,120,,ded5347d6c3e3b40eefc3513f8048295db00a2cb09a06834ce6d8105b5d98c68
 Parodius Da! (Japan),ok,99.9634,index,,99.9634,0.0,80.0,,,,120,,ef1dd05ad5b6095d1d8e9a9f81fcb549b5cf0248779d4e76eb7bd9b139de4c9a
 Dai-2-ji Super Robot Taisen (Japan),ok,99.9637,index,,99.9637,100.0,68.8889,,,,120,,f82518acfba7856e3772c5016e2a99e975f65cc2cfd452827445b8605d0c4893
 Crayon Shin-chan - Ora to Poi Poi (Japan),ok,99.9657,index,,99.9657,100.0,88.8889,,,,120,,afd326344d99a398397747f94ddf47c2560ab8e0c6a0058bd187591d3e55b90a
@@ -248,6 +268,9 @@ Ghostbusters II (USA),ok,99.9786,index,,99.9786,100.0,77.7778,,,,120,,bea3e8e384
 My Life My Love - Boku no Yume - Watashi no Negai (Japan),ok,99.9789,index,,99.9789,99.8828,77.7778,,,,120,,b362bb4179c091e26d064b7285e632778642750f8fce9b2c59c95dc4b780ff8f
 Tiger-Heli (USA),ok,99.9813,index,,99.9813,100.0,98.8889,,,,120,,9d8f8976f71e9d2250192117a19da4f828d948be9306511776274808ae8d370b
 Tiger-Heli (USA) (Rev 1) (Possible Proto),ok,99.9813,index,,99.9813,100.0,98.8889,,,,120,,9a5bd5ab7f52ee569392b84689fcdcef88bc40cad74eef1fcab4f9b4b3acf1ed
+Firework Thrower Kantaro's 53 Stations of the Toukaido (World),ok,99.982,index,,99.982,100.0,87.7778,,,,120,,f2b42d512a3f9e11c5a2d9ac8b7ff29780f12b7bb704f548d463e5f49a1e7753
+Kanshakudama Nage Kantarou no Toukaidou Gojuusan Tsugi (Japan),ok,99.982,index,,99.982,100.0,87.7778,,,,120,,adb2f6ccd04918a545a5ff5ff0b76a24ca371fa71c9e47c4acc57771dc79dfc9
+Gambler Jiko Chuushinha 2 (Japan),ok,99.9821,index,,99.9821,100.0,98.8889,,,,120,,ad8866de36113694888c045a5d37b60e38bb570764aa3c226145e5b3f38d67d0
 Bloody Warriors - Shan-Go no Gyakushuu (Japan),ok,99.9826,index,,99.9826,100.0,83.3333,,,,120,,71f9ab0bd73e747b4398b9d707673568f0a2643be2ff4c832423aa6da9840a85
 Tiger-Heli (Japan),ok,99.9827,index,,99.9827,100.0,98.8889,,,,120,,fa9c32b711ed8ae3b9393d8e301da8035b5dae7d26238bd72b224ebc8dee1591
 Ghost'n Goblins (Europe),ok,99.9843,index,,99.9843,99.917,,,,,120,,124bd02d60e60fb568ebb2560b2c1d876f65364b30ba9478d20bdd27bb07ec44
@@ -262,6 +285,7 @@ Blades of Steel (Europe) (Virtual Console),ok,99.9919,index,,99.9919,100.0,,,,,1
 Uchuusen Cosmo Carrier (Japan),ok,99.9928,index,,99.9928,99.9935,12.2222,,,,120,,6106f6a1cb640b0d4934dab33d5b3a6d6a5bd1155fc1aecfd49db071ea498827
 Ai Sensei no Oshiete - Watashi no Hoshi (Japan),ok,99.9929,index,,99.9929,100.0,87.7778,,,,120,,25272a77adf2ae52088f5642e47f8d28925fed66f4dc0fa4a7f37af2ce9c3569
 Terminator 2 - Judgment Day (USA),ok,99.9931,index,,99.9931,100.0,93.3333,,,,120,,a2f813d566ddfbb773a479703b6eebcb13a6e228f878fefedf7f85ea5e87ecec
+Defender of the Crown (USA),ok,99.9935,index,,99.9935,99.9935,0.0,,,,120,,4a3f7bfea248cc7bcd874422c5853d7b0b106250b22a91ce62410d145a421140
 Super Mario Bros. 3 (Japan) (Rev 1),ok,99.9936,index,,99.9936,99.987,67.7778,,,,120,,408ed4586a8e5177e7597f265cf2e44dbbf78552338bc9ecda33f6ffedf70ec9
 Super Mario Bros. 3 (Japan) (Rev 1) (Virtual Console),ok,99.9936,index,,99.9936,99.987,67.7778,,,,120,,2075de1745e3864f3d54a1e0970ba8a2f7a333855806b51ea46064172e9dda2d
 Racer Mini Yonku - Japan Cup (Japan),ok,99.994,index,,99.994,99.9951,25.5556,,,,120,,21013722cab63145aadaf9dab913713f6f22a272e9a8c81cea9372cf0c9fff23
@@ -276,6 +300,7 @@ Family Trainer 6 - Manhattan Police (Japan) (En),ok,99.9954,index,,99.9954,100.0
 Super Mario Bros. 3 (USA),ok,99.9961,index,,99.9961,100.0,64.4444,,,,120,,c183811f6ce3a63ec59fc949a89b02141b779814276506de561fe1f8e85c94e4
 Super Mario Bros. 3 (USA) (Rev 1),ok,99.9961,index,,99.9961,100.0,64.4444,,,,120,,1ddc4b429490e298c05fa70389034107c0cb50f671c7c1baaa3f228224afc2e9
 Super Mario Bros. 3 (USA) (Rev 1) (Virtual Console),ok,99.9961,index,,99.9961,100.0,64.4444,,,,120,,b1dd81c6a5e217890d31815ffa81701e33cc34d3c732d5e2cf907bb436cecfde
+Bakushou!! Ai no Gekijou (Japan),ok,99.9964,index,,99.9964,100.0,91.1111,,,,120,,0b55ca83c653668156de773b7b6ab5087ed70f218156cee0cd79dbc2100fb51c
 Batman - Return of the Joker (Europe),ok,99.9966,index,,99.9966,100.0,,,,,120,,bd99d253db629de3fafccdf2445f5e061a619a3c271a696521987f8a8c5b7524
 Maniac Mansion (Europe),ok,99.9967,index,,99.9967,99.9967,,,,,120,,0ee4e6c7f2443641d8eb964b6f0a800f8493c7f0aed6cba0511badf2b068407a
 Maniac Mansion (France),ok,99.9967,index,,99.9967,99.9967,,,,,120,,287986c8e1c9bc1057439bd3b3f98c28e571b4e1c86d46906763d294f0d51c54
@@ -324,7 +349,10 @@ Crisis Force (Japan) (En),ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,,4fa8fd
 Dragon Ball Z Gaiden - Saiya Jin Zetsumetsu Keikaku (Japan),ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,,a6216f54d95dd5536183def1f6de5d3aa0f9b7106f924cf0b28a9aaa74c3f6ad
 Hana no Star Kaidou (Japan),ok,99.9999,index,,99.9999,100.0,96.6667,,,,120,,7a20de61ae1343e3f7ba81c7167e50374e0060099e08e4257c74fc25972b2463
 Hana no Star Kaidou (Japan) (En),ok,99.9999,index,,99.9999,100.0,96.6667,,,,120,,7a20de61ae1343e3f7ba81c7167e50374e0060099e08e4257c74fc25972b2463
+Indiana Jones and the Last Crusade (USA),ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,,96a8dab4df9cb14656cbcab99c49938c78cbae2db9d9f0fa52002e9759f181f6
+Indiana Jones and the Last Crusade (USA) (Taito),ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,,96a8dab4df9cb14656cbcab99c49938c78cbae2db9d9f0fa52002e9759f181f6
 Ripple Island (Japan),ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,,59e95d78ca2f8ac08de708460098fdefa093c2eeb31d7aac99d9def3eeeec996
+"Rocketeer, The (USA)",ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,,d6e455164bc1574d0a0e3df97a0d963f9f1b280844cb459dee2a4e14712ef324
 Teenage Mutant Ninja Turtles 2 - The Manhattan Project (Japan) (The Cowabunga Collection),ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,core renders a blank frame (mapper not implemented or boot failure),a385990c223b1290d1a509631893b79dc18eab0ad0e105af6730f50be52dd964
 Zoids - Chuuou Tairiku no Tatakai (Japan),ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,,2bc33775d37ba4c83fbd9eedc6747972b0f43da196a43c35f767d7e669dd8f18
 Zoids - Chuuou Tairiku no Tatakai (Japan) (Rev 1),ok,99.9999,index,,99.9999,100.0,98.8889,,,,120,,141e75aa110476695745c516b8b7c4040b270c4ff10557f98d5a5f4cc01080a0
@@ -336,7 +364,17 @@ Athena (USA),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames exc
 Bionic Commando (USA) (Capcom Classics Mini Mix),unmeasured,,index,,,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),5c38e24ae0c7ce8b0447ddd87dbd06590159148c382a754cbb0c06245967dd42
 Bionic Commando (USA) (Capcom Classics Mini Mix) [b],unmeasured,,index,,,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),5c38e24ae0c7ce8b0447ddd87dbd06590159148c382a754cbb0c06245967dd42
 Controller Test Program (Japan) (En) (Test Program),error,,final-frame pixel,,,,,,,,120,"ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400",4fc1bf2a637db5aa792aec9e8cb4fb8ed8af607b2fa1f5b78b1f10dd0c331af4
+Data East All-Star Collection (USA) (Retro-Bit),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),284746c32d129fa00e25a44d74a353a4c5f41b2e11361e4412af0a65d9006775
 David Crane's A Boy and His Blob - Trouble on Blobolonia (USA) (Limited Run Games),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),d7b8e261a39baf17adc59cf92c40279f83e0268e02375f7bba1ed181bb2b8121
+Exploding Fist (USA),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),36ecacbe03c80475c3ce1d52d70d6ffbcd78c6fee5922ea37fd39a4a6023ff1f
+FamicomBox (Japan) (Menu Cart),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),39e92d423830667f5dbbf7bb886180654e9c4e4f77e716721c40cb6f68a8aaec
+FamicomStation (Japan) (Menu Cart),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),7afa668bec61fab32aa9a6d6f20c099cfa2dc10c06b9fb7473a74d16a64f8a37
+Family BASIC (Japan),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),117021596110014c794490ec9204b0553eee65c40b8ec1f87838f9942d629684
+Family BASIC (Japan) (v1.0),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),117021596110014c794490ec9204b0553eee65c40b8ec1f87838f9942d629684
+Family BASIC (Japan) (v2.0),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),14d84486edfe673f34e81ae8523e825eeb340cefa17fa714f742c7279e6de0da
+Family BASIC (Japan) (v2.1),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),ee7e765495e34a10aabe24f2364dd6ff5549bd89cb46968daec9a8a342358363
+Family BASIC v2.0 (Japan),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),14d84486edfe673f34e81ae8523e825eeb340cefa17fa714f742c7279e6de0da
+Family BASIC v2.1 (Japan),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),ee7e765495e34a10aabe24f2364dd6ff5549bd89cb46968daec9a8a342358363
 Fleet Commander (Japan),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),02a25d3c49d3dd777b49faffa537d5a076a2c183b8616c74f203374be6d87d43
 Galaxian (Japan),error,,final-frame pixel,,,,,,,,120,"ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400",1188cedf84657769f19daef474d9a20e7c2d16f9c5c5998d5baab59f74f3613e
 Galaxian (Japan) (En),error,,final-frame pixel,,,,,,,,120,"ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400",1188cedf84657769f19daef474d9a20e7c2d16f9c5c5998d5baab59f74f3613e
@@ -350,20 +388,23 @@ Kyuukyoku Harikiri Koushien (Japan),error,0.0,index,,0.0,0.0,0.0,,,,120,ares cap
 Kyuukyoku Harikiri Stadium - Heisei Gannen Ban (Japan),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),daaa037724ca8b31f2d29c8cf7f2b9cb57ea61e59cd738f2218ef9634f8e874c
 Kyuukyoku Harikiri Stadium III (Japan),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),f45dce70039d7c3fef8d9e66d5317f1ab8e87d71b4e6f8485173af4c762988bf
 Maniac Mansion (USA) (Limited Run Games),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),3465bdbc3541c7223df074ac27558eaa8ac730925e6f2b4bd393a3de1a89ca8c
+Metal Storm (World) (Retro-Bit),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),8825bcf8988f6d7607ea30756c59894691193bf6a6fb8d3fe60b1fe1e7c726cd
 Mighty Final Fight (USA) (Capcom Classics Mini Mix),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),9434bc1353a42e34582af71987e07d0b497e5b7ef68bfa97f1b24ae76726df7a
 NHK Gakuen - Space School - Sansu 5 Nen (Jou) (Japan),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),46bdf8ba5192484dba764109f1a992d9cab3d48773a9ab76470ea76cc6253830
 NHK Gakuen - Space School - Sansu 6 Nen (Ge) (Japan),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),dccfe53e7d30c86c3263c9cf24f926e1ace59ce24cc34ba6832f7b61798f4c76
 NHK Gakuen - Space School - Sansu 6 Nen (Jou) (Japan),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),81e14e90ad0809699b653b101d5fffeb41fddb4e3b50ac7ffd29f9969424abb4
+"Ninja JaJaMaru - The Ninja Skill Book (USA, Europe) (Ninja JaJaMaru Retro Collection) (Switch)",unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),21de6d1159f28ec9e5eed5f61d5c22f1163aa29e9ef0928393a823fac6f944eb
 Nintendo Campus Challenge 1991 (USA) (Competition Cart) [b],error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),ef84049ce8ff2cab27b646d1ec543fa36ab347d7c8c1fcac0ab553cd2e883e6e
 Nintendo World Championships 1990 (USA) (Competition Cart),error,4.2084,index,,4.2084,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),82580d1138b1ca32be61827f8a5438647f3d3f74e9ca4289e181ec48b13a27fc
+Playbox BASIC (Japan),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),77548f0dd7916879f4502699ea96e5fc3a03884fbb634f4f01d58844f63791d2
+Playbox BASIC (Japan) (Sample),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),9744b07fbad7962a8df772d94dc377fa7dd7a22624a42d7ac6d159d906e76880
 Rod Land (World) (Retro-Bit) (256KiB),unmeasured,,index,,,0.0,,,,,120,no scored frames (all frames excluded),ae440f1f5cee5714f00b34145a843fdc8c8c4af4d22a690ac14622487ad86b60
 Rod Land (World) (Retro-Bit) (512KiB),unmeasured,,index,,,0.0,,,,,120,no scored frames (all frames excluded),6cac196c56e0cf15e1e458a8627762d929ac4cac8623de5ef15ed3cdd99a05c1
 S.C.A.T. - Special Cybernetic Attack Team (USA) (Limited Run Games),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),73592519c1075a6e11482f7eec85dd4211ad7e4153631cfe320205428ef94903
 SD Keiji - Blader (Japan),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),a7696cba5c42c7be1b89b52b478647b08930226a391c60aeefcb31bc36ff6524
 Shadow of the Ninja (USA) (Limited Run Games),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),1f4f1521b6fe9ec35ec9cf33166b46f7aad0acbe495dfffbf021c76e87664b9c
+Star Wars - The Empire Strikes Back (USA) (Limited Run Games),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),e62049b8a2ae9213cc808ad137989a29ebf9b14888732ba7cb4de9222879bfdd
 Strider (USA) (Capcom Classics Mini Mix),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),63bc32fcf4d36c5732edbcdf727b6aa31be8fbed8d8804b84a1fb16213c8de3f
-Target - Renegade (USA),error,87.0083,index,,87.0083,0.0,7.7778,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),0c61a80dfcaacfa2b36a4f89ae9fa185b10a823fdca585aa8d23978191546265
-Target - Renegade (World) (Evercade),error,87.0083,index,,87.0083,0.0,7.7778,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),13f2485d5f4331e416471b73fab9a3a8c14e9b19b046b2295bc0a92874401544
 Thunderbolt Fighting Plane (World) (QUByte Classics),error,0.0,index,,0.0,0.0,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),e9fa5846aab0fcdc30595c88071c09893dfa33c62d19483fba796e59a5e97ef9
 Total Recall (Europe),error,91.3626,index,,91.3626,0.0,,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),8b4b709a8a3040907c19847b96578e562bb3b2328faeb406dfc688bcd7554677
 Ultima - Warriors of Destiny (USA),error,96.0938,index,,96.0938,96.0938,0.0,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),43bc37291f55ab612cdbd3ed8917aa40913b38e7e4f6ceffe3366e968cbeb9ab
