@@ -509,6 +509,51 @@ Recommended: stop tracing Doraemon individually. If it is pursued again, the pro
 frame-synchronised state diff (dump CPU RAM + PPU registers at the end of each frame on both sides and
 find the first frame whose state differs), not another single-signal probe.
 
+### Frame-synchronised state diff built and run (2026-12-01)
+
+`tools/ares-nes-accuracy/frame_state_diff.py` with a canonical 2112-byte per-frame record on both
+engines (CPU work RAM, palette RAM, `$2000`/`$2001`/`$2002` shadows, scroll and loopy latches,
+mirroring). unko: hidden `--frame-state`; ares: `ARES_FRAME_STATE`, folded into the committed probe
+patch. Merged as `261a6140`.
+
+Doraemon Rev 1, 20 frames, compared from frame 3:
+
+```
+status:   identical throughout
+cgram:    first differs at frame 16
+ctrl:     first differs at frame  6
+mask:     first differs at frame  4
+scroll_y / loopy_v_lo / loopy_t_hi: first differ at frame 10
+ram:      differs from frame 3, but that is the power-on seed (unko deterministic
+          random vs ares 0xFF) and is expected, not evidence
+mirroring: always differs because ares' field is written as 0 (no generic board
+          getter) - a known limitation of the dump, documented
+```
+
+Register values around the divergence:
+
+```
+frame  ares ctrl/mask   unko ctrl/mask
+  2      10 / 06          00 / 00
+  3      10 / 06          10 / 06
+  4      10 / 00          10 / 06
+  6      10 / 00          90 / 06
+ 10-17   10 / 06-00       90 / 06, scroll_y 02
+```
+
+Neither engine has `$2001` bits 3-4 set at these frames, so **rendering is disabled** and the screen is
+the backdrop colour on both — which is exactly why the video hashes match through frame 16 despite the
+registers already differing. unko reaches `ctrl = 0x90` (NMI + `$1000` background pattern table) while
+ares stays at `0x10`, and unko's `mask` never changes after frame 3 while ares toggles it.
+
+So the state diff confirms a **code-path divergence from frame 2-4**, before any upload or bank switch,
+and shows it in `$2000`/`$2001` values. It does not yet name the RAM byte that drives it — the RAM field
+is dominated by the power-on seed, and the tool reports RAM first.
+
+Next step: seed both engines identically for this comparison (run unko with `RamClear::Fill` so work RAM
+starts at `0xFF` like ares) and re-diff; the RAM field then becomes meaningful and should name the byte
+whose value differs at frame 2.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
