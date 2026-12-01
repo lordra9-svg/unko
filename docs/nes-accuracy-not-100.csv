@@ -5,7 +5,6 @@ Chou-Wakusei Senki - MetaFight (Japan) (En) (Virtual Console),ok,0.0,index,,0.0,
 Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console),ok,0.0,index,,0.0,0.0,0.0,,,,120,,39344d078cb1b38d27fe288d6f8e910d9dd42781b5eb2b06ac7d77661feb59c6
 Doraemon (Japan) (Rev 1),ok,0.0,index,,0.0,0.0,0.0,,,,120,,842318dbe28483982f6a67fad66cc3d82c7eaea517d37a1e7ef4501a80f0b7e5
 Kid Dracula (World) (Castlevania Anniversary Collection),ok,0.0,index,,0.0,0.0,0.0,,,,120,,da3981562721db98dbb306ccb9d22b49ce5f3be75f6a9be629298ef23f29df37
-Star Wars (USA) (Limited Run Games),ok,0.0,index,,0.0,0.0,0.0,,,,120,,7dcf778d2efd8ac9ecb4995d865d39051ed0091257b902a2120d73aedf89ddef
 Tokoro-san no Mamoru mo Semeru mo (Japan),ok,38.3271,index,,38.3271,100.0,33.3333,,,,120,,4994d4be777dc60f131ed2c74e302485eb955af260055d2925fd999ca8f56dd0
 Super Pitfall (USA),ok,41.4903,index,,41.4903,0.0,30.0,,,,120,,e76fbb3c60152d45c734ddb81648ac328dd7783d18e2d308945db542f4881ca5
 Super Pitfall (Japan),ok,41.5467,index,,41.5467,0.0,30.0,,,,120,,a84b17bd8f6648da1e119bcff245caaa5a31a87f79eb3e6de7dad44caccb9845
@@ -402,6 +401,7 @@ Rod Land (World) (Retro-Bit) (512KiB),unmeasured,,index,,,0.0,,,,,120,no scored 
 S.C.A.T. - Special Cybernetic Attack Team (USA) (Limited Run Games),error,,index,,,,,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),73592519c1075a6e11482f7eec85dd4211ad7e4153631cfe320205428ef94903
 SD Keiji - Blader (Japan),error,,index,,,,,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),a7696cba5c42c7be1b89b52b478647b08930226a391c60aeefcb31bc36ff6524
 Shadow of the Ninja (USA) (Limited Run Games),error,,index,,,,,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),1f4f1521b6fe9ec35ec9cf33166b46f7aad0acbe495dfffbf021c76e87664b9c
+Star Wars (USA) (Limited Run Games),error,,index,,,,,,,,120,"oracle cannot run this board: mapper 268 is unimplemented in ares, which enters at $FFFF instead of the ROM reset vector $DAC7 (unko). Any score against it is meaningless; unko executes the correct vector.",7dcf778d2efd8ac9ecb4995d865d39051ed0091257b902a2120d73aedf89ddef
 Star Wars - The Empire Strikes Back (USA) (Limited Run Games),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),e62049b8a2ae9213cc808ad137989a29ebf9b14888732ba7cb4de9222879bfdd
 Strider (USA) (Capcom Classics Mini Mix),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),63bc32fcf4d36c5732edbcdf727b6aa31be8fbed8d8804b84a1fb16213c8de3f
 Thunderbolt Fighting Plane (World) (QUByte Classics),error,,index,,,,,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),e9fa5846aab0fcdc30595c88071c09893dfa33c62d19483fba796e59a5e97ef9

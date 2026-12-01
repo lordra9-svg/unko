@@ -5,17 +5,17 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 **Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.
 
 - NES archives: **7101**
-- Measured: **7049**
-- Measured with the palette-index metric: **2967**
-- Below 100% by the relevant ares metric: **356**
+- Measured: **7048**
+- Measured with the palette-index metric: **2966**
+- Below 100% by the relevant ares metric: **355**
 - Ignored tagged dumps below 100%: **1822**
-- No measurement / oracle error: **52**
+- No measurement / oracle error: **53**
 - Ignored tagged dumps with errors: **28**
 - Total needing attention: **408**
 
 | Band | Games |
 |---|---:|
-| 0-50% | 13 |
+| 0-50% | 12 |
 | 50-90% | 4 |
 | 90-99% | 71 |
 | 99-100% | 268 |
@@ -32,7 +32,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 0.00% | index | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) |
 | 0.00% | index | Doraemon (Japan) (Rev 1) |
 | 0.00% | index | Kid Dracula (World) (Castlevania Anniversary Collection) |
-| 0.00% | index | Star Wars (USA) (Limited Run Games) |
 | 38.33% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
 | 41.49% | index | Super Pitfall (USA) |
 | 41.55% | index | Super Pitfall (Japan) |
@@ -76,6 +75,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.43% | index | Fantasy Zone (Japan) (Sunsoft) |
 | 97.44% | index | Legend of Zelda, The (Europe) |
 | 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) |
+| 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
 
 ## No measurement / oracle errors
 
@@ -128,8 +128,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | S.C.A.T. - Special Cybernetic Attack Team (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | SD Keiji - Blader (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Shadow of the Ninja (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| Star Wars (USA) (Limited Run Games) | oracle cannot run this board: mapper 268 is unimplemented in ares, which enters at $FFFF instead of the ROM reset vector $DAC7 (unko). Any score against it is meaningless; unko exe |
 | Star Wars - The Empire Strikes Back (USA) (Limited Run Games) | no scored frames (all frames excluded) |
 | Strider (USA) (Capcom Classics Mini Mix) | no scored frames (all frames excluded) |
-| Thunderbolt Fighting Plane (World) (QUByte Classics) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| ... | 2 more in the CSV |
+| ... | 3 more in the CSV |
 

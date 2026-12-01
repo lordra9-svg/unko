@@ -787,6 +787,32 @@ decides to trade `vbl_nmi` parity. This is the first Doraemon interpretation tha
 and explains the whole chain (1-cycle flag visibility -> one extra poll iteration -> different main-loop
 point -> different stack -> different upload bytes -> blank screen).
 
+### The 0.000 cluster is three causes, not one (2026-12-01)
+
+Ran the validated cycle axis on the remaining 0.000 titles:
+
+| title | first divergence | cycle delta | drift | signature |
+|---|---|---:|---|---|
+| Doraemon (Rev 1) | instruction 7826, `$80CF`/`$80D4` | +1 | 0 through 16,000, 0 steps | **1-cycle `$2002` race** |
+| Kid Dracula (World) | instruction 7828, `$FCA7`/`$FCAC` | +1 | 0 through 16,000, 0 steps | **same 1-cycle race** (cycle 27397 in both, identical to Doraemon's) |
+| MetaFight (Japan) x4 | instruction 19,586, ares `$BFE8` / unko `$8000` | +4 | 0 through 19,000, 0 steps | **MMC1 bank divergence** |
+| Star Wars (USA) (LRG) | instruction 0: ares `$FFFF`, unko `$DAC7` | 0 | −2500 step | **oracle cannot run the board** |
+
+So the cluster splits three ways:
+
+1. **Doraemon + Kid Dracula (2 rows)** — the 1-cycle `$2002` flag-visibility race, the same class as the
+   accepted Tokoro-san divergence. Not fixable without trading `vbl_nmi` 12/12. *Recorded, not fixed.*
+2. **MetaFight x4** — a bank-selection divergence with zero drift, i.e. a real logic difference at
+   `$BFE5`, still unfixed. This is the only fixable member of the cluster.
+3. **Star Wars (USA) (LRG)** — this ROM is **mapper 268** (NES 2.0: `(h[8]&0x0F)<<8 | (h[7]&0xF0) |
+   (h[6]>>4)`, not the plain iNES formula I had been using). ares does not implement mapper 268, so it
+   enters at `$FFFF` instead of the ROM's reset vector `$DAC7`, and unko runs the correct vector. The
+   0.000 was therefore a **measurement against an oracle that cannot run the ROM**, not an unko defect.
+
+**Data correction:** that row is now `status: error` with an explicit note, matching the other eight
+mapper-268 campaign rows (which were already unscored or errored). `build_shortfall.py`:
+**below 100 356 -> 355**, errors 52 -> 53, measured 7,048.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
