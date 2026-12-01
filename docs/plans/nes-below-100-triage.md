@@ -750,6 +750,43 @@ each `$2002` read occurs. Drift-per-window is exactly that measurement.
 **Cost:** one ares CPU patch (a counter, no behaviour change), a Python tool with tests, and one
 comparison run. Roughly one builder task plus measurement.
 
+### Cycle-accurate comparison: Doraemon is a 1-cycle \$2002 race, not drift (2026-12-01)
+
+Built the cycle axis (`b80264c2`): both engines emit `<instruction_index> <cpu_cycle> <PC>`; unko via
+`--cycle-trace`, ares via `ARES_CYCLE_TRACE`. The ares unit was **validated, not assumed** — `clock()` is
+scheduler fixed-point time and one CPU cycle is `scalar()*rate()` ticks; the first deltas came out
+`2,2,2,4,4,6,4,3,…` matching the ROM's opcodes with zero anomalies, and both engines start at
+`0 7 8098`, so the origins align.
+
+Doraemon (Rev 1), 2 content frames, `cycle_trace_diff.py`:
+
+```
+first PC divergence at instruction 7826
+  ares: cycle 27397  PC=80CF
+  unko: cycle 27396  PC=80D4
+  cycle delta: +1
+drift: 0 through sample 16000; final drift -3; step changes: 0
+```
+
+Interpretation:
+
+- **There is no accumulated drift.** The two CPUs execute the same code at the same cycle rate; drift
+  is zero through 16,000 instructions with **zero step changes**. So this is not an interleaving defect,
+  not a lost cycle, and not a scheduling difference.
+- At instruction 7826 they are **one cycle apart** and on opposite sides of the `$2002` poll: ares at
+  `$80CF` (another `LDA $2002`), unko already at `$80D4` (the next wait loop). In other words the
+  vblank flag becomes visible to the CPU **one cycle earlier in unko**.
+
+So Doraemon's divergence is a **1-cycle `$2002` flag-visibility race**, the same class the campaign has
+already ruled on: `ppu_vbl_nmi` is 12/12 and the Tokoro-san title was accepted as a deliberate
+divergence because the hardware `$2002` race cannot satisfy both. Changing this would trade a measured
+test-suite gain for a title that the metric scores at 0.
+
+**Status: diagnosed to a 1-cycle race, not fixed, and not recommended to fix** unless the campaign
+decides to trade `vbl_nmi` parity. This is the first Doraemon interpretation that survives measurement
+and explains the whole chain (1-cycle flag visibility -> one extra poll iteration -> different main-loop
+point -> different stack -> different upload bytes -> blank screen).
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
