@@ -977,6 +977,35 @@ What is *not* proven: that the timing difference alone accounts for the full res
 Castelian's band stays wrong for the rest of the run. The chain from the first timing wobble to the
 final pixels is measured at both ends but not at every step.
 
+### The authorized ppu_vbl_nmi trade was measured and did not pay (2026-12-01)
+
+Branch feat/vbl-timing (64281d39, **not merged**) implements ares' measured $2002/NMI dot rule:
+flag set at line 241 dot 0 and visible to a read there, NMI line at dot 2, flag cleared at pre-render
+dot 0, NMI released at dot 2, and a read one dot before the set suppresses the flag. At the same CPU
+cycle unko's dot counter runs five dots ahead of ares', so the equivalent unko dots are 4 and 6.
+
+Measured with the branch binary (md5 f4911eb9):
+
+| metric | before | after |
+|---|---|---|
+| vbl_nmi_disable.nes | pass (F8 01) | **fail (F8 03)** |
+| vbl_nmi suite | 12/12 | aborts at that ROM |
+| Doraemon (Rev 1) | 0.000 | 0.000 |
+| Kid Dracula | 0.000 | 0.000 |
+| Super Turrican (Europe) | 84.082 | 84.082 |
+| Castelian (Europe) | 79.629 | 79.629 |
+| 53 same-metric control rows | — | **0 improved, 2 regressed** |
+
+The two regressions are Bionic Commando (USA) 99.999 -> 99.997 and its Beta 100.000 -> 99.996.
+
+The change *does* move the first PC divergence on Doraemon from instruction 7,826 to 41,582, and
+reduces Kid Dracula and Castelian to trace-format-only differences (ares' cycle probe omits the first
+NMI-handler instruction; handler entry cycles match). But no frame follows, so the change is not the
+fix, and on its own it is a net negative: one test ROM lost, two control rows lost, zero rows gained.
+
+Held unmerged. The trade remains authorised, but it will only be landed if a further change on top of
+it produces a demonstrated gain.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
