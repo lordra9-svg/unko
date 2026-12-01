@@ -127,6 +127,65 @@ class FrameStateDiffTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('verdict: identical', out)
 
+    def test_unavailable_one_side_is_skipped_not_reported(self):
+        # ares cannot produce mirroring, so it writes 0xFF; the pair must be
+        # skipped, not reported as a difference.
+        left = [make_record(0, registers={'mirroring': 0xFF})]
+        right = [make_record(0, registers={'mirroring': 0x03})]
+        code, out, _ = self.compare(left, right)
+        self.assertEqual(code, 0)
+        self.assertIn('verdict: identical', out)
+        self.assertNotIn('mirroring: FF vs 03', out)
+        self.assertIn(
+            'skipped: 1 field(s) unavailable (ares 1, unko 0): mirroring', out)
+
+    def test_unavailable_both_sides_is_skipped(self):
+        left = [make_record(0, registers={'mirroring': 0xFF})]
+        right = [make_record(0, registers={'mirroring': 0xFF})]
+        code, out, _ = self.compare(left, right)
+        self.assertEqual(code, 0)
+        self.assertIn('verdict: identical', out)
+        self.assertNotIn('mirroring: FF vs FF', out)
+        self.assertIn(
+            'skipped: 1 field(s) unavailable (ares 1, unko 1): mirroring', out)
+
+    def test_skipped_field_does_not_mask_a_real_difference(self):
+        left = [make_record(0, registers={'mirroring': 0xFF}),
+                make_record(1, registers={'mirroring': 0xFF})]
+        right = [make_record(0, registers={'mirroring': 0x02}),
+                 make_record(1, registers={'mirroring': 0x02},
+                             ram={0x20: 0x5A})]
+        code, out, _ = self.compare(left, right)
+        self.assertEqual(code, 1)
+        self.assertIn('first differing frame: 1', out)
+        self.assertIn('RAM $0020: 00 vs 5A', out)
+        self.assertIn(
+            'skipped: 1 field(s) unavailable (ares 1, unko 0): mirroring', out)
+
+    def test_real_ff_in_comparable_field_is_compared(self):
+        # 0xFF is a legitimate ctrl value; the sentinel only applies to fields
+        # declared unavailable, so this difference must be reported.
+        left = [make_record(0, registers={'ctrl': 0xFF})]
+        right = [make_record(0, registers={'ctrl': 0xFE})]
+        code, out, _ = self.compare(left, right)
+        self.assertEqual(code, 1)
+        self.assertIn('first differing field: ctrl: FF vs FE', out)
+        self.assertNotIn('skipped:', out)
+
+    def test_summary_reports_skipped_fields(self):
+        left = [make_record(0, registers={'mirroring': 0xFF}),
+                make_record(1, registers={'mirroring': 0xFF})]
+        right = [make_record(0, registers={'mirroring': 0x01}),
+                 make_record(1, registers={'mirroring': 0x01},
+                             ram={0x30: 0x42})]
+        code, out, _ = self.compare(left, right, mode='summary')
+        self.assertEqual(code, 1)
+        self.assertIn('first differing frame: 1', out)
+        self.assertIn('ram: 1', out)
+        self.assertIn('mirroring: skipped (unavailable)', out)
+        self.assertIn(
+            'skipped: 1 field(s) unavailable (ares 1, unko 0): mirroring', out)
+
     def test_truncated_file_is_malformed(self):
         left = [make_record(0)]
         left_path, right_path = self.paths(left, left)

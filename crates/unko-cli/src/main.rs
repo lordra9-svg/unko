@@ -1456,10 +1456,10 @@ fn usage() -> String {
             4      4     frame index (u32)
             8      2048  CPU work RAM $0000-$07FF
             2056   32    palette RAM $3F00-$3F1F
-            2088   1     PPU $2000 shadow (ctrl)
+            2088   1     canonical ctrl (bits 7-2 of $2000, bits 1-0 loopy-t nametable)
             2089   1     PPU $2001 shadow (mask)
             2090   1     PPU $2002 shadow (status, as last exposed)
-            2091   1     PPU $2005 vertical scroll latch (fine Y / scroll y)
+            2091   1     loopy-t fine Y (bits 12-14)
             2092   1     PPU $2006 loopy-v low byte
             2093   1     PPU $2006 loopy-t high byte
             2094   1     mirroring mode (0=one-low,1=one-high,2=vertical,3=horizontal)

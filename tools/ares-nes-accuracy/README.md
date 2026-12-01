@@ -92,23 +92,62 @@ text and in the `frame_state_diff.py` docstring.
 The ares hook appends from `PPU::frame()`, which runs exactly once per emulated
 frame (the same place the existing CHR/CIRAM frame dumps run). Its sources are
 `cpu.ram`, `cgram`, `ppu.io`, `ppu.scroll`, `ppu.var` and `cpu.S` (the 6502
-stack pointer). Some fields have no exact stored equivalent in ares and are
-reconstructed or zeroed:
+stack pointer).
 
-- **ctrl** is rebuilt from `io.nmiEnable`, `io.masterSelect`, `io.spriteHeight`,
-  `io.bgAddress`, `io.spriteAddress`, `io.vramIncrement` and `scroll.nametable`.
-- **mask** is rebuilt from the six `io` bits and `io.emphasis`.
-- **status** is rebuilt from `io.nmiFlag`, `io.spriteZeroHit` and
-  `sprite.spriteOverflow` (ares does not keep the last exposed `$2002` value).
-- **scroll_y** is `scroll.fineY` (fine Y, the vertical scroll latch).
-- **loopy_v_lo** is `var.address & 0xFF`; **loopy_t_hi** is `scroll.addressHi`.
-- **mirroring** is always written as `0`: the ares board interface has no
-  generic mirroring getter (each board maps CIRAM itself). Treat a mirroring
-  difference against unko as expected rather than a real divergence.
+### Field equivalence table
+
+A register field is compared only when both engines can produce the **same
+quantity**.  When one side cannot, that side writes the sentinel `0xFF` and the
+pair is skipped, never reported as a difference.  This is an explicit decision
+per field, not a blanket rule:
+
+| Off  | Field        | unko source                          | ares source                                  | Decision |
+|------|--------------|--------------------------------------|----------------------------------------------|----------|
+| 0    | magic        | `FST1`                               | `FST1`                                       | equivalent |
+| 4    | frame index  | record counter                       | `aresDbgFrame`                               | equivalent |
+| 8    | work RAM     | `cpu.ram[0x0000..0x0800]`            | `cpu.ram[0x0000..0x0800]`                    | equivalent |
+| 2056 | palette RAM  | `ppu.palette` (6-bit, mirrors)       | `cgram` (6-bit, mirrors)                     | equivalent |
+| 2088 | ctrl         | `(ctrl & 0xFC) \| ((t >> 10) & 3)`   | `io` bits 7-2 \| `scroll.nametable`          | reconstructible |
+| 2089 | mask         | `ppu.mask` (last `$2001`)            | `io` grayscale/edges/enables/emphasis        | reconstructible |
+| 2090 | status       | `ppu.status` bits 7-5 (bits 0-4 zero) | `io.nmiFlag`, `io.spriteZeroHit`, `sprite.spriteOverflow` | reconstructible |
+| 2091 | scroll fineY | `(t >> 12) & 7`                      | `scroll.fineY`                               | equivalent |
+| 2092 | loopy-v low  | `v & 0xFF`                           | `var.address & 0xFF`                         | equivalent |
+| 2093 | loopy-t high | `(t >> 8) & 0xFF` (bit 15 never set) | `scroll.addressHi` (bits 8-14)           | equivalent |
+| 2094 | mirroring    | `cart.mirroring()` (0..3)            | none — ares boards map CIRAM themselves      | **unavailable** |
+| 2095 | stack pointer| `cpu.registers.sp`                   | `cpu.S`                                      | equivalent |
+| 2096 | reserved     | zeros                                | zeros                                        | equivalent |
+
+Notes on the reconstructible rows:
+
+- **ctrl.** ares keeps bits 7-2 of `$2000` in `io`, but it does not keep a
+  separate copy of the low two nametable bits: it stores them in
+  `scroll.nametable`, which is also rewritten by a `$2006` high-byte write.
+  unko was changed to record the same canonical quantity,
+  `(ctrl & 0xFC) | ((t >> 10) & 3)`, so both sides produce identical bytes.
+  This is the *only* `$2000`-low-bit quantity ares stores.
+- **mask.** Every `$2001` bit has an exact `io` field (`io.emphasis` is 3 bits
+  placed at 5-7); unko applies its two-dot mask delay before the frame ends.
+- **status.** Only bits 5-7 exist in both engines; unko never stores bits 0-4
+  in `ppu.status` (they are synthesised on read), and ares has no stored
+  `$2002` value either, so the three stored flags are reassembled exactly.
+
+`scroll.fineY`, `var.address & 0xFF` and `scroll.addressHi` are **not**
+approximations: `scroll` is ares' loopy-t register and `var` is its loopy-v
+register, the same registers unko records.  The earlier note calling them
+reconstructions was wrong.
+
+**mirroring** is the one unavailable field.  ares' board interface has no
+generic mirroring getter, so the ares record writes `0xFF` and
+`frame_state_diff.py` reports the pair as
+`skipped: N field(s) unavailable (ares X, unko Y)` instead of a difference.
+unko keeps its real value (0..3, so it can never collide with the sentinel).
+The differ knows which fields may carry the sentinel, so a legitimate `0xFF`
+in `ctrl`, `mask`, `sp` or `loopy_v_lo` is still compared.
 
 unko's `--frames N` calls `run_frame` N times and writes N records (frame 0 is
 the power-on frame); ares' first `PPU::frame()` is frame 0 too, so the same `N`
 gives the same record count. Power-on work RAM is undefined on real hardware
 and the two engines seed it differently, so frame 0 RAM usually differs; look
 at `summary` for the first frame each field diverges in.
+
 

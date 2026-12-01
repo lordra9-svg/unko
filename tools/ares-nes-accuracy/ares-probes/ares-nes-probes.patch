@@ -250,7 +250,7 @@ index f4d8b4a..fd75cf7 100644
        writeCGRAM(address, data);
      else
 diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
-index 741f88b..32dba8d 100644
+index 741f88b..4d9a773 100644
 --- a/ares/fc/ppu/ppu.cpp
 +++ b/ares/fc/ppu/ppu.cpp
 @@ -2,6 +2,8 @@
@@ -291,7 +291,7 @@ index 741f88b..32dba8d 100644
  
    if(screen->overscan()) {
      screen->setSize(283, displayHeight());
-@@ -106,6 +130,41 @@ auto PPU::frame() -> void {
+@@ -106,6 +130,47 @@ auto PPU::frame() -> void {
    }
  
    screen->frame();
@@ -307,6 +307,9 @@ index 741f88b..32dba8d 100644
 +      rec[4] = idx; rec[5] = idx >> 8; rec[6] = idx >> 16; rec[7] = idx >> 24;
 +      for(unsigned i = 0; i < 0x800; i++) rec[8 + i] = (unsigned)cpu.ram[i];
 +      for(unsigned i = 0; i < 32; i++) rec[2056 + i] = (unsigned)cgram[i];
++      // Exact mappings only; anything ares cannot produce is 0xff.
++      // ctrl: bits 7-2 from io, bits 1-0 from the loopy-t nametable (the same
++      // canonical quantity unko records).
 +      unsigned ctrl = (io.nmiEnable ? 0x80 : 0) | (io.masterSelect ? 0x40 : 0)
 +        | (io.spriteHeight == 16 ? 0x20 : 0) | (io.bgAddress ? 0x10 : 0)
 +        | (io.spriteAddress ? 0x08 : 0) | (io.vramIncrement == 32 ? 0x04 : 0)
@@ -319,11 +322,14 @@ index 741f88b..32dba8d 100644
 +      rec[2088] = ctrl;
 +      rec[2089] = mask;
 +      rec[2090] = status;
++      // loopy-t fine Y, the same register unko reads.
 +      rec[2091] = (unsigned)scroll.fineY;
++      // loopy-v low byte and loopy-t high byte, same registers as unko.
 +      rec[2092] = (unsigned)var.address & 0xff;
-+      rec[2093] = (unsigned)scroll.addressHi;
-+      // No generic mirroring getter on the board interface; recorded as 0.
-+      rec[2094] = 0;
++      rec[2093] = (unsigned)scroll.addressHi & 0xff;
++      // No generic mirroring getter on the board interface (each board maps
++      // CIRAM itself); this side cannot produce a comparable quantity.
++      rec[2094] = 0xff;
 +      // 6502 stack pointer; distinct from the reconstructed PPU fields.
 +      rec[2095] = (unsigned)cpu.S;
 +      std::fwrite(rec, 1, sizeof(rec), f);

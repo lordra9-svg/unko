@@ -1785,16 +1785,22 @@ impl System {
     /// 4       4     frame index (u32)
     /// 8       2048  CPU work RAM $0000-$07FF
     /// 2056    32    palette RAM $3F00-$3F1F
-    /// 2088    1     PPU $2000 shadow (ctrl)
+    /// 2088    1     canonical ctrl (bits 7-2 of $2000, bits 1-0 loopy-t nametable)
     /// 2089    1     PPU $2001 shadow (mask)
     /// 2090    1     PPU $2002 shadow (status, as last exposed)
-    /// 2091    1     PPU $2005 vertical scroll latch (fine Y / scroll y)
+    /// 2091    1     loopy-t fine Y (bits 12-14)
     /// 2092    1     PPU $2006 loopy-v low byte
     /// 2093    1     PPU $2006 loopy-t high byte
     /// 2094    1     mirroring mode (0=one-low,1=one-high,2=vertical,3=horizontal)
-    /// 2095    1     reserved, zero
+    /// 2095    1     CPU stack pointer (SP)
     /// 2096    16    reserved, zero
     /// ```
+    ///
+    /// The register fields are chosen so ares can produce the same quantity.
+    /// `ctrl` bits 7-2 are the last `$2000` write and bits 1-0 come from the
+    /// loopy-t nametable (`t >> 10`), because ares stores the `$2006` address
+    /// writes in the same nametable field; see the equivalence table in
+    /// `tools/ares-nes-accuracy/README.md`.
     ///
     /// Nothing is recorded until this is called, so the disabled path costs one
     /// `Option` check per frame. Call [`System::finish_frame_state_dump`] to
@@ -1825,7 +1831,10 @@ impl System {
         record[4..8].copy_from_slice(&frame.to_le_bytes());
         record[8..8 + 0x800].copy_from_slice(&self.ram);
         record[2056..2088].copy_from_slice(&self.ppu.palette);
-        record[2088] = self.ppu.ctrl;
+        // Canonical ctrl: bits 7-2 are the last $2000 write; bits 1-0 are the
+        // loopy-t nametable, the only quantity ares keeps for the low bits
+        // (ares folds $2006 address writes into the same register).
+        record[2088] = (self.ppu.ctrl & 0xFC) | (((self.ppu.t >> 10) & 3) as u8);
         record[2089] = self.ppu.mask;
         record[2090] = self.ppu.status;
         // Fine Y is the vertical scroll latch (bits 12-14 of loopy t).
@@ -2985,6 +2994,22 @@ mod tests {
         let last = &bytes[FRAME_STATE_RECORD_LEN..];
         assert_eq!(&last[8..8 + 0x800], &system.ram[..]);
         assert_eq!(last[2095], system.cpu.registers.sp);
+    }
+
+    #[test]
+    fn frame_state_ctrl_uses_loopy_t_nametable() {
+        // Canonical ctrl keeps bits 7-2 of $2000 and takes bits 1-0 from the
+        // loopy-t nametable, the only low-bit quantity ares records.
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.start_frame_state_dump(Box::new(sink));
+        system.ppu.ctrl = 0xF0;
+        system.ppu.t = 0x0C00; // nametable bits 10-11 set, no fine Y
+        system.record_frame_state();
+        let bytes = handle.0.lock().unwrap().clone();
+        assert_eq!(bytes.len(), FRAME_STATE_RECORD_LEN);
+        assert_eq!(bytes[2088], 0xF3);
     }
 
     #[test]
