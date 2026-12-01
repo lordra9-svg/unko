@@ -710,6 +710,46 @@ change. It is a **cycle-level CPU/PPU alignment difference** that accumulates. F
 cycle-accurate PPU/CPU interleaving work, which is a different order of project from anything in this
 campaign and would need the whole revalidation as a gate.
 
+### Scoping: cycle-accurate execution comparison (2026-12-01)
+
+The instruction-index comparison showed Doraemon's first divergence is a one-iteration `$2002` poll
+wobble — a timing difference, not a branch bug. Instruction index is not enough to characterise it;
+the next instrument needs a **common cycle axis**.
+
+What each side has today:
+
+| | per-instruction cycle count | source |
+|---|---|---|
+| unko | **yes** — `exectrace` prints `(cycle, pc)` | `cycle_count`, CPU cycles since reset |
+| ares | **no** — `ARES_PC_TRACE` prints `(frame, clock(), PC)` | `clock()` is the scheduler clock (a scaled double, e.g. 1.4e17), monotonic but not a CPU cycle count |
+
+ares' `CPU::main()` runs **once per instruction**, and `Thread::create(rate)` schedules it at the CPU
+frequency, so the cycle count of an instruction is the scheduler delta between consecutive `main()`
+calls. That is recoverable without touching emulation:
+
+```
+static u64 idx = 0, prev = 0, cyc = 0;
+u64 now = clock();
+if(idx) cyc += (now - prev);      // scheduler ticks since the previous instruction
+prev = now;
+fprintf(f, "%llu %llu %04X\n", idx++, cyc, PC);
+```
+
+**Proposed tool** (`cycle_trace_diff.py`):
+- input: `(instruction_index, cpu_cycle, pc)` on both sides;
+- report: the first instruction index whose `pc` differs **and the cycle delta at that point**;
+- report cumulative **cycle drift** (`ares_cycle - unko_cycle`) per 1,000 instructions, so a divergence
+  from constant drift (interleaving difference) can be distinguished from a step change (a missed or
+  extra cycle);
+- exit 0 if the `pc` streams and the drift are identical, 1 otherwise.
+
+**Why this is the right next instrument:** the current evidence says the engines execute the same code
+but see the `$2002` flag one poll apart. The only quantity that can localise that is the cycle at which
+each `$2002` read occurs. Drift-per-window is exactly that measurement.
+
+**Cost:** one ares CPU patch (a counter, no behaviour change), a Python tool with tests, and one
+comparison run. Roughly one builder task plus measurement.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
