@@ -85,6 +85,7 @@ pub struct AccuracyCore {
     vs_input: (bool, u8, bool),
     cheats: Vec<NesCheat>,
     pending_bus_trace: Option<Box<dyn std::io::Write>>,
+    pending_frame_state: Option<Box<dyn std::io::Write>>,
 }
 
 impl AccuracyCore {
@@ -111,6 +112,7 @@ impl AccuracyCore {
             vs_input: (false, 0, true),
             cheats: Vec::new(),
             pending_bus_trace: None,
+            pending_frame_state: None,
         }
     }
 }
@@ -157,6 +159,9 @@ impl AccuracyCore {
         system.reload_work_ram();
         system.set_ppu_reset_behavior(self.ppu_reset);
         system.set_cheats(&self.cheats);
+        if let Some(writer) = self.pending_frame_state.take() {
+            system.start_frame_state_dump(writer);
+        }
         self.sample_rate = rate;
         self.system = Some(system);
         Ok(())
@@ -470,6 +475,22 @@ impl NesCore for AccuracyCore {
         self.system
             .as_mut()
             .map_or(Ok(()), System::finish_bus_trace)
+    }
+
+    fn start_frame_state_dump(&mut self, writer: Box<dyn std::io::Write>) {
+        if let Some(system) = self.system.as_mut() {
+            system.start_frame_state_dump(writer);
+        } else {
+            // No system yet: hold the writer so the next `load` installs it.
+            self.pending_frame_state = Some(writer);
+        }
+    }
+
+    fn finish_frame_state_dump(&mut self) -> std::io::Result<()> {
+        self.pending_frame_state = None;
+        self.system
+            .as_mut()
+            .map_or(Ok(()), System::finish_frame_state_dump)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

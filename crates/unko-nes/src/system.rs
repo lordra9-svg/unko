@@ -41,6 +41,19 @@ impl BusTrace {
     }
 }
 
+/// Size of one canonical frame-state record (see [`System::start_frame_state_dump`]).
+///
+/// The layout is documented on [`System::start_frame_state_dump`] and in the
+/// `unko trace --frame-state` help text.
+pub const FRAME_STATE_RECORD_LEN: usize = 2112;
+
+/// Diagnostic writer for canonical per-frame state records.
+struct FrameStateDump {
+    writer: Box<dyn Write>,
+    /// Index written into the next record.
+    frame: u32,
+}
+
 /// Per-CPU-cycle APU debug trace: `(cycle, APU channels + mix, expansion
 /// channels)`.
 #[cfg(feature = "apu-trace")]
@@ -82,6 +95,10 @@ pub struct System {
     /// [`System::start_bus_trace`] was called, so the disabled path is one
     /// `Option` check per access.
     bus_trace: Option<BusTrace>,
+    /// Diagnostic: canonical per-frame state records. `None` unless
+    /// [`System::start_frame_state_dump`] was called, so the disabled path is
+    /// one `Option` check per frame.
+    frame_state: Option<FrameStateDump>,
     strobe: bool,
     /// Famicom 3D shutter glasses attached (`$4016` bit 1 selects the field).
     stereo_enabled: bool,
@@ -927,6 +944,7 @@ impl System {
             #[cfg(feature = "apu-trace")]
             expansion_trace: None,
             bus_trace: bus_trace.map(|writer| BusTrace { writer }),
+            frame_state: None,
             strobe: false,
             stereo_enabled: false,
             stereo_latch: false,
@@ -1647,6 +1665,7 @@ impl System {
         if self.first_frame_pending {
             self.first_frame_pending = false;
             self.ppu.present();
+            self.record_frame_state();
             return 0;
         }
         let start = self.ppu.frames;
@@ -1680,6 +1699,7 @@ impl System {
         }
         self.ppu.present();
         self.resampler.drain_into(&mut self.audio);
+        self.record_frame_state();
         steps
     }
 
@@ -1752,6 +1772,79 @@ impl System {
             trace.writer.flush()?;
         }
         Ok(())
+    }
+
+    /// Starts a diagnostic dump of the canonical per-frame state record.
+    ///
+    /// At the end of every [`System::run_frame`] one fixed-size record is
+    /// appended. The record is little-endian, 2112 bytes, with no padding:
+    ///
+    /// ```text
+    /// offset  size  field
+    /// 0       4     magic "FST1"
+    /// 4       4     frame index (u32)
+    /// 8       2048  CPU work RAM $0000-$07FF
+    /// 2056    32    palette RAM $3F00-$3F1F
+    /// 2088    1     PPU $2000 shadow (ctrl)
+    /// 2089    1     PPU $2001 shadow (mask)
+    /// 2090    1     PPU $2002 shadow (status, as last exposed)
+    /// 2091    1     PPU $2005 vertical scroll latch (fine Y / scroll y)
+    /// 2092    1     PPU $2006 loopy-v low byte
+    /// 2093    1     PPU $2006 loopy-t high byte
+    /// 2094    1     mirroring mode (0=one-low,1=one-high,2=vertical,3=horizontal)
+    /// 2095    1     reserved, zero
+    /// 2096    16    reserved, zero
+    /// ```
+    ///
+    /// Nothing is recorded until this is called, so the disabled path costs one
+    /// `Option` check per frame. Call [`System::finish_frame_state_dump`] to
+    /// flush the writer.
+    pub fn start_frame_state_dump(&mut self, writer: Box<dyn Write>) {
+        self.frame_state = Some(FrameStateDump { writer, frame: 0 });
+    }
+
+    /// Flushes and stops the dump started by [`System::start_frame_state_dump`].
+    pub fn finish_frame_state_dump(&mut self) -> std::io::Result<()> {
+        if let Some(mut dump) = self.frame_state.take() {
+            dump.writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Appends one canonical record when a frame-state dump is active.
+    ///
+    /// A diagnostic writer; a broken output file must not stop emulation, so
+    /// write errors are ignored (as with the bus trace).
+    fn record_frame_state(&mut self) {
+        if self.frame_state.is_none() {
+            return;
+        }
+        let mut record = [0u8; FRAME_STATE_RECORD_LEN];
+        record[0..4].copy_from_slice(b"FST1");
+        let frame = self.frame_state.as_ref().map_or(0, |dump| dump.frame);
+        record[4..8].copy_from_slice(&frame.to_le_bytes());
+        record[8..8 + 0x800].copy_from_slice(&self.ram);
+        record[2056..2088].copy_from_slice(&self.ppu.palette);
+        record[2088] = self.ppu.ctrl;
+        record[2089] = self.ppu.mask;
+        record[2090] = self.ppu.status;
+        // Fine Y is the vertical scroll latch (bits 12-14 of loopy t).
+        record[2091] = ((self.ppu.t >> 12) & 7) as u8;
+        record[2092] = (self.ppu.v & 0xFF) as u8;
+        record[2093] = ((self.ppu.t >> 8) & 0xFF) as u8;
+        record[2094] = match self.cart.mirroring() {
+            Mirroring::SingleLower => 0,
+            Mirroring::SingleUpper => 1,
+            Mirroring::Vertical => 2,
+            Mirroring::Horizontal => 3,
+            // Four-screen has no code in the canonical 0..=3 set; it is
+            // recorded as horizontal and documented as such.
+            Mirroring::FourScreen => 3,
+        };
+        if let Some(dump) = &mut self.frame_state {
+            let _ = dump.writer.write_all(&record);
+            dump.frame = frame.wrapping_add(1);
+        }
     }
 
     /// Current audio sample rate.
@@ -2863,6 +2956,30 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn frame_state_dump_writes_canonical_records() {
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.start_frame_state_dump(Box::new(sink));
+        system.run_frame();
+        system.run_frame();
+        system.finish_frame_state_dump().expect("flush");
+        let bytes = handle.0.lock().unwrap().clone();
+        assert_eq!(bytes.len(), 2 * FRAME_STATE_RECORD_LEN);
+        for frame in 0..2u32 {
+            let record =
+                &bytes[frame as usize * FRAME_STATE_RECORD_LEN..][..FRAME_STATE_RECORD_LEN];
+            assert_eq!(&record[0..4], b"FST1");
+            assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), frame);
+            // The reserved tail is always zero.
+            assert!(record[2095..].iter().all(|byte| *byte == 0));
+        }
+        // The last record carries the current work RAM.
+        let last = &bytes[FRAME_STATE_RECORD_LEN..];
+        assert_eq!(&last[8..8 + 0x800], &system.ram[..]);
     }
 
     #[test]

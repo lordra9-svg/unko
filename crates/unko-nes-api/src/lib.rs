@@ -258,6 +258,19 @@ pub trait NesCore: Core {
         Ok(())
     }
 
+    /// Starts a hidden diagnostic dump of the canonical per-frame state record.
+    ///
+    /// Cores that support it append one 2112-byte `FST1` record per frame to
+    /// `writer`. This is a tooling aid for diffing against an ares build, not a
+    /// stable host feature.
+    fn start_frame_state_dump(&mut self, _writer: Box<dyn std::io::Write>) {}
+
+    /// Flushes and stops the dump started by
+    /// [`NesCore::start_frame_state_dump`].
+    fn finish_frame_state_dump(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Downcast hook for system-specific extension surfaces.
     fn as_any(&self) -> &dyn std::any::Any;
 

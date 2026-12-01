@@ -767,6 +767,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 indices_out,
                 indices_seq,
                 trace_bus,
+                frame_state,
             } = parse_trace_args(&mut args)?;
             if let Some(dir) = &audio_dir {
                 fs::create_dir_all(dir)?;
@@ -782,6 +783,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     None => unko_nes::System::from_fds(&disk, &bios).map_err(|e| e.to_string())?,
                 };
                 system.ppu.set_index_recording(true);
+                if let Some(path) = &frame_state {
+                    system.start_frame_state_dump(open_frame_state(path)?);
+                }
                 let mut text = String::from("# unko trace v1\n");
                 text.push_str("core nes_accuracy_core\n");
                 text.push_str(&format!("frames {frames}\n"));
@@ -812,6 +816,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     ));
                 }
                 system.finish_bus_trace()?;
+                system.finish_frame_state_dump()?;
                 if let Some(path) = out {
                     fs::write(&path, &text)?;
                     println!("wrote {path} ({frames} frames)");
@@ -833,6 +838,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             // first records, matching the ares probe.
             if let Some(path) = &trace_bus {
                 core.start_bus_trace(open_bus_trace(path)?);
+            }
+            if let Some(path) = &frame_state {
+                core.start_frame_state_dump(open_frame_state(path)?);
             }
             core.load(&rom, &options)?;
             core.set_index_recording(true);
@@ -880,6 +888,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 text.push_str(&format!("state {:016x}\n", fnv1a(FNV_OFFSET, &state)));
             }
             core.finish_bus_trace()?;
+            core.finish_frame_state_dump()?;
             if let Some(path) = out {
                 fs::write(&path, &text)?;
                 println!("wrote {path} ({frames} frames)");
@@ -1339,6 +1348,9 @@ struct TraceArgs {
     /// Hidden diagnostic: `--trace-bus <FILE>` logs every CPU bus access.
     /// `-` selects stderr.
     trace_bus: Option<String>,
+    /// Hidden diagnostic: `--frame-state <FILE>` appends canonical per-frame
+    /// state records. `-` selects stderr.
+    frame_state: Option<String>,
 }
 
 fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs, Box<dyn Error>> {
@@ -1353,6 +1365,7 @@ fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs
         indices_out: None,
         indices_seq: None,
         trace_bus: None,
+        frame_state: None,
     };
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -1390,6 +1403,12 @@ fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs
             other if other.starts_with("--trace-bus=") => {
                 parsed.trace_bus = Some(other["--trace-bus=".len()..].to_string());
             }
+            "--frame-state" => {
+                parsed.frame_state = Some(args.next().ok_or("--frame-state needs a path")?)
+            }
+            other if other.starts_with("--frame-state=") => {
+                parsed.frame_state = Some(other["--frame-state=".len()..].to_string());
+            }
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -1398,6 +1417,18 @@ fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs
 
 /// Opens the hidden `--trace-bus` destination (`-` is stderr).
 fn open_bus_trace(path: &str) -> Result<Box<dyn std::io::Write>, Box<dyn Error>> {
+    if path == "-" {
+        Ok(Box::new(std::io::BufWriter::new(std::io::stderr())))
+    } else {
+        Ok(Box::new(std::io::BufWriter::new(fs::File::create(path)?)))
+    }
+}
+
+/// Opens the hidden `--frame-state` destination (`-` is stderr).
+///
+/// The file is a raw concatenation of 2112-byte `FST1` records; the layout is
+/// documented in the `trace` usage text.
+fn open_frame_state(path: &str) -> Result<Box<dyn std::io::Write>, Box<dyn Error>> {
     if path == "-" {
         Ok(Box::new(std::io::BufWriter::new(std::io::stderr())))
     } else {
@@ -1418,6 +1449,22 @@ fn usage() -> String {
   unko text <rom|archive> [--frames N] [--bios PATH] [--region ntsc|pal|dendy] [--mmc3-alt]
   unko verify <rom|archive> [frames]
   unko trace <rom|archive> [--frames N] [--core ID] [--out trace.txt] [--no-state] [--bios PATH] [--press-start N] [--audio-dir DIR]
+          [--frame-state FILE]
+          --frame-state appends one 2112-byte canonical state record per frame (little-endian, no padding):
+            offset size  field
+            0      4     magic \"FST1\"
+            4      4     frame index (u32)
+            8      2048  CPU work RAM $0000-$07FF
+            2056   32    palette RAM $3F00-$3F1F
+            2088   1     PPU $2000 shadow (ctrl)
+            2089   1     PPU $2001 shadow (mask)
+            2090   1     PPU $2002 shadow (status, as last exposed)
+            2091   1     PPU $2005 vertical scroll latch (fine Y / scroll y)
+            2092   1     PPU $2006 loopy-v low byte
+            2093   1     PPU $2006 loopy-t high byte
+            2094   1     mirroring mode (0=one-low,1=one-high,2=vertical,3=horizontal)
+            2095   1     reserved, zero
+            2096   16    reserved, zero
   unko diff <a.trace> <b.trace> [--skip N] [--video]
   unko corpus <dir> [--parity] [--frames N] [--oracle PATH] [--mapper ID] [--skip N] [--limit N] [--min-video PCT] [--min-audio PCT] [--jobs N]
   unko parity <a.trace> <b.trace> [--window N]

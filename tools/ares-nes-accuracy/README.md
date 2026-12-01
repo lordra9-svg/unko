@@ -70,3 +70,43 @@ uniform-frame exclusion.
 `run_nes.py` and `run_pal.py` are the historical first-pass runners (sorted-RGB
 geometry for NTSC, final-frame RGB for PAL). Their records stay in the ledger
 until the corresponding letter is re-measured with `rerun_index.py`.
+
+## Frame-state diff (`ARES_FRAME_STATE` / `--frame-state`)
+
+Both engines can append a canonical per-frame state record, and
+`frame_state_diff.py` compares them:
+
+```sh
+unko trace ROM --frames N --no-state --frame-state unko.fst
+ARES_FRAME_STATE=ares.fst tools/snes-oracle/ares-capture.sh ROM N outdir
+python3 tools/ares-nes-accuracy/frame_state_diff.py summary ares.fst unko.fst
+python3 tools/ares-nes-accuracy/frame_state_diff.py first ares.fst unko.fst
+```
+
+Each record is 2112 bytes, little-endian, no padding: `FST1`, frame index,
+2048 bytes of CPU work RAM, 32 palette bytes, ctrl/mask/status, fine Y, loopy-v
+low byte, loopy-t high byte, mirroring, then reserved zeros. The field table is
+also in the `unko trace` help text and in the `frame_state_diff.py` docstring.
+
+The ares hook appends from `PPU::frame()`, which runs exactly once per emulated
+frame (the same place the existing CHR/CIRAM frame dumps run). Its sources are
+`cpu.ram`, `cgram`, `ppu.io`, `ppu.scroll` and `ppu.var`. Some fields have no
+exact stored equivalent in ares and are reconstructed or zeroed:
+
+- **ctrl** is rebuilt from `io.nmiEnable`, `io.masterSelect`, `io.spriteHeight`,
+  `io.bgAddress`, `io.spriteAddress`, `io.vramIncrement` and `scroll.nametable`.
+- **mask** is rebuilt from the six `io` bits and `io.emphasis`.
+- **status** is rebuilt from `io.nmiFlag`, `io.spriteZeroHit` and
+  `sprite.spriteOverflow` (ares does not keep the last exposed `$2002` value).
+- **scroll_y** is `scroll.fineY` (fine Y, the vertical scroll latch).
+- **loopy_v_lo** is `var.address & 0xFF`; **loopy_t_hi** is `scroll.addressHi`.
+- **mirroring** is always written as `0`: the ares board interface has no
+  generic mirroring getter (each board maps CIRAM itself). Treat a mirroring
+  difference against unko as expected rather than a real divergence.
+
+unko's `--frames N` calls `run_frame` N times and writes N records (frame 0 is
+the power-on frame); ares' first `PPU::frame()` is frame 0 too, so the same `N`
+gives the same record count. Power-on work RAM is undefined on real hardware
+and the two engines seed it differently, so frame 0 RAM usually differs; look
+at `summary` for the first frame each field diverges in.
+

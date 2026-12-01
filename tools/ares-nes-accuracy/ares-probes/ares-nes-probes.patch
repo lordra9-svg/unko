@@ -250,7 +250,7 @@ index f4d8b4a..fd75cf7 100644
        writeCGRAM(address, data);
      else
 diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
-index 741f88b..8bcb702 100644
+index 741f88b..afd2b37 100644
 --- a/ares/fc/ppu/ppu.cpp
 +++ b/ares/fc/ppu/ppu.cpp
 @@ -2,6 +2,8 @@
@@ -291,3 +291,43 @@ index 741f88b..8bcb702 100644
  
    if(screen->overscan()) {
      screen->setSize(283, displayHeight());
+@@ -106,6 +130,39 @@ auto PPU::frame() -> void {
+   }
+ 
+   screen->frame();
++  if(getenv("ARES_FRAME_STATE")) {
++    static std::FILE* f = nullptr;
++    if(!f) f = std::fopen(getenv("ARES_FRAME_STATE"), "ab");
++    if(f) {
++      // Canonical 2112-byte little-endian record; see the unko
++      // `trace --frame-state` help for the field table.
++      unsigned char rec[2112] = {};
++      rec[0] = 'F'; rec[1] = 'S'; rec[2] = 'T'; rec[3] = '1';
++      unsigned idx = (unsigned)(aresDbgFrame - 1);
++      rec[4] = idx; rec[5] = idx >> 8; rec[6] = idx >> 16; rec[7] = idx >> 24;
++      for(unsigned i = 0; i < 0x800; i++) rec[8 + i] = (unsigned)cpu.ram[i];
++      for(unsigned i = 0; i < 32; i++) rec[2056 + i] = (unsigned)cgram[i];
++      unsigned ctrl = (io.nmiEnable ? 0x80 : 0) | (io.masterSelect ? 0x40 : 0)
++        | (io.spriteHeight == 16 ? 0x20 : 0) | (io.bgAddress ? 0x10 : 0)
++        | (io.spriteAddress ? 0x08 : 0) | (io.vramIncrement == 32 ? 0x04 : 0)
++        | ((unsigned)scroll.nametable & 3);
++      unsigned mask = (io.grayscale ? 0x01 : 0) | (io.bgEdgeEnable ? 0x02 : 0)
++        | (io.spriteEdgeEnable ? 0x04 : 0) | (io.bgEnable ? 0x08 : 0)
++        | (io.spriteEnable ? 0x10 : 0) | (((unsigned)io.emphasis) << 5);
++      unsigned status = (io.nmiFlag ? 0x80 : 0) | (io.spriteZeroHit ? 0x40 : 0)
++        | (sprite.spriteOverflow ? 0x20 : 0);
++      rec[2088] = ctrl;
++      rec[2089] = mask;
++      rec[2090] = status;
++      rec[2091] = (unsigned)scroll.fineY;
++      rec[2092] = (unsigned)var.address & 0xff;
++      rec[2093] = (unsigned)scroll.addressHi;
++      // No generic mirroring getter on the board interface; recorded as 0.
++      rec[2094] = 0;
++      std::fwrite(rec, 1, sizeof(rec), f);
++      std::fflush(f);
++    }
++  }
+   scheduler.exit(Event::Frame);
+ }
+ 
