@@ -853,6 +853,37 @@ evidence that drove the revert.
 Net: no fix in this block, one corrected classification (Karate Champ), and the earlier refutations
 either confirmed or correctly scoped.
 
+### Next cluster: Super Pitfall x2 (41.5%) — rendering divergence, cause being isolated (2026-12-01)
+
+Super Pitfall (USA) 41.490 and (Japan) 41.547 are the largest non-RAM, non-phase, non-decided cluster
+left below 95 (`RamClear::Zero` leaves both unchanged). Both are mapper 2 (UNROM, 8 KiB CHR RAM).
+
+Measured, with the corrected instruments:
+
+- 120 frames, both engines: unko renders a **single colour (index 15, the backdrop)** for its frames
+  22-84; ares renders a full screen of colour index 55 (palette 0 entry 3) with a 4-scanline strip at
+  the top. Frames before and after match.
+- The 1-frame index offset is the known capture-accounting difference: `ares[f-1]` aligns with
+  `unko[f]`. At that offset **ctrl, mask, status, t_hi and SP match for all 119 frames**; only `v_lo`
+  differs, and exactly during the blank window.
+- **Every CPU write is identical.** `$2006`, `$2007`, `$2005`, `$2000`, `$2001`, `$4014` streams share a
+  common prefix equal to unko's entire stream (ares has extra writes only for its extra frame). All
+  10,438 `$2007` writes occur during forced blank. Reconstructing `v` from the write stream shows both
+  engines write all 8,192 CHR-RAM bytes and ~2,096 nametable bytes to the same addresses with the same
+  data.
+- CGRAM is identical at the same frame indices.
+- **Refuted:** the CHR-RAM power-on fill. A probe with `chr_ram` initialised to `0xFF` leaves both rows
+  at 41.490 / 41.547, because the game writes all 8 KiB.
+- The cycle axis reports the first PC divergence at instruction 16,268: ares `cycle=57187 PC=C0F4`,
+  unko `cycle=57184 PC=C0F3`, delta +3. `$C0F3` is the NMI handler entry (`PHA / TXA / PHA / TYA /
+  PHA`), so this is an **NMI-entry timing difference of about three cycles**, not a branch, bank or
+  upload difference.
+
+So the game state and every bus write agree; the frames differ anyway. That places the defect inside
+the PPU's rendering/timing rather than in the cart, the mapper or the CPU data path. The next step is a
+frame-30 CHR/VRAM/OAM dump on both engines to find the first differing byte, and per-scanline rendering
+instrumentation if the dumps are identical.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
