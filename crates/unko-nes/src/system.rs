@@ -1841,6 +1841,8 @@ impl System {
             // recorded as horizontal and documented as such.
             Mirroring::FourScreen => 3,
         };
+        // The raw 6502 stack pointer, distinct from reconstructible PPU state.
+        record[2095] = self.cpu.registers.sp;
         if let Some(dump) = &mut self.frame_state {
             let _ = dump.writer.write_all(&record);
             dump.frame = frame.wrapping_add(1);
@@ -2974,12 +2976,15 @@ mod tests {
                 &bytes[frame as usize * FRAME_STATE_RECORD_LEN..][..FRAME_STATE_RECORD_LEN];
             assert_eq!(&record[0..4], b"FST1");
             assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), frame);
-            // The reserved tail is always zero.
-            assert!(record[2095..].iter().all(|byte| *byte == 0));
+            // Offset 2095 is the CPU stack pointer, not reserved.
+            assert_ne!(record[2095], 0);
+            // The reserved tail after the stack pointer is always zero.
+            assert!(record[2096..].iter().all(|byte| *byte == 0));
         }
-        // The last record carries the current work RAM.
+        // The last record carries the current work RAM and stack pointer.
         let last = &bytes[FRAME_STATE_RECORD_LEN..];
         assert_eq!(&last[8..8 + 0x800], &system.ram[..]);
+        assert_eq!(last[2095], system.cpu.registers.sp);
     }
 
     #[test]

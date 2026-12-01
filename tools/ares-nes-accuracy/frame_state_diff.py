@@ -17,7 +17,7 @@ append one fixed-size little-endian record per emulated frame.  The record is
     2092    1     PPU $2006 loopy-v low byte
     2093    1     PPU $2006 loopy-t high byte
     2094    1     mirroring mode (0=one-low,1=one-high,2=vertical,3=horizontal)
-    2095    1     reserved, zero
+    2095    1     CPU stack pointer (SP)
     2096    16    reserved, zero
 
 Usage:
@@ -54,8 +54,8 @@ REGISTER_FIELDS = (
     ('loopy_v_lo', 2092),
     ('loopy_t_hi', 2093),
     ('mirroring', 2094),
+    ('sp', 2095),
 )
-RESERVED_BYTE = 2095
 RESERVED_START = 2096
 RESERVED_LEN = 16
 
@@ -115,11 +115,6 @@ def field_diff(record_a, record_b):
         if record_a[offset] != record_b[offset]:
             return (name,
                     f'{name}: {record_a[offset]:02X} vs {record_b[offset]:02X}')
-    if record_a[RESERVED_BYTE] != record_b[RESERVED_BYTE]:
-        return ('reserved',
-                f'reserved[{RESERVED_BYTE}]: '
-                f'{record_a[RESERVED_BYTE]:02X} vs '
-                f'{record_b[RESERVED_BYTE]:02X}')
     for i in range(RESERVED_LEN):
         offset = RESERVED_START + i
         if record_a[offset] != record_b[offset]:

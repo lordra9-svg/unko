@@ -1463,7 +1463,7 @@ fn usage() -> String {
             2092   1     PPU $2006 loopy-v low byte
             2093   1     PPU $2006 loopy-t high byte
             2094   1     mirroring mode (0=one-low,1=one-high,2=vertical,3=horizontal)
-            2095   1     reserved, zero
+            2095   1     CPU stack pointer (SP)
             2096   16    reserved, zero
   unko diff <a.trace> <b.trace> [--skip N] [--video]
   unko corpus <dir> [--parity] [--frames N] [--oracle PATH] [--mapper ID] [--skip N] [--limit N] [--min-video PCT] [--min-audio PCT] [--jobs N]

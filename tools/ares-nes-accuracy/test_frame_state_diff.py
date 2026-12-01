@@ -94,6 +94,19 @@ class FrameStateDiffTests(unittest.TestCase):
         self.assertIn('ctrl: 80 vs 00', out)
         self.assertIn('* ctrl: 80 vs 00', out)
 
+    def test_stack_pointer_difference_reports_sp_not_reserved(self):
+        left = [make_record(0, registers={'sp': 0xFD})]
+        right = [make_record(0, registers={'sp': 0xFB})]
+        code, out, _ = self.compare(left, right)
+        self.assertEqual(code, 1)
+        self.assertIn('first differing field: sp: FD vs FB', out)
+        self.assertIn('* sp: FD vs FB', out)
+        self.assertNotIn('reserved', out)
+        code, out, _ = self.compare(left, right, mode='summary')
+        self.assertEqual(code, 1)
+        self.assertIn('sp: 0', out)
+        self.assertNotIn('reserved', out)
+
     def test_summary_reports_first_frame_per_field(self):
         left = [make_record(0), make_record(1), make_record(2)]
         right = [make_record(0, registers={'mask': 0x1E}),

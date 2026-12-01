@@ -85,13 +85,15 @@ python3 tools/ares-nes-accuracy/frame_state_diff.py first ares.fst unko.fst
 
 Each record is 2112 bytes, little-endian, no padding: `FST1`, frame index,
 2048 bytes of CPU work RAM, 32 palette bytes, ctrl/mask/status, fine Y, loopy-v
-low byte, loopy-t high byte, mirroring, then reserved zeros. The field table is
-also in the `unko trace` help text and in the `frame_state_diff.py` docstring.
+low byte, loopy-t high byte, mirroring, the CPU stack pointer (SP, offset
+2095), then reserved zeros. The field table is also in the `unko trace` help
+text and in the `frame_state_diff.py` docstring.
 
 The ares hook appends from `PPU::frame()`, which runs exactly once per emulated
 frame (the same place the existing CHR/CIRAM frame dumps run). Its sources are
-`cpu.ram`, `cgram`, `ppu.io`, `ppu.scroll` and `ppu.var`. Some fields have no
-exact stored equivalent in ares and are reconstructed or zeroed:
+`cpu.ram`, `cgram`, `ppu.io`, `ppu.scroll`, `ppu.var` and `cpu.S` (the 6502
+stack pointer). Some fields have no exact stored equivalent in ares and are
+reconstructed or zeroed:
 
 - **ctrl** is rebuilt from `io.nmiEnable`, `io.masterSelect`, `io.spriteHeight`,
   `io.bgAddress`, `io.spriteAddress`, `io.vramIncrement` and `scroll.nametable`.
