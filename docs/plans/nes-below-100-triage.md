@@ -565,20 +565,32 @@ Both engines seeded `0xFF` (unko needed *both* `unko-nes` and `unko-nes-host` de
 | 17 | 6 | scrollY `0` vs `2`, v_lo `0` vs `49`, t_hi `0` vs `33` | same frame as the video divergence |
 | 18 | 280 | ctrl `10` vs `90`, mask `06` vs `1E` | engines take different paths |
 
-**Why this is not yet interpretable.** ares dumps inside `PPU::frame()` (when the frame is presented)
-while unko dumps at the end of `run_frame` (after vblank). Writes the game performs *during* vblank
-therefore appear in unko's record and not ares'. A register difference at a frame boundary can
-therefore be a **dump-phase artefact** — exactly the class of mistake that produced the earlier
-"vblank phase" and "pairing artefact" retractions on this title.
+**Dump-phase question raised, then closed by evidence (2026-12-01).** I suspected the two dumps were
+taken at different points in the frame (ares in `PPU::frame()` at the scanline wrap, unko at the end of
+`run_frame`) and that the frame-17 register differences might therefore be a phase artefact. **That
+suspicion is refuted by the data, and is withdrawn:**
 
-The trustworthy signals are the ones that do not depend on dump timing: frames 5-7 are byte-identical
-apart from the stack page, and the first *persistent* difference is three bytes at `$0176-$0178`, which
-are stack leftovers (`ares 80 A4 D2` vs `unko 06 24 CF`) rather than variables.
+- `status` is identical (both `00`) on **every** compared frame;
+- `ctrl`/`mask` differ on only **3 of 18** frames (2, 4, 18) and `scroll`/`loopy` on **2 of 18** (17, 18).
 
-**Instrumentation fix required before further use:** move the ares dump to the same point in the frame
-as unko's (end of the frame's last scanline, after vblank writes) or move unko's to the equivalent
-pre-vblank point, and re-run. Until the two records are taken at the same phase, register and stack
-comparisons cannot be trusted.
+A phase offset would show up systematically: this game writes `$2000`/`$2001` during vblank on most
+frames (ctrl toggles `10`/`90` at frames 7, 8, 11, 13, 14…), and those frames **match**. So both records
+are taken at the same point in the frame.
+
+Therefore the frame-17 state difference is **real**:
+
+```
+frame 17   ares: scrollY 00  v_lo 00  t_hi 00
+           unko: scrollY 02  v_lo 49  t_hi 33
+```
+
+unko's loopy latches hold `$3349`-ish values where ares' hold zero, at exactly the frame the video hashes
+diverge, and one frame before `ctrl`/`mask` diverge (frame 18).
+
+The remaining question: whether unko performed a `$2006` write in frame 17 that ares did not (the upload
+timing difference already measured — unko uploads by frame 12, ares at 17), or whether unko fails to
+clear the latch. Next measurement: log `$2006`/`$2007` writes per frame on both sides (the bus trace
+already captures them; the frame-state dump does not) and compare frame 17 specifically.
 
 ## What the classes imply for the work
 
