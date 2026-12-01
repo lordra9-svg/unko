@@ -287,7 +287,7 @@ index f4d8b4a..fd75cf7 100644
        writeCGRAM(address, data);
      else
 diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
-index 741f88b..4d9a773 100644
+index 741f88b..92c02d6 100644
 --- a/ares/fc/ppu/ppu.cpp
 +++ b/ares/fc/ppu/ppu.cpp
 @@ -2,6 +2,8 @@
@@ -299,7 +299,7 @@ index 741f88b..4d9a773 100644
  PPU ppu;
  #include "model.cpp"
  #include "memory.cpp"
-@@ -95,6 +97,28 @@ auto PPU::scanline() -> void {
+@@ -95,6 +97,40 @@ auto PPU::scanline() -> void {
  
  auto PPU::frame() -> void {
    io.field++;
@@ -325,10 +325,22 @@ index 741f88b..4d9a773 100644
 +      }
 +    }
 +  }
++  if(getenv("ARES_PPU_DUMP")) {
++    static int target = -1;
++    if(target < 0) { auto t = getenv("ARES_PPU_DUMP_FRAME"); target = t ? atoi(t) : 30; }
++    if((int)(aresDbgFrame-1) == target) {
++      if(auto fp = std::fopen(getenv("ARES_PPU_DUMP"), "wb")) {
++        for(u32 a = 0; a < 0x2000; a++) std::fputc(cartridge.readCHR(a), fp);
++        for(u32 a = 0; a < 0x800; a++) std::fputc(ciram[a], fp);
++        for(u32 a = 0; a < 0x100; a++) std::fputc(oam[a], fp);
++        std::fclose(fp);
++      }
++    }
++  }
  
    if(screen->overscan()) {
      screen->setSize(283, displayHeight());
-@@ -106,6 +130,47 @@ auto PPU::frame() -> void {
+@@ -106,6 +142,47 @@ auto PPU::frame() -> void {
    }
  
    screen->frame();

@@ -10,10 +10,10 @@ variables unset the emulator behaviour is unchanged.
 
 Each variable below is enumerated from the patch itself, not from memory.
 
-Note on the set: the patch actually contains 14 unique `getenv()` names.
+Note on the set: the patch actually contains 18 unique `getenv()` names.
 Two variables expected by the original brief, `ARES_WINREAD_LOG` and
-`ARES_IO_LOG`, are **not** present in this patch; the CHR/CIRAM dump and frame
-variables are present but were not in the expected list. Note also that the
+`ARES_IO_LOG`, are **not** present in this patch; the CHR/CIRAM/PPU dump and
+frame variables are present but were not in the expected list. Note also that the
 literal acceptance grep `getenv("[A-Z_]*")` silently omits the three names
 containing digits (`ARES_MMC1_LOG`, `ARES_N163_LOG`, `ARES_03D7_LOG`); use
 `getenv("[A-Z0-9_]*")` to enumerate the full set.
@@ -90,9 +90,26 @@ handle: everything goes to the `ARES_WRITE_LOG` path when both are set.
   binary file, 0x400 bytes of CIRAM (nametable RAM).
 - Question: what is the full nametable RAM contents at a chosen frame?
 
+### `ARES_PPU_DUMP`
+- `ares/fc/ppu/ppu.cpp` `PPU::frame` (frame selected by `ARES_PPU_DUMP_FRAME`, default 30):
+  binary file, 10,496 bytes in this order:
+  - 8192 bytes of CHR (all eight pattern-table pages, via `cartridge.readCHR`);
+  - 2048 bytes of CIRAM (the physical nametable RAM page);
+  - 256 bytes of primary OAM.
+- Question: what is the full PPU memory state at a frame boundary, byte for
+  byte, so a render mismatch can be localised to memory state versus rendering?
+- Companion `UNKO_PPU_DUMP` / `UNKO_PPU_DUMP_FRAME`: unko writes the same layout
+  from `System::run_frame` after the selected completed frame. Both dumps are
+  off unless their path variable is set. ares records frame index
+  `aresDbgFrame - 1`, the same index `ARES_FRAME_STATE` uses, so pick the pair
+  with the same frame alignment as the frame-state records and confirm it on a
+  frame whose CHR upload has settled (the two hooks sit at slightly different
+  points inside the boundary, so the matching index can differ by one or two).
+
 ### Companion variables
-`ARES_CHR_FRAME` and `ARES_CIRAM_FRAME` are read (via `getenv`) only to choose
-the dump frame in `PPU::frame`; they are not probes by themselves.
+`ARES_CHR_FRAME`, `ARES_CIRAM_FRAME`, and `ARES_PPU_DUMP_FRAME` are read (via
+`getenv`) only to choose the dump frame in `PPU::frame`; they are not probes by
+themselves. `UNKO_PPU_DUMP_FRAME` does the same for the unko side.
 
 ## How to apply
 

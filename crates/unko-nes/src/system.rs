@@ -1682,6 +1682,8 @@ impl System {
             self.first_frame_pending = false;
             self.ppu.present();
             self.record_frame_state();
+            #[cfg(feature = "debug")]
+            self.maybe_dump_ppu_state();
             return 0;
         }
         let start = self.ppu.frames;
@@ -1716,7 +1718,36 @@ impl System {
         self.ppu.present();
         self.resampler.drain_into(&mut self.audio);
         self.record_frame_state();
+        #[cfg(feature = "debug")]
+        self.maybe_dump_ppu_state();
         steps
+    }
+
+    /// Writes a byte-for-byte PPU memory dump when `UNKO_PPU_DUMP` is set.
+    ///
+    /// Diagnostic only, and off unless the variable names a path. The named
+    /// frame (`UNKO_PPU_DUMP_FRAME`, default 30) is selected by the completed
+    /// frame counter, the same counter `--frame-state` records, so the dump
+    /// lands on the same frame boundary as the ares `ARES_PPU_DUMP` probe.
+    /// Layout: 8192 bytes CHR, then the 2048-byte physical CIRAM page, then
+    /// 256 bytes OAM. CIRAM is `vram[0..0x800]`, the two physical pages a
+    /// horizontal/vertical mirroring board maps into `$2000-$2FFF`.
+    #[cfg(feature = "debug")]
+    fn maybe_dump_ppu_state(&self) {
+        let Some(path) = std::env::var_os("UNKO_PPU_DUMP") else {
+            return;
+        };
+        let target = std::env::var("UNKO_PPU_DUMP_FRAME")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(30);
+        if self.ppu.frames != target {
+            return;
+        }
+        let mut bytes = self.debug_chr();
+        bytes.extend_from_slice(&self.ppu.vram[..0x800]);
+        bytes.extend_from_slice(&self.ppu.oam);
+        let _ = std::fs::write(path, bytes);
     }
 
     /// The most recently rendered RGBA8 frame.
