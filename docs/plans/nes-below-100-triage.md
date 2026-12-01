@@ -615,6 +615,36 @@ and CPU RAM):
 - `ctrl`/`mask` differ only at frames 2, 4, 18 — transient lag, not a persistent divergence;
 - RAM differs only in the stack page (`$0176-$0178`, `$017D-$017E`) plus the frame-2/18 transients.
 
+**Upload routine decoded (2026-12-01) — it writes the stack page.**
+
+Clarified the bank mapping (unko is on PRG 32K bank 0, not 1 — `0x85` on GxROM puts CHR in bits 4-5 and
+PRG in bits 0-1 only if read that way round; `$9511` only decodes sensibly in bank 0) and disassembled
+unko's loop:
+
+```
+$950C: A0 00      LDY #$00
+$950E: A2 10      LDX #$10
+$9510: 68         PLA
+$9511: 8D 07 20   STA $2007
+$9514: 88         DEY
+$9515: D0 FA      BNE $9510
+$9517: CA         DEX
+$9518: D0 F7      BNE $9510
+$951A: 60         RTS
+```
+
+256 iterations of the inner loop × 16 outer = **4096 `$2007` writes**, exactly matching the count
+measured — and the bytes written are **the CPU stack page** (`PLA` walks `$0100-$01FF`, wrapping 16
+times). So unko's nametable upload writes whatever is on the stack.
+
+That connects two previously separate observations: the frame-state diff showed the only persistent RAM
+differences are in the stack page (`$0176-$0178`, `$017D-$017E`), and the upload writes the stack page.
+**Different stack contents necessarily produce different upload data**, which is the 0x00-vs-0x7F
+difference and the wrong tile data.
+
+What is *not* yet established is why the stack differs — that is an upstream control-flow question, and
+it is the same question as "why do the engines reach different upload code".
+
 **Status: unresolved.** Doraemon's established facts are the upload itself: unko writes 4096 `$2007` bytes
 of `0x00` from `pc=9504` completing by frame ~12, ares writes different data from `pc=9162` around frame
 17, and they latch different CHR banks (`0x85`/bank 0 vs `0x69`/bank 2). The frame-state diff has ruled
