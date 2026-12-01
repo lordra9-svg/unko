@@ -383,9 +383,27 @@ and not seeing a different PPU power-on state; its **main-loop position differs*
 iterations of the `$8F5C` loop every frame while ares' first hits of that loop are at frame 19. unko
 stays on a single colour for all 120 frames while ares renders 4 colours by frame 90.
 
-Status: **not fixed**, and specifically **not** the power-on class that fixed Satsui. The next probe
-would be to find why the two engines are at different points when the same NMI fires — i.e. an
-earlier control-flow divergence, the same shape as MetaFight.
+Status: **not fixed**, and specifically **not** the power-on class that fixed Satsui.
+
+**Aligned diff (2026-12-01, tool fixed in `2f835415`).** `bus_trace_diff` now aligns by sequence instead
+of position, so the extra JSR dummy read is absorbed as a deletion rather than shifting everything.
+Captures were regenerated with matched content (unko `--frames 2`, ares `--frames 1`: 29,778 vs 29,781
+records).
+
+```
+equal: 25520   inserted: 1   deleted: 2   replaced: 4254 left / 4252 right
+most common diverging addresses: 80CF (4248), 80D4 (4246), then 2 each for 80D0/80D1/2002/80D2/80D3
+first divergence: ares R 80CF AD  vs  unko R 80D4 AD
+```
+
+`$80CF` is `AD 02 20` (`LDA $2002`) followed by `10 FB` (`BPL $80CF`) — a **wait for vblank to start**.
+`$80D4` is the same `LDA $2002` followed by `30 FB` (`BMI $80D4`) — a **wait for vblank to end**. 86% of
+the stream is identical; the divergence is that the two engines are permanently in different halves of
+the *same* vblank-sync routine, alternating against each other ~4,248 times.
+
+So Doraemon is not a different code path and not a power-on state: it is a **$2002 vblank-flag phase
+difference**. The next measurement is to log when `$2002` bit 7 rises and falls in both engines relative
+to the CPU cycle count, and compare against the point each engine enters `$80CF`/`$80D4`.
 
 ## What the classes imply for the work
 
