@@ -933,6 +933,50 @@ frame/scanline/dot and the resulting `t`/`v`.
 
 Status: cause not yet located; PPU-register-write instrumentation is the next measurement.
 
+### Both split-screen titles reduce to a CPU/PPU timing race (2026-12-01)
+
+The IRQ hypothesis is refuted, and the cycle axis names the first divergence for each title.
+
+**Super Turrican (Europe).** The MMC3 IRQ is not the cause and is not even shared: ares never fires it
+(CNT0 count 0 over 40 frames; its counter sits at 19 at the next frame's reload), while unko fires at
+y=97 every frame. More importantly the game **programs different split values**: $C000 latch 0x56
+(86) in ares versus 0x62 (98) in unko, and the scroll write differs at frame 9/10 — ares
+$2005 00,08 (t=0020, coarse-Y bit 0 set) versus unko $2005 00,00 (t=0000). That is the v_lo 0x22 vs
+0x02 bit and the 8-row band, and it **pre-dates unko's first IRQ (frame 11)**.
+
+The cycle axis puts the first PC divergence at instruction 7,340, cycle 25,688, ares PC=FFBD versus
+unko PC=FFB8. Disassembling the fixed bank:
+
+    FFB6  A2 02     LDX #$02
+    FFB8  AC 02 20  LDY $2002
+    FFBB  10 FB     BPL $FFB8
+    FFBD  CA        DEX
+    FFBE  D0 F8     BNE $FFB8
+
+So it is the power-on $2002 vblank poll: ares leaves the loop one poll iteration before unko, with a
+delta of one cycle, and the streams re-converge two instructions later. That transient difference is
+what leaves the two engines with different game variables (four to five bytes per frame, e.g. $0FE
+0x4E versus 0x61) and therefore a different computed scroll and split line.
+
+**Castelian (Europe).** First PC divergence at instruction 37,045, cycle 125,427 (about frame 2), ares
+PC=F823, unko PC=C008. $C008 is the NMI vector for this image ($FFFA = 08 C0), and $F81D-$F825 is a
+$2007 upload loop (LDA ($18),Y / STA $2007 / INY / CPY #$10 / BNE). So **unko takes an NMI mid-upload
+while ares completes the loop** — again a timing difference in when the NMI is asserted relative to the
+instruction stream, not a scroll or mapper defect.
+
+**Classification.** Both titles' first divergence is CPU/PPU alignment: a one-cycle $2002 flag
+visibility on Super Turrican, an NMI taken a few cycles earlier on Castelian. This is the same class as
+Doraemon (Rev 1) and Kid Dracula, which the campaign has twice decided not to trade against
+ppu_vbl_nmi 12/12. Neither is a mapper, PRG-bank or scroll-register bug.
+
+**Work-RAM fill tested and refuted for this pair:** a RamClear::Fill probe (md5 cfaefd21, both
+crates) leaves Castelian at 79.629 and Super Turrican at 84.082 steady (its final frame drops to
+81.893), so this is not the power-on work-RAM class either.
+
+What is *not* proven: that the timing difference alone accounts for the full residual gap, and why
+Castelian's band stays wrong for the rest of the run. The chain from the first timing wobble to the
+final pixels is measured at both ends but not at every step.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
