@@ -483,7 +483,22 @@ So ares uploads its nametable+palette **at frame 17**, and unko has already perf
 code address (`pc=9504` vs `pc=9162`). unko fills the nametable with tile 0, which is blank CHR; that
 is the blank screen, and it is why every PPU-level probe came back empty.
 
-Status: **unresolved, four eliminations, now localised to a single frame and a single operation.** This
+**Bank latch values compared (2026-12-01).** Both engines write the mapper-66 latch from the same PRG
+bank:
+
+| | latch write | PRG bank | CHR bank |
+|---|---|---|---|
+| ares | `$8360 <- 0x69` | 1 | **2** |
+| unko | `$833C <- 0x85` | 1 | **0** |
+
+So the engines select **different CHR 8 KiB banks** (2 vs 0) and reach the upload from **different code
+addresses within the same PRG bank** (`$9162` vs `$9504`). Neither tile `0x00` nor `0x7F` is blank in
+either CHR bank, so the "blank tile" reading of the fill-byte difference is wrong too.
+
+That leaves two independent divergences — a control-flow difference before the upload, and a different
+CHR bank selection — and no single-signal probe has separated them.
+
+Status: **unresolved, four eliminations, localised to a single frame and a single operation.** This
 title has had four distinct explanations proposed and each refuted: open bus, vblank phase (a pairing
 artefact), bank selection as root, plus the earlier RAM/PRG-RAM/palette candidates. What survives is a
 precise behavioural fact — the two engines run *different code* for the nametable upload, at different
