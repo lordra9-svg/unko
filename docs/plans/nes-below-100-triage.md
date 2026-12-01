@@ -550,9 +550,35 @@ So the state diff confirms a **code-path divergence from frame 2-4**, before any
 and shows it in `$2000`/`$2001` values. It does not yet name the RAM byte that drives it — the RAM field
 is dominated by the power-on seed, and the tool reports RAM first.
 
-Next step: seed both engines identically for this comparison (run unko with `RamClear::Fill` so work RAM
-starts at `0xFF` like ares) and re-diff; the RAM field then becomes meaningful and should name the byte
-whose value differs at frame 2.
+**Fill-seeded re-diff run (2026-12-01), and a caveat that stops interpretation.**
+
+Both engines seeded `0xFF` (unko needed *both* `unko-nes` and `unko-nes-host` defaults changed to
+`RamClear::Fill` — changing only the core had no effect, because the CLI goes through `AccuracyCore`).
+20 frames each, compared from frame 2:
+
+| frame | RAM diffs | registers | notes |
+|---:|---:|---|---|
+| 2 | 652 | ctrl/mask `10/06` vs `00/00` | unko still initialising |
+| 3 | 3 | none | caught up |
+| 5-7 | 0 | none | **identical** |
+| 8-16 | 3 | none | only `$0176-$0178` (stack page) differ |
+| 17 | 6 | scrollY `0` vs `2`, v_lo `0` vs `49`, t_hi `0` vs `33` | same frame as the video divergence |
+| 18 | 280 | ctrl `10` vs `90`, mask `06` vs `1E` | engines take different paths |
+
+**Why this is not yet interpretable.** ares dumps inside `PPU::frame()` (when the frame is presented)
+while unko dumps at the end of `run_frame` (after vblank). Writes the game performs *during* vblank
+therefore appear in unko's record and not ares'. A register difference at a frame boundary can
+therefore be a **dump-phase artefact** — exactly the class of mistake that produced the earlier
+"vblank phase" and "pairing artefact" retractions on this title.
+
+The trustworthy signals are the ones that do not depend on dump timing: frames 5-7 are byte-identical
+apart from the stack page, and the first *persistent* difference is three bytes at `$0176-$0178`, which
+are stack leftovers (`ares 80 A4 D2` vs `unko 06 24 CF`) rather than variables.
+
+**Instrumentation fix required before further use:** move the ares dump to the same point in the frame
+as unko's (end of the frame's last scanline, after vblank writes) or move unko's to the equivalent
+pre-vblank point, and re-run. Until the two records are taken at the same phase, register and stack
+comparisons cannot be trusted.
 
 ## What the classes imply for the work
 
