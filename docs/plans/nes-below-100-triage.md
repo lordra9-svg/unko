@@ -802,8 +802,20 @@ So the cluster splits three ways:
 
 1. **Doraemon + Kid Dracula (2 rows)** — the 1-cycle `$2002` flag-visibility race, the same class as the
    accepted Tokoro-san divergence. Not fixable without trading `vbl_nmi` 12/12. *Recorded, not fixed.*
-2. **MetaFight x4** — a bank-selection divergence with zero drift, i.e. a real logic difference at
-   `$BFE5`, still unfixed. This is the only fixable member of the cluster.
+2. **MetaFight x4** — **power-on work RAM, not a bank defect.** The serial MMC1 writes on both sides are
+   identical for the first 13 writes (`05 02 01 00 00` committing bank 5), then diverge in the *data*
+   being shifted into the PRG register: unko `E9 74 3A 1D 0E`, ares `FF 7F 3F 1F 0F` — the same right
+   shift from different starting bytes, `0xE9` vs `0xFF`. So it is the accumulator, not the banking.
+
+   Built a probe with `RamClear::Fill` on **both** `unko-nes` and `unko-nes-host` (`md5 4e583224`) and
+   measured: **all four MetaFight rows go 0.000 -> 100.000**. It is a power-on-RAM dependency, the same
+   class as Xenophobe, Dragon Ball Z II and Bikkuriman.
+
+   **This corrects an earlier refutation.** Several turns ago the `Fill` probe "did not change" MetaFight
+   and that was recorded as ruling RAM out. That probe changed only the `unko-nes` default; the CLI goes
+   through `AccuracyCore`, which has its own `ram_clear` default and overrode it. **Every earlier
+   "`Fill`/`Zero` probe did not change the score" conclusion is suspect for the same reason** and should be
+   re-checked before being relied on.
 3. **Star Wars (USA) (LRG)** — this ROM is **mapper 268** (NES 2.0: `(h[8]&0x0F)<<8 | (h[7]&0xF0) |
    (h[6]>>4)`, not the plain iNES formula I had been using). ares does not implement mapper 268, so it
    enters at `$FFFF` instead of the ROM's reset vector `$DAC7`, and unko runs the correct vector. The
