@@ -46,24 +46,62 @@ class TraceDiffTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('verdict: identical', out)
 
-    def test_value_difference_reports_index(self):
+    def test_value_difference_reports_position(self):
         left = [RESET, 'R 8000 78 pc=8000', 'R 8001 EA pc=8001']
         right = [RESET, 'R 8000 79 pc=8000', 'R 8001 EA pc=8001']
         code, out = self.compare(left, right)
         self.assertEqual(code, 1)
-        self.assertIn('first divergence at index 1', out)
+        self.assertIn('first divergence at left index 1 / right index 1', out)
         self.assertIn('value 78 vs 79', out)
         self.assertIn('R 8000 78', out)
         self.assertIn('R 8000 79', out)
 
-    def test_address_extra_read_reports_divergence(self):
+    def test_extra_record_is_absorbed(self):
+        # An extra record on the left is a deletion, not a divergence.
+        left = [RESET, 'R 8000 78 pc=8000', 'R 8002 00 pc=8001',
+                'R 8001 EA pc=8001']
+        right = [RESET, 'R 8000 78 pc=8000', 'R 8001 EA pc=8001']
+        code, out = self.compare(left, right)
+        self.assertEqual(code, 0)
+        self.assertNotIn('first divergence', out)
+        self.assertIn('verdict: identical modulo', out)
+        self.assertIn('1 insertion(s) into left', out)
+
+    def test_address_change_detected(self):
         left = [RESET, 'R 8000 78 pc=8000', 'R 8001 EA pc=8001']
-        right = [RESET, 'R 8000 78 pc=8000', 'R 8002 00 pc=8001',
-                 'R 8001 EA pc=8001']
+        right = [RESET, 'R 8000 78 pc=8000', 'R 8002 00 pc=8001']
         code, out = self.compare(left, right)
         self.assertEqual(code, 1)
-        self.assertIn('first divergence at index 2', out)
         self.assertIn('addr 8001 vs 8002', out)
+
+    def test_extra_record_does_not_mask_later_value_change(self):
+        left = [RESET, 'R 8000 78 pc=8000', 'R 8001 EA pc=8001',
+                'R 017F FF pc=80A5', 'R 8002 10 pc=8002',
+                'R 8003 20 pc=8003']
+        right = [RESET, 'R 8000 78 pc=8000', 'R 8001 EA pc=8001',
+                 'R 8002 10 pc=8002', 'R 8003 21 pc=8003']
+        code, out = self.compare(left, right)
+        self.assertEqual(code, 1)
+        self.assertIn('first divergence at left index 5 / right index 4', out)
+        self.assertIn('value 20 vs 21', out)
+        self.assertIn('skipped before divergence: 0 inserted / 1 deleted', out)
+        self.assertNotIn('addr 017F', out)
+
+    def test_interleaved_insertions_and_deletion_counts(self):
+        left = [RESET, 'R 8000 01 pc=8000', 'R 8001 02 pc=8001',
+                'R 8002 03 pc=8002', 'R 8003 04 pc=8003',
+                'R 8004 05 pc=8004', 'R 8005 06 pc=8005']
+        right = [RESET, 'R 8000 01 pc=8000', 'R 9000 07 pc=8001',
+                 'R 8001 02 pc=8002', 'R 8002 03 pc=8003',
+                 'R 8004 05 pc=8004', 'R 9001 08 pc=8005',
+                 'R 8005 06 pc=8006']
+        code, out = self.compare(left, right, mode='summary')
+        self.assertEqual(code, 0)
+        self.assertIn('equal: 6', out)
+        self.assertIn('inserted (only in right): 2', out)
+        self.assertIn('deleted (only in left): 1', out)
+        self.assertIn('replaced: 0 left / 0 right', out)
+        self.assertIn('verdict: identical modulo 2 inserted / 1 deleted', out)
 
     def test_default_anchor_skips_differing_reset_prefix(self):
         left = ['R 0000 11 pc=8000', RESET, 'R 8000 78 pc=8000']
@@ -128,7 +166,7 @@ class TraceDiffTests(unittest.TestCase):
         right = [RESET, 'R 8000 78 pc=8004']
         code, out = self.compare(left, right, '--check-pc')
         self.assertEqual(code, 1)
-        self.assertIn('first divergence at index 1', out)
+        self.assertIn('first divergence at left index 1 / right index 1', out)
         self.assertIn('pc 8000 vs 8004', out)
 
     def test_max_lines_bounds_input(self):
@@ -144,10 +182,13 @@ class TraceDiffTests(unittest.TestCase):
                  'R 8002 00 pc=8002']
         code, out = self.compare(left, right, mode='summary')
         self.assertEqual(code, 1)
+        self.assertIn('equal: 1', out)
+        self.assertIn('inserted (only in right): 0', out)
+        self.assertIn('deleted (only in left): 0', out)
+        self.assertIn('replaced: 3 left / 3 right', out)
         self.assertIn('matched before first divergence: 1', out)
-        self.assertIn('differing after first divergence: 3', out)
         self.assertIn('8002: 3', out)
-        self.assertIn('verdict: divergence at index 1', out)
+        self.assertIn('verdict: divergence at left index 1 / right index 1', out)
 
     def test_summary_identical(self):
         lines = [RESET, 'R 8000 78 pc=8000']
@@ -195,13 +236,26 @@ class TraceDiffTests(unittest.TestCase):
         self.assertIn('1 write line(s) dropped', out)
         self.assertIn('verdict: identical', out)
 
-    def test_truncated_stream_reports_end(self):
+    def test_reads_only_drops_writes_before_alignment(self):
+        left = [RESET, 'R 8000 78 pc=8000', 'W 2000 10 pc=8000',
+                'R 8001 EA pc=8001']
+        right = [RESET, 'R 8000 78 pc=8000', 'R 8001 EA pc=8001']
+        code, out = self.compare(left, right, '--reads-only', mode='summary')
+        self.assertEqual(code, 0)
+        self.assertIn('1 write line(s) dropped', out)
+        self.assertIn('inserted (only in right): 0', out)
+        self.assertIn('deleted (only in left): 0', out)
+        self.assertIn('verdict: identical', out)
+
+    def test_truncated_stream_is_absorbed(self):
+        # The right stream simply ends earlier: a deletion, not a divergence.
         left = [RESET, 'R 8000 78 pc=8000', 'R 8001 EA pc=8001']
         right = [RESET, 'R 8000 78 pc=8000']
         code, out = self.compare(left, right)
-        self.assertEqual(code, 1)
-        self.assertIn('first divergence at index 2', out)
-        self.assertIn('right stream ended', out)
+        self.assertEqual(code, 0)
+        self.assertIn('verdict: identical modulo', out)
+        self.assertIn('1 deletion(s) from right', out)
+        self.assertNotIn('first divergence', out)
 
 
 if __name__ == '__main__':

@@ -22,10 +22,21 @@ Usage:
 
 ``LEFT`` is normally the ares trace and ``RIGHT`` the unko trace.
 
-Exit status: 0 identical after ignores, 1 divergence, 2 malformed input.
+Records are compared as sequences, not position by position: an extra or
+missing record on one side (a dummy read, for example) is absorbed as an
+insertion or deletion instead of shifting every later record into a false
+divergence.  Identical runs act as anchors; the gaps between them are aligned
+with :class:`difflib.SequenceMatcher`.  ``first`` reports the first ``replace``
+block (records on both sides that are not insertions/deletions), so a stream
+that differs only by insertions/deletions exits 0 with an "identical modulo"
+verdict.
+
+Exit status: 0 identical after ignores (or differing only by absorbed
+insertions/deletions), 1 semantic divergence, 2 malformed input.
 """
 
 import argparse
+import difflib
 import os
 import re
 import sys
@@ -35,7 +46,13 @@ from typing import Optional
 
 DEFAULT_ANCHOR = 0xFFFC
 DEFAULT_MAX_LINES = 2_000_000
-WINDOW = 3
+# Sequence alignment: bounded windows handed to difflib once the traces are
+# too long for a whole-stream SequenceMatcher, which is quadratic on the
+# highly repetitive bus records.  Only the first ALIGN_COMMIT records of each
+# window are committed, so the next window re-checks the boundary.
+ALIGN_WINDOW = 256
+ALIGN_COMMIT = 128
+DISPLAY_LIMIT = 20
 
 LINE_RE = re.compile(
     r'^(?P<kind>[RW])[ \t]+'
@@ -139,17 +156,6 @@ def find_anchor(records, address):
     return None
 
 
-def records_equal(left, right, ignored_value, check_pc):
-    """True when two aligned records match under the active comparison rules."""
-    if left.kind != right.kind or left.addr != right.addr:
-        return False
-    if left.addr not in ignored_value and left.value != right.value:
-        return False
-    if check_pc and left.pc != right.pc:
-        return False
-    return True
-
-
 def describe_difference(left, right, ignored_value, check_pc):
     """One-line human description of why two records differ."""
     if left is None:
@@ -170,41 +176,180 @@ def describe_difference(left, right, ignored_value, check_pc):
 
 
 def align(left, right, start_left, start_right):
-    """Return the aligned tails and their starting original line numbers."""
+    """Return the aligned tails (records after the resolved starts)."""
     return left[start_left:], right[start_right:]
 
 
-def first_divergence(left, right, ignored_value, check_pc):
-    """Return the aligned index of the first difference, or ``None``."""
-    for index in range(min(len(left), len(right))):
-        if not records_equal(left[index], right[index], ignored_value, check_pc):
-            return index
-    if len(left) != len(right):
-        return min(len(left), len(right))
+def record_key(record, ignored_value, check_pc):
+    """Hashable comparison key: equal keys iff the records compare equal."""
+    if record.addr in ignored_value:
+        key = (record.kind, record.addr)
+    else:
+        key = (record.kind, record.addr, record.value)
+    if check_pc:
+        key = key + (record.pc,)
+    return key
+
+
+@dataclass
+class Opcode:
+    """One edit-script operation over ``left[i1:i2]`` / ``right[j1:j2]``."""
+
+    tag: str
+    i1: int
+    i2: int
+    j1: int
+    j2: int
+
+
+def _gap_tag(i1, i2, j1, j2):
+    if i1 == i2:
+        return 'insert'
+    if j1 == j2:
+        return 'delete'
+    return 'replace'
+
+
+def _append_op(ops, op):
+    """Append *op*, merging contiguous equal (or same-tag gap) blocks."""
+    if op.i1 == op.i2 and op.j1 == op.j2:
+        return
+    if (ops and ops[-1].tag == op.tag
+            and ops[-1].i2 == op.i1 and ops[-1].j2 == op.j1):
+        last = ops[-1]
+        ops[-1] = Opcode(op.tag, last.i1, op.i2, last.j1, op.j2)
+        return
+    ops.append(op)
+
+
+def _anchored_opcodes(a, b):
+    """Align two long key streams in bounded windows.
+
+    The Doraemon traces have no identical runs longer than about seven
+    records (each engine logs its own dummy reads), so a k-gram anchor search
+    degenerates.  Instead this scans long identical runs as anchors and, at
+    each mismatch, runs an exact :class:`difflib.SequenceMatcher` over a
+    bounded window and commits the part that cannot be affected by records
+    outside the window.  That keeps the edit script exact locally and bounds
+    the cost at ``len(a) / COMMIT`` window alignments.
+    """
+    ops = []
+    n, m = len(a), len(b)
+    i = j = 0
+    while i < n and j < m:
+        if a[i] == b[j]:
+            start_i, start_j = i, j
+            while i < n and j < m and a[i] == b[j]:
+                i += 1
+                j += 1
+            _append_op(ops, Opcode('equal', start_i, i, start_j, j))
+            continue
+
+        local = difflib.SequenceMatcher(
+            None, a[i:i + ALIGN_WINDOW], b[j:j + ALIGN_WINDOW],
+            autojunk=False).get_opcodes()
+        consumed_i = consumed_j = 0
+        committed = 0
+        for tag, i1, i2, j1, j2 in local:
+            if i2 > ALIGN_COMMIT or j2 > ALIGN_COMMIT:
+                break
+            _append_op(ops, Opcode(tag, i + i1, i + i2, j + j1, j + j2))
+            consumed_i, consumed_j = i2, j2
+            committed += 1
+        if committed == 0:
+            tag, i1, i2, j1, j2 = local[0]
+            _append_op(ops, Opcode(tag, i + i1, i + i2, j + j1, j + j2))
+            consumed_i, consumed_j = i2, j2
+        i += consumed_i
+        j += consumed_j
+    if i < n:
+        _append_op(ops, Opcode('delete', i, n, j, j))
+    if j < m:
+        _append_op(ops, Opcode('insert', i, i, j, m))
+    return ops
+
+
+def _refine_replace(op, a, b):
+    """Split equal prefixes/suffixes out of a ``replace`` opcode."""
+    parts = []
+    overlap = min(op.i2 - op.i1, op.j2 - op.j1)
+    prefix = 0
+    while prefix < overlap and a[op.i1 + prefix] == b[op.j1 + prefix]:
+        prefix += 1
+    suffix = 0
+    while (suffix < overlap - prefix
+           and a[op.i2 - 1 - suffix] == b[op.j2 - 1 - suffix]):
+        suffix += 1
+    if prefix:
+        parts.append(Opcode('equal', op.i1, op.i1 + prefix,
+                            op.j1, op.j1 + prefix))
+    mi1, mi2 = op.i1 + prefix, op.i2 - suffix
+    mj1, mj2 = op.j1 + prefix, op.j2 - suffix
+    if mi1 < mi2 or mj1 < mj2:
+        parts.append(Opcode(_gap_tag(mi1, mi2, mj1, mj2),
+                            mi1, mi2, mj1, mj2))
+    if suffix:
+        parts.append(Opcode('equal', op.i2 - suffix, op.i2,
+                            op.j2 - suffix, op.j2))
+    return parts
+
+
+def align_opcodes(left, right, ignored_value, check_pc):
+    """Return the sequence-alignment edit script for two record lists."""
+    a = [record_key(record, ignored_value, check_pc) for record in left]
+    b = [record_key(record, ignored_value, check_pc) for record in right]
+    if max(len(a), len(b)) <= ALIGN_WINDOW:
+        raw = difflib.SequenceMatcher(
+            None, a, b, autojunk=False).get_opcodes()
+        ops = [Opcode(*opcode) for opcode in raw]
+    else:
+        ops = _anchored_opcodes(a, b)
+
+    refined = []
+    for op in ops:
+        if op.tag == 'replace':
+            refined.extend(_refine_replace(op, a, b))
+        else:
+            refined.append(op)
+    merged = []
+    for op in refined:
+        _append_op(merged, op)
+    return merged
+
+
+def first_replace(opcodes):
+    """First ``replace`` opcode (a semantic divergence), or ``None``."""
+    for op in opcodes:
+        if op.tag == 'replace':
+            return op
     return None
+
+
+def print_records(label, records, start, stop):
+    """Print ``records[start:stop]`` (bounded) with their stream positions."""
+    shown = min(stop - start, DISPLAY_LIMIT)
+    for index in range(start, start + shown):
+        record = records[index]
+        print(f'  {label} [{index}] line {record.lineno}: {record.raw}')
+    if stop - start > shown:
+        print(f'  {label} ... {stop - start - shown} more record(s)')
+
+
+def skipped_counts(opcodes, stop_op=None):
+    """Inserted/deleted records before *stop_op* (or over the whole script)."""
+    inserted = deleted = 0
+    for op in opcodes:
+        if op is stop_op:
+            break
+        if op.tag == 'insert':
+            inserted += op.j2 - op.j1
+        elif op.tag == 'delete':
+            deleted += op.i2 - op.i1
+    return inserted, deleted
 
 
 def record_at(records, index):
     return records[index] if 0 <= index < len(records) else None
-
-
-def print_window(left, right, index, ignored_value, check_pc):
-    """Print a side-by-side window around aligned *index*."""
-    end = index + WINDOW + 1
-    left_label = 'LEFT'
-    right_label = 'RIGHT'
-    print(f'{"":1} {"idx":>7}  {left_label:<32} | {right_label}')
-    for position in range(max(0, index - WINDOW), end):
-        left_record = record_at(left, position)
-        right_record = record_at(right, position)
-        left_text = left_record.raw if left_record else '<end>'
-        right_text = right_record.raw if right_record else '<end>'
-        marker = '>' if position == index else ' '
-        print(f'{marker} {position:>7}  {left_text:<32} | {right_text}')
-    if index < len(left) or index < len(right):
-        print('reason: ' + describe_difference(
-            record_at(left, index), record_at(right, index), ignored_value,
-            check_pc))
 
 
 def masked_count(records, ignored_value):
@@ -279,41 +424,60 @@ def run_first(args):
     masked = masked_count(left, ignored_value) + masked_count(right, ignored_value)
     counts = (len(left), len(right))
 
-    index = first_divergence(left, right, ignored_value, args.check_pc)
-    if index is None:
-        print(f'verdict: identical ('
-              f'{common_verdict(counts, skipped, masked, writes_skipped)})')
+    opcodes = align_opcodes(left, right, ignored_value, args.check_pc)
+    divergence = first_replace(opcodes)
+    inserted_total, deleted_total = skipped_counts(opcodes)
+
+    if divergence is None:
+        if inserted_total or deleted_total:
+            left_only, right_only = deleted_total, inserted_total
+            print(f'verdict: identical modulo {left_only} record(s) only in '
+                  f'left / {right_only} record(s) only in right '
+                  f'({left_only} insertion(s) into left, '
+                  f'{right_only} insertion(s) into right; '
+                  f'{right_only} deletion(s) from left, '
+                  f'{left_only} deletion(s) from right; '
+                  f'{common_verdict(counts, skipped, masked, writes_skipped)})')
+        else:
+            print(f'verdict: identical ('
+                  f'{common_verdict(counts, skipped, masked, writes_skipped)})')
         return 0
 
-    left_record = record_at(left, index)
-    right_record = record_at(right, index)
-    print(f'first divergence at index {index} '
+    inserted, deleted = skipped_counts(opcodes, stop_op=divergence)
+    left_record = record_at(left, divergence.i1)
+    right_record = record_at(right, divergence.j1)
+    print(f'first divergence at left index {divergence.i1} / '
+          f'right index {divergence.j1} '
           f'(line {left_record.lineno if left_record else "end"} vs '
           f'{right_record.lineno if right_record else "end"})')
-    print_window(left, right, index, ignored_value, args.check_pc)
-    print(f'verdict: divergence at index {index} '
+    print(f'skipped before divergence: {inserted} inserted / '
+          f'{deleted} deleted')
+    print('replaced records:')
+    print_records('left', left, divergence.i1, divergence.i2)
+    print_records('right', right, divergence.j1, divergence.j2)
+    print('reason: ' + describe_difference(
+        left_record, right_record, ignored_value, args.check_pc))
+    print(f'verdict: divergence at left index {divergence.i1} / '
+          f'right index {divergence.j1} '
           f'({describe_difference(left_record, right_record, ignored_value, args.check_pc)}; '
           f'{common_verdict(counts, skipped, masked, writes_skipped)})')
     return 1
 
 
-def summarise_divergences(left, right, index, ignored_value, check_pc):
-    """Count divergent positions from *index* onward and their addresses."""
-    total = max(len(left), len(right))
-    divergent = 0
+def summarise_divergences(left, right, opcodes, ignored_value, check_pc):
+    """Count ``replace`` records and their most common diverging addresses."""
+    replaced_left = replaced_right = 0
     addresses = Counter()
-    for position in range(index, total):
-        left_record = record_at(left, position)
-        right_record = record_at(right, position)
-        if left_record is not None and right_record is not None and \
-                records_equal(left_record, right_record, ignored_value, check_pc):
+    for op in opcodes:
+        if op.tag != 'replace':
             continue
-        divergent += 1
-        if left_record is not None:
-            addresses[left_record.addr] += 1
-        if right_record is not None:
-            addresses[right_record.addr] += 1
-    return divergent, addresses
+        replaced_left += op.i2 - op.i1
+        replaced_right += op.j2 - op.j1
+        for index in range(op.i1, op.i2):
+            addresses[left[index].addr] += 1
+        for index in range(op.j1, op.j2):
+            addresses[right[index].addr] += 1
+    return replaced_left, replaced_right, addresses
 
 
 def run_summary(args):
@@ -335,27 +499,47 @@ def run_summary(args):
              else '')
           + (f', {masked} value-ignored line(s)' if masked else ''))
 
-    index = first_divergence(left, right, ignored_value, args.check_pc)
-    if index is None:
-        print(f'matched: {len(left)} (all)')
-        print('differing after first divergence: 0')
-        print(f'verdict: identical ('
-              f'{common_verdict(counts, skipped, masked, writes_skipped)})')
-        return 0
+    opcodes = align_opcodes(left, right, ignored_value, args.check_pc)
+    equal = sum(op.i2 - op.i1 for op in opcodes if op.tag == 'equal')
+    inserted = sum(op.j2 - op.j1 for op in opcodes if op.tag == 'insert')
+    deleted = sum(op.i2 - op.i1 for op in opcodes if op.tag == 'delete')
+    replaced_left, replaced_right, addresses = summarise_divergences(
+        left, right, opcodes, ignored_value, args.check_pc)
 
-    matched = index
-    divergent, addresses = summarise_divergences(
-        left, right, index, ignored_value, args.check_pc)
-    print(f'matched before first divergence: {matched}')
-    print(f'differing after first divergence: {divergent} '
-          f'(of {max(len(left), len(right)) - index} aligned position(s))')
-    print('most common diverging addresses:')
+    print(f'equal: {equal}')
+    print(f'inserted (only in right): {inserted}')
+    print(f'deleted (only in left): {deleted}')
+    print(f'replaced: {replaced_left} left / {replaced_right} right')
+    print('most common diverging addresses (replace blocks):')
     for addr, count in addresses.most_common(10):
         print(f'  {addr:04X}: {count}')
     if not addresses:
         print('  (none)')
-    print(f'verdict: divergence at index {index} '
-          f'({matched} matched, {divergent} differing; '
+
+    divergence = first_replace(opcodes)
+    if divergence is None:
+        print(f'matched: {equal} (all)')
+        if inserted or deleted:
+            print(f'verdict: identical modulo {inserted} inserted / '
+                  f'{deleted} deleted ('
+                  f'{common_verdict(counts, skipped, masked, writes_skipped)})')
+        else:
+            print(f'verdict: identical ('
+                  f'{common_verdict(counts, skipped, masked, writes_skipped)})')
+        return 0
+
+    inserted_before, deleted_before = skipped_counts(
+        opcodes, stop_op=divergence)
+    matched_before = sum(
+        op.i2 - op.i1 for op in opcodes if op.tag == 'equal'
+        and op.i2 <= divergence.i1)
+    print(f'matched before first divergence: {matched_before}')
+    print(f'skipped before first divergence: {inserted_before} inserted / '
+          f'{deleted_before} deleted')
+    print(f'verdict: divergence at left index {divergence.i1} / '
+          f'right index {divergence.j1} '
+          f'({matched_before} matched, {replaced_left} left / '
+          f'{replaced_right} right replaced; '
           f'{common_verdict(counts, skipped, masked, writes_skipped)})')
     return 1
 
