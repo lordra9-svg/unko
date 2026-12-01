@@ -493,6 +493,18 @@ impl NesCore for AccuracyCore {
             .map_or(Ok(()), System::finish_frame_state_dump)
     }
 
+    fn start_cycle_trace(&mut self, writer: Box<dyn std::io::Write>) {
+        if let Some(system) = self.system.as_mut() {
+            system.start_cycle_trace(writer);
+        }
+    }
+
+    fn finish_cycle_trace(&mut self) -> std::io::Result<()> {
+        self.system
+            .as_mut()
+            .map_or(Ok(()), System::finish_cycle_trace)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

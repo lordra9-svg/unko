@@ -110,3 +110,25 @@ Against a tree that already has the patch applied, this must exit 0:
 ```sh
 git apply --reverse --check ares-nes-probes.patch
 ```
+
+## `ARES_CYCLE_TRACE` — per-instruction cycle trace
+
+Writes `<instruction_index> <cpu_cycle> <PC>` once per executed instruction, where `cpu_cycle` is the
+CPU cycle count since reset at the start of the instruction. Pairs with `unko trace --cycle-trace`.
+
+**Units, and why the naive delta is wrong.** `Thread::clock()` is the scheduler's fixed-point time, not
+a CPU cycle count: one CPU cycle is `scalar() * rate()` ticks, where `scalar() = Second / frequency`.
+Dividing the delta by `scalar() * rate()` gives exact CPU cycles.
+
+**Dependency on the local scheduler patch.** The scheduler subtracts a common clock offset at each frame
+boundary, so a plain `clock()` delta underflows `u64` across a frame and injects ~3.55 M phantom cycles.
+The probe therefore uses `_clockBase + clock()`, and **`_clockBase` comes from the pre-existing local
+scheduler modification** under `ares/ares/scheduler/` — which is *not* part of this patch (it is kept
+NES-only). A clean ares checkout at the pinned commit will **not** compile this probe without that
+scheduler change; the probe is usable only in the reference checkout that carries it, or after applying
+that scheduler patch separately.
+
+**Validation performed:** the first deltas are `2, 2, 2, 4, 4, 6, 4, 3, 4, 3, …`, matching the ROM bytes
+(`A2 7F` LDX #2, `9A` TXS 2, `A9 00` LDA #2, `8D 01 20` STA abs 4, `20 CF 80` JSR 6, `AD 02 20` LDA abs 4,
+`10 FB` BPL taken 3), with 0 anomalous deltas across the run. Both engines' first line is
+`0 7 8098`, so the cycle origins align.

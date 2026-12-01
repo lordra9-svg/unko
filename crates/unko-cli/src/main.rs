@@ -768,6 +768,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 indices_seq,
                 trace_bus,
                 frame_state,
+                cycle_trace,
             } = parse_trace_args(&mut args)?;
             if let Some(dir) = &audio_dir {
                 fs::create_dir_all(dir)?;
@@ -785,6 +786,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 system.ppu.set_index_recording(true);
                 if let Some(path) = &frame_state {
                     system.start_frame_state_dump(open_frame_state(path)?);
+                }
+                if let Some(path) = &cycle_trace {
+                    system.start_cycle_trace(open_cycle_trace(path)?);
                 }
                 let mut text = String::from("# unko trace v1\n");
                 text.push_str("core nes_accuracy_core\n");
@@ -817,6 +821,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 system.finish_bus_trace()?;
                 system.finish_frame_state_dump()?;
+                system.finish_cycle_trace()?;
                 if let Some(path) = out {
                     fs::write(&path, &text)?;
                     println!("wrote {path} ({frames} frames)");
@@ -843,6 +848,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 core.start_frame_state_dump(open_frame_state(path)?);
             }
             core.load(&rom, &options)?;
+            if let Some(path) = &cycle_trace {
+                core.start_cycle_trace(open_cycle_trace(path)?);
+            }
             core.set_index_recording(true);
             let info = core.info();
             let mut indices_seq_file = match &indices_seq {
@@ -889,6 +897,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             core.finish_bus_trace()?;
             core.finish_frame_state_dump()?;
+            core.finish_cycle_trace()?;
             if let Some(path) = out {
                 fs::write(&path, &text)?;
                 println!("wrote {path} ({frames} frames)");
@@ -1351,6 +1360,9 @@ struct TraceArgs {
     /// Hidden diagnostic: `--frame-state <FILE>` appends canonical per-frame
     /// state records. `-` selects stderr.
     frame_state: Option<String>,
+    /// Hidden diagnostic: `--cycle-trace <FILE>` logs one line per executed
+    /// instruction. `-` selects stderr.
+    cycle_trace: Option<String>,
 }
 
 fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs, Box<dyn Error>> {
@@ -1366,6 +1378,7 @@ fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs
         indices_seq: None,
         trace_bus: None,
         frame_state: None,
+        cycle_trace: None,
     };
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -1409,6 +1422,12 @@ fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs
             other if other.starts_with("--frame-state=") => {
                 parsed.frame_state = Some(other["--frame-state=".len()..].to_string());
             }
+            "--cycle-trace" => {
+                parsed.cycle_trace = Some(args.next().ok_or("--cycle-trace needs a path")?)
+            }
+            other if other.starts_with("--cycle-trace=") => {
+                parsed.cycle_trace = Some(other["--cycle-trace=".len()..].to_string());
+            }
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -1436,6 +1455,15 @@ fn open_frame_state(path: &str) -> Result<Box<dyn std::io::Write>, Box<dyn Error
     }
 }
 
+/// Opens the hidden `--cycle-trace` destination (`-` is stderr).
+fn open_cycle_trace(path: &str) -> Result<Box<dyn std::io::Write>, Box<dyn Error>> {
+    if path == "-" {
+        Ok(Box::new(std::io::BufWriter::new(std::io::stderr())))
+    } else {
+        Ok(Box::new(std::io::BufWriter::new(fs::File::create(path)?)))
+    }
+}
+
 fn usage() -> String {
     "usage:
   unko rom-manager --dat DAT --input ROMS [--1g1r] [--fixdat FILE] [--csv FILE] [--copy DIR]
@@ -1450,6 +1478,9 @@ fn usage() -> String {
   unko verify <rom|archive> [frames]
   unko trace <rom|archive> [--frames N] [--core ID] [--out trace.txt] [--no-state] [--bios PATH] [--press-start N] [--audio-dir DIR]
           [--frame-state FILE]
+          --cycle-trace FILE logs one line per executed instruction:
+            <instruction_index> <cpu_cycle> <PC hex 4>
+            cpu_cycle is the cumulative CPU cycle count since reset at the start of the instruction.
           --frame-state appends one 2112-byte canonical state record per frame (little-endian, no padding):
             offset size  field
             0      4     magic \"FST1\"
@@ -1925,6 +1956,17 @@ mod tests {
         let mut args = ["--trace-bus=-"].into_iter().map(String::from);
         let parsed = parse_trace_args(&mut args).expect("joined form");
         assert_eq!(parsed.trace_bus.as_deref(), Some("-"));
+    }
+
+    #[test]
+    fn cycle_trace_accepts_separate_and_joined_forms() {
+        let mut args = ["--cycle-trace", "/tmp/cyc"].into_iter().map(String::from);
+        let parsed = parse_trace_args(&mut args).expect("separate form");
+        assert_eq!(parsed.cycle_trace.as_deref(), Some("/tmp/cyc"));
+
+        let mut args = ["--cycle-trace=-"].into_iter().map(String::from);
+        let parsed = parse_trace_args(&mut args).expect("joined form");
+        assert_eq!(parsed.cycle_trace.as_deref(), Some("-"));
     }
 
     #[test]

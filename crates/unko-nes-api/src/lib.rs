@@ -271,6 +271,19 @@ pub trait NesCore: Core {
         Ok(())
     }
 
+    /// Starts a hidden diagnostic per-instruction CPU cycle trace.
+    ///
+    /// Cores with a compatible CPU write `<instruction_index> <cpu_cycle>
+    /// <PC hex 4>` lines to `writer`, where `cpu_cycle` is the cumulative CPU
+    /// cycle count since reset at the start of the instruction. This is a
+    /// tooling aid for diffing against ares, not a stable host feature.
+    fn start_cycle_trace(&mut self, _writer: Box<dyn std::io::Write>) {}
+
+    /// Flushes and stops the trace started by [`NesCore::start_cycle_trace`].
+    fn finish_cycle_trace(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Downcast hook for system-specific extension surfaces.
     fn as_any(&self) -> &dyn std::any::Any;
 

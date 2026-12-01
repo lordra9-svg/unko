@@ -41,6 +41,17 @@ impl BusTrace {
     }
 }
 
+/// Diagnostic per-instruction CPU cycle logger.
+///
+/// Emits `<instruction_index> <cpu_cycle> <PC hex>` at the start of every
+/// instruction, where `cpu_cycle` is the cumulative CPU cycle count since
+/// reset.
+struct CycleTrace {
+    writer: Box<dyn Write>,
+    /// Index written into the next line.
+    index: u64,
+}
+
 /// Size of one canonical frame-state record (see [`System::start_frame_state_dump`]).
 ///
 /// The layout is documented on [`System::start_frame_state_dump`] and in the
@@ -99,6 +110,10 @@ pub struct System {
     /// [`System::start_frame_state_dump`] was called, so the disabled path is
     /// one `Option` check per frame.
     frame_state: Option<FrameStateDump>,
+    /// Diagnostic: per-instruction CPU cycle lines. `None` unless
+    /// [`System::start_cycle_trace`] was called, so the disabled path is one
+    /// `Option` check per instruction.
+    cycle_trace: Option<CycleTrace>,
     strobe: bool,
     /// Famicom 3D shutter glasses attached (`$4016` bit 1 selects the field).
     stereo_enabled: bool,
@@ -945,6 +960,7 @@ impl System {
             expansion_trace: None,
             bus_trace: bus_trace.map(|writer| BusTrace { writer }),
             frame_state: None,
+            cycle_trace: None,
             strobe: false,
             stereo_enabled: false,
             stereo_latch: false,
@@ -1813,6 +1829,30 @@ impl System {
     pub fn finish_frame_state_dump(&mut self) -> std::io::Result<()> {
         if let Some(mut dump) = self.frame_state.take() {
             dump.writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Starts a diagnostic per-instruction CPU cycle trace.
+    ///
+    /// At the start of every executed instruction one line is written:
+    ///
+    /// ```text
+    /// <instruction_index> <cpu_cycle> <PC hex 4>
+    /// ```
+    ///
+    /// `cpu_cycle` is the cumulative CPU cycle count since reset at the start
+    /// of the instruction. Nothing is recorded until this is called, so the
+    /// disabled path costs one `Option` check per instruction. Call
+    /// [`System::finish_cycle_trace`] to flush the writer.
+    pub fn start_cycle_trace(&mut self, writer: Box<dyn Write>) {
+        self.cycle_trace = Some(CycleTrace { writer, index: 0 });
+    }
+
+    /// Flushes and stops the trace started by [`System::start_cycle_trace`].
+    pub fn finish_cycle_trace(&mut self) -> std::io::Result<()> {
+        if let Some(mut trace) = self.cycle_trace.take() {
+            trace.writer.flush()?;
         }
         Ok(())
     }
@@ -2911,6 +2951,15 @@ impl CpuBus for System {
 
     fn set_cpu_pc(&mut self, pc: u16) {
         self.cpu_pc = pc;
+        if let Some(trace) = &mut self.cycle_trace {
+            // A diagnostic writer; a broken trace file must not stop emulation.
+            let _ = writeln!(
+                trace.writer,
+                "{} {} {:04X}",
+                trace.index, self.cycle_count, pc
+            );
+            trace.index += 1;
+        }
     }
 
     fn dma_event(&self) -> bool {
@@ -2966,6 +3015,33 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn cycle_trace_writes_one_line_per_instruction() {
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.start_cycle_trace(Box::new(sink));
+        system.run_frame();
+        system.run_frame();
+        system.finish_cycle_trace().expect("flush");
+        let text = String::from_utf8(handle.0.lock().unwrap().clone()).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty());
+        let mut previous_cycle = 0u64;
+        for (expected, line) in lines.iter().enumerate() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 3, "line {line:?}");
+            let index: u64 = fields[0].parse().expect("index");
+            assert_eq!(index, expected as u64);
+            let cycle: u64 = fields[1].parse().expect("cycle");
+            let pc = u16::from_str_radix(fields[2], 16).expect("pc");
+            assert_eq!(fields[2].len(), 4);
+            assert!(cycle >= previous_cycle);
+            previous_cycle = cycle;
+            let _ = pc;
         }
     }
 

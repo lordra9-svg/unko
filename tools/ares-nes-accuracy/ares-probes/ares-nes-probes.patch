@@ -110,7 +110,7 @@ index 2eae399..41e9d18 100644
        return programRAM.read((n13)address);
      }
 diff --git a/ares/fc/cpu/cpu.cpp b/ares/fc/cpu/cpu.cpp
-index be47c16..5178916 100644
+index be47c16..d58dd40 100644
 --- a/ares/fc/cpu/cpu.cpp
 +++ b/ares/fc/cpu/cpu.cpp
 @@ -1,7 +1,11 @@
@@ -125,9 +125,46 @@ index be47c16..5178916 100644
  CPU cpu;
  #include "memory.cpp"
  #include "timing.cpp"
-@@ -37,6 +41,25 @@ auto CPU::main() -> void {
+@@ -23,6 +27,32 @@ auto CPU::unload() -> void {
+ }
+ 
+ auto CPU::main() -> void {
++  //sample the scheduler clock once per CPU instruction; the delta from the
++  //previous sample is the number of CPU cycles the instruction (and any DMA or
++  //interrupt sequence before it) took.
++  static std::FILE* cycleFile = nullptr;
++  static bool cycleOpened = false;
++  static u64 cycleIndex = 0, cyclePrev = 0, cycleTotal = 0, cycleSeq = 0;
++  if(getenv("ARES_CYCLE_TRACE") && !cycleOpened) {
++    cycleOpened = true;
++    cycleFile = std::fopen(getenv("ARES_CYCLE_TRACE"), "w");
++  }
++  //clock() is the scheduler's fixed-point time, one CPU cycle being
++  //scalar()*rate() ticks (see Thread::step and CPU::step). The scheduler
++  //subtracts a common offset from every thread clock at frame boundaries, so
++  //add back the thread's clock base before taking the delta; without it the
++  //per-frame reduction would underflow and look like millions of cycles.
++  auto cycleSample = [&](bool emit) {
++    u64 now = _clockBase + clock();
++    if(cycleSeq++) cycleTotal += (now - cyclePrev) / (scalar() * rate());
++    cyclePrev = now;
++    if(emit && cycleFile)
++      std::fprintf(cycleFile, "%llu %llu %04X\n",
++        (unsigned long long)cycleIndex++, (unsigned long long)cycleTotal, (unsigned)PC);
++  };
++  bool cycleResetting = cycleFile && io.resetPending;
++  if(cycleFile) cycleSample(!cycleResetting);
++
+   if(io.interruptPending) {
+     if(io.resetPending) {
+       debugger.interrupt("Reset");
+@@ -36,7 +66,29 @@ auto CPU::main() -> void {
+       interrupt();
      }
    }
++  //a reset sequence is not an instruction: emit the reset vector instruction
++  //with the reset cycles already counted, matching the unko trace origin.
++  if(cycleResetting) cycleSample(true);
  
 +  if(getenv("ARES_PC_TRACE")) {
 +    static std::FILE* pcFile = nullptr;
