@@ -825,6 +825,34 @@ So the cluster splits three ways:
 mapper-268 campaign rows (which were already unscored or errored). `build_shortfall.py`:
 **below 100 356 -> 355**, errors 52 -> 53, measured 7,048.
 
+### Re-running the RamClear probes properly (2026-12-01)
+
+The earlier `Fill`/`Zero` probes changed only the `unko-nes` default, which `AccuracyCore` overrode, so
+their conclusions were unsound. Rebuilt with the seed set in **both** crates (`RamClear::Zero`,
+`md5 31ba5f31`) and re-measured the titles whose classification rested on those probes:
+
+| title | shipped (`Random`) | `Zero` probe | conclusion |
+|---|---:|---:|---|
+| Xenophobe (USA) | 91.977 | **99.999** | RAM-dependent — earlier conclusion **holds** |
+| Iron Tank - The Invasion of Normandy (USA) | 93.956 | 93.956 | not RAM — **holds** |
+| Elite (Europe) | 93.113 | 93.113 | not RAM — **holds** |
+| Battle Stadium - Senbatsu Pro Yakyuu (Japan) | 90.291 | 90.291 | not RAM — **holds** |
+| Bikkuriman World | 83.093 | 83.549 | marginally RAM-dependent |
+| **Karate Champ (USA) (Rev 1)** | **99.310** | **100.000** | **newly found: power-on RAM** |
+
+So the MMC1-cluster classification survives the correction — but **Karate Champ was misclassified**. It
+was previously filed with Hokuto no Ken / Bakushou / Marble Madness as a "stale ledger" difference; it is
+in fact a power-on-RAM dependency, i.e. the settled-policy class.
+
+**Scope check on the earlier refutations:** the PRG-RAM `0xFF` fill experiment (Bikkuriman, Battle
+Stadium, Xenophobe, Dragon Ball Z II, Rokudenashi Blues, SD Gundam Gaiden) changed
+`PRG_RAM_POWER_ON` in `cart.rs`, a different code path from `RamClear`, so the `AccuracyCore` override
+never touched it. **Those results stand** — the fill fixed 5 rows and broke 10, and that remains the
+evidence that drove the revert.
+
+Net: no fix in this block, one corrected classification (Karate Champ), and the earlier refutations
+either confirmed or correctly scoped.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
