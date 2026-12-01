@@ -41,6 +41,56 @@ impl BusTrace {
     }
 }
 
+/// Destination for the diagnostic MMC3 IRQ log.
+///
+/// `UNKO_MMC3_IRQ_LOG`, when set to a path, collects one line per MMC3
+/// counter-register write (`$C000`/`$C001`/`$E000`/`$E001`) and one per IRQ
+/// assertion, carrying the PPU position and the counter state:
+///
+/// ```text
+/// W <addr> <value> f=<frame> y=<scanline> x=<dot> latch=<n> cnt=<n> reload=<0|1> en=<0|1>
+/// IRQ f=<frame> y=<scanline> x=<dot> latch=<n> cnt=<n> reload=<0|1> en=<0|1>
+/// ```
+///
+/// The ares build has a matching `ARES_MMC3_IRQ_LOG` probe (position and
+/// counter only). Diagnostic only; nothing is recorded when the variable is
+/// unset.
+fn mmc3_irq_log(
+    kind: &str,
+    frame: u64,
+    scanline: u16,
+    dot: u16,
+    state: Option<(u8, u8, bool, bool)>,
+) {
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(log) = LOG
+        .get_or_init(|| {
+            std::env::var_os("UNKO_MMC3_IRQ_LOG")
+                .and_then(|path| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .ok()
+                })
+                .map(Mutex::new)
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let (latch, cnt, reload, en) = state.unwrap_or((0, 0, false, false));
+    if let Ok(mut log) = log.lock() {
+        let _ = writeln!(
+            log,
+            "{kind} f={frame} y={scanline} x={dot} latch={latch} cnt={cnt} reload={} en={}",
+            u8::from(reload),
+            u8::from(en),
+        );
+    }
+}
+
 /// Diagnostic per-instruction CPU cycle logger.
 ///
 /// Emits `<instruction_index> <cpu_cycle> <PC hex>` at the start of every
@@ -2534,7 +2584,18 @@ impl System {
         // MMC3-family counters clock on filtered PPU A12 edges, including
         // manual $2006/$2007 address changes while rendering is disabled.
         if self.has_mmc3_a12 {
+            let irq_before = self.cart.irq_line();
             self.cart.sync_a12();
+            // Diagnostic MMC3 IRQ probe; off unless UNKO_MMC3_IRQ_LOG is set.
+            if !irq_before && self.cart.irq_line() {
+                mmc3_irq_log(
+                    "IRQ",
+                    self.ppu.frames,
+                    self.ppu.scanline,
+                    self.ppu.dot,
+                    self.cart.mmc3_irq_state(),
+                );
+            }
         }
     }
 
@@ -2937,8 +2998,23 @@ impl CpuBus for System {
                 if let Some(trace) = &mut self.expansion_trace {
                     trace.push((self.cycle_count, address, value));
                 }
+                // Diagnostic MMC3 IRQ probe; off unless UNKO_MMC3_IRQ_LOG is
+                // set. $C000/$C001/$E000/$E001 are the counter latch, reload
+                // and enable registers.
+                let irq_log = (self.has_mmc3_a12
+                    && matches!(address & 0xE001, 0xC000 | 0xC001 | 0xE000 | 0xE001))
+                .then_some((self.ppu.frames, self.ppu.scanline, self.ppu.dot));
                 self.cart.set_cpu_cycle(self.cycle_count);
                 self.cart.cpu_write(address, value);
+                if let Some((frame, scanline, dot)) = irq_log {
+                    mmc3_irq_log(
+                        &format!("W {address:04X} {value:02X}"),
+                        frame,
+                        scanline,
+                        dot,
+                        self.cart.mmc3_irq_state(),
+                    );
+                }
                 // FDS $4025 (and the equivalent board windows) change the
                 // nametable arrangement mid-frame; hardware applies it to the
                 // next PPU access, so it cannot wait for the per-frame sync.

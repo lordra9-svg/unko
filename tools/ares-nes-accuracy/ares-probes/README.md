@@ -10,7 +10,7 @@ variables unset the emulator behaviour is unchanged.
 
 Each variable below is enumerated from the patch itself, not from memory.
 
-Note on the set: the patch actually contains 18 unique `getenv()` names.
+Note on the set: the patch actually contains 21 unique `getenv()` names.
 Two variables expected by the original brief, `ARES_WINREAD_LOG` and
 `ARES_IO_LOG`, are **not** present in this patch; the CHR/CIRAM/PPU dump and
 frame variables are present but were not in the expected list. Note also that the
@@ -105,6 +105,75 @@ handle: everything goes to the `ARES_WRITE_LOG` path when both are set.
   with the same frame alignment as the frame-state records and confirm it on a
   frame whose CHR upload has settled (the two hooks sit at slightly different
   points inside the boundary, so the matching index can differ by one or two).
+
+### `ARES_PPU_WRITE_LOG` / `UNKO_PPU_WRITE_LOG`
+PPU-register write tracing, positioned at the PPU rather than on the CPU bus.
+- ares: `ares/fc/ppu/memory.cpp` `PPU::writeIO`, after the register is applied.
+- unko: `crates/unko-nes/src/ppu.rs` `Ppu::write_register`, after the register is
+  applied. Off unless the variable names a path (unko opens it on the first
+  register write).
+- Line format, identical on both sides:
+  ```text
+  f=<frame> y=<scanline> x=<dot> r=<register 0-7> d=<value> t=<loopy-t> v=<loopy-v> l=<write latch>
+  ```
+  `f` is `aresDbgFrame` on ares and the PPU frame counter on unko; `t`/`v` are
+  the loopy registers **after** the write (ares `scroll.data`/`var.data`).
+- Question: at which scanline/dot does a scroll or address write land, and what
+  did it do to `t`/`v`? This is the only comparable view of PPU register
+  traffic; see the incomparability note below.
+- Limitation: at the time of writing, ares' falling-edge/`irqDelay` model means
+  its MMC3 counter does not decrement once per scanline even though unko's
+  does; do not infer IRQ timing from this log alone (use `ARES_MMC3_IRQ_LOG`).
+
+### `ARES_PPU_READ_LOG` / `UNKO_PPU_READ_LOG`
+`$2002` (PPUSTATUS) read tracing, to tell an IRQ-timed split from a sprite-0
+poll.
+- ares: `ares/fc/ppu/memory.cpp` `PPU::readIO` case 2.
+- unko: `crates/unko-nes/src/ppu.rs` `Ppu::read_register` case 2.
+- Line format:
+  ```text
+  f=<frame> y=<scanline> x=<dot> r=2 d=<value>
+  ```
+  Bit 6 of `d` is the sprite-0 hit and bit 7 the vblank flag, so a polling loop
+  shows up as repeated reads at the same scanline with bit 6 clear then set.
+
+### `ARES_MMC3_IRQ_LOG` / `UNKO_MMC3_IRQ_LOG`
+MMC3 (`$C000`/`$C001`/`$E000`/`$E001`) counter-register writes and IRQ
+assertions, with the PPU position.
+- ares: `ares/fc/cartridge/board/hvc-txrom.cpp` `writePRG` (register writes) and
+  `ppuAddressBus` (counter reaching zero, IRQ line rising). The frame counter is
+  `aresDbgFrame`, declared `extern` in `ares/fc/fc.hpp`.
+- unko: `crates/unko-nes/src/system.rs` (`mmc3_irq_log`, called from the CPU bus
+  write path and from `advance_ppu_cycle`); the counter itself is
+  `Mmc3::sync_a12` in `crates/unko-nes/src/cart.rs`.
+- ares line formats:
+  ```text
+  W f=<frame> y=<scanline> x=<dot> a=<register> d=<value> latch=<n> cnt=<n> en=<0|1>
+  CNT0 f=<frame> y=<scanline> x=<dot> en=<0|1> line=<0|1>
+  IRQ f=<frame> y=<scanline> x=<dot>
+  ```
+  `CNT0` fires whenever the counter reaches zero regardless of `en`; `IRQ` only
+  when the line actually rises.
+- unko line formats (extra counter state):
+  ```text
+  W <addr> <value> f=<frame> y=<scanline> x=<dot> latch=<n> cnt=<n> reload=<0|1> en=<0|1>
+  IRQ f=<frame> y=<scanline> x=<dot> latch=<n> cnt=<n> reload=<0|1> en=<0|1>
+  ```
+- Question: does the IRQ fire on the same scanline in both engines, and does the
+  game program the same latch value?
+
+### Incomparability with the CPU-bus trace
+`ARES_WRITE_LOG` / `ARES_READ_LOG` / `unko trace --trace-bus` are **not**
+comparable for PPU registers, even though `$2000`/`$2001` happen to agree:
+- ares writes OAM DMA as 258 `$2004` writes at one scanline (the DMA loop is not
+  interleaved with PPU dots), which unko's PPU never sees; and
+- the number and ordering of `$2005`/`$2006` records differ (measured: `$2005`
+  440 vs 448, first divergence at index 3; `$2006` 736 vs 526, first divergence
+  at index 82).
+Use the PPU-level probes above instead. Even those do not align dots one-to-one
+between the two engines during DMA, because the DMA stall is modelled
+differently; compare register values and scanlines, not absolute dots across a
+DMA.
 
 ### Companion variables
 `ARES_CHR_FRAME`, `ARES_CIRAM_FRAME`, and `ARES_PPU_DUMP_FRAME` are read (via

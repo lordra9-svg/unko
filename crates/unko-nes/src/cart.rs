@@ -809,6 +809,14 @@ pub trait Mapper: fmt::Debug + MapperState {
     /// Selects the alternate MMC3 IRQ revision.
     fn set_mmc3_alternate(&mut self, _alternate: bool) {}
 
+    /// Diagnostic MMC3 IRQ state `(latch, counter, reload_pending, enabled)`.
+    ///
+    /// `None` for mappers without an MMC3-style scanline counter. Used only
+    /// by the `UNKO_MMC3_IRQ_LOG` probe; it has no effect on emulation.
+    fn mmc3_irq_state(&self) -> Option<(u8, u8, bool, bool)> {
+        None
+    }
+
     /// Pops a pending cartridge DMA request (UM6578).
     fn take_dma(&mut self) -> Option<DmaRequest> {
         None
@@ -1930,6 +1938,12 @@ impl Cartridge {
     #[must_use]
     pub fn irq_line(&self) -> bool {
         self.mapper.irq_line()
+    }
+
+    /// Diagnostic MMC3 IRQ counter state; see [`Mapper::mmc3_irq_state`].
+    #[must_use]
+    pub fn mmc3_irq_state(&self) -> Option<(u8, u8, bool, bool)> {
+        self.mapper.mmc3_irq_state()
     }
 
     /// Clocks the mapper once for a rendered scanline (PPU A12 rise).
@@ -22069,6 +22083,15 @@ impl Mapper for Mmc3 {
     fn clock_scanline(&mut self) {
         // MMC3 IRQ clocking is driven by filtered PPU A12 edges (`sync_a12`),
         // not by the scanline-boundary fallback used by other boards.
+    }
+
+    fn mmc3_irq_state(&self) -> Option<(u8, u8, bool, bool)> {
+        Some((
+            self.irq_latch,
+            self.irq_counter,
+            self.irq_reload,
+            self.irq_enabled,
+        ))
     }
 
     fn chr_ram_map(&self) -> Option<[u8; 8]> {

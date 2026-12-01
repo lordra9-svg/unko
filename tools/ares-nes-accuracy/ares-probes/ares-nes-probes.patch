@@ -86,6 +86,56 @@ index a6d2878..c231719 100644
      if(writeDelay) return;
      writeDelay = 2;
  
+diff --git a/ares/fc/cartridge/board/hvc-txrom.cpp b/ares/fc/cartridge/board/hvc-txrom.cpp
+index 65ac7c3..f32f65d 100644
+--- a/ares/fc/cartridge/board/hvc-txrom.cpp
++++ b/ares/fc/cartridge/board/hvc-txrom.cpp
+@@ -145,6 +145,19 @@ struct HVC_TxROM : Interface {  //MMC3
+       irqEnable = 1;
+       break;
+     }
++
++    // Diagnostic MMC3 IRQ log; off unless ARES_MMC3_IRQ_LOG names a path.
++    // Pairs with unko's UNKO_MMC3_IRQ_LOG so an IRQ that lands on a different
++    // scanline can be told apart from a scroll-register difference.
++    if(getenv("ARES_MMC3_IRQ_LOG") && (address & 0xe001) >= 0xc000) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_MMC3_IRQ_LOG"), "w");
++      if(f) std::fprintf(f, "W f=%llu y=%u x=%u a=%04X d=%02X latch=%u cnt=%u en=%u\n",
++        (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx,
++        (unsigned)(address & 0xe001), (unsigned)data,
++        (unsigned)irqLatch, (unsigned)irqCounter, (unsigned)irqEnable);
++      if(f) std::fflush(f);
++    }
+   }
+ 
+   auto addressCHR(n32 address) const -> n32 {
+@@ -246,7 +259,24 @@ struct HVC_TxROM : Interface {  //MMC3
+           irqCounter = irqLatch + 1;
+ 
+         if (--irqCounter == 0) {
+-          if (irqEnable) irqLine = 1;
++          if(getenv("ARES_MMC3_IRQ_LOG")) {
++            static std::FILE* f0 = nullptr;
++            if(!f0) f0 = std::fopen(getenv("ARES_MMC3_IRQ_LOG"), "a");
++            if(f0) std::fprintf(f0, "CNT0 f=%llu y=%u x=%u en=%u line=%u\n",
++              (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx,
++              (unsigned)irqEnable, (unsigned)irqLine);
++            if(f0) std::fflush(f0);
++          }
++          if (irqEnable) {
++            if(!irqLine && getenv("ARES_MMC3_IRQ_LOG")) {
++              static std::FILE* f = nullptr;
++              if(!f) f = std::fopen(getenv("ARES_MMC3_IRQ_LOG"), "a");
++              if(f) std::fprintf(f, "IRQ f=%llu y=%u x=%u\n",
++                (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx);
++              if(f) std::fflush(f);
++            }
++            irqLine = 1;
++          }
+         }
+       }
+     }
 diff --git a/ares/fc/cartridge/board/namco-163.cpp b/ares/fc/cartridge/board/namco-163.cpp
 index 2eae399..41e9d18 100644
 --- a/ares/fc/cartridge/board/namco-163.cpp
@@ -269,11 +319,38 @@ index 5ed4331..80761d4 100644
    if(address <= 0x3fff) return ppu.writeIO(address, data);
    if(address <= 0x4017) return cpu.writeIO(address, data);
  }
+diff --git a/ares/fc/fc.hpp b/ares/fc/fc.hpp
+index fe282b0..947cce5 100644
+--- a/ares/fc/fc.hpp
++++ b/ares/fc/fc.hpp
+@@ -13,6 +13,8 @@
+ #include "ymfm_opn.h"
+ 
+ namespace ares::Famicom {
++  extern u64 aresDbgFrame;
++
+   #include <ares/inline.hpp>
+   auto enumerate() -> std::vector<string>;
+   auto load(Node::System& node, string name) -> bool;
 diff --git a/ares/fc/ppu/memory.cpp b/ares/fc/ppu/memory.cpp
-index f4d8b4a..fd75cf7 100644
+index f4d8b4a..4a4b4a9 100644
 --- a/ares/fc/ppu/memory.cpp
 +++ b/ares/fc/ppu/memory.cpp
-@@ -170,6 +170,12 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+@@ -34,6 +34,13 @@ auto PPU::readIO(n16 address) -> n8 {
+     scroll.latch = 0;
+     io.nmiHold = 0;
+     cpu.nmiLine(io.nmiFlag = 0);
++    // Diagnostic $2002 read log; off unless ARES_PPU_READ_LOG names a path.
++    if(getenv("ARES_PPU_READ_LOG")) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_PPU_READ_LOG"), "w");
++      if(f) std::fprintf(f, "f=%llu y=%u x=%u r=2 d=%02X\n",
++        (unsigned long long)aresDbgFrame, (unsigned)io.ly, (unsigned)io.lx, (unsigned)result);
++    }
+     break;
+ 
+   //OAMDATA
+@@ -170,6 +177,12 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
    //PPUDATA
    case 7:
      address = io.busAddress;
@@ -286,6 +363,27 @@ index f4d8b4a..fd75cf7 100644
      if (address >= 0x3f00)
        writeCGRAM(address, data);
      else
+@@ -186,4 +199,20 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+     break;
+ 
+   }
++
++  // Diagnostic PPU register-write log; off unless ARES_PPU_WRITE_LOG names a
++  // path. Emits the same columns as unko's UNKO_PPU_WRITE_LOG: the frame the
++  // write happened in, the PPU position, the register and value, and the
++  // loopy t/v registers *after* the write. Scroll writes are applied by the
++  // PPU itself (cycleScroll/scrollTransferDelay), so t here is scroll.data,
++  // the same register unko calls t.
++  if(getenv("ARES_PPU_WRITE_LOG")) {
++    static std::FILE* f = nullptr;
++    if(!f) f = std::fopen(getenv("ARES_PPU_WRITE_LOG"), "w");
++    if(f) std::fprintf(f, "f=%llu y=%u x=%u r=%u d=%02X t=%04X v=%04X l=%u\n",
++      (unsigned long long)aresDbgFrame, (unsigned)io.ly, (unsigned)io.lx,
++      (unsigned)(address.bit(0,2)), (unsigned)data,
++      (unsigned)scroll.data, (unsigned)var.data, (unsigned)scroll.latch);
++    if(f) std::fflush(f);
++  }
+ }
 diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
 index 741f88b..92c02d6 100644
 --- a/ares/fc/ppu/ppu.cpp

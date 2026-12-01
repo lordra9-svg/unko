@@ -336,6 +336,57 @@ pub struct Ppu {
     mask_delay: u8,
 }
 
+/// Destination for the diagnostic PPU register-write log.
+///
+/// `UNKO_PPU_WRITE_LOG`, when set to a path, collects one line per write to
+/// `$2000-$2007` from every PPU in the process:
+///
+/// ```text
+/// f=<frame> y=<scanline> x=<dot> r=<register 0-7> d=<value> t=<loopy-t> v=<loopy-v> l=<write latch>
+/// ```
+///
+/// Diagnostic only; the file is opened on the first register write and
+/// nothing is recorded when the variable is unset. The ares build has a
+/// matching `ARES_PPU_WRITE_LOG` probe with the same columns, so the two
+/// streams can be diffed at the PPU register instead of on the CPU bus.
+fn register_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        std::env::var_os("UNKO_PPU_WRITE_LOG")
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            })
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
+/// Destination for the diagnostic PPU-register-read log.
+///
+/// `UNKO_PPU_READ_LOG`, when set to a path, collects one line per `$2002`
+/// read: `f=<frame> y=<scanline> x=<dot> r=2 d=<value>`. Diagnostic only.
+fn read_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        std::env::var_os("UNKO_PPU_READ_LOG")
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            })
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
 impl Ppu {
     /// Creates a PPU for a region.
     #[must_use]
@@ -1083,6 +1134,18 @@ impl Ppu {
                 self.status &= !STATUS_VBLANK;
                 self.nmi_line = false;
                 self.write_latch = false;
+                // Diagnostic $2002 read log; off unless UNKO_PPU_READ_LOG is
+                // set. Used to tell an IRQ-timed split from a sprite-0 poll.
+                if let Some(log) = read_log() {
+                    if let Ok(mut log) = log.lock() {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            log,
+                            "f={} y={} x={} r=2 d={:02X}",
+                            self.frames, self.scanline, self.dot, value,
+                        );
+                    }
+                }
                 value
             }
             4 => {
@@ -1154,6 +1217,7 @@ impl Ppu {
 
     /// Writes a PPU register in `$2000..=$2007`.
     pub fn write_register(&mut self, index: u16, value: u8) {
+        let register = index & 7;
         let index = if self.ppu_model.swaps_registers() {
             match index & 7 {
                 0 => (index & !7) | 1,
@@ -1281,6 +1345,27 @@ impl Ppu {
                 self.observe_mmc3_a12(self.v);
             }
             _ => {}
+        }
+        // Diagnostic PPU register-write log; off unless `UNKO_PPU_WRITE_LOG`
+        // names a path. The `t`/`v` columns are the loopy registers *after*
+        // the write, and the ares companion probe
+        // (`ARES_PPU_WRITE_LOG`) emits the same columns.
+        if let Some(log) = register_log() {
+            use std::io::Write;
+            if let Ok(mut log) = log.lock() {
+                let _ = writeln!(
+                    log,
+                    "f={} y={} x={} r={} d={:02X} t={:04X} v={:04X} l={}",
+                    self.frames,
+                    self.scanline,
+                    self.dot,
+                    register,
+                    value,
+                    self.t,
+                    self.v,
+                    u8::from(self.write_latch),
+                );
+            }
         }
     }
 
