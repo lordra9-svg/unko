@@ -63,6 +63,36 @@ Levers measured and rejected in this campaign: the PRG-RAM `0xFF` power-on fill 
 withheld), and removing the minimum PRG-RAM allocation (neutral on 20 sampled titles, does not reach
 the broken rows).
 
+## Compatibility accuracy campaign — CHR-RAM power-on (2026-12-01)
+
+`build_shortfall.py` at `ea2f4ba1`: **355 rows below 100**, 53 errors/unmeasured, 7,048 measured,
+2,966 rows on the palette-index metric.
+
+New fix in this span: **CHR-RAM power-on contents** (`e5380e38`, `crates/unko-nes/src/cart.rs`). NES
+CHR RAM is undefined at power-on; ares fills every allocated RAM region with `0xFF`, unko used zeros.
+Titles that display before uploading tile data therefore showed a different picture — worst case a
+blank backdrop instead of content.
+
+| title | before | after |
+|---|---:|---:|
+| Super Pitfall (USA) | 41.490 | **99.955** (final frame 100.000) |
+| Super Pitfall (Japan) | 41.547 | **99.955** (final frame 100.000) |
+| Tokoro-san no Mamoru mo Semeru mo | 38.327 | 41.130 |
+| Bikkuriman World | 83.093 | 83.549 |
+
+Effect on the count: **none — 355 before and after.** Every improved row remains strictly below 100
+(Super Pitfall's residual is a transition frame; the final frame is exact), so the campaign headline
+does not move even though two rows gained about 58 points each. This is recorded explicitly so the fix
+is not mistaken for a count reduction.
+
+Controls: the shipping binary (`md5 b4f5029a`) was measured over 227 ledger rows — 156 titles that
+score 100 spread across 67 mappers (32 of them CHR-RAM carts) plus every sub-95 row. **Zero
+regressions**; the only other changes were Tokoro-san and Bikkuriman above. The CIRAM/nametable
+`0xFF` fill was measured separately and is **inert** (41.490/41.547 unchanged), so it was not shipped.
+
+The Super Pitfall entry in `docs/plans/nes-below-100-triage.md` moves from UNKNOWN to fixed, with the
+measurement chain recorded there.
+
 ## Compatibility accuracy campaign (2026-11-27)
 
 The NES accuracy walk-through now compares the PPU's native 9-bit colour

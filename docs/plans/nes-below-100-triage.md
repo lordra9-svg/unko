@@ -879,10 +879,26 @@ Measured, with the corrected instruments:
   PHA`), so this is an **NMI-entry timing difference of about three cycles**, not a branch, bank or
   upload difference.
 
-So the game state and every bus write agree; the frames differ anyway. That places the defect inside
-the PPU's rendering/timing rather than in the cart, the mapper or the CPU data path. The next step is a
-frame-30 CHR/VRAM/OAM dump on both engines to find the first differing byte, and per-scanline rendering
-instrumentation if the dumps are identical.
+A frame-30 dump (8192 CHR + 2048 CIRAM + 256 OAM, both engines, `e5380e38` / `ea2f4ba1` probe) settled
+it: unko's CHR RAM and CIRAM were both zero-filled at power-on while ares fills allocated RAM with
+`0xFF`. The game draws the frames 21-84 screen **before** it uploads tile data, so the power-on bytes
+are the picture: `0xFF` tiles resolve to palette index 3 (colour 55, what ares shows); `0x00` tiles
+resolve to the backdrop (15, the blank unko showed).
+
+**Fixed** in `e5380e38`: the global CHR-RAM allocation (`crates/unko-nes/src/cart.rs:1166`) now seeds
+`0xFF`. The CIRAM half was measured separately and is inert (`vram` `0xFF` alone leaves both rows at
+41.490 / 41.547), so it was not shipped.
+
+| build | Super Pitfall USA / Japan |
+|---|---|
+| `main` before | 41.490 / 41.547 |
+| CHR-RAM `0xFF` only (`1dd995b8`) | 99.955 / 99.955 |
+| CIRAM `0xFF` only (`9f0eb9b5`) | 41.490 / 41.547 |
+| shipping binary (`b4f5029a`) | 99.955 / 99.955 (final frame 100.000) |
+
+Controls on the shipping binary: 227 rows re-measured, **zero regressions** (156 perfect titles across
+67 mappers, 32 CHR-RAM). The residual 0.045 is a transition frame; the final frame is exact.
+
 
 ## What the classes imply for the work
 
