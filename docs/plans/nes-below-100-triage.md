@@ -900,6 +900,39 @@ Controls on the shipping binary: 227 rows re-measured, **zero regressions** (156
 67 mappers, 32 CHR-RAM). The residual 0.045 is a transition frame; the final frame is exact.
 
 
+### Next cluster: Super Turrican + Castelian — split-screen band, cause being isolated (2026-12-01)
+
+After the CHR-RAM fix these are the two largest sub-95 rows that are neither proven phase nor a
+decided divergence. Both were re-captured at 120 frames on the shipping binary.
+
+**Shared, and out of scope:** ares draws a 1,212-pixel border in colour index 63 (row 0, columns
+0/1/254/255) that contradicts its own palette. Excluding those pixels only recovers 1.5-1.7 points
+(Castelian 77.104 -> 78.572, Super Turrican 85.702 -> 87.427), so it is an oracle artefact, not the
+cause of the gap.
+
+**Super Turrican (Europe), 84.082.** The interior is pixel-exact through about frame 35. From frame 36
+a band diverges, and at frame 60 **unko's rows 9-92 are identical to ares' rows 1-84** — the band
+content sits one tile (8 scanlines) higher in unko. The frame-state comparison over frames 30-51 shows
+a constant, single-bit difference:
+
+    ares  ctrl 88  mask 18  scroll_y 00  v_lo 22
+    unko  ctrl 88  mask 18  scroll_y 00  v_lo 02
+
+So ares' loopy `v` has coarse-Y bit 0 set and unko's does not, while ctrl, mask, fine-Y and t-high
+agree and `status` is identical every frame. That is exactly a one-tile vertical offset.
+
+**Castelian (Europe), 79.629.** The difference is confined to exactly rows 96-191 (12 tiles) and is
+constant from frame 10 on. It is **not** a shift: the best local alignment of that band is only 48.9%
+at dx=2, dy=-6, so the band content itself differs.
+
+**Instrument caveat recorded:** CPU-level write logs cannot be compared for PPU registers.
+`ARES_WRITE_LOG` and `unko --trace-bus` disagree in count and order for `$2005` (440 vs 448, first
+divergence at index 3) and `$2006` (736 vs 526, first divergence at 82) although `$2000` and `$2001`
+agree to the full unko length. Diagnosis must instrument at the PPU register write with
+frame/scanline/dot and the resulting `t`/`v`.
+
+Status: cause not yet located; PPU-register-write instrumentation is the next measurement.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
