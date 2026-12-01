@@ -680,6 +680,36 @@ out a PPU register or work-RAM divergence on comparable fields, which narrows th
 code path itself — but the instrument's ares field mapping needs correcting before its scroll/loopy
 output can be used at all.
 
+### Instruction-index comparison: first divergence is a one-iteration poll wobble (2026-12-01)
+
+Aligned unko's `exectrace` and ares' `ARES_PC_TRACE` from reset by instruction index (unko arg 1 ==
+ares frame 0). Frame 0 of both streams is identical for **7,826 instructions**, then:
+
+```
+unko: ... 80CF 80D2 80CF 80D2 80CF 80D2 | 80D4 80D7 80D9 80A6 ...
+ares: ... 80CF 80D2 80CF 80D2 80CF 80D2 | 80CF 80D2 80D4 80D7 80D9 ...
+```
+
+`$80CF`/`$80D2` is the `LDA $2002` / `BPL` vblank-wait loop, and `$80D4`/`$80D7` the
+`LDA $2002` / `BMI` wait-for-end loop. So **unko falls out of the wait one poll iteration earlier than
+ares** — ares executes one more `80CF/80D2` pair first. They **re-align 6 instructions later**.
+
+This is a transient two-instruction difference at a `$2002` poll: a CPU/PPU cycle-alignment wobble, not a
+branch bug and not a code-path difference. Over successive frames those wobbles accumulate into unko
+ending up parked in a different loop, which is the SP-constant / stack-difference behaviour measured
+earlier.
+
+**This partially rehabilitates the earlier "vblank phase" reading, and it is worth being precise about
+why.** What I withdrew was the *interpretation of the bus-trace replace blocks* as evidence — those were
+a pairing artefact caused by ares' extra prefetch record. The instruction-index comparison is independent
+evidence, and it shows the `$2002` poll really does diverge. Both statements are true: the bus-trace
+evidence was invalid, and the underlying timing difference is real.
+
+**Consequence for the campaign:** Doraemon is not a logic bug to be fixed by a branch or a mapper
+change. It is a **cycle-level CPU/PPU alignment difference** that accumulates. Fixing it means
+cycle-accurate PPU/CPU interleaving work, which is a different order of project from anything in this
+campaign and would need the whole revalidation as a gate.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
