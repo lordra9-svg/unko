@@ -642,6 +642,34 @@ differences are in the stack page (`$0176-$0178`, `$017D-$017E`), and the upload
 **Different stack contents necessarily produce different upload data**, which is the 0x00-vs-0x7F
 difference and the wrong tile data.
 
+**SP added to the record and compared (2026-12-01, `9108c535`).** Offset 2095 (a reserved byte) now
+carries the 6502 SP on both sides; layout unchanged at 2112 bytes.
+
+20 frames, SP per frame:
+
+```
+frame   ares SP   unko SP
+  0       7D        FD
+  1       7F        7D
+  ...
+  4       7B        7B      <- the only matching frame
+  7       79        76
+  8       7D        7D      <- second match
+ 12-19   7B..7D     77      <- unko pinned at 77 from frame 12 on
+```
+
+SP differs on 18 of 20 frames, so **call depth at the frame boundary is not equal** — which is expected,
+since the dump is taken at the PPU frame wrap, mid-instruction-stream, and the two engines are known to
+be at different points.
+
+The useful signal is the *shape*: from frame 12 onward **unko's SP is constant `0x77`** while ares
+wanders `0x79-0x7D`. A constant SP at successive frame boundaries means unko ends every frame at the
+same call depth — consistent with it being parked in one loop — while ares is doing varied work. That
+matches the earlier observation that unko spins 4,849 iterations of one wait loop per frame.
+
+So the stack difference is a **downstream symptom of unko being parked**, not evidence of a distinct
+push/pop bug. It does not identify the call that differs.
+
 What is *not* yet established is why the stack differs — that is an upstream control-flow question, and
 it is the same question as "why do the engines reach different upload code".
 
