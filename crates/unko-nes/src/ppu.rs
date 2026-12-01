@@ -19,6 +19,18 @@ pub const STATUS_SPRITE0: u8 = 0x40;
 /// Sprite overflow.
 pub const STATUS_OVERFLOW: u8 = 0x20;
 
+/// Power-on contents of the 32-byte palette (CGRAM).
+///
+/// These are the reference core's documented power-on palette values. NES
+/// palette RAM is undefined at power-on on real hardware, so this is a
+/// convention choice that aligns unko with the oracle. Source:
+/// `ares/fc/ppu/ppu.hpp`, `PPU::cgramBootValue`, applied by `PPU::power` as
+/// `memory::copy(cgram.data(), cgramBootValue, 32)`.
+pub const CGRAM_BOOT: [u8; 32] = [
+    0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D, 0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+    0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14, 0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+];
+
 /// CHR latch state for MMC2/MMC4 (mappers 9 and 10).
 ///
 /// The four registers select a 4 KiB bank per pattern table and latch:
@@ -328,7 +340,7 @@ impl Ppu {
     /// Creates a PPU for a region.
     #[must_use]
     pub fn new(timing: Timing, chr: Vec<u8>, vertical_mirroring: bool, chr_ram: bool) -> Self {
-        Self {
+        let mut ppu = Self {
             ctrl: 0,
             mask: 0,
             status: 0,
@@ -356,9 +368,9 @@ impl Ppu {
                 33_132u32
             }) * 3,
             vram: [0; 0x1000],
-            palette: [0; 32],
-            // Palette RAM powers on to index 0, so the backdrop starts as
-            // NES_PALETTE[0] rather than black.
+            palette: CGRAM_BOOT,
+            // Rebuilt from the power-on palette values in the constructor
+            // prologue below; this is just the field's initial storage.
             palette_rgb: [NES_PALETTE[0]; 32],
             oam: [0; 256],
             chr,
@@ -472,7 +484,11 @@ impl Ppu {
             hybrid_fetch: false,
             pending_mask: None,
             mask_delay: 0,
-        }
+        };
+        // The palette RAM already holds the reference power-on values, so build
+        // the RGB cache from them once rather than leaving it at its placeholder.
+        ppu.refresh_palette_rgb();
+        ppu
     }
 
     /// Shares the mapper's hybrid CHR state (mappers 165/195).
@@ -3031,6 +3047,9 @@ mod tests {
     #[test]
     fn generated_palettes_change_the_display_table() {
         let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x2000], false, false);
+        // The RGB cache is only built once palette state is refreshed, so
+        // snapshot the canonical table after an explicit refresh.
+        ppu.refresh_palette_rgb();
         let canonical = ppu.debug_palette_rgb();
         ppu.set_palette_variant(PaletteVariant::Vivid);
         let vivid = ppu.debug_palette_rgb();
@@ -3050,8 +3069,12 @@ mod tests {
         table[0x0F] = [4, 5, 6];
         ppu.set_palette_table(table);
         ppu.set_palette_variant(PaletteVariant::Custom);
+        // This table check only cares about entry 0 selecting NES colour 0,
+        // so override the power-on boot value (0x09) first.
+        ppu.palette[0] = 0;
+        ppu.refresh_palette_rgb();
         assert_eq!(ppu.debug_palette_rgb()[0], [1, 2, 3]);
-        // Palette RAM entry 0 maps to NES colour 0 at power-on.
+        // Palette RAM entry 0 maps to NES colour 0.
         ppu.palette[0] = 0x0F;
         ppu.refresh_palette_rgb();
         assert_eq!(ppu.debug_palette_rgb()[0], [4, 5, 6]);
@@ -3140,7 +3163,7 @@ mod tests {
         // A palette read returns the palette entry but buffers $2F00.
         ppu.v = 0x3F00;
         let palette = ppu.read_register(7);
-        assert_eq!(palette & 0x3F, 0);
+        assert_eq!(palette & 0x3F, CGRAM_BOOT[0]);
         for _ in 0..4 {
             ppu.step_dot();
         }
@@ -3392,6 +3415,9 @@ mod tests {
     #[test]
     fn rgb_ppu_palettes_and_2c05_swap_and_identifier() {
         let mut ppu = ppu();
+        // This check expects palette entry 0 to select NES colour 0; override
+        // the reference power-on boot value (0x09).
+        ppu.palette[0] = 0;
         ppu.set_ppu_model(PpuModel::Ppu2C03);
         assert_eq!(ppu.debug_palette_rgb()[0], [109, 109, 109]);
         ppu.set_ppu_model(PpuModel::Ppu2C04A);
@@ -3467,6 +3493,28 @@ mod tests {
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
         assert_eq!(ppu.v, 0x3F00);
+    }
+
+    #[test]
+    fn fresh_ppu_starts_with_reference_cgram_boot_values() {
+        let ppu = ppu();
+        assert_eq!(ppu.palette, CGRAM_BOOT);
+        assert_eq!(ppu.palette[0], 0x09);
+        assert_eq!(ppu.palette[0x10], 0x09);
+        assert_eq!(ppu.palette[0x0B], 0x24);
+        assert_eq!(ppu.palette_rgb[0], NES_PALETTE[usize::from(CGRAM_BOOT[0])]);
+    }
+
+    #[test]
+    fn palette_write_overrides_cgram_boot_value() {
+        let mut ppu = ppu();
+        ppu.write_register(6, 0x3F);
+        ppu.write_register(6, 0x00);
+        ppu.write_register(7, 0x2A);
+        assert_eq!(ppu.palette[0], 0x2A);
+        assert_eq!(ppu.palette_rgb[0], NES_PALETTE[0x2A]);
+        // The rest of palette RAM keeps the power-on values.
+        assert_eq!(ppu.palette[0x10], CGRAM_BOOT[0x10]);
     }
 
     #[test]
