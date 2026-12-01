@@ -442,9 +442,31 @@ So Doraemon is **not** a PPU, palette or NMI divergence: it parts company during
 **mapper-66 bank latch**. Next measurement: align the `>= $8000` write sequences (bank latch values) from
 reset in both engines and find the first value that differs, then locate what computes it.
 
-Note for the record: this is the third distinct explanation attempted for this title (open bus, vblank
-phase, now bank selection). The first two were refuted by measurement; this one is supported by three
-independent differences that all follow from it.
+**Bank-latch comparison run — and it does not localise the cause either (2026-12-01).**
+
+Extracted every write to `>= $8000` (the mapper-66 latch) from reset on both sides:
+
+```
+ares: 68 writes, first 6: 8360<-69, 826C<-32, FF0C<-FF, FF0C<-00, 826C<-32, 8270<-33
+unko:  3 writes, first 6: 833C<-85, 833C<-85, 8264<-30
+```
+
+The **first** latch write already differs in both address and value, which would suggest the engines
+diverge before any bank switch — but that cannot be the root, because the frame captures show both
+engines rendering the *same* single colour through frame 11. The latch writes therefore happen **after**
+the divergence, and the difference is a consequence.
+
+So bank selection is **eliminated as the root cause**; the divergence is upstream of the first bank
+write and of frame 12.
+
+Status: **unresolved, four eliminations.** This title has now had four distinct explanations proposed
+and each has been refuted by measurement: open bus, vblank phase (a pairing artefact), bank selection
+as root, and the earlier RAM/PRG-RAM/palette candidates. Per-title tracing of this kind is no longer
+producing explanations that survive one measurement each.
+
+Recommended: stop tracing Doraemon individually. If it is pursued again, the productive approach is a
+frame-synchronised state diff (dump CPU RAM + PPU registers at the end of each frame on both sides and
+find the first frame whose state differs), not another single-signal probe.
 
 ## What the classes imply for the work
 
