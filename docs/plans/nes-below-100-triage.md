@@ -351,6 +351,42 @@ RAM is undefined on hardware.
 The other blank-screen titles did **not** move, so their causes are elsewhere: `Doraemon (Japan)
 (Rev 1)`, `Kid Dracula (World)`, `Star Wars (USA) (LRG)` and `MetaFight` x4 remain open.
 
+### Doraemon (Rev 1): not a PPU power-on divergence (2026-11-30)
+
+Applied the Satsui method: captured both engines and compared the bus streams and the NMI path.
+
+**Budget-trace diff** (`bus_trace_diff.py`, both engines from reset): the first divergence is at record
+16 and is an **extra stack read in ares** (`R 017F FF`) during a JSR — a dummy read unko omits. That
+insertion desynchronises the two streams permanently (60,035 of 63,944 aligned positions differ purely
+by offset), so positional diffing cannot be used past it. Recorded as a tooling limitation: the differ
+needs sequence alignment rather than positional comparison to survive insertions.
+
+**Behavioural trace instead.** Both engines reach the NMI handler `$813C` and take the same path:
+
+```
+813C..8141  save registers
+8143 D0 5D  BNE -> 81A2      ($15 != 0, taken by BOTH engines)
+81A2 E6 16  INC $16          the frame-sync counter
+81A4..      PLA/TAY/PLA/TAX/PLA
+81A9 40     RTI
+```
+
+They diverge **only on where the RTI resumes**:
+
+| | resumes at | what that is |
+|---|---|---|
+| ares | `$80D2` | its `$2002` vblank wait: `LDA $2002 / BPL` then `LDA $2002 / BMI` |
+| unko | `$8F5C` | `LDA $16 / CMP $16 / BEQ` — wait for `$16` to change |
+
+So the NMI path, the `INC $16` and the counter itself are identical. unko is not missing an interrupt
+and not seeing a different PPU power-on state; its **main-loop position differs**, and it spends 4,849
+iterations of the `$8F5C` loop every frame while ares' first hits of that loop are at frame 19. unko
+stays on a single colour for all 120 frames while ares renders 4 colours by frame 90.
+
+Status: **not fixed**, and specifically **not** the power-on class that fixed Satsui. The next probe
+would be to find why the two engines are at different points when the same NMI fires — i.e. an
+earlier control-flow divergence, the same shape as MetaFight.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
