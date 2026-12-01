@@ -459,9 +459,35 @@ the divergence, and the difference is a consequence.
 So bank selection is **eliminated as the root cause**; the divergence is upstream of the first bank
 write and of frame 12.
 
-Status: **unresolved, four eliminations.** This title has now had four distinct explanations proposed
-and each has been refuted by measurement: open bus, vblank phase (a pairing artefact), bank selection
-as root, and the earlier RAM/PRG-RAM/palette candidates. Per-title tracing of this kind is no longer
+**Frame-synchronised localisation (2026-12-01) — the divergence is frame 17, and it is an upload.**
+
+The per-frame trace already carries a comparable hash of the rendered indices (same FNV over the index
+buffer on both sides; ares frame 0 and unko frame 2 show the same value), so no new instrumentation was
+needed to find the frame:
+
+```
+frames 0-1:   differ (power-on/boot)
+frames 2-16:  IDENTICAL geometry hash  (15 consecutive frames)
+frame 17:     first differing frame; every frame after differs
+```
+
+Bisecting ares' palette log by frame count pins the event:
+
+| | `--frames 16` | `--frames 17` |
+|---|---|---|
+| ares palette writes | 0 | **32**, including `$3F00 = 01` |
+| unko `$2007` writes | **4,096** | 4,096 (no further) |
+
+So ares uploads its nametable+palette **at frame 17**, and unko has already performed its entire
+4,096-byte `$2007` upload **by frame 16** — writing `0x00` where ares writes `0x7F` — from a different
+code address (`pc=9504` vs `pc=9162`). unko fills the nametable with tile 0, which is blank CHR; that
+is the blank screen, and it is why every PPU-level probe came back empty.
+
+Status: **unresolved, four eliminations, now localised to a single frame and a single operation.** This
+title has had four distinct explanations proposed and each refuted: open bus, vblank phase (a pairing
+artefact), bank selection as root, plus the earlier RAM/PRG-RAM/palette candidates. What survives is a
+precise behavioural fact — the two engines run *different code* for the nametable upload, at different
+frames, with different fill bytes. Per-title tracing of this kind is no longer
 producing explanations that survive one measurement each.
 
 Recommended: stop tracing Doraemon individually. If it is pursued again, the productive approach is a
