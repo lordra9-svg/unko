@@ -15,10 +15,10 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 | Band | Games |
 |---|---:|
-| 0-50% | 12 |
+| 0-50% | 10 |
 | 50-90% | 4 |
 | 90-99% | 71 |
-| 99-100% | 268 |
+| 99-100% | 270 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -32,15 +32,13 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 0.00% | index | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) |
 | 0.00% | index | Doraemon (Japan) (Rev 1) |
 | 0.00% | index | Kid Dracula (World) (Castlevania Anniversary Collection) |
-| 38.33% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
-| 41.49% | index | Super Pitfall (USA) |
-| 41.55% | index | Super Pitfall (Japan) |
+| 41.13% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
 | 42.49% | index | Doraemon (Japan) |
 | 45.36% | index | Digital Devil Story - Megami Tensei II (Japan) |
 | 45.36% | index | Digital Devil Story - Megami Tensei II (Japan) (Rev 1) |
 | 77.97% | index | Nintendo NTF2 System Cartridge (USA) (v1.1) (Test Program) |
 | 79.63% | index | Castelian (Europe) |
-| 83.09% | index | Bikkuriman World - Gekitou Sei Senshi (Japan) |
+| 83.55% | index | Bikkuriman World - Gekitou Sei Senshi (Japan) |
 | 84.08% | index | Super Turrican (Europe) |
 | 90.29% | index | Battle Stadium - Senbatsu Pro Yakyuu (Japan) |
 | 90.67% | index | Ice Hockey (Europe) (Virtual Console) |
@@ -76,6 +74,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.44% | index | Legend of Zelda, The (Europe) |
 | 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) |
 | 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
+| 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
+| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 2) (Virtual Console) |
 
 ## No measurement / oracle errors
 
