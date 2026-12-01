@@ -1163,7 +1163,11 @@ impl Cartridge {
             };
             // Start the writable window from the ROM image where one exists
             // (hybrid mappers 165/195); plain CHR-RAM carts have none.
-            let mut ram = vec![0; size];
+            //
+            // CHR RAM has no defined power-on contents, so seed it with 0xFF:
+            // ares fills every allocated RAM region with 0xFF, and titles that
+            // display before uploading tile data (Super Pitfall) depend on it.
+            let mut ram = vec![0xFF; size];
             let keep = chr.len().min(size);
             ram[..keep].copy_from_slice(&chr[..keep]);
             ram
@@ -39827,10 +39831,11 @@ pub(crate) mod tests {
         // Banks past the ROM read as open bus.
         cart.cpu_write(0x83C0, 0);
         assert_eq!(cart.cpu_read(0x8000), 0xFF);
-        // Address bit 10 write-protects CHR-RAM.
+        // Address bit 10 write-protects CHR-RAM, which keeps its power-on
+        // 0xFF fill when the write is ignored.
         cart.cpu_write(0x8400, 0);
         cart.ppu_write(0x0000, 0x5A);
-        assert_eq!(cart.ppu_read(0x0000), 0x00);
+        assert_eq!(cart.ppu_read(0x0000), 0xFF);
         cart.cpu_write(0x8000, 0);
         cart.ppu_write(0x0000, 0x5A);
         assert_eq!(cart.ppu_read(0x0000), 0x5A);
@@ -43358,7 +43363,11 @@ pub(crate) mod tests {
         assert_eq!(cart.ppu_read(0x0400), 0x5A);
         cart.cpu_write(0x8000, 0x0A); // extra register 2 -> CHR slot 1
         cart.cpu_write(0x8001, 0x02);
-        assert_eq!(cart.ppu_read(0x0400), 0, "slot 1 moved to the empty bank 2");
+        assert_eq!(
+            cart.ppu_read(0x0400),
+            0xFF,
+            "slot 1 moved to the empty bank 2 (power-on 0xFF)"
+        );
 
         // Four mirroring modes from $A000.
         cart.cpu_write(0xA000, 0);
@@ -45449,6 +45458,27 @@ pub(crate) mod tests {
         cart.cpu_write(0x8000, 2);
         assert_eq!(cart.cpu_read(0x8000), 2);
         assert_eq!(cart.cpu_read(0xC000), 3);
+    }
+
+    #[test]
+    fn chr_ram_power_on_is_all_ones() {
+        // No CHR ROM means an 8 KiB CHR-RAM window. Before the cartridge is
+        // written, every byte must read as 0xFF so titles that draw from
+        // uninitialised tile RAM match the reference (Super Pitfall).
+        let mut cart = Cartridge::from_ines(&synth_banked(2, 16, 0)).expect("cart");
+        for address in 0..0x2000u16 {
+            assert_eq!(cart.ppu_read(address), 0xFF, "address {address:04X}");
+        }
+        cart.ppu_write(0x0123, 0x5A);
+        assert_eq!(cart.ppu_read(0x0123), 0x5A);
+    }
+
+    #[test]
+    fn chr_rom_is_not_seeded_with_power_on_fill() {
+        // A CHR-ROM board still returns the image bytes, not the RAM fill.
+        let cart = Cartridge::from_ines(&synth_banked(2, 16, 8)).expect("cart");
+        assert_eq!(cart.ppu_read(0x0000), 0x80);
+        assert_eq!(cart.ppu_read(0x0400), 0x81);
     }
 
     #[test]
