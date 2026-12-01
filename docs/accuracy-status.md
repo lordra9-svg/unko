@@ -93,6 +93,34 @@ regressions**; the only other changes were Tokoro-san and Bikkuriman above. The 
 The Super Pitfall entry in `docs/plans/nes-below-100-triage.md` moves from UNKNOWN to fixed, with the
 measurement chain recorded there.
 
+### Decision — ppu_vbl_nmi parity is being traded (2026-12-01)
+
+The project owner has explicitly authorised trading the ppu_vbl_nmi test-suite result in order to
+remove the $2002/NMI timing divergence that blocks several titles. This supersedes the earlier
+"deliberate divergence" decision, under which Doraemon (Rev 1), Kid Dracula, Tokoro-san and now Super
+Turrican and Castelian were all left unfixed.
+
+Baseline before the change, on 804a750b:
+
+    cargo test -p unko-nes --test ppu
+    running 2 tests
+    test vbl_nmi_suite ... ok
+    test sprite_suite ... ok
+    test result: ok. 2 passed
+
+all twelve vbl_nmi_* ROMs report a passing status (F8 00/01).
+
+Why the trade is being made: the measured first divergence on four titles is CPU/PPU alignment, not
+game logic —
+
+- Doraemon (Rev 1): instruction 7,826, ares PC=80CF vs unko PC=80D4 — one cycle of flag visibility;
+- Super Turrican: instruction 7,340, ares PC=FFBD vs unko PC=FFB8 — one poll iteration;
+- Castelian: instruction 37,045, ares PC=F823 vs unko PC=C008 (the NMI vector) — NMI asserted early.
+
+The resulting change will make unko's flag and NMI timing match ares at the cycle level, and will be
+judged on a control set of at least twenty titles that currently score 100, plus the four affected
+titles. A vbl_nmi regression is accepted; a broad content regression is not.
+
 ## Compatibility accuracy campaign (2026-11-27)
 
 The NES accuracy walk-through now compares the PPU's native 9-bit colour
