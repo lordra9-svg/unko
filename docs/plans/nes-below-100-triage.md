@@ -587,10 +587,40 @@ frame 17   ares: scrollY 00  v_lo 00  t_hi 00
 unko's loopy latches hold `$3349`-ish values where ares' hold zero, at exactly the frame the video hashes
 diverge, and one frame before `ctrl`/`mask` diverge (frame 18).
 
-The remaining question: whether unko performed a `$2006` write in frame 17 that ares did not (the upload
-timing difference already measured — unko uploads by frame 12, ares at 17), or whether unko fails to
-clear the latch. Next measurement: log `$2006`/`$2007` writes per frame on both sides (the bus trace
-already captures them; the frame-state dump does not) and compare frame 17 specifically.
+**Per-frame `$2006`/`$2007` comparison: neither engine writes in frame 17 (2026-12-01).**
+
+Measured by differencing captures (`--frames 17` vs `--frames 18`; the delta is exactly frame 17's
+writes):
+
+```
+unko: 4098 $2006/$2007 writes by frame 16, and 0 in frame 17
+ares: 2476 by frame 16, and 0 in frame 17
+```
+
+So **neither engine touches the address latch during frame 17**. unko's non-zero `scrollY/v_lo/t_hi` at
+frame 17 is left over from its own earlier upload, and ares' zeros are its untouched state — but since
+neither wrote anything that frame, the *difference* is not a latch bug and not an upload-timing effect
+within that frame.
+
+Combined with the field definitions, the likeliest explanation is that the dump's scroll/loopy fields are
+**not equivalent between the two engines**: ares' are reconstructed (`scroll.fineY`, `var.address & 0xFF`,
+`scroll.addressHi`) while unko's are its own `t`/`v` latches. Those are different quantities, so a
+difference in them is not evidence of divergent behaviour. That is an instrumentation limitation, and it
+is the sixth interpretation of this title that has failed on inspection.
+
+What the state diff *does* show reliably (fields that are genuinely equivalent — `status`, `ctrl`, `mask`,
+and CPU RAM):
+
+- `status` identical on every frame;
+- `ctrl`/`mask` differ only at frames 2, 4, 18 — transient lag, not a persistent divergence;
+- RAM differs only in the stack page (`$0176-$0178`, `$017D-$017E`) plus the frame-2/18 transients.
+
+**Status: unresolved.** Doraemon's established facts are the upload itself: unko writes 4096 `$2007` bytes
+of `0x00` from `pc=9504` completing by frame ~12, ares writes different data from `pc=9162` around frame
+17, and they latch different CHR banks (`0x85`/bank 0 vs `0x69`/bank 2). The frame-state diff has ruled
+out a PPU register or work-RAM divergence on comparable fields, which narrows the cause to the upload
+code path itself — but the instrument's ares field mapping needs correcting before its scroll/loopy
+output can be used at all.
 
 ## What the classes imply for the work
 
