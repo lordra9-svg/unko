@@ -57,7 +57,7 @@ yet investigated.
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) | UNKNOWN | |
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) (Virtual Console) | UNKNOWN | |
 | 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) | UNKNOWN | |
-| 0.000 | 1 | Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan) | PALETTE/BACKDROP | both blank; unko colour 0, ares 9 then 44 then 9 |
+| 100.000 | 1 | Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan) | **FIXED** | power-on palette: ares' documented `cgramBootValue` has `$3F00 = 0x09`, unko had zeros; fixed in `7e7bee6a` |
 | 0.000 | 23 | Kid Dracula (World) (Castlevania Anniversary Collection) | UNKNOWN | oracle may not model this re-release |
 | 0.000 | 12 | Star Wars (USA) (Limited Run Games) | UNKNOWN | |
 | 0.000 | 66 | Doraemon (Japan) (Rev 1) | UNKNOWN | sibling scores 42.488 |
@@ -326,6 +326,30 @@ At `ba15d2cb` the campaign stands at **357 rows below 100**, 52 errors/unmeasure
 
 Every lever tried in this span was measured and either reverted (PRG-RAM `0xFF` fill), withheld (FCG
 open bus), or found neutral (no-minimum PRG RAM). No fix is pending.
+
+### Blank-screen cluster: Satsui solved by the power-on palette (2026-11-30)
+
+`Satsui no Kaisou` was recorded as "both blank, unko colour 0, ares 9/44". The cause is the **power-on
+palette RAM**, not a lost write:
+
+- the palette log for the ROM shows ares writing only `$3F18-$3F1F` — it never writes `$3F00`, so what
+  it displays there is its power-on value;
+- ares has an explicit table, `PPU::cgramBootValue` in `ares/fc/ppu/ppu.hpp`, applied by `PPU::power`,
+  whose first entry is `0x09`;
+- unko initialised palette RAM to zeros.
+
+Fixed in `7e7bee6a`: unko uses the same 32 boot values (`CGRAM_BOOT`) and refreshes its RGB cache once
+in the constructor. Measured on that build (`md5 492098e2`): the title goes **0.0000 -> 100.0000**, and
+64 other rows are unchanged (34 mapper controls, 28 window-routing rows, Castelian, Super Turrican and
+the other blank-screen titles), with no regressions. `build_shortfall.py`: **357 -> 356**.
+
+This corrects an earlier classification: the campaign had filed "boot palette" as *not a defect*. The
+mechanism judgement was right — there is no rendering bug — but the oracle states its power-on value
+explicitly, and aligning with it is one constant. Frame the entry as a convention choice: NES palette
+RAM is undefined on hardware.
+
+The other blank-screen titles did **not** move, so their causes are elsewhere: `Doraemon (Japan)
+(Rev 1)`, `Kid Dracula (World)`, `Star Wars (USA) (LRG)` and `MetaFight` x4 remain open.
 
 ## What the classes imply for the work
 

@@ -7,15 +7,15 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - NES archives: **7101**
 - Measured: **7049**
 - Measured with the palette-index metric: **2967**
-- Below 100% by the relevant ares metric: **357**
+- Below 100% by the relevant ares metric: **356**
 - Ignored tagged dumps below 100%: **1822**
 - No measurement / oracle error: **52**
 - Ignored tagged dumps with errors: **28**
-- Total needing attention: **409**
+- Total needing attention: **408**
 
 | Band | Games |
 |---|---:|
-| 0-50% | 14 |
+| 0-50% | 13 |
 | 50-90% | 4 |
 | 90-99% | 71 |
 | 99-100% | 268 |
@@ -32,7 +32,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 0.00% | index | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) |
 | 0.00% | index | Doraemon (Japan) (Rev 1) |
 | 0.00% | index | Kid Dracula (World) (Castlevania Anniversary Collection) |
-| 0.00% | index | Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan) |
 | 0.00% | index | Star Wars (USA) (Limited Run Games) |
 | 38.33% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
 | 41.49% | index | Super Pitfall (USA) |
@@ -76,6 +75,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.43% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
 | 97.43% | index | Fantasy Zone (Japan) (Sunsoft) |
 | 97.44% | index | Legend of Zelda, The (Europe) |
+| 97.44% | index | Legend of Zelda, The (Europe) (Rev 1) |
 
 ## No measurement / oracle errors
 
