@@ -385,25 +385,33 @@ stays on a single colour for all 120 frames while ares renders 4 colours by fram
 
 Status: **not fixed**, and specifically **not** the power-on class that fixed Satsui.
 
-**Aligned diff (2026-12-01, tool fixed in `2f835415`).** `bus_trace_diff` now aligns by sequence instead
-of position, so the extra JSR dummy read is absorbed as a deletion rather than shifting everything.
-Captures were regenerated with matched content (unko `--frames 2`, ares `--frames 1`: 29,778 vs 29,781
-records).
+**Aligned diff, and a withdrawn conclusion (2026-12-01).** `bus_trace_diff` now aligns by sequence
+(`2f835415`), and captures were regenerated with matched content (unko `--frames 2`, ares `--frames 1`:
+29,778 vs 29,781 records). It reported `equal 25520, replaced 4254/4252` with the dominant pairs
+`80CF`/`80D4`, and I first recorded that as a vblank-phase difference.
+
+**That was wrong, and the detail refutes it.** Grouping the records by what they are:
 
 ```
-equal: 25520   inserted: 1   deleted: 2   replaced: 4254 left / 4252 right
-most common diverging addresses: 80CF (4248), 80D4 (4246), then 2 each for 80D0/80D1/2002/80D2/80D3
-first divergence: ares R 80CF AD  vs  unko R 80D4 AD
+$2002 reads:  ares 4249 (4248 x 00, 1 x 80)   unko 4249 (4248 x 00, 1 x 80)
+bit-7 set at: ares index 3910                 unko index 3909
+instruction fetches:  ares 25516              unko 25515
+fetches of $80CF:     ares 8496               unko 4248     <- exactly 2x
+all other fetch addresses: identical counts
 ```
 
-`$80CF` is `AD 02 20` (`LDA $2002`) followed by `10 FB` (`BPL $80CF`) — a **wait for vblank to start**.
-`$80D4` is the same `LDA $2002` followed by `30 FB` (`BMI $80D4`) — a **wait for vblank to end**. 86% of
-the stream is identical; the divergence is that the two engines are permanently in different halves of
-the *same* vblank-sync routine, alternating against each other ~4,248 times.
+`$80CF` is `LDA $2002` (3 bytes) with `BPL $80CF` at `$80D2`, so one loop iteration fetches `$80CF`
+once; both engines fetch `$80D0-$80D3` exactly 4,248 times. ares' doubled `$80CF` count is one extra
+read record **per taken branch** — the same class as the extra JSR stack read. The 4,248 "replaced"
+pairs are therefore a **pairing artefact**, not different control flow.
 
-So Doraemon is not a different code path and not a power-on state: it is a **$2002 vblank-flag phase
-difference**. The next measurement is to log when `$2002` bit 7 rises and falls in both engines relative
-to the CPU cycle count, and compare against the point each engine enters `$80CF`/`$80D4`.
+So the two engines are behaviourally identical in this routine: same `$2002` read count, same bit-7
+timing to within one index, same instruction sequence. **The bus-level comparison is exhausted for this
+title**; it cannot locate the divergence, because ares logs cycle-accurate prefetch reads that unko does
+not model.
+
+The real divergence must be sought at a different level — frame/NMI timing or PPU state between frames —
+not in the bus stream.
 
 ## What the classes imply for the work
 
