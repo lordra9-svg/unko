@@ -413,6 +413,39 @@ not model.
 The real divergence must be sought at a different level — frame/NMI timing or PPU state between frames —
 not in the bus stream.
 
+**Frame-level comparison (2026-12-01) — divergence located in the boot sequence, not the PPU.**
+Captured 120 frames on both sides and compared colour counts per frame:
+
+```
+frames 0-11:   both single colour 9 (CGRAM_BOOT[0])   frames 2-11 match 61,440/61,440
+frame ~20 on:  ares single colour 1, unko single colour 9   match 0/61,440
+frame 64+:     ares 2-4 colours, unko still 1
+```
+
+So the engines agree until roughly frame 12-19 and then are on **completely different screens**, not a
+few pixels apart.
+
+Tracing what each writes:
+
+| | ares | unko |
+|---|---|---|
+| first `$2006/$2007` pair | `$2006=20, $2006=00`, then `$2007=7F` repeated | `$2006=20, $2006=00`, then `$2007=00` repeated |
+| write sites | `pc=9162`..`916E` | `pc=9504`..`9511` |
+| `$3F00` write | `01` during vblank | **none** |
+| writes `>=$8000` (mapper-66 latch) | 68, dominant value `33` | 3, values `85`, `30` |
+
+Three separate differences, all pointing the same way: **unko is executing different code from a
+different bank**. It fills the nametable with tile `00` where ares fills `7F`, never writes `$3F00`, and
+latches different banks — which explains the blank screen completely (tile 0 is blank CHR).
+
+So Doraemon is **not** a PPU, palette or NMI divergence: it parts company during boot at the
+**mapper-66 bank latch**. Next measurement: align the `>= $8000` write sequences (bank latch values) from
+reset in both engines and find the first value that differs, then locate what computes it.
+
+Note for the record: this is the third distinct explanation attempted for this title (open bus, vblank
+phase, now bank selection). The first two were refuted by measurement; this one is supported by three
+independent differences that all follow from it.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
