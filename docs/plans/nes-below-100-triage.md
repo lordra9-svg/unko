@@ -1006,6 +1006,25 @@ fix, and on its own it is a net negative: one test ROM lost, two control rows lo
 Held unmerged. The trade remains authorised, but it will only be landed if a further change on top of
 it produces a demonstrated gain.
 
+### Phase C approved as a probe only (2026-12-02)
+
+After the 0xFF work-RAM default took the campaign from 355 to 297, the remaining sub-95 rows fall into
+three classes: per-board PRG-RAM presence, CPU/PPU timing (the vbl trade measured net-negative), and
+metric/phase artefacts. The owner approved a **probe** of Phase C — modelling which boards actually
+carry PRG RAM instead of fabricating 8 KiB for every cartridge — with no landing without review.
+
+Scope of the probe: gate cartridge PRG-RAM allocation on the board capability table
+(`Mapper::work_ram()`, added in 0101c7e6 with the D1-D4 notes) and fill only the RAM that exists with
+`0xFF`, leaving boards with no RAM on the open-bus path. CPU work RAM, CHR RAM and CIRAM are not to be
+touched.
+
+Targets: Digital Devil Story II x2 (45.36), Battle Stadium (90.29), Bikkuriman (83.55). Known risk from
+the previous global-fill attempt (d1dc4082, reverted in 57ed34e8, which fixed 5 and broke 10): the
+`Dragon Ball Z` family and `Rockman 2` / `Mega Man 2` variants. The probe must measure those explicitly
+plus at least 30 perfect-scoring controls across mappers 0/1/2/3/4/7/9/16/66.
+
+Decision rule: land only if the probe gains more rows than it loses and the previous breakages are gone.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
