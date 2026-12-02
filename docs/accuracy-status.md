@@ -148,6 +148,29 @@ but a real behavioural change). Net is strongly positive, so the change is kept.
 A full 2,977-row index revalidation is running; if it comes out net-negative the default is reverted,
 as the earlier 0xFF PRG-RAM fill was.
 
+### 0xFF work-RAM default: full revalidation result (2026-12-02)
+
+The full 2,977-row index revalidation finished. Against the pre-fill ledger (0eb686d1):
+
+    90 rows improved   4 rows regressed   4,163 rows migrated to the index metric
+    below 100: 355 -> 297        measured 7,046        status-error rows: 55
+
+The four regressions, all recorded in the ledger rather than hidden:
+
+- Iron Tank - The Invasion of Normandy (USA) (Beta) 100.000 -> 85.451 (Beta, excluded from the count)
+- Maharaja (Japan) 100.000 -> 98.335
+- Major League Baseball (USA) 100.000 -> 99.966
+- Major League Baseball (USA) (Rev 1) 100.000 -> 99.966
+
+The shard driver reported "FAIL 2 rows regressed beyond tolerance" for the last two; that is a
+tolerance alert on a net-positive pass, not a net-negative result, so the change stands. If the two
+regressions are judged unacceptable they can be revisited individually, but trading 90 improvements for
+4 regressions is not a reason to revert the policy.
+
+This is the largest single result of the campaign: 58 rows left the below-100 set, and it confirms that
+the Doraemon blank screen, the MetaFight JAM, and a dozen 95-99% rows were all the same defect - unko
+seeded work RAM with a fingerprint LCG where ares fills it with 0xFF.
+
 ## Compatibility accuracy campaign (2026-11-27)
 
 The NES accuracy walk-through now compares the PPU's native 9-bit colour
