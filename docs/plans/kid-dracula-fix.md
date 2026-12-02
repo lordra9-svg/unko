@@ -149,3 +149,56 @@ that polls on the edge. It must be gated by a full revalidation exactly like the
 it should not be attempted before the Phase C revalidation lands. The confirming measurement is a
 per-cycle nmi_latched/prev_latched trace around FCF0 on both engines.
 
+
+## The NMI-acceptance hypothesis is REFUTED (2026-12-02)
+
+The hypothesis above was tested with a per-cycle trace (UNKO_NMI_TRACE, added on feat/nmi-accept as
+5ce6bfe4, diagnostic only) and it is wrong. Recording it because it was written down as the next defect.
+
+unko on main, Kid Dracula, around the acceptance point:
+
+    86951 FCEE 0 0 0 0
+    86952 FCEF 0 0 0 0
+    86953 FCF0 0 0 0 0
+    86954 FCF0 0 0 0 0
+    86955 FCF0 1 0 1 0     <- NMI edge, penultimate sampled cycle
+    86956 FCF0 1 1 1 1     <- poll cycle; prev_latched already 1
+    86957 FCF1 1 1 1 1     <- boundary: NMI serviced
+    86965 FCFA 1 1 0 0     <- handler entry
+
+The edge lands on the penultimate cycle, so prev_latched is already true and the NMI is taken at the very
+next boundary. ares does exactly the same thing: io.interruptPending is refreshed only in lastCycle(),
+which runs before the final memory cycle, so ares also defers an edge that arrives after that snapshot.
+prev_latched is the faithful equivalent of ares' lastCycle sample.
+
+The comparator confirms agreement on main: both engines take the interrupt at cycle 86957 and both enter
+the handler at 86964. The one-instruction difference seen earlier belongs to feat/vbl-timing, where the
+NMI line rises one CPU cycle later because of the PPU dot-phase shift - not to a CPU poll defect.
+
+## What Kid Dracula actually is
+
+With the repaired comparator, the unko/ares PC streams:
+
+- diverge at instruction 7,828 ($2002 vblank poll, ares FCA7@27397 vs unko FCAC@27396);
+- re-converge for six instructions (7,828-7,833);
+- match again until instruction 16,338;
+- then **diverge permanently** (16,338 to the end of the run, about 87,000 divergent records).
+
+So the $2002 race is not a transient wobble on this title: it becomes a permanent split at instruction
+16,338. That is the same family as Doraemon (Rev 1), and the state difference follows from it - unko
+executes only four $2001 writes in 30 frames (00 06 06 06) and leaves rendering disabled, where ares
+writes $2001 every frame and reaches 0x1E.
+
+feat/vbl-timing (ares' flag/NMI dot rule) pushes the first divergence from 7,828 to 25,058 but the frame
+state is unchanged (still $2001=0x06 vs 0x1E) and the score stays 0.000.
+
+## Conclusion and realistic cost
+
+There is no small fix for Kid Dracula. It requires the PPU dot alignment to match ares well enough that
+the $2002 read returns the same value at the same instruction, which is deep PPU timing work, and the one
+branch that tried it measured net-negative (0 improved, 2 regressed, plus vbl_nmi_disable).
+
+The honest options are: leave Kid Dracula at 0.000 as a characterised divergence, or fund the PPU dot
+alignment as its own project with a full revalidation gate. A CPU poll change must not be attempted - it
+would diverge from ares, not converge.
+
