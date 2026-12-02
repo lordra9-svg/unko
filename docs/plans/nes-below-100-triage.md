@@ -1025,6 +1025,37 @@ plus at least 30 perfect-scoring controls across mappers 0/1/2/3/4/7/9/16/66.
 
 Decision rule: land only if the probe gains more rows than it loses and the previous breakages are gone.
 
+### Phase C probe result: fails the bar, not landed (2026-12-02)
+
+Branch probe/phasec (c1c3d2df in the probe worktree) gates the cartridge PRG-RAM buffer on the board
+capability table intersected with the NES 2.0 byte-10 declaration, excludes the Bandai LZ93D50 EEPROM
+nibble, and seeds RAM that exists with 0xFF. Measured on md5 713fe287 over 482 rows:
+
+    improved 8    regressed 4    below 100: 297 -> 296
+
+Gains: Kid Dracula (World) 0.000 -> 100.000, DDS II x2 45.360 -> 100.000, Bikkuriman 83.549 -> 100.000,
+Battle Stadium 90.291 -> 100.000, Maharaja 98.335 -> 99.9998, Elite +0.5/+0.001.
+
+Regressions, all 100.000 -> 0.000 (blank screen, status ok):
+
+- Contra (Japan) — mapper 23, byte10 0x00, no battery
+- Magical Taruruuto-kun - Fantastic World!! (Japan) and ... (Rev 1) — mapper 159, byte10 0x10
+- Magical Taruruuto-kun 2 - Mahou Daibouken (Japan) — mapper 159, byte10 0x10
+
+The four broken titles are exactly the ones whose byte-10 declaration the probe reads as "no PRG RAM":
+Contra declares nothing, and the two Taruruuto titles declare 0x10, which the mapper-159 EEPROM rule
+reduces to zero. Both groups scored 100 with the previous fabricated 8 KiB zero-filled buffer, so ares
+evidently does provide usable RAM (or a value equal to unko's old fill) for those boards. The probe's
+presence rule is therefore wrong for them, not merely incomplete.
+
+Verdict: the probe trades four perfect rows for four sub-95 rows and a net of one row, so it does not
+meet the recorded bar ("gains more rows than it loses and the previous breakages are gone"). Not landed;
+the branch stays as a probe.
+
+Next step if Phase C is pursued: stop inferring presence from the header. Measure ares directly - log
+reads in $6000-$7FFF per board and record whether ares returns RAM contents or the open bus - and build
+the presence table from that evidence. That is a larger piece of work than the probe.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
