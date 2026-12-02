@@ -1,0 +1,92 @@
+# Kid Dracula (World) (Castlevania Anniversary Collection) - diagnosis and fix plan
+
+Measured 2026-12-02. Score: **0.000**. Mapper 23 submapper 2 (KONAMI-VRC-4), byte10 0x70, CHR ROM,
+128 KiB PRG. ares' database gives it KONAMI-VRC-4 with save.ram 8192 and no character.ram.
+
+## Symptom
+
+unko renders a **single colour, index 9**, for every frame. Index 9 is the CGRAM boot value, i.e. the
+power-on backdrop. ares renders 3-4 colours from frame ~20 onward (indices 2, 39, 55, later 32).
+
+    120-frame comparison (every sampled frame differs in all 61,440 pixels)
+    f 20  unko [9]            ares [2, 39, 55]
+    f 60  unko [9]            ares [2, 39, 55]
+    f100  unko [9]            ares [2, 32, 39, 55]
+
+## The state difference
+
+Frame-state comparison (ares record f-1 aligns with unko f):
+
+    f   a_ctrl a_mask a_sp | u_ctrl u_mask u_sp
+    5    20     06     F3  |  20     06     F3
+   10    8A     1E     F5  |  A0     06     F5
+   20    8A     1E     F5  |  A0     06     F3
+   60    8A     1E     F5  |  A0     06     F3
+  100    8A     1E     F5  |  A0     06     F5
+
+From frame 10 the engines are in different game states. ares holds $2001 = 0x1E (background and
+sprites enabled, left column shown) and $2000 = 0x8A. unko holds $2001 = 0x06 (only the left-clip bits,
+**rendering disabled**) and $2000 = 0xA0. That is why the frame is pure backdrop: unko's game logic has
+left rendering off and chosen a different PPU configuration.
+
+## First divergence
+
+cycle_trace_diff first (12 frames): first PC divergence at **instruction 7,828**, ares cycle=27397
+PC=FCA7, unko cycle=27396 PC=FCAC, delta **+1**, re-converging two instructions later. Same signature as
+Doraemon (Rev 1): the two engines are one cycle apart on opposite sides of the $2002 poll.
+
+## What has already been tried
+
+The unmerged $2002/NMI timing branch (feat/vbl-timing, 64281d39, md5 f4911eb9) implements ares'
+measured flag/NMI dot rule. It moves Kid Dracula's first divergence from instruction 7,828 to 25,065 and
+**still scores 0.000**. The vblank race is upstream of the divergence but is not sufficient to fix it.
+
+## Retraction
+
+An earlier pass reported Kid Dracula as 0.000 -> 100.000 under the first Phase C probe. That was a
+measurement artefact: the same binary (md5 713fe287, commit c1c3d2df) re-measured today gives **0.000**.
+The row was written during an interrupted run at an intermediate build state and must not be cited as
+evidence that any Phase C change fixes this title.
+
+## An instrument defect that must be fixed first
+
+The cycle comparator is **not trustworthy across an NMI**. ares' ARES_CYCLE_TRACE probe omits the first
+instruction of an NMI handler (observed here and on Castelian: handler-entry cycles match while the
+logged addresses differ by exactly one instruction). Because alignment is by instruction index, a
+missing handler entry shifts ares by one instruction for the rest of the run, so a "divergence" that
+then re-converges may be a probe artefact, and a real divergence can be masked.
+
+Any conclusion drawn from post-NMI cycle-trace comparison for this title - including the
+feat/vbl-timing result that "only trace-format differences remain" - is therefore provisional.
+
+## Fix plan
+
+1. **Repair the comparator first.** Make ARES_CYCLE_TRACE log the handler-entry instruction (the PC
+   pushed by the interrupt), or normalise away the unmatched entry records on both sides. Re-run
+   cycle_trace_diff on Doraemon and Castelian to confirm the comparator still agrees with itself on
+   known cases.
+2. **Re-run Kid Dracula on feat/vbl-timing with the repaired comparator.** Either the streams are then
+   genuinely identical up to a later point - in which case the remaining difference is PPU-side, in the
+   frame timing of $2001/$2000 writes - or the true first divergence appears at a PC, which names the
+   culprit.
+3. **Check the VRC4 WRAM path.** ares allocates 8192 bytes of save.ram for this board, and unko's Vrc
+   only exposes $6000-$7FFF when wram_enable is set ($9002/$9003 bit 0). The raw CPU write logs already
+   differ in that register early:
+
+       unko  $9000 writes: 00 00 00 00 00 01 01 01 01 01
+       ares  $9000 writes: 00 00 00 00 00 00 01 00 01 00
+
+   The logs are not directly comparable (ares records extra bus cycles), so this is a lead, not a
+   finding. After the comparator is repaired, check whether the game reads a PRG-RAM value that decides
+   its rendering state.
+4. **Then** fix whichever mechanism the evidence names, with a fail-before test, and measure the title
+   plus the 224-row control set. Do not land a PPU timing change on this title's evidence alone - the
+   vbl branch already showed that trading vbl_nmi_disable did not move the score.
+
+## Bottom line
+
+Kid Dracula is not a mapper or VRC4 bug that the current evidence supports, and it is not fixed by the
+vblank rule. Its game logic leaves rendering disabled under unko. The next step is not another code
+change: it is repairing the NMI-cycle comparator, because with that defect in place the "everything
+matches after the fix" conclusion cannot be trusted and the real divergence cannot be located.
+
