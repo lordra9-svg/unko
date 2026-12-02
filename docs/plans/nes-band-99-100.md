@@ -89,3 +89,46 @@ Conclusion: no title-specific fix is justified and none was attempted. This row 
 PPU-timing class. A real fix has to come from the dot-alignment project, and would need the same full
 revalidation gate as any other PPU change.
 
+
+## Life Force (Europe): the 2-pixel offset is game state, not sprite placement (2026-12-02)
+
+Chased with the PPU dump probes at frame 60 (ares 59), PAL capture, same pairing the RAM search picked:
+ares frame 59 is the closest match to unko frame 60 with only 2 differing RAM bytes, so the frames are
+aligned.
+
+Dump comparison (8192 CHR + 2048 CIRAM + 256 OAM):
+
+    CHR diffs     0
+    CIRAM diffs   0
+    OAM diffs    46
+
+So the tile data and the nametables are byte-identical and the difference is entirely in the sprite
+table. But the RAM sprite buffer at $0200-$02FF is also byte-identical between the engines, and only two
+RAM bytes differ anywhere: $002D (ares 0xFB, unko 0x06) and $01FE (ares 100, unko 99).
+
+Neither engine's OAM mirrors its own $0200 buffer at the dump point (unko differs in 63 bytes, ares in
+46), so OAM is updated through the frame rather than being a static copy at the boundary - the captured
+OAM is a sub-frame snapshot, not the DMA source.
+
+The decisive evidence is the write counts over 61 frames:
+
+    register   unko    ares
+    $2000       234     956
+    $2001       118     838
+    $2003        57     776
+    $2004         0   15567
+    $2005       114     834
+    $2006       468    1194
+    $2007      5853     718
+
+Two of those gaps are instrumentation, not differences: ares routes OAM DMA through $2004 (about 258
+writes per frame, hence 15,567), while unko's DMA bypasses the register path, and the $2003/$2006
+counts move with it. But $2007 is not explainable that way: unko performs about 96 VRAM writes per
+frame where ares performs about 12. The two runs are simply not in the same state at the same frame -
+unko is streaming nametable data far more often.
+
+**Conclusion:** the 2-pixel alignment found earlier was a partial match between two different sprites at
+different points in a diverged game state, not a sprite-placement or fine-X defect. There is no
+primitive to fix. Recorded as a characterised offset; like the other band members, its residual is
+game-state/phase, not rendering.
+
