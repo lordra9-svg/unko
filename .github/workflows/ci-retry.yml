@@ -1,0 +1,38 @@
+name: CI retry
+
+# GitHub occasionally fails to allocate a hosted runner, most often the macOS
+# arm64 pool: the job sits in 'not acquired by Runner of type hosted' and the
+# run fails after ~15 minutes without a single step executing. That marked main
+# red twice on 2026-12-02 (runs 46858360828 and 46915326281, both in
+# 'check (macos-latest)') with no code fault.
+#
+# Re-run the failed jobs exactly once. A real failure fails again on the retry
+# and stays red, so the signal is preserved; a transient one goes green.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: re-run failed jobs once
+    # First attempt only; the retry completes as attempt 2 and is not
+    # eligible again, so this cannot loop.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "Re-running failed jobs of run" $RUN_ID
+          gh run rerun "$RUN_ID" --failed --repo "$REPO"
