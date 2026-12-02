@@ -203,7 +203,7 @@ index 2eae399..41e9d18 100644
        return programRAM.read((n13)address);
      }
 diff --git a/ares/fc/cpu/cpu.cpp b/ares/fc/cpu/cpu.cpp
-index be47c16..d58dd40 100644
+index be47c16..7e75a58 100644
 --- a/ares/fc/cpu/cpu.cpp
 +++ b/ares/fc/cpu/cpu.cpp
 @@ -1,7 +1,11 @@
@@ -218,7 +218,7 @@ index be47c16..d58dd40 100644
  CPU cpu;
  #include "memory.cpp"
  #include "timing.cpp"
-@@ -23,6 +27,32 @@ auto CPU::unload() -> void {
+@@ -23,6 +27,33 @@ auto CPU::unload() -> void {
  }
  
  auto CPU::main() -> void {
@@ -248,16 +248,29 @@ index be47c16..d58dd40 100644
 +  bool cycleResetting = cycleFile && io.resetPending;
 +  if(cycleFile) cycleSample(!cycleResetting);
 +
++  bool cycleInterrupted = false;
    if(io.interruptPending) {
      if(io.resetPending) {
        debugger.interrupt("Reset");
-@@ -36,7 +66,29 @@ auto CPU::main() -> void {
+@@ -31,12 +62,41 @@ auto CPU::main() -> void {
+     } else if(io.nmiPending) {
+       debugger.interrupt("NMI");
        interrupt();
++      cycleInterrupted = true;
+     } else {
+       debugger.interrupt("IRQ");
+       interrupt();
++      cycleInterrupted = true;
      }
    }
 +  //a reset sequence is not an instruction: emit the reset vector instruction
 +  //with the reset cycles already counted, matching the unko trace origin.
 +  if(cycleResetting) cycleSample(true);
++  //an NMI/IRQ handler entry is an instruction the CPU goes on to execute in
++  //this same call: log it (at the vector PC) with the interrupt sequence
++  //cycles already counted. Without this record the next sample would be the
++  //handler's second instruction and every later index would be off by one.
++  else if(cycleInterrupted) cycleSample(true);
  
 +  if(getenv("ARES_PC_TRACE")) {
 +    static std::FILE* pcFile = nullptr;

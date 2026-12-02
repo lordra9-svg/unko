@@ -237,3 +237,18 @@ that scheduler patch separately.
 (`A2 7F` LDX #2, `9A` TXS 2, `A9 00` LDA #2, `8D 01 20` STA abs 4, `20 CF 80` JSR 6, `AD 02 20` LDA abs 4,
 `10 FB` BPL taken 3), with 0 anomalous deltas across the run. Both engines' first line is
 `0 7 8098`, so the cycle origins align.
+
+### ARES_CYCLE_TRACE and interrupt entry
+
+The cycle trace now records the **handler-entry instruction** for NMI and IRQ. When an interrupt is
+taken, one extra record is emitted at the vector PC after the interrupt sequence and before the first
+handler instruction, and its cpu_cycle is the count after that sequence - i.e. the cycle at which the
+handler's first instruction begins, which is what unko's trace logs.
+
+Why: without it, ares' next record was the handler's *second* instruction, so aligning the two traces by
+instruction index shifted them by one after every interrupt. That produced false "divergences" that
+re-converged (Castelian, Kid Dracula) and could mask a real one. With the record, Doraemon and Castelian
+report the same first divergence as before the change, and Kid Dracula's real divergence became visible
+as NMI-acceptance timing.
+
+The reset path is unchanged: a reset emits exactly one record at the reset vector.
