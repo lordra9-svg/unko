@@ -104,7 +104,7 @@ impl AccuracyCore {
             channel_gains: [1.0; 6],
             palette_table: None,
             audio_source: NesAudioSource::Both,
-            ram_clear: NesRamClear::Random,
+            ram_clear: NesRamClear::Fill,
             ppu_reset: NesPpuResetBehavior::Famicom,
             mmc3_alternate: false,
             stereo_glasses: false,
@@ -859,9 +859,24 @@ mod tests {
     }
 
     #[test]
-    fn default_work_ram_fill_is_random() {
+    fn default_work_ram_fill_is_ff_and_matches_the_nes_core() {
+        // `AccuracyCore` keeps its own `ram_clear` field and is applied over
+        // the core's default when a ROM loads, so both defaults must agree on
+        // the ares power-on fill.
         let core = AccuracyCore::new();
-        assert_eq!(core.ram_clear, NesRamClear::Random);
+        assert_eq!(core.ram_clear, NesRamClear::Fill);
+        assert_eq!(NesRamClear::default(), NesRamClear::Fill);
+
+        let mut core = AccuracyCore::new();
+        core.load(&debug_nrom(), &LoadOptions::default())
+            .expect("load");
+        for address in [0x0000u16, 0x0010, 0x0400, 0x07FF] {
+            assert_eq!(
+                core.debug_peek(DebugSpace::Cpu, address),
+                Some(0xFF),
+                "work RAM at {address:#06X} should be `$FF` after load"
+            );
+        }
     }
 
     #[test]

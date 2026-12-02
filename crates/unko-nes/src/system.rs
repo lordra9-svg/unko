@@ -1035,7 +1035,7 @@ impl System {
             audio_filters: AudioFilterModel::NesRf,
             channel_gains: [1.0; 6],
             audio_source: AudioSource::Both,
-            ram_clear: RamClear::Random,
+            ram_clear: RamClear::Fill,
             ppu_reset: PpuResetBehavior::Famicom,
             #[cfg(feature = "cheats")]
             cheats: Vec::new(),
@@ -3763,28 +3763,39 @@ mod tests {
     }
 
     #[test]
-    fn default_work_ram_fill_is_random_at_power_on() {
+    fn default_work_ram_fill_is_ff_at_power_on() {
+        // ares fills every allocated RAM region with `0xFF` at power-on, so
+        // the default policy must too.
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
-        assert_eq!(system.ram_clear, RamClear::Random);
-        assert!(
-            system.ram.iter().any(|byte| *byte != 0),
-            "power-on work RAM should not be zeroed"
+        assert_eq!(system.ram_clear, RamClear::Fill);
+        assert_eq!(
+            system.ram, [0xFF; 0x800],
+            "power-on work RAM should be filled with $FF"
         );
     }
 
     #[test]
     fn random_work_ram_is_deterministic_per_rom() {
         let rom = synthetic_nrom(0);
-        let first = System::from_ines(&rom).expect("load");
-        let second = System::from_ines(&rom).expect("load");
+        let mut first = System::from_ines(&rom).expect("load");
+        first.set_ram_clear(RamClear::Random);
+        first.reload_work_ram();
+        let mut second = System::from_ines(&rom).expect("load");
+        second.set_ram_clear(RamClear::Random);
+        second.reload_work_ram();
         assert_eq!(first.ram_clear, RamClear::Random);
         assert_eq!(
             first.ram, second.ram,
             "same ROM must replay the same power-on fill"
         );
-        assert!(first.ram.iter().any(|byte| *byte != 0));
+        assert!(
+            first.ram.iter().any(|byte| *byte != 0 && *byte != 0xFF),
+            "the random fill should not look like a constant fill"
+        );
 
-        let other = System::from_ines(&synthetic_nrom(1)).expect("load");
+        let mut other = System::from_ines(&synthetic_nrom(1)).expect("load");
+        other.set_ram_clear(RamClear::Random);
+        other.reload_work_ram();
         assert_ne!(
             first.ram, other.ram,
             "different ROMs must not share the same fill"

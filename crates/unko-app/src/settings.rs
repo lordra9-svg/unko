@@ -577,7 +577,7 @@ impl Default for Settings {
             audio_source: AudioSource::Both,
             overscan: Overscan::Normal,
             mask_edges: MaskEdges::Off,
-            ram_clear: RamClear::Random,
+            ram_clear: RamClear::Fill,
             ppu_reset: PpuResetBehavior::Famicom,
             mmc3_alternate: false,
             integer_scale: true,

@@ -206,10 +206,12 @@ pub enum RamClear {
     Keep,
     /// Fill with `$00`.
     Zero,
-    /// Fill with `$FF`.
-    Fill,
-    /// Fill with a deterministic pseudo-random pattern.
+    /// Fill with `$FF`, matching ares' power-on fill of every allocated RAM
+    /// region. This is the default.
     #[default]
+    Fill,
+    /// Fill with a deterministic pseudo-random pattern. Non-default; available
+    /// for games that behave differently on an undefined power-on state.
     Random,
 }
 
