@@ -48,6 +48,49 @@ index ae8d1c6..35dcb85 100644
        if(programRAM && ramEnable) return programRAM.read((n13)address);
        if(eeprom) data.bit(4) = eeprom.read();
        return data;
+diff --git a/ares/fc/cartridge/board/board.cpp b/ares/fc/cartridge/board/board.cpp
+index 0f3bbd8..a49208b 100644
+--- a/ares/fc/cartridge/board/board.cpp
++++ b/ares/fc/cartridge/board/board.cpp
+@@ -152,21 +152,38 @@ auto Interface::tick() -> void {
+   cartridge.synchronize(cpu);
+ }
+ 
++// Env-gated measurement probe: records which pak entries a board actually
++// loads, and at what size, independently of the iNES header. Off by default.
++static auto aresRamLoadLog(const char* kind, VFS::Pak& pak, string name, bool found, n32 size) -> void {
++  const char* path = std::getenv("ARES_RAM_LOAD_LOG");
++  if(!path) return;
++  static std::FILE* f = nullptr;
++  static bool opened = false;
++  if(!opened) { opened = true; f = std::fopen(path, "a"); }
++  if(!f) return;
++  std::fprintf(f, "board=%s kind=%s name=%s found=%d size=%u\n",
++    pak->attribute("board").data(), kind, name.data(), (int)found, (unsigned)size);
++}
++
+ auto Interface::load(Memory::Readable<n8>& memory, string name) -> bool {
+   if(auto fp = pak->read(name)) {
++    aresRamLoadLog("readable", pak, name, true, fp->size());
+     memory.allocate(fp->size(), 0xff);
+     memory.load(fp);
+     return true;
+   }
++  aresRamLoadLog("readable", pak, name, false, 0);
+   return false;
+ }
+ 
+ auto Interface::load(Memory::Writable<n8>& memory, string name) -> bool {
+   if(auto fp = pak->read(name)) {
++    aresRamLoadLog("writable", pak, name, true, fp->size());
+     memory.allocate(fp->size(), 0xff);
+     memory.load(fp);
+     return true;
+   }
++  aresRamLoadLog("writable", pak, name, false, 0);
+   return false;
+ }
+ 
 diff --git a/ares/fc/cartridge/board/hvc-sxrom.cpp b/ares/fc/cartridge/board/hvc-sxrom.cpp
 index a6d2878..c231719 100644
 --- a/ares/fc/cartridge/board/hvc-sxrom.cpp

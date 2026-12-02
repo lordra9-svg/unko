@@ -10,7 +10,7 @@ variables unset the emulator behaviour is unchanged.
 
 Each variable below is enumerated from the patch itself, not from memory.
 
-Note on the set: the patch actually contains 21 unique `getenv()` names.
+Note on the set: the patch actually contains 22 unique `getenv()` names.
 Two variables expected by the original brief, `ARES_WINREAD_LOG` and
 `ARES_IO_LOG`, are **not** present in this patch; the CHR/CIRAM/PPU dump and
 frame variables are present but were not in the expected list. Note also that the
@@ -19,6 +19,25 @@ containing digits (`ARES_MMC1_LOG`, `ARES_N163_LOG`, `ARES_03D7_LOG`); use
 `getenv("[A-Z0-9_]*")` to enumerate the full set.
 
 ## Probes
+
+### `ARES_RAM_LOAD_LOG`
+Board RAM allocation probe for both `Interface::load` overloads in
+`ares/fc/cartridge/board/board.cpp`. Records, for every pak entry a board tries
+to load, whether the pak contained it and at what size:
+
+```text
+board=<board> kind=<readable|writable> name=<entry> found=<0|1> size=<bytes>
+```
+
+The file is opened with append, so one ROM yields one line per entry the board
+requests (`program.rom`, `save.ram`, `character.ram`, ...). `found=0` means the
+pak had no such entry: ares allocated nothing for it. This is the ground truth
+for board RAM presence because ares allocates board RAM only when mia's pak
+contains the entry, and fills it with `0xFF`; presence is a property of the ROM
+entry in ares' database, not of the iNES header.
+
+- Question: does the board allocate PRG RAM (`save.ram`) and/or CHR RAM
+  (`character.ram`), and at what size, independently of the header?
 
 ### `ARES_WRAM_LOG`
 Work-RAM/cartridge-RAM read tracing for three boards (same variable, per-board
