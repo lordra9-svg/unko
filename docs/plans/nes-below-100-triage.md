@@ -1056,6 +1056,49 @@ Next step if Phase C is pursued: stop inferring presence from the header. Measur
 reads in $6000-$7FFF per board and record whether ares returns RAM contents or the open bus - and build
 the presence table from that evidence. That is a larger piece of work than the probe.
 
+### Ares board-RAM presence table, from the ares database (2026-12-02)
+
+Built by joining the ledger's ROMs to ares' own database, mia/Database/Famicom.bml, on
+sha256(image without iNES header). 2,375 of 2,977 index rows matched; they collapse to **116
+(mapper, submapper, byte10, battery) groups**, and **7 of those groups have inconsistent RAM/chr-RAM
+presence**, i.e. the header alone cannot tell you what the board has.
+
+The seven inconsistent groups:
+
+| group (mapper, sub, b10, bat) | presence seen | rows |
+|---|---|---:|
+| 1, 0, 0x00, no | no-RAM / chr-RAM only | 449 |
+| 4, 0, 0x00, no | PRG RAM / no-RAM / chr-RAM only | 390 |
+| 1, 0, 0x77, yes | PRG RAM, with and without chr RAM | 9 |
+| 1, 0, 0x70, yes | PRG RAM, with and without chr RAM | 160 |
+| 4, 0, 0x70, yes | PRG RAM, with and without chr RAM | 101 |
+| 1, 0, 0x07, no | PRG RAM, with and without chr RAM | 39 |
+| 4, 0, 0x07, no | PRG RAM, with and without chr RAM | 60 |
+
+Mapper 4 is the worst: TLROM, TSROM and TKSROM all present the same header bytes but differ in RAM and
+chr-RAM. So **no header-only rule can reproduce ares**; presence is a property of the ROM in ares'
+database, not of the iNES header.
+
+What the table says about the probe's four broken rows:
+
+- **Contra (Japan)** - board KONAMI-VRC-2, memories are Program ROM and Character ROM only, **no RAM
+  and no chr RAM**. The probe's "no PRG RAM" decision was therefore *correct*; the 0.000 must come from
+  unko's open-bus read path not matching ares, not from the presence rule.
+- **Magical Taruruuto-kun x3 and Dragon Ball Z II** - board BANDAI-LZ93D50, whose $6000-$7FFF window is
+  **EEPROM** (128, 256 and 384 bytes in the samples), a separate device from PRG RAM. The probe treated
+  those as "no PRG RAM" and left the window empty; ares returns EEPROM contents. That is why Taruruuto
+  blanked while Dragon Ball Z II did not (different code paths over the same window).
+
+So Phase C needs two separate pieces, neither of which is a header rule:
+
+1. **EEPROM mapping for the LZ93D50 boards** (mapper 16/157/159) at $6000-$7FFF, sized from the
+   database entry (64<<nibble does not reproduce every sample: one mapper-157 group is 384 bytes).
+2. **A correct open-bus value** for boards with no RAM, verified against ares on one of them
+   (Contra (Japan) is the natural test).
+
+And for PRG RAM itself, a per-ROM table (the database) is the only exact source; a header rule can only
+be a heuristic that will misfire inside the mapper-1 and mapper-4 groups above.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
