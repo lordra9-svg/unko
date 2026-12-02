@@ -1099,6 +1099,43 @@ So Phase C needs two separate pieces, neither of which is a header rule:
 And for PRG RAM itself, a per-ROM table (the database) is the only exact source; a header rule can only
 be a heuristic that will misfire inside the mapper-1 and mapper-4 groups above.
 
+### Correction: a header rule DOES reproduce ares, with the right capability gate (2026-12-02)
+
+The database-only analysis above concluded that "no header-only presence rule can reproduce ares".
+A direct measurement contradicts that, and the earlier conclusion was wrong.
+
+Measurement: a new probe (f04e6942, ARES_RAM_LOAD_LOG) on Interface::load logged every pak entry a
+board actually loads, over 89 ares runs covering all 44 groups whose byte 10 declares RAM, all 4
+battery-with-zero groups, and 16 zero groups.
+
+Result: the rule that reproduces **all 60 sampled groups** is
+
+    declared = shift(b10 & 0x0F)                    for mapper 16 | 157 | 159
+             = shift(b10 & 0x0F) + shift(b10 >> 4)  otherwise
+    shift(0) = 0, shift(n) = 64 << n
+    absent  if declared == 0, or if the board class has no save.ram load path
+    present at exactly declared bytes, filled 0xFF
+
+The only sampled deviation from the pure byte-10 formula is **mapper 75 (VRC1)**, whose board class
+loads only program.rom, character.rom and character.ram, so ares allocates nothing regardless of the
+header. AxROM (mapper 7) has no save.ram path for the same reason.
+
+Two corrections to the earlier entry matter:
+
+1. **The capability gate cannot be WorkRam::work_ram_for()**. It returns None for mappers 0, 3 and 7,
+   yet ares' NROM and CNROM classes do load save.ram: 0/0/0x70 -> 8192, 0/0/0x07 -> 8192,
+   3/2/0x05 -> 2048. The gate must be "does this board class load save.ram", not the WRAM table.
+2. **The size is the declared size, not max(0x2000)**. Measured examples: NROM 0x50 -> 2048, 0x70 ->
+   8192; CNROM 0x05 -> 2048; SXROM 0x77 -> 16384; EWROM 0x90 -> 32768; HKROM 0x40 -> 1024.
+
+And the four rows the first Phase C probe zeroed were confirmed correct on presence: ares allocates
+**no** save.ram and no character.ram for Contra (Japan) (KONAMI-VRC-2) or for the three Magical
+Taruruuto-kun titles and Dragon Ball Z II (BANDAI-LZ93D50). Their EEPROM is a **board-internal device**
+that never appears as a pak entry, so it has to be modelled separately at $6000-$7FFF (128/256/384
+bytes in the samples), initialised 0xFF.
+
+CHR RAM is independent of byte 10 and must not be derived from it.
+
 ## What the classes imply for the work
 
 - **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
