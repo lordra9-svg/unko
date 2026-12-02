@@ -7,18 +7,18 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - NES archives: **7101**
 - Measured: **7046**
 - Measured with the palette-index metric: **2977**
-- Below 100% by the relevant ares metric: **334**
-- Ignored tagged dumps below 100%: **1819**
-- No measurement / oracle error: **52**
-- Ignored tagged dumps with errors: **30**
-- Total needing attention: **386**
+- Below 100% by the relevant ares metric: **297**
+- Ignored tagged dumps below 100%: **1811**
+- No measurement / oracle error: **36**
+- Ignored tagged dumps with errors: **29**
+- Total needing attention: **333**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 3 |
 | 50-90% | 3 |
 | 90-99% | 60 |
-| 99-100% | 268 |
+| 99-100% | 231 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -82,9 +82,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Game | Error |
 |---|---|
 | 8 Eyes (USA, Europe) (Pixel Heart) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| Athena (Japan) | no scored frames (all frames excluded) |
-| Athena (Japan) (En) | no scored frames (all frames excluded) |
-| Athena (USA) | no scored frames (all frames excluded) |
 | Battletoads-Double Dragon (USA, Europe) (Retro-Bit) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Bionic Commando (USA) (Capcom Classics Mini Mix) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Bionic Commando (USA) (Capcom Classics Mini Mix) [b] | ares capture is a uniform blank frame (board unsupported by the oracle) |
@@ -92,15 +89,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Data East All-Star Collection (USA) (Retro-Bit) | no scored frames (all frames excluded) |
 | David Crane's A Boy and His Blob - Trouble on Blobolonia (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Exploding Fist (USA) | no scored frames (all frames excluded) |
-| FamicomBox (Japan) (Menu Cart) | no scored frames (all frames excluded) |
-| FamicomStation (Japan) (Menu Cart) | no scored frames (all frames excluded) |
-| Family BASIC (Japan) | no scored frames (all frames excluded) |
-| Family BASIC (Japan) (v1.0) | no scored frames (all frames excluded) |
-| Family BASIC (Japan) (v2.0) | no scored frames (all frames excluded) |
-| Family BASIC (Japan) (v2.1) | no scored frames (all frames excluded) |
-| Family BASIC v2.0 (Japan) | no scored frames (all frames excluded) |
-| Family BASIC v2.1 (Japan) | no scored frames (all frames excluded) |
-| Fleet Commander (Japan) | no scored frames (all frames excluded) |
 | Galaxian (Japan) | ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400 |
 | Galaxian (Japan) (En) | ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400 |
 | Galaxian (Japan) (En) (Rev 1) | ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400 |
@@ -113,15 +101,11 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Kyuukyoku Harikiri Stadium III (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Maniac Mansion (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Metal Storm (World) (Retro-Bit) | no scored frames (all frames excluded) |
-| Mighty Final Fight (USA) (Capcom Classics Mini Mix) | no scored frames (all frames excluded) |
 | NHK Gakuen - Space School - Sansu 5 Nen (Jou) (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | NHK Gakuen - Space School - Sansu 6 Nen (Ge) (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | NHK Gakuen - Space School - Sansu 6 Nen (Jou) (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| Ninja JaJaMaru - The Ninja Skill Book (USA, Europe) (Ninja JaJaMaru Retro Collection) (Switch) | no scored frames (all frames excluded) |
 | Nintendo Campus Challenge 1991 (USA) (Competition Cart) [b] | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Nintendo World Championships 1990 (USA) (Competition Cart) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| Playbox BASIC (Japan) | no scored frames (all frames excluded) |
-| Playbox BASIC (Japan) (Sample) | no scored frames (all frames excluded) |
 | Rod Land (World) (Retro-Bit) (256KiB) | no scored frames (all frames excluded) |
 | Rod Land (World) (Retro-Bit) (512KiB) | no scored frames (all frames excluded) |
 | S.C.A.T. - Special Cybernetic Attack Team (USA) (Limited Run Games) | ares capture is a uniform blank frame (board unsupported by the oracle) |
@@ -131,5 +115,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Star Wars - The Empire Strikes Back (USA) (Limited Run Games) | no scored frames (all frames excluded) |
 | Strider (USA) (Capcom Classics Mini Mix) | no scored frames (all frames excluded) |
 | Thunderbolt Fighting Plane (World) (QUByte Classics) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| ... | 2 more in the CSV |
+| Total Recall (Europe) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| Ultima - Warriors of Destiny (USA) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 
