@@ -236,6 +236,28 @@ enum Kind {
     Kil,
 }
 
+/// Diagnostic per-cycle NMI trace for UNKO_NMI_TRACE.
+///
+/// When the variable names a file, one line is appended after every sampled
+/// CPU cycle whose program counter is in the NMI-vector neighbourhood:
+/// `cpu_cycle pc nmi_line last_nmi nmi_latched prev_latched`. Off by default.
+fn nmi_trace() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        std::env::var_os("UNKO_NMI_TRACE")
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            })
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
 impl Cpu {
     /// Power-on state.
     #[must_use]
@@ -1066,6 +1088,7 @@ impl Cpu {
     fn sample_cycle(&mut self, bus: &impl CpuBus) {
         self.prev_latched = self.nmi_latched;
         let nmi = bus.nmi_line();
+        let last_nmi = self.last_nmi;
         if nmi && !self.last_nmi {
             self.nmi_latched = true;
         }
@@ -1073,6 +1096,24 @@ impl Cpu {
 
         self.prev_irq = self.last_irq;
         self.last_irq = bus.irq_line();
+
+        if (0xFCE0..=0xFF10).contains(&self.registers.pc) {
+            if let Some(log) = nmi_trace() {
+                if let Ok(mut log) = log.lock() {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        log,
+                        "{} {:04X} {} {} {} {}",
+                        self.cycles,
+                        self.registers.pc,
+                        u8::from(nmi),
+                        u8::from(last_nmi),
+                        u8::from(self.nmi_latched),
+                        u8::from(self.prev_latched)
+                    );
+                }
+            }
+        }
     }
 
     fn push(&mut self, bus: &mut impl CpuBus, value: u8) {
