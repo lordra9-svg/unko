@@ -58,3 +58,47 @@ lost, or a net-zero result, means revert and record - exactly as the flag-only b
 - A constant phase offset may be an artefact of capture framing rather than an emulator defect. Step 1
   exists to settle that before any code changes.
 
+
+## Result: the phase is real, but it is not the targets' cause (2026-12-02)
+
+Measured by joining the two read logs on CPU cycle (not record index):
+
+| title | matched reads | unko_dot - ares_dot |
+|---|---|---|
+| Kid Dracula (World), NTSC | 8,167 | **+5 on 8,042**; the rest are line wraps of +5 |
+| Castelian (Europe), PAL | 13,165 | +4 on 7,810, +5 on 5,189 (integer dither: unko advances 3-4 dots per CPU cycle, ares 3.2) |
+| Super Turrican (Europe) | 7,921 | not comparable - different video standard (see below) |
+
+A synthetic NROM probe (LDX #$00; LDA $2002; JMP) reads $2002 at line 0 dot 35 in ares; the aligned
+build reads (0, 35), the baseline (0, 40).
+
+The aligned branch (2556dffc, md5 e75e652d) moved the start dot from 340 to 335 and re-expressed the
+flag/NMI rule at the shifted phase. With it, the read offset is **0 on 8,167 of 8,167 NTSC reads**, and
+Doraemon and Tokoro-san both become frame-exact (Tokoro 99.9508 -> 100.0000, which removes one
+below-100 row).
+
+But **none of the four target titles moved**:
+
+    Kid Dracula      0.0000 -> 0.0000
+    Castelian       79.6291 -> 79.6291
+    Super Turrican  84.0823 -> 84.0823
+    Ninja JaJaMaru  99.1623 -> 99.1612
+
+and the two Bionic Commando rows that sank the earlier flag-only branch regressed again (99.9993 ->
+99.9966, 99.9996 -> 99.9965), with vbl_nmi_disable.nes still failing (F8 03).
+
+**Verdict: not merged.** The phase measurement stands and is worth keeping as knowledge - the 5-dot
+offset is exact on NTSC - but aligning it does not fix the titles it was scoped to, so the hypothesis
+that the phase explains them is refuted. The branch is kept as a probe (feat/ppu-dot).
+
+## What the project did surface: a region mismatch, not a timing one
+
+Super Turrican's phase was not comparable because the two engines were running different video
+standards. The ROM is NES 2.0 timing byte 12 = 0x2 (multi-region); unko maps only 1 -> PAL and 3 ->
+DENDY, so it ran NTSC, while ares' database says PAL for that image.
+
+A probe that forces PAL measures it at **97.976** instead of 84.082. A scan of all 7,047 ok rows against
+the ares database (joined on sha256 without the header) finds **exactly one** video-standard mismatch -
+this row. The fix belongs in the harness and the trace CLI, not in the header mapping: a blanket
+"0x2 means PAL" rule would be wrong for other multi-region images.
+
