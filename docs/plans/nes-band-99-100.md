@@ -58,3 +58,34 @@ Conclusion so far: the band is a mix of (a) single transition frames that the me
 a mechanism worth chasing, and it is the same raster-split family already diagnosed as timing on
 Castelian and Super Turrican.
 
+
+## Ninja JaJaMaru's Big Adventure: the band is PPU timing, not a split (2026-12-02)
+
+Analysed the 16 differing frames. They are not a raster split in the mapper sense:
+
+- mapper 3 (CNROM), submapper 1, 32 KiB PRG / 32 KiB CHR ROM. CNROM has no scanline counter and no PRG
+  bank register, so a mid-frame IRQ-driven split is impossible on this board.
+- At frame 47 the band runs from about row 178 to row 209. unko renders solid rows there (row 183 all
+  colour 0, row 185 all colour 3) while ares renders content (row 185: 205 px of colour 60, 51 of colour
+  39). So it is not a shifted band, it is a band with different content.
+- The band does not match ares' neighbouring frames either (checked frames 45-49 at several offsets), so
+  it is not a one-frame lag in that region.
+
+What the engines actually do: PPU write logs (UNKO_PPU_WRITE_LOG / ARES_PPU_WRITE_LOG) show the game
+streaming $2007 during visible scanlines on every frame - roughly 1,100-1,200 writes per frame between
+rows 100 and 230, in both engines, at the same addresses and with the same data (t=2000, v=2280, 2281,
+2282 ... in order, dump at y=175 x=8 in unko and y=175 x=3 in ares).
+
+The two differences that remain are pure phase: the same write lands 5 dots apart (unko logs x=8 where
+ares logs x=3, the known constant dot offset), and the frame index is shifted by one as usual. Only 16
+of 112 frames show a visible difference, so the interaction is conditional on where those mid-frame
+writes fall inside the fetch pipeline.
+
+That is the same class as Castelian and Super Turrican: not a mapper, scroll-register or bank bug, but
+the PPU dot/fetch phase deciding which bytes a mid-frame VRAM write corrupts. The measured consequence
+is that the band content, not its boundary, differs.
+
+Conclusion: no title-specific fix is justified and none was attempted. This row is recorded as the
+PPU-timing class. A real fix has to come from the dot-alignment project, and would need the same full
+revalidation gate as any other PPU change.
+
