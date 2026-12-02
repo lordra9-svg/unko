@@ -1,11 +1,7 @@
 title,status,accuracy_pct,metric,steady_geometry_pct,video_pct,final_video_pct,frame_seq_pct,palette_pct,best_geometry_pct,same_index_geometry_pct,frames,error,sha256
 Kid Dracula (World) (Castlevania Anniversary Collection),ok,0.0,index,,0.0,0.0,0.0,,,,120,,da3981562721db98dbb306ccb9d22b49ce5f3be75f6a9be629298ef23f29df37
-Digital Devil Story - Megami Tensei II (Japan),ok,45.3596,index,,45.3596,45.3027,0.0,,,,120,,fdbe04275a6e34a05a39d75d32041faf4d9cc4e6203916533a4a33ab9b248da8
-Digital Devil Story - Megami Tensei II (Japan) (Rev 1),ok,45.3596,index,,45.3596,45.3027,0.0,,,,120,,0df2aa1e2434e4ba4ea68e0b051ff1873255eba7bc03196fb575e4658e2b2f81
 Castelian (Europe),ok,79.6291,index,,79.6291,79.6291,,,,,120,,697a5fde60965cd1d8e14f503a753eec23eeb0021d3f9e6b8f698e2a6b4970fd
-Bikkuriman World - Gekitou Sei Senshi (Japan),ok,83.5495,index,,83.5495,0.0,50.0,,,,120,,abf562d0ce0b8445a57fd4f2b82c030ae790b8046babd6a600c113c25826c272
 Super Turrican (Europe),ok,84.0823,index,,84.0823,81.8929,0.0,,,,120,,2c7d648bebb4fbebe77cee9b50a9c1a7dbf024f2d7b85bf769bc3e94d82ac773
-Battle Stadium - Senbatsu Pro Yakyuu (Japan),ok,90.2915,index,,90.2915,0.0,21.1111,,,,120,,b128a0da96175885fd6a5dd115fa7b7fb9c41af8de91d63c07a0ca99ca744437
 Ice Hockey (Europe) (Virtual Console),ok,90.6672,index,,90.6672,90.2458,0.0,,,,120,,8adbdd972a2662d8253b32a0384934c71781641f347fda2022514993e42261c1
 "Super Mario Bros. + Duck Hunt (Europe, Asia) (En)",ok,92.5869,index,,92.5869,85.872,,,,,120,,f9c263815ea90e629242f93746f26cbe13e42a553d03c9cc204e492a8a91b619
 Super Mario Bros. + Duck Hunt (USA),ok,92.7331,index,,92.7331,86.1507,0.0,,,,120,,ded208cee37d9a0b48fd7bf41930c6d115e13bead5b07aa1a0a2ec02f7d430ca
@@ -46,7 +42,6 @@ Dragon Ball - Le Secret du Dragon (France) (Rev 1),ok,97.981,index,,97.981,97.98
 Anticipation (Europe),ok,98.2184,index,,98.2184,98.2184,0.0,,,,120,,a582daed8f4a0db90bfc7d184a92822fc42c5997512e4a32f63abc1f342f403e
 Castlevania (Europe),ok,98.2252,index,,98.2252,98.2118,,,,,120,,13c76943c2732a1d4855c166e6f8e162f1531b022cf23c05e599044580055402
 Eric Cantona Football Challenge - Goal! 2 (Europe),ok,98.3297,index,,98.3297,98.3297,,,,,120,,777d61300c709facf11bc0bc8f67320713c2c9effbd84e1707edfae48791de2d
-Maharaja (Japan),ok,98.3347,index,,98.3347,100.0,95.5556,,,,120,,667d6816d8f9b92453a879086a38c32790d2a119da38d3f0be90ddb2a535a2b1
 Racket Attack (Europe),ok,98.5454,index,,98.5454,98.5123,,,,,120,,5946ef4bfbb57a7a2a660698fae46d3f22baa51104107108fe01f966da211096
 Castlevania III - Dracula's Curse (Europe),ok,98.5839,index,,98.5839,98.4193,,,,,120,,cc6688cf1a79eadb9758458f83c7e38d5d8f9faa20a8d3ff66e21f74abb51016
 Castlevania III - Dracula's Curse (Europe) (Wii Virtual Console),ok,98.5839,index,,98.5839,98.4193,,,,,120,,a9b5467c4350e4123f98b76b26e2121af3b7e116062e051eb94983a501650a72
@@ -136,7 +131,6 @@ McDonaldland (France),ok,99.6804,index,,99.6804,99.5119,,,,,120,,9b398beca28bf38
 Konami Hyper Soccer (Europe),ok,99.7048,index,,99.7048,99.6712,,,,,120,,c2fb895ccbea21097522eb74b30258c292fce2c111ffa1d0ccd16f3d15dbead6
 Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1),ok,99.7101,index,,99.7101,99.987,0.0,,,,120,,55fee2fb27bb5e2fc7d549b9c65acb0b6bb68876eb91622b5f4e2a42d7186dae
 "Simpsons, The - Bartman Meets Radioactive Man (Europe)",ok,99.7161,index,,99.7161,99.7161,,,,,120,,1dd79d047d06b38c94fb52078bae497cba11b49cd66eefb6dfa95dca0537b141
-SD Gundam Gaiden - Knight Gundam Monogatari 2 - Hikari no Knight (Japan),ok,99.7192,index,,99.7192,0.0,60.0,,,,120,,7b01e9f433e47f82fdc1aca41c9e3e192ba2c28366d165010fdde6c5a739674b
 Eliminator Boat Duel (USA),ok,99.7201,index,,99.7201,100.0,95.5556,,,,120,,64eb235324a3ea404eee3260f4f8bc7e8e7ba48cd3e1e0d88befc5c2cbf6edc5
 Mighty Bomb Jack (Europe),ok,99.7277,index,,99.7277,99.7277,,,,,120,,8f83c71d30c871c1eb4d1b22268ab311952d19ae33ff5ec61bf8b0ba67ca7b2c
 "Adventures of Bayou Billy, The (USA)",ok,99.7314,index,,99.7314,99.6419,0.0,,,,120,,3ea11f1d4df0ed63aabec579c01b5e9cb12cfe7c3b40028cab317cbf23567ca5
@@ -202,7 +196,6 @@ Tecmo Bowl (USA),ok,99.9575,index,,99.9575,100.0,97.7778,,,,120,,9ca84d709f96fa5
 Heracles no Eikou II - Titan no Metsubou (Japan),ok,99.958,index,,99.958,99.9561,0.0,,,,120,,ad3dbe9909bc5742388f89d78c1f9995c1813458151738beea1a0e6bfecc1d55
 Faxanadu (Europe),ok,99.9602,index,,99.9602,99.9602,,,,,120,,e0ea389edb0a38c9a33567a759ca0eee36c3caf3e0107ecc39d4012d838bdb4f
 Power Blade (Europe),ok,99.9602,index,,99.9602,99.9602,,,,,120,,f5981f98175bb053e0cb33c01ab04a72e24fcc1d461d6c2af654c02b876f75c2
-Parodius Da! (Japan),ok,99.9634,index,,99.9634,0.0,80.0,,,,120,,ef1dd05ad5b6095d1d8e9a9f81fcb549b5cf0248779d4e76eb7bd9b139de4c9a
 Major League Baseball (USA),ok,99.9662,index,,99.9662,99.9447,38.8889,,,,120,,e2430911b3a18a4b0a4cc846709b90f8213e5689e7c66e02c970368deda5d9d2
 Major League Baseball (USA) (Rev 1),ok,99.9662,index,,99.9662,99.9447,38.8889,,,,120,,fabc7b9e293d1a6572259f17f4dae533fbbd103daca12d11ec7e106e76fd5fc7
 Day Dreamin' Davey (USA),ok,99.9665,index,,99.9665,100.0,85.5556,,,,120,,6fafc65ce6c8c737938a4400eda0c33b8ae59a59153c83c07a61f011d226f275
@@ -280,6 +273,7 @@ Sanrio Cup - Pon Pon Volley (Japan),ok,99.9996,index,,99.9996,100.0,98.8889,,,,1
 Crisis Force (Japan) (En) (Sample),ok,99.9997,index,,99.9997,100.0,97.7778,,,,120,,485aa64d86fa2b403077520356aced4db1c7f1f7d8cbeab6eda55ecf5bb5bd1c
 Crisis Force (Japan) (Sample),ok,99.9997,index,,99.9997,100.0,97.7778,,,,120,,485aa64d86fa2b403077520356aced4db1c7f1f7d8cbeab6eda55ecf5bb5bd1c
 Little Ninja Brothers (USA),ok,99.9997,index,,99.9997,0.0,80.0,,,,120,,dce05106ac156c41d5dc609c65cdf7b33e860230ddf975d3980a8cb16cae15eb
+Maharaja (Japan),ok,99.9998,index,,99.9998,100.0,98.8889,,,,120,,667d6816d8f9b92453a879086a38c32790d2a119da38d3f0be90ddb2a535a2b1
 Baseball Simulator 1.000 (USA),ok,99.9999,index,,99.9999,100.0,96.6667,,,,120,,9a7968574b765065279806507a98575f865d0011792293588a0f7791f6736f54
 Baseball Simulator 1.000 (USA) (Virtual Console),ok,99.9999,index,,99.9999,100.0,96.6667,,,,120,,f6473457f47608e128260a8430395be7cf72346445379dcc89d5b0c0c9befec7
 Choujin - Ultra Baseball (Japan),ok,99.9999,index,,99.9999,100.0,94.4444,,,,120,,958e2579b434e1b8432a98689d904a7b28dd37d151c9d65115b812f9a8e548b8
@@ -331,4 +325,3 @@ Star Wars - The Empire Strikes Back (USA) (Limited Run Games),unmeasured,,index,
 Strider (USA) (Capcom Classics Mini Mix),unmeasured,,index,,,0.0,0.0,,,,120,no scored frames (all frames excluded),63bc32fcf4d36c5732edbcdf727b6aa31be8fbed8d8804b84a1fb16213c8de3f
 Thunderbolt Fighting Plane (World) (QUByte Classics),error,,index,,,,,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),e9fa5846aab0fcdc30595c88071c09893dfa33c62d19483fba796e59a5e97ef9
 Total Recall (Europe),error,,index,,,,,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),8b4b709a8a3040907c19847b96578e562bb3b2328faeb406dfc688bcd7554677
-Ultima - Warriors of Destiny (USA),error,,index,,,,,,,,120,ares capture is a uniform blank frame (board unsupported by the oracle),43bc37291f55ab612cdbd3ed8917aa40913b38e7e4f6ceffe3366e968cbeb9ab

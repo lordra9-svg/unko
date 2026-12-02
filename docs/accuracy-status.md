@@ -171,6 +171,16 @@ This is the largest single result of the campaign: 58 rows left the below-100 se
 the Doraemon blank screen, the MetaFight JAM, and a dozen 95-99% rows were all the same defect - unko
 seeded work RAM with a fingerprint LCG where ares fills it with 0xFF.
 
+## Compatibility accuracy campaign - Phase C (2026-12-02)
+
+Board-class PRG-RAM presence and the BANDAI-LZ93D50 EEPROM landed. Full 2,984-row index revalidation:
+7 rows improved, 0 regressed, below 100 from 297 to 291, measured 7,047.
+
+Gains: Digital Devil Story II x2 (45.36 -> 100), Bikkuriman (83.55 -> 100), Battle Stadium
+(90.29 -> 100), Maharaja (98.34 -> 100), SD Gundam Gaiden Knight 2 (99.72 -> 100), Parodius Da!
+(99.96 -> 100). Controls held: 156 perfect titles across 67 mappers, and every row the first probe
+zeroed (Contra Japan, Taruruuto x3, Dragon Ball Z II) is still 100.000.
+
 ## Compatibility accuracy campaign (2026-11-27)
 
 The NES accuracy walk-through now compares the PPU's native 9-bit colour

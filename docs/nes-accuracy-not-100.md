@@ -5,20 +5,20 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 **Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.
 
 - NES archives: **7101**
-- Measured: **7046**
-- Measured with the palette-index metric: **2977**
-- Below 100% by the relevant ares metric: **297**
+- Measured: **7047**
+- Measured with the palette-index metric: **2984**
+- Below 100% by the relevant ares metric: **291**
 - Ignored tagged dumps below 100%: **1811**
-- No measurement / oracle error: **36**
+- No measurement / oracle error: **35**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **333**
+- Total needing attention: **326**
 
 | Band | Games |
 |---|---:|
-| 0-50% | 3 |
-| 50-90% | 3 |
-| 90-99% | 60 |
-| 99-100% | 231 |
+| 0-50% | 1 |
+| 50-90% | 2 |
+| 90-99% | 58 |
+| 99-100% | 230 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -27,12 +27,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Accuracy | Metric | Game |
 |---:|---|---|
 | 0.00% | index | Kid Dracula (World) (Castlevania Anniversary Collection) |
-| 45.36% | index | Digital Devil Story - Megami Tensei II (Japan) |
-| 45.36% | index | Digital Devil Story - Megami Tensei II (Japan) (Rev 1) |
 | 79.63% | index | Castelian (Europe) |
-| 83.55% | index | Bikkuriman World - Gekitou Sei Senshi (Japan) |
 | 84.08% | index | Super Turrican (Europe) |
-| 90.29% | index | Battle Stadium - Senbatsu Pro Yakyuu (Japan) |
 | 90.67% | index | Ice Hockey (Europe) (Virtual Console) |
 | 92.59% | index | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) |
 | 92.73% | index | Super Mario Bros. + Duck Hunt (USA) |
@@ -73,9 +69,13 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 98.22% | index | Anticipation (Europe) |
 | 98.23% | index | Castlevania (Europe) |
 | 98.33% | index | Eric Cantona Football Challenge - Goal! 2 (Europe) |
-| 98.33% | index | Maharaja (Japan) |
 | 98.55% | index | Racket Attack (Europe) |
 | 98.58% | index | Castlevania III - Dracula's Curse (Europe) |
+| 98.58% | index | Castlevania III - Dracula's Curse (Europe) (Wii Virtual Console) |
+| 98.60% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) |
+| 98.62% | index | Banana Prince (Germany) |
+| 98.65% | index | Goal! (Europe) |
+| 98.65% | index | Double Dribble (Europe) |
 
 ## No measurement / oracle errors
 
@@ -116,5 +116,4 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Strider (USA) (Capcom Classics Mini Mix) | no scored frames (all frames excluded) |
 | Thunderbolt Fighting Plane (World) (QUByte Classics) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Total Recall (Europe) | ares capture is a uniform blank frame (board unsupported by the oracle) |
-| Ultima - Warriors of Destiny (USA) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 

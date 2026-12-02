@@ -1179,3 +1179,41 @@ score.
 
 A row moves out of UNKNOWN only when a measurement names the cause. A row does not move because a
 similar-looking row was explained.
+
+## Phase C landed: board-class PRG-RAM presence + LZ93D50 EEPROM (2026-12-02)
+
+Landed as one change set:
+
+- **presence gate** - a cartridge gets a $6000-$7FFF PRG-RAM buffer only when its board class loads
+  save.ram (NROM, CNROM, UxROM, ExROM/FxROM/HKROM/PxROM/SxROM/TxROM, VRC2-7, Irem G101, Jaleco JF23,
+  Namco 163/340, Sunsoft 3/4/5B, Taito X1-005/017, Ave Nina-001, LZ93D50, UNL-SC127; not AxROM, VRC1,
+  Namco 118/3446, Datach, Sunsoft 1/2), and only when NES 2.0 byte 10 declares it
+  (shift(b10&0x0F) for 16/157/159, low+high otherwise, shift(n)=64<<n);
+- **size** - exactly the declared size, not max(0x2000);
+- **fill** - 0xFF, matching ares;
+- **LZ93D50 EEPROM** - ported ares' M24C (ISC, PROVENANCE updated), clocked by $800D bits 5/6, driving
+  bit 4 of $6000-$7FFF for mapper 16/5 and 159; the Taruruuto titles poll that bit and previously hung;
+- **VRC2 open bus** - $6000-$6FFF returns openBus | vrc2_latch, $7000-$7FFF open bus, when the board has
+  no PRG RAM;
+- **Nrom/CnRom/UxRom** gained real prg_ram, which the gate needs.
+
+Verification: 534 unko-nes tests, clippy -D warnings, fmt, no-default-features; full 2,984-row index
+revalidation with shard_run (2,475 measured, 509 already current, 0 failed, 0 regressed).
+
+    below 100: 297 -> 291
+    improved 7, regressed 0
+
+| title | before | after |
+|---|---:|---:|
+| Digital Devil Story II x2 | 45.360 | 100.000 |
+| Bikkuriman World | 83.549 | 100.000 |
+| Battle Stadium | 90.291 | 100.000 |
+| Maharaja (Japan) | 98.335 | 100.000 |
+| SD Gundam Gaiden Knight 2 | 99.719 | 100.000 |
+| Parodius Da! | 99.963 | 100.000 |
+
+The four rows the first probe zeroed (Contra Japan, Magical Taruruuto-kun x2, Taruruuto 2) and Dragon
+Ball Z II are all still 100.000, verified on the shipped binary (md5 f645fcb0) as well as during the
+sweep. Kid Dracula remains 0.000 - its cause is the NMI-acceptance boundary, not PRG RAM (see
+kid-dracula-fix.md).
+
