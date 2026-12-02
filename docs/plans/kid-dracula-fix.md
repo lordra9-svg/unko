@@ -124,3 +124,28 @@ remaining fix is specifically the interrupt-acceptance boundary (whether an NMI 
 instruction is taken before or after the following fetch), not the flag visibility rule. The next
 measurement is the CPU's interrupt-poll point around FCF0 in both engines.
 
+
+## Source-level hypothesis for the NMI-acceptance delay
+
+unko accepts an NMI only when the edge was latched at least one CPU cycle before the instruction's
+final poll. In crates/unko-nes/src/cpu.rs:
+
+- sample_cycle (:1067) does prev_latched = nmi_latched, then sets nmi_latched on a rising nmi_line;
+- step (:302) services the NMI only if prev_latched is true at the end of the instruction.
+
+So an edge that arrives during the instruction's last sampled cycle is deferred to a later instruction.
+
+ares does not model that deferral at the same point: CPU::main() checks io.interruptPending at the top
+of the function and calls interrupt() before the next instruction executes, so any edge pending at an
+instruction boundary is taken immediately.
+
+That difference predicts exactly what the trace shows - ares accepts at FCEE (entry FCFA at cycle
+86964) while unko runs FCF0 and accepts one instruction later (entry FCFA at 86969). The measured
+later-NMI case where both accept together (entry cycle 206091 on both) is consistent with the poll
+point only mattering when the edge lands inside the final cycles.
+
+This is a hypothesis, not a proof, and the fix is CPU-wide: changing the poll point affects every title
+that polls on the edge. It must be gated by a full revalidation exactly like the work-RAM default, and
+it should not be attempted before the Phase C revalidation lands. The confirming measurement is a
+per-cycle nmi_latched/prev_latched trace around FCF0 on both engines.
+
