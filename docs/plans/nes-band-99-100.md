@@ -29,3 +29,32 @@ lever. The campaign's leverage was in the classes that have been taken (work RAM
 RAM 297 -> 291); what remains is either this long tail, the single Kid Dracula row that needs PPU dot
 alignment, or stopping.
 
+
+## First per-title probes (2026-12-02)
+
+Three band members measured on both engines, all with the PAL-or-NTSC capture the ledger uses:
+
+**Digital Devil Story - Megami Tensei (Japan) x3 (99.188)** - not a defect. The title has content on
+exactly **one** frame in 120; the other 119 are a single uniform colour in both engines and match. On
+that one frame unko shows 8 colours and ares 4. The score is a single transition frame, which is the
+metric's warm-up case, not rendering work. Left alone deliberately.
+
+**Life Force - Salamander (Europe) (99.007)** - localized. With the best global frame shift (-1) the
+score is 99.078; the residual is about 500 pixels per frame concentrated in rows 64-68 and columns
+102-119. The element there is a diagonal shape whose best regional alignment is dx=-2, dy=0 (92.5%),
+stable across frames - a 2-pixel horizontal offset of one object, not a frame-wide shift. A spatial
+search over the whole frame finds 0,0 best, so there is no global raster offset.
+
+**Gremlins 2 (Europe) (99.015)** - localized as well, rows 105-111 and columns 224-230, about 500
+pixels per frame.
+
+**Ninja JaJaMaru's Big Adventure (USA) (Retro-Bit) (99.162)** - the most promising. 96 of 112 frames
+are **identical**; 16 differ, and each differing frame has **full 256-pixel rows** differing across rows
+about 185-208 - a band, not a scattered element. Best spatial alignment is only 90.5%, so it is a band
+content difference, the same shape as Castelian and Super Turrican.
+
+Conclusion so far: the band is a mix of (a) single transition frames that the metric already penalises,
+(b) localized one-object offsets of 1-2 pixels, and (c) full-width band differences. Only (c) looks like
+a mechanism worth chasing, and it is the same raster-split family already diagnosed as timing on
+Castelian and Super Turrican.
+
