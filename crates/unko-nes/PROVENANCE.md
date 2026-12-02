@@ -39,6 +39,11 @@ The ares-derived work is concentrated in:
 - `src/system.rs` — DMA/DMC scheduling and bus interaction used while
   calibrating against the reference behaviour.
 - `src/apu.rs` — DMC/frame-counter timing adjusted against the same reference.
+- `src/cart.rs` — the `M24c` I2C serial EEPROM model is a port of ares'
+  `component/eeprom/m24c/m24c.cpp` (ISC), used for the Bandai LZ93D50
+  (mapper 16 submapper 5 / 159) save EEPROM. It remains a Rust
+  reimplementation of the ISC-licensed algorithm and keeps the ares
+  attribution.
 
 These files remain original Rust implementations, but they are adaptations of
 the ISC-licensed algorithms and must retain the ares attribution.

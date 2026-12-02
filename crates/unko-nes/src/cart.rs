@@ -687,6 +687,72 @@ pub(crate) fn work_ram_for(number: u16) -> WorkRam {
     }
 }
 
+/// Per-image PRG-RAM presence: the static board capability, gated by what the
+/// cartridge actually populates.
+///
+/// ares (through mia) allocates a board's `programRAM` only when the image
+/// declares it. For NES 2.0 that is byte 10: low nibble volatile PRG-RAM, high
+/// nibble battery PRG-NVRAM, each `64 << shift` bytes. The Bandai LZ93D50
+/// boards (16/157/159) route the high nibble to an EEPROM, not to
+/// `programRAM`. Legacy iNES images take the board default from
+/// [`work_ram_for`].
+fn board_loads_save_ram(number: u16, submapper: u8) -> bool {
+    // Measured against ares' `Interface::load(programRAM, "save.ram")` call
+    // sites. The board class matters, not unko's WRAM table: HVC-NROM,
+    // HVC-CNROM and HVC-UxROM do load save.ram when the image declares it,
+    // while AxROM, VRC1, NAMCO-118/3446 and Datach never do.
+    match number {
+        // Plain FCG has no save.ram; only the LZ93D50 (submapper 5) class does.
+        16 => submapper == 5,
+        // Datach owns an EEPROM instead, modelled separately.
+        157 => false,
+        // ares boards with no `programRAM` load path.
+        7 | 75 | 76 | 206 => false,
+        // VS UniSystem has fixed work RAM, not a save.ram entry.
+        99 => true,
+        _ => work_ram_for(number) != WorkRam::None || matches!(number, 0 | 2 | 3),
+    }
+}
+
+fn work_ram_for_image(header: &Header, bytes: &[u8]) -> WorkRam {
+    // Legacy images and ares-unmodelled high mapper numbers keep the previous
+    // board-default behaviour.
+    if !header.nes2 || header.mapper >= 0x100 {
+        return match (header.mapper, header.submapper) {
+            (16, 5) => WorkRam::Ram { size: 0x2000 },
+            _ => work_ram_for(header.mapper),
+        };
+    }
+    if !board_loads_save_ram(header.mapper, header.submapper) {
+        return WorkRam::None;
+    }
+    // VS boards have a fixed 2 KiB work RAM independent of byte 10.
+    if header.mapper == 99 {
+        return WorkRam::Gated { size: 0x800 };
+    }
+    // Bandai LZ93D50 boards route byte 10's high nibble to an EEPROM, not to
+    // programRAM, so only the low nibble declares save.ram there.
+    let shift = |shift: u8| if shift == 0 { 0 } else { 64usize << shift };
+    let low = bytes[10] & 0x0F;
+    let high = bytes[10] >> 4;
+    let declared = if matches!(header.mapper, 16 | 157 | 159) {
+        shift(low)
+    } else {
+        shift(low) + shift(high)
+    };
+    if declared == 0 {
+        return WorkRam::None;
+    }
+    let capability = match (header.mapper, header.submapper) {
+        (16, 5) => WorkRam::Ram { size: 0x2000 },
+        _ => work_ram_for(header.mapper),
+    };
+    match capability {
+        WorkRam::Gated { .. } => WorkRam::Gated { size: declared },
+        _ => WorkRam::Ram { size: declared },
+    }
+}
+
 /// Serialization contract for a mapper's mutable state.
 ///
 /// Implemented for every concrete board (generated below). The mapper 446
@@ -752,6 +818,16 @@ pub trait Mapper: fmt::Debug + MapperState {
     /// The CPU bus only forwards that window to the cartridge when this is
     /// true or [`Mapper::prg_ram`] is non-empty; otherwise the window floats.
     fn prg_rom_at_6000(&self) -> bool {
+        false
+    }
+
+    /// Whether the mapper drives `$6000-$7FFF` with neither PRG-ROM nor a
+    /// non-empty [`Mapper::prg_ram`] buffer (an EEPROM port, a VRC2 latch).
+    ///
+    /// The CPU bus forwards the window to the cartridge when this is true, so
+    /// boards whose window is a register rather than memory are not read as
+    /// open bus.
+    fn drives_6000(&self) -> bool {
         false
     }
 
@@ -1031,6 +1107,9 @@ pub struct Cartridge {
     chr_is_ram: bool,
     mapper: Box<dyn Mapper>,
     header: Header,
+    /// Per-image PRG-RAM presence at `$6000-$7FFF`, from the board capability
+    /// table gated by the cartridge's declared RAM.
+    work_ram: WorkRam,
     fingerprint: u64,
     audio_present: bool,
     needs_cpu_address: bool,
@@ -1122,6 +1201,7 @@ impl Cartridge {
             needs_cpu_clock: true,
             irq_possible: true,
             mapper: Box::new(Fds::new(disk, bios)),
+            work_ram: WorkRam::None,
             fingerprint: fnv1a(&[disk, bios].concat()),
             header: Header {
                 mapper: 20,
@@ -1183,13 +1263,22 @@ impl Cartridge {
             chr
         };
         let misc_rom = bytes[chr_end..].to_vec();
-        let prg_ram = vec![0; header.prg_ram_size.max(0x2000)];
+        // Only allocate the `$6000-$7FFF` buffer when this board actually
+        // populates PRG-RAM. Boards without it keep an empty buffer, so the
+        // window takes the open-bus path instead of reading fabricated memory.
+        // Existing RAM is seeded 0xFF, matching ares' power-on fill.
+        let work_ram = work_ram_for_image(&header, bytes);
+        let prg_ram = if work_ram == WorkRam::None {
+            Vec::new()
+        } else {
+            vec![0xFF; header.prg_ram_size.max(0x2000)]
+        };
         let mut mapper: Box<dyn Mapper> = match header.mapper {
-            0 => Box::new(Nrom::new(prg_rom, chr, header)),
+            0 => Box::new(Nrom::new(prg_rom, chr, prg_ram, header)),
             99 => Box::new(VsSystem::new(prg_rom, chr, header.vs_system == 1)),
             1 => Box::new(Mmc1::new(prg_rom, chr, prg_ram, header)),
-            2 => Box::new(UxRom::new(prg_rom, chr, header)),
-            3 => Box::new(CnRom::new(prg_rom, chr, header)),
+            2 => Box::new(UxRom::new(prg_rom, chr, prg_ram, header)),
+            3 => Box::new(CnRom::new(prg_rom, chr, prg_ram, header)),
             4 => Box::new(Mmc3::new(prg_rom, chr, header)),
             9 => Box::new(Mmc2::new(prg_rom, chr, prg_ram, header, 9)),
             10 => Box::new(Mmc2::new(prg_rom, chr, prg_ram, header, 10)),
@@ -1522,6 +1611,7 @@ impl Cartridge {
             irq_possible: mapper.irq_possible(),
             mapper,
             header,
+            work_ram,
             fingerprint: fnv1a(bytes),
         })
     }
@@ -1817,7 +1907,7 @@ impl Cartridge {
     #[inline]
     #[must_use]
     pub fn work_ram(&self) -> WorkRam {
-        self.mapper.work_ram()
+        self.work_ram
     }
 
     /// Per-quadrant CIRAM selection, if the mapper provides one.
@@ -1899,6 +1989,12 @@ impl Cartridge {
     #[must_use]
     pub fn prg_rom_at_6000(&self) -> bool {
         self.mapper.prg_rom_at_6000()
+    }
+
+    /// Whether the mapper drives `$6000-$7FFF` without PRG-ROM or PRG-RAM.
+    #[must_use]
+    pub fn drives_6000(&self) -> bool {
+        self.mapper.drives_6000()
     }
 
     /// Routes a CPU write in `$2008-$3FFF` to the cartridge, if it claims it.
@@ -2057,14 +2153,18 @@ fn nes2_size(low: u8, high: u8, unit_kib: usize) -> usize {
 pub struct Nrom {
     prg: Vec<u8>,
     chr: Vec<u8>,
+    /// Optional save RAM at `$6000-$7FFF` (HVC-NROM loads `save.ram` when
+    /// the image declares it); empty for the common battery-less board.
+    prg_ram: Vec<u8>,
     mirroring: Mirroring,
 }
 
 impl Nrom {
-    fn new(prg: Vec<u8>, chr: Vec<u8>, header: Header) -> Self {
+    fn new(prg: Vec<u8>, chr: Vec<u8>, prg_ram: Vec<u8>, header: Header) -> Self {
         Self {
             prg,
             chr,
+            prg_ram,
             mirroring: header.mirroring,
         }
     }
@@ -2072,6 +2172,9 @@ impl Nrom {
 
 impl Mapper for Nrom {
     fn prg_read(&self, address: u16) -> u8 {
+        if (0x6000..=0x7FFF).contains(&address) && !self.prg_ram.is_empty() {
+            return self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()];
+        }
         if address < 0x8000 {
             return 0;
         }
@@ -2079,7 +2182,16 @@ impl Mapper for Nrom {
         self.prg[offset % self.prg.len()]
     }
 
-    fn prg_write(&mut self, _address: u16, _value: u8) {}
+    fn prg_write(&mut self, address: u16, value: u8) {
+        if (0x6000..=0x7FFF).contains(&address) && !self.prg_ram.is_empty() {
+            let len = self.prg_ram.len();
+            self.prg_ram[usize::from(address - 0x6000) % len] = value;
+        }
+    }
+
+    fn prg_ram(&self) -> &[u8] {
+        &self.prg_ram
+    }
 
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
@@ -8512,12 +8624,12 @@ impl Supervisor446 {
         Some(match mapper {
             1 => Box::new(Mmc1::new(prg, chr, ram, header)),
             2 => {
-                let mut core = UxRom::new(prg, chr, header);
+                let mut core = UxRom::new(prg, chr, ram.clone(), header);
                 core.set_prg_outer(outer >> 1, mask >> 1);
                 Box::new(core)
             }
             3 => {
-                let mut core = CnRom::new(prg, chr, header);
+                let mut core = CnRom::new(prg, chr, ram.clone(), header);
                 core.set_prg_outer(outer, mask);
                 Box::new(core)
             }
@@ -21460,6 +21572,9 @@ impl Mapper for Sachen145 {
 pub struct UxRom {
     prg: Vec<u8>,
     chr: Vec<u8>,
+    /// Optional save RAM at `$6000-$7FFF` (HVC-UxROM loads `save.ram` when
+    /// the image declares it).
+    prg_ram: Vec<u8>,
     /// Outer PRG base and inner mask in 16 KiB units (446 supervisor).
     prg_outer: usize,
     prg_mask: usize,
@@ -21468,10 +21583,11 @@ pub struct UxRom {
 }
 
 impl UxRom {
-    fn new(prg: Vec<u8>, chr: Vec<u8>, header: Header) -> Self {
+    fn new(prg: Vec<u8>, chr: Vec<u8>, prg_ram: Vec<u8>, header: Header) -> Self {
         Self {
             prg,
             chr,
+            prg_ram,
             prg_outer: 0,
             prg_mask: usize::MAX,
             bank: 0,
@@ -21492,6 +21608,9 @@ impl UxRom {
 
 impl Mapper for UxRom {
     fn prg_read(&self, address: u16) -> u8 {
+        if (0x6000..=0x7FFF).contains(&address) && !self.prg_ram.is_empty() {
+            return self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()];
+        }
         if address < 0x8000 {
             return 0;
         }
@@ -21507,9 +21626,16 @@ impl Mapper for UxRom {
     }
 
     fn prg_write(&mut self, address: u16, value: u8) {
-        if address >= 0x8000 {
+        if (0x6000..=0x7FFF).contains(&address) && !self.prg_ram.is_empty() {
+            let len = self.prg_ram.len();
+            self.prg_ram[usize::from(address - 0x6000) % len] = value;
+        } else if address >= 0x8000 {
             self.bank = usize::from(value) % self.banks();
         }
+    }
+
+    fn prg_ram(&self) -> &[u8] {
+        &self.prg_ram
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -21539,6 +21665,9 @@ impl Mapper for UxRom {
 pub struct CnRom {
     prg: Vec<u8>,
     chr: Vec<u8>,
+    /// Optional save RAM at `$6000-$7FFF` (HVC-CNROM loads `save.ram` when
+    /// the image declares it).
+    prg_ram: Vec<u8>,
     /// Outer PRG base and inner mask in 8 KiB units (446 supervisor).
     prg_outer: usize,
     prg_mask: usize,
@@ -21547,10 +21676,11 @@ pub struct CnRom {
 }
 
 impl CnRom {
-    fn new(prg: Vec<u8>, chr: Vec<u8>, header: Header) -> Self {
+    fn new(prg: Vec<u8>, chr: Vec<u8>, prg_ram: Vec<u8>, header: Header) -> Self {
         Self {
             prg,
             chr,
+            prg_ram,
             prg_outer: 0,
             prg_mask: usize::MAX,
             bank: 0,
@@ -21571,6 +21701,9 @@ impl CnRom {
 
 impl Mapper for CnRom {
     fn prg_read(&self, address: u16) -> u8 {
+        if (0x6000..=0x7FFF).contains(&address) && !self.prg_ram.is_empty() {
+            return self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()];
+        }
         if address < 0x8000 {
             return 0;
         }
@@ -21584,7 +21717,10 @@ impl Mapper for CnRom {
     }
 
     fn prg_write(&mut self, address: u16, value: u8) {
-        if address >= 0x8000 {
+        if (0x6000..=0x7FFF).contains(&address) && !self.prg_ram.is_empty() {
+            let len = self.prg_ram.len();
+            self.prg_ram[usize::from(address - 0x6000) % len] = value;
+        } else if address >= 0x8000 {
             // HVC-CNROM has a bus conflict: AND with the PRG byte visible
             // at the write address before latching the CHR bank.
             let prg_banks = (self.prg.len() / 0x2000).max(1);
@@ -21621,6 +21757,10 @@ impl Mapper for CnRom {
 
     fn number(&self) -> u16 {
         3
+    }
+
+    fn prg_ram(&self) -> &[u8] {
+        &self.prg_ram
     }
 }
 
@@ -23976,6 +24116,9 @@ pub struct Vrc {
     /// Value latched from `$F002` bit 0 and applied by `$F003`.
     irq_ack: bool,
     number: u16,
+    /// CPU bus value returned by the VRC2 `$6000-$7FFF` register window when
+    /// the board has no save RAM.
+    open_bus: u8,
 }
 
 impl Vrc {
@@ -24026,6 +24169,7 @@ impl Vrc {
             irq_scalar: 0,
             irq_ack: false,
             number: header.mapper,
+            open_bus: 0,
         }
     }
 
@@ -24090,9 +24234,9 @@ impl Mapper for Vrc {
                 return self.prg_ram[offset];
             }
             if address < 0x7000 {
-                return 0x60 | self.vrc2_latch;
+                return self.open_bus | self.vrc2_latch;
             }
-            return 0;
+            return self.open_bus;
         }
         let banks = self.prg_bank_count();
         let slot = usize::from((address - 0x8000) / 0x2000);
@@ -24247,6 +24391,15 @@ impl Mapper for Vrc {
 
     fn prg_ram(&self) -> &[u8] {
         &self.prg_ram
+    }
+
+    fn drives_6000(&self) -> bool {
+        // A VRC2 without save RAM still answers $6000-$6FFF with its latch.
+        !self.variant.is_vrc4() && self.prg_ram.is_empty()
+    }
+
+    fn set_open_bus(&mut self, value: u8) {
+        self.open_bus = value;
     }
 
     fn irq_line(&self) -> bool {
@@ -28133,6 +28286,288 @@ impl Bandai153 {
     }
 }
 
+/// One open-drain I2C bus line.
+///
+/// `latch` holds the value before the most recent assignment, so `rise` and
+/// `fall` describe the transition that the write just caused.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct M24cLine {
+    latch: bool,
+    value: bool,
+}
+
+impl Default for M24cLine {
+    fn default() -> Self {
+        Self {
+            latch: true,
+            value: true,
+        }
+    }
+}
+
+impl M24cLine {
+    fn set(&mut self, data: bool) {
+        self.latch = self.value;
+        self.value = data;
+    }
+
+    fn value(&self) -> bool {
+        self.value
+    }
+
+    fn hi(&self) -> bool {
+        self.latch && self.value
+    }
+
+    fn rise(&self) -> bool {
+        !self.latch && self.value
+    }
+
+    fn fall(&self) -> bool {
+        self.latch && !self.value
+    }
+}
+
+/// The M24C parts fitted to Bandai LZ93D50 boards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum M24cType {
+    /// 128 bytes, 7-bit word address plus R/W in the first byte.
+    X24C01,
+    /// 256 bytes, device-select byte followed by a word address.
+    M24C02,
+}
+
+impl M24cType {
+    const fn size(self) -> usize {
+        match self {
+            Self::X24C01 => 128,
+            Self::M24C02 => 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum M24cMode {
+    Standby,
+    Device,
+    Bank,
+    Address,
+    Read,
+    Write,
+}
+
+/// I2C serial EEPROM, ported from ares' `M24C` (`component/eeprom/m24c`).
+///
+/// ISC-licensed; see `PROVENANCE.md`. The bus is modelled at the bit level:
+/// SDA is open drain, the device samples it on SCL rising edges and changes
+/// its output on falling edges, and every received byte is acknowledged on
+/// the ninth clock. `response` is the line level the device drives while
+/// addressed, so `false` is an ACK. The X24C01 buffers a four-byte page and
+/// programs it on STOP; the M24C02 writes each byte immediately.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct M24c {
+    clock: M24cLine,
+    data: M24cLine,
+    kind: M24cType,
+    mode: M24cMode,
+    counter: u8,
+    device: u8,
+    bank: u8,
+    address: u8,
+    input: u8,
+    output: u8,
+    response: bool,
+    writable: bool,
+    memory: Vec<u8>,
+    page: [u8; 4],
+    pending: u8,
+}
+
+impl M24c {
+    fn new(kind: M24cType) -> Self {
+        Self {
+            clock: M24cLine::default(),
+            data: M24cLine::default(),
+            kind,
+            mode: M24cMode::Standby,
+            counter: 0,
+            // ares powers up with the memory area in the device register.
+            device: 0xA0,
+            bank: 0,
+            address: 0,
+            input: 0,
+            output: 0,
+            response: false,
+            writable: true,
+            memory: vec![0xFF; kind.size()],
+            page: [0; 4],
+            pending: 0,
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.memory.len()
+    }
+
+    /// The value the device drives on SDA: the host line in standby.
+    fn read(&self) -> bool {
+        if self.mode == M24cMode::Standby {
+            self.data.value()
+        } else {
+            self.response
+        }
+    }
+
+    fn write(&mut self) {
+        let phase = self.mode;
+
+        if self.clock.hi() {
+            if self.data.fall() {
+                self.pending = 0;
+                self.counter = 0;
+                self.mode = if self.kind == M24cType::X24C01 {
+                    M24cMode::Address
+                } else {
+                    M24cMode::Device
+                };
+            } else if self.data.rise() {
+                if self.kind == M24cType::X24C01 {
+                    // Programming is instantaneous on STOP.
+                    let mask = self.size() - 1;
+                    let base = self.offset() & 0x7C;
+                    for index in 0..4 {
+                        if self.pending & (1 << index) != 0 {
+                            self.memory[(base | index) & mask] = self.page[index];
+                        }
+                    }
+                    self.pending = 0;
+                }
+                self.counter = 0;
+                self.mode = M24cMode::Standby;
+            }
+        }
+
+        if self.clock.fall() {
+            self.counter = if self.counter > 8 {
+                1
+            } else {
+                self.counter + 1
+            };
+        }
+
+        if self.clock.rise() {
+            match phase {
+                M24cMode::Device => {
+                    if self.counter <= 8 {
+                        self.device = (self.device << 1) | u8::from(self.data.value());
+                    } else if !self.select() {
+                        self.mode = M24cMode::Standby;
+                    } else if self.device & 1 != 0 {
+                        self.mode = M24cMode::Read;
+                        self.response = !self.load();
+                    } else {
+                        self.mode = M24cMode::Address;
+                        self.response = false;
+                    }
+                }
+                M24cMode::Bank => {
+                    if self.counter <= 8 {
+                        self.bank = (self.bank << 1) | u8::from(self.data.value());
+                    } else {
+                        self.mode = M24cMode::Address;
+                        self.response = false;
+                    }
+                }
+                M24cMode::Address => {
+                    if self.counter <= 8 {
+                        self.address = (self.address << 1) | u8::from(self.data.value());
+                    } else if self.kind == M24cType::X24C01 && self.address & 1 != 0 {
+                        self.mode = M24cMode::Read;
+                        self.response = !self.load();
+                    } else {
+                        self.mode = M24cMode::Write;
+                        self.response = false;
+                    }
+                }
+                M24cMode::Read => {
+                    if self.counter <= 8 {
+                        self.response = match self.counter {
+                            0 => false,
+                            counter => (self.output >> (8 - counter)) & 1 != 0,
+                        };
+                    } else if !self.data.value() {
+                        self.address = self
+                            .address
+                            .wrapping_add(if self.kind == M24cType::X24C01 { 2 } else { 1 });
+                        if self.address == 0 {
+                            self.bank = self.bank.wrapping_add(1);
+                        }
+                        self.response = !self.load();
+                    } else {
+                        self.mode = M24cMode::Standby;
+                    }
+                }
+                M24cMode::Write => {
+                    if self.counter <= 8 {
+                        self.input = (self.input << 1) | u8::from(self.data.value());
+                    } else {
+                        self.response = !self.store();
+                        if self.kind == M24cType::X24C01 {
+                            // Increment within the four-byte page, keeping R/W.
+                            let page = ((self.address >> 1) + 1) & 0x03;
+                            self.address = (self.address & !0x06) | (page << 1);
+                        } else if self.address == 0xFF {
+                            self.address = 0;
+                            self.bank = self.bank.wrapping_add(1);
+                        } else {
+                            self.address = self.address.wrapping_add(1);
+                        }
+                    }
+                }
+                M24cMode::Standby => {}
+            }
+        }
+    }
+
+    fn offset(&self) -> usize {
+        match self.kind {
+            M24cType::X24C01 => usize::from(self.address >> 1),
+            M24cType::M24C02 => (usize::from(self.device >> 1) << 8) | usize::from(self.address),
+        }
+    }
+
+    /// Whether the device register selects this part's memory area.
+    fn select(&self) -> bool {
+        self.device >> 4 == 0b1010
+    }
+
+    /// Loads the addressed byte into the output shift register.
+    fn load(&mut self) -> bool {
+        if !self.select() {
+            return false;
+        }
+        let mask = self.size() - 1;
+        self.output = self.memory[self.offset() & mask];
+        true
+    }
+
+    fn store(&mut self) -> bool {
+        if !self.select() || !self.writable {
+            return false;
+        }
+        if self.kind == M24cType::X24C01 {
+            let index = self.offset() & 0x03;
+            self.page[index] = self.input;
+            self.pending |= 1 << index;
+        } else {
+            let mask = self.size() - 1;
+            let index = self.offset() & mask;
+            self.memory[index] = self.input;
+        }
+        true
+    }
+}
+
 /// Xicor X24C02 256-byte I2C EEPROM, as fitted to the Datach adapter.
 ///
 /// The bus is modelled at the bit level: SDA is open drain, the device samples
@@ -28709,6 +29144,9 @@ pub struct BandaiFcg {
     lz93d50: bool,
     /// CPU bus value returned by a gated-off `$6000-$7FFF` read (mapper 159).
     open_bus: u8,
+    /// Save EEPROM at `$6000-$7FFF`, clocked by `$800D` bits 5/6 on the
+    /// LZ93D50 boards (mapper 16 submapper 5 and mapper 159).
+    eeprom: Option<M24c>,
 }
 
 impl BandaiFcg {
@@ -28743,7 +29181,34 @@ impl BandaiFcg {
             },
             lz93d50: number == 16 && header.submapper == 5,
             open_bus: 0,
+            // ares' BANDAI-LZ93D50 loads `save.eeprom` at 128 bytes
+            // (X24C01) or 256 bytes (M24C02); no other size exists.
+            eeprom: if (number == 16 && header.submapper == 5) || number == 159 {
+                match header.prg_nvram_size {
+                    128 => Some(M24c::new(M24cType::X24C01)),
+                    256 => Some(M24c::new(M24cType::M24C02)),
+                    _ => None,
+                }
+            } else {
+                None
+            },
         }
+    }
+
+    /// Clocks the save EEPROM from a `$800D` write (bits 5 = SCL, 6 = SDA).
+    fn clock_eeprom(&mut self, value: u8) {
+        if let Some(eeprom) = &mut self.eeprom {
+            eeprom.clock.set(value & 0x20 != 0);
+            eeprom.data.set(value & 0x40 != 0);
+            eeprom.write();
+        }
+    }
+
+    /// Replaces bit 4 of `open_bus` with the EEPROM's SDA line.
+    fn eeprom_bus(&self, open_bus: u8) -> u8 {
+        self.eeprom.as_ref().map_or(open_bus, |eeprom| {
+            (open_bus & !0x10) | (u8::from(eeprom.read()) << 4)
+        })
     }
 
     fn prg_bank_count(&self) -> usize {
@@ -28773,6 +29238,10 @@ impl Mapper for BandaiFcg {
                     0x6000..=0x7FFF => {
                         if self.wram_enabled && !self.prg_ram.is_empty() {
                             self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()]
+                        } else if self.eeprom.is_some() {
+                            // ares returns open bus with bit 4 replaced by the
+                            // EEPROM's SDA line.
+                            self.eeprom_bus(self.open_bus)
                         } else {
                             0
                         }
@@ -28852,7 +29321,7 @@ impl Mapper for BandaiFcg {
                 if self.wram_enabled && !self.prg_ram.is_empty() {
                     self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()]
                 } else {
-                    self.open_bus
+                    self.eeprom_bus(self.open_bus)
                 }
             }
             0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
@@ -28905,7 +29374,10 @@ impl Mapper for BandaiFcg {
                     self.irq_latch = (self.irq_latch & 0x00FF) | (u16::from(value) << 8);
                     self.irq_counter = self.irq_latch;
                 }
-                0x0D => self.wram_enabled = value & 0x20 != 0,
+                0x0D => {
+                    self.wram_enabled = value & 0x20 != 0;
+                    self.clock_eeprom(value);
+                }
                 _ => {}
             }
             return;
@@ -29081,7 +29553,10 @@ impl Mapper for BandaiFcg {
                 self.irq_latch = (self.irq_latch & 0x00FF) | (u16::from(value) << 8);
                 self.irq_counter = self.irq_latch;
             }
-            0x0D if self.number == 159 => self.wram_enabled = value & 0x20 != 0,
+            0x0D => {
+                self.wram_enabled = value & 0x20 != 0;
+                self.clock_eeprom(value);
+            }
             _ => {}
         }
     }
@@ -29164,6 +29639,12 @@ impl Mapper for BandaiFcg {
         } else {
             &self.prg_ram
         }
+    }
+
+    fn drives_6000(&self) -> bool {
+        // The Datach scanner always drives `$6000`, and the LZ93D50 window
+        // still exists when only its EEPROM (not save.ram) is populated.
+        self.number == 157 || self.eeprom.is_some()
     }
 
     fn set_open_bus(&mut self, value: u8) {
@@ -38401,6 +38882,180 @@ pub(crate) mod tests {
         }
     }
 
+    fn nes2_image(mapper: u16, submapper: u8, byte10: u8) -> Vec<u8> {
+        let mut rom = synth_banked(mapper, 64, 32);
+        rom[7] |= 0x08; // NES 2.0
+        rom[8] = (submapper << 4) | ((mapper >> 8) & 0x0F) as u8;
+        rom[10] = byte10;
+        rom
+    }
+
+    #[test]
+    fn work_ram_presence_follows_declared_prg_ram() {
+        // Mapper 1 without declared PRG-RAM (Mega Man 2): no allocation.
+        let rom = nes2_image(1, 0, 0);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.work_ram(), WorkRam::None);
+        assert!(cart.prg_ram().is_empty());
+
+        // Mapper 1 with 8 KiB battery PRG-RAM (Battle Stadium): allocated,
+        // filled 0xFF.
+        let rom = nes2_image(1, 0, 0x70);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.work_ram(), WorkRam::Ram { size: 0x2000 });
+        assert!(cart.prg_ram().len() >= 0x2000);
+        assert!(cart.prg_ram().iter().all(|&byte| byte == 0xFF));
+
+        // Mapper 19 with 8 KiB PRG-RAM (DDS II): allocated, filled 0xFF.
+        let rom = nes2_image(19, 3, 0x70);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.work_ram(), WorkRam::Ram { size: 0x2000 });
+        assert!(cart.prg_ram().iter().all(|&byte| byte == 0xFF));
+
+        // Mapper 4 declaring no PRG-RAM reports no cartridge-provided work RAM.
+        // (MMC3 still keeps its own `$6000` buffer; gating that self-allocation
+        // is a separate board change and is deliberately out of this probe.)
+        let rom = nes2_image(4, 0, 0);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.work_ram(), WorkRam::None);
+    }
+
+    #[test]
+    fn work_ram_presence_excludes_bandai_eeprom() {
+        // Bandai LZ93D50 (mapper 16 submapper 5): byte 10 high nibble is the
+        // save EEPROM, not PRG-RAM. Dragon Ball Z II declares 256 bytes there
+        // and has no `programRAM` in ares.
+        let rom = nes2_image(16, 5, 0x20);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.work_ram(), WorkRam::None);
+        assert!(cart.prg_ram().is_empty());
+
+        // A header that does declare volatile PRG-RAM keeps the declared
+        // 128-byte low-nibble size, not the board's 8 KiB default.
+        let rom = nes2_image(16, 5, 0x01);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.work_ram(), WorkRam::Ram { size: 128 });
+        assert!(cart.prg_ram().iter().all(|&byte| byte == 0xFF));
+
+        // Mapper 159 with only the 128-byte EEPROM (Dragon Ball Z - Kyoushuu).
+        let rom = nes2_image(159, 0, 0x10);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.work_ram(), WorkRam::None);
+        assert!(cart.prg_ram().is_empty());
+    }
+
+    fn lz_line(cart: &mut Cartridge, scl: bool, sda: bool) {
+        cart.cpu_write(0x800D, (u8::from(scl) << 5) | (u8::from(sda) << 6));
+    }
+
+    fn lz_start(cart: &mut Cartridge) {
+        lz_line(cart, false, true);
+        lz_line(cart, true, true);
+        lz_line(cart, true, false);
+    }
+
+    fn lz_stop(cart: &mut Cartridge) {
+        lz_line(cart, false, false);
+        lz_line(cart, true, false);
+        lz_line(cart, true, true);
+    }
+
+    fn lz_write_byte(cart: &mut Cartridge, byte: u8) {
+        for bit in (0..8).rev() {
+            let sda = (byte >> bit) & 1 != 0;
+            lz_line(cart, false, sda);
+            lz_line(cart, true, sda);
+            lz_line(cart, false, sda);
+        }
+        // Ninth clock: release SDA and sample the device's ACK.
+        lz_line(cart, false, true);
+        lz_line(cart, true, true);
+        assert_eq!(
+            cart.cpu_read(0x7F00) & 0x10,
+            0,
+            "device must pull bit 4 low for ACK"
+        );
+        lz_line(cart, false, true);
+    }
+
+    fn lz_read_byte(cart: &mut Cartridge) -> u8 {
+        let mut value = 0u8;
+        for bit in (0..8).rev() {
+            lz_line(cart, false, true);
+            lz_line(cart, true, true);
+            if cart.cpu_read(0x7F00) & 0x10 != 0 {
+                value |= 1 << bit;
+            }
+            lz_line(cart, false, true);
+        }
+        // Master ACK after the byte (SDA low over the ninth clock).
+        lz_line(cart, false, false);
+        lz_line(cart, true, false);
+        lz_line(cart, false, false);
+        value
+    }
+
+    #[test]
+    fn lz93d50_eeprom_drives_bit4_of_the_window() {
+        // 256-byte M24C02 EEPROM on a Bandai LZ93D50 board (mapper 16
+        // submapper 5). In standby the device releases SDA, so bit 4 follows
+        // the host line driven by $800D bit 6.
+        let rom = nes2_image(16, 5, 0x20);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        cart.cpu_write(0x800D, 0x00);
+        cart.set_open_bus(0x60);
+        assert_eq!(cart.cpu_read(0x7F00) & 0x10, 0, "host SDA low");
+        cart.cpu_write(0x800D, 0x40);
+        cart.set_open_bus(0x60);
+        assert_eq!(cart.cpu_read(0x7F00) & 0x10, 0x10, "host SDA high");
+    }
+
+    #[test]
+    fn lz93d50_eeprom_round_trips_through_the_cpu_window() {
+        let rom = nes2_image(16, 5, 0x20);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        lz_start(&mut cart);
+        lz_write_byte(&mut cart, 0xA0); // device select, write
+        lz_write_byte(&mut cart, 0x00); // word address
+        lz_write_byte(&mut cart, 0x5A); // data
+        lz_stop(&mut cart);
+
+        // Random read: set the word address, then a repeated START selects
+        // the device for reading. (A plain current-address read after the
+        // write would return the next cell: the M24C advances its address
+        // counter past every byte it stores.)
+        lz_start(&mut cart);
+        lz_write_byte(&mut cart, 0xA0); // device select, write
+        lz_write_byte(&mut cart, 0x00); // word address
+        lz_start(&mut cart);
+        lz_write_byte(&mut cart, 0xA1); // device select, read
+        assert_eq!(lz_read_byte(&mut cart), 0x5A);
+        lz_stop(&mut cart);
+    }
+
+    #[test]
+    fn vrc2_without_ram_returns_open_bus_with_the_latch_bit() {
+        // Contra (Japan): mapper 23 submapper 3, no save.ram. ares returns
+        // the CPU open bus on $7000-$7FFF and open bus | latch on $6000-$6FFF.
+        let rom = nes2_image(23, 3, 0x00);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        cart.set_open_bus(0x60);
+        cart.cpu_write(0x6000, 0x01); // latch the low bit
+        cart.set_open_bus(0x60);
+        assert_eq!(cart.cpu_read(0x7000), 0x60, "open bus above $6FFF");
+        assert_eq!(cart.cpu_read(0x6000), 0x61, "open bus with the latch bit");
+    }
+
+    #[test]
+    fn work_ram_presence_keeps_legacy_board_defaults() {
+        // A legacy iNES mapper 1 image has no NES 2.0 declaration; the board
+        // default (8 KiB) still applies.
+        let rom = synth_banked(1, 64, 32);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.work_ram(), WorkRam::Ram { size: 0x2000 });
+        assert!(cart.prg_ram().iter().all(|&byte| byte == 0xFF));
+    }
+
     #[test]
     fn work_ram_trait_default_delegates_to_table() {
         let rom = synth_banked(0, 32, 8);
@@ -39060,7 +39715,7 @@ pub(crate) mod tests {
         // $7F7D and hangs forever when the read and write disagree).
         cart.cpu_write(0x7F7D, 0x5A);
         assert_eq!(cart.cpu_read(0x7F7D), 0x5A);
-        assert_eq!(cart.cpu_read(0x7F7E), 0x00);
+        assert_eq!(cart.cpu_read(0x7F7E), 0xFF);
         // Register writes still use the swapped decode: $D001 addresses the
         // mapper's $D000+2 latch (CHR slot 2) and $D002 addresses slot 1.
         cart.cpu_write(0xD001, 3);
@@ -39825,7 +40480,7 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), rom[16 + 31 * 0x2000]);
         // Bit 4 of $A000 also disables writes to the $6000 work RAM.
         cart.cpu_write(0x6000, 0x5A);
-        assert_eq!(cart.cpu_read(0x6000), 0);
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
         cart.cpu_write(0xA000, 0x0F);
         cart.cpu_write(0x6000, 0x5A);
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
@@ -40325,7 +40980,7 @@ pub(crate) mod tests {
         cart.cpu_write(0x6000, 0x5A);
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
         cart.cpu_write(0xD000, 0x01);
-        assert_eq!(cart.cpu_read(0x6000), 0x00);
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
         cart.cpu_write(0x7000, 0x11);
         assert_eq!(cart.cpu_read(0x7000), 0x11);
         // Background CHR now comes from the Q-Ta shadow name table byte;
@@ -41567,7 +42222,7 @@ pub(crate) mod tests {
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
         assert_eq!(cart.mapper(), 539);
         // $6000-$60FF is the PRG-RAM overlay; the ROM bank starts at $6100.
-        assert_eq!(cart.cpu_read(0x6000), 0);
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
         assert_eq!(cart.cpu_read(0x6100), rom[16 + 13 * 0x2000]);
         assert_eq!(cart.cpu_read(0x8000), rom[16 + 12 * 0x2000]);
         assert_eq!(cart.cpu_read(0xA000), rom[16]);
@@ -44949,7 +45604,7 @@ pub(crate) mod tests {
 
         // WRAM is protected until $E000 bit 6.
         cart.cpu_write(0x6000, 0x11);
-        assert_eq!(cart.cpu_read(0x6000), 0);
+        assert_eq!(cart.cpu_read(0x6000), 0xFF);
         cart.cpu_write(0xE000, 0x80);
         cart.cpu_write(0x6000, 0x22);
         assert_eq!(cart.cpu_read(0x6000), 0x22);

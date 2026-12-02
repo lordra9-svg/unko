@@ -2741,6 +2741,7 @@ impl System {
                 // keep today's behaviour exactly.
                 let drives_window = !self.cart.prg_ram().is_empty()
                     || self.cart.prg_rom_at_6000()
+                    || self.cart.drives_6000()
                     || self.cart.work_ram() != WorkRam::None;
                 if drives_window {
                     if self
@@ -2861,6 +2862,7 @@ impl CpuBus for System {
                 // today's behaviour exactly.
                 let drives_window = !self.cart.prg_ram().is_empty()
                     || self.cart.prg_rom_at_6000()
+                    || self.cart.drives_6000()
                     || self.cart.work_ram() != WorkRam::None;
                 if drives_window {
                     self.cart.cpu_read(address)
