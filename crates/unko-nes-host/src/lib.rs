@@ -84,6 +84,8 @@ pub struct AccuracyCore {
     bandai_microphone: bool,
     vs_input: (bool, u8, bool),
     cheats: Vec<NesCheat>,
+    pending_bus_trace: Option<Box<dyn std::io::Write>>,
+    pending_frame_state: Option<Box<dyn std::io::Write>>,
 }
 
 impl AccuracyCore {
@@ -102,13 +104,15 @@ impl AccuracyCore {
             channel_gains: [1.0; 6],
             palette_table: None,
             audio_source: NesAudioSource::Both,
-            ram_clear: NesRamClear::Zero,
+            ram_clear: NesRamClear::Fill,
             ppu_reset: NesPpuResetBehavior::Famicom,
             mmc3_alternate: false,
             stereo_glasses: false,
             bandai_microphone: false,
             vs_input: (false, 0, true),
             cheats: Vec::new(),
+            pending_bus_trace: None,
+            pending_frame_state: None,
         }
     }
 }
@@ -152,8 +156,12 @@ impl AccuracyCore {
         system.set_channel_gains(self.channel_gains);
         system.set_audio_source(self.audio_source);
         system.set_ram_clear(self.ram_clear);
+        system.reload_work_ram();
         system.set_ppu_reset_behavior(self.ppu_reset);
         system.set_cheats(&self.cheats);
+        if let Some(writer) = self.pending_frame_state.take() {
+            system.start_frame_state_dump(writer);
+        }
         self.sample_rate = rate;
         self.system = Some(system);
         Ok(())
@@ -337,7 +345,10 @@ impl Core for AccuracyCore {
     }
 
     fn load(&mut self, rom: &[u8], options: &LoadOptions) -> Result<(), CoreError> {
-        let system = System::from_ines(rom).map_err(map_err)?;
+        let system = match self.pending_bus_trace.take() {
+            Some(trace) => System::from_ines_traced(rom, trace).map_err(map_err)?,
+            None => System::from_ines(rom).map_err(map_err)?,
+        };
         self.configure_system(system, options)
     }
 
@@ -449,6 +460,51 @@ impl Core for AccuracyCore {
 }
 
 impl NesCore for AccuracyCore {
+    fn start_bus_trace(&mut self, writer: Box<dyn std::io::Write>) {
+        if let Some(system) = self.system.as_mut() {
+            system.start_bus_trace(writer);
+        } else {
+            // No system yet: hold the writer so the next `load` installs it
+            // before the reset sequence and captures the reset reads.
+            self.pending_bus_trace = Some(writer);
+        }
+    }
+
+    fn finish_bus_trace(&mut self) -> std::io::Result<()> {
+        self.pending_bus_trace = None;
+        self.system
+            .as_mut()
+            .map_or(Ok(()), System::finish_bus_trace)
+    }
+
+    fn start_frame_state_dump(&mut self, writer: Box<dyn std::io::Write>) {
+        if let Some(system) = self.system.as_mut() {
+            system.start_frame_state_dump(writer);
+        } else {
+            // No system yet: hold the writer so the next `load` installs it.
+            self.pending_frame_state = Some(writer);
+        }
+    }
+
+    fn finish_frame_state_dump(&mut self) -> std::io::Result<()> {
+        self.pending_frame_state = None;
+        self.system
+            .as_mut()
+            .map_or(Ok(()), System::finish_frame_state_dump)
+    }
+
+    fn start_cycle_trace(&mut self, writer: Box<dyn std::io::Write>) {
+        if let Some(system) = self.system.as_mut() {
+            system.start_cycle_trace(writer);
+        }
+    }
+
+    fn finish_cycle_trace(&mut self) -> std::io::Result<()> {
+        self.system
+            .as_mut()
+            .map_or(Ok(()), System::finish_cycle_trace)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -463,7 +519,10 @@ impl NesCore for AccuracyCore {
         bios: &[u8],
         options: &LoadOptions,
     ) -> Result<(), CoreError> {
-        let system = System::from_fds(disk, bios).map_err(map_err)?;
+        let system = match self.pending_bus_trace.take() {
+            Some(trace) => System::from_fds_traced(disk, bios, trace).map_err(map_err)?,
+            None => System::from_fds(disk, bios).map_err(map_err)?,
+        };
         self.configure_system(system, options)
     }
 
@@ -800,6 +859,27 @@ mod tests {
     }
 
     #[test]
+    fn default_work_ram_fill_is_ff_and_matches_the_nes_core() {
+        // `AccuracyCore` keeps its own `ram_clear` field and is applied over
+        // the core's default when a ROM loads, so both defaults must agree on
+        // the ares power-on fill.
+        let core = AccuracyCore::new();
+        assert_eq!(core.ram_clear, NesRamClear::Fill);
+        assert_eq!(NesRamClear::default(), NesRamClear::Fill);
+
+        let mut core = AccuracyCore::new();
+        core.load(&debug_nrom(), &LoadOptions::default())
+            .expect("load");
+        for address in [0x0000u16, 0x0010, 0x0400, 0x07FF] {
+            assert_eq!(
+                core.debug_peek(DebugSpace::Cpu, address),
+                Some(0xFF),
+                "work RAM at {address:#06X} should be `$FF` after load"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_missing_rom() {
         let mut core = AccuracyCore::new();
         assert!(core.load(b"not a rom", &LoadOptions::default()).is_err());
@@ -811,9 +891,9 @@ mod tests {
         rom[0..4].copy_from_slice(b"NES\x1a");
         rom[4] = 1;
         rom[5] = 1;
-        // LDA #$10 / STA $00 / JMP $8005
+        // LDA #$10 / STA $00 / JMP $8000
         rom[16..21].copy_from_slice(&[0xA9, 0x10, 0x85, 0x00, 0x4C]);
-        rom[21..23].copy_from_slice(&[0x05, 0x80]);
+        rom[21..23].copy_from_slice(&[0x00, 0x80]);
         let vector = 16 + prg - 4;
         rom[vector] = 0x00;
         rom[vector + 1] = 0x80;

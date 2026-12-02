@@ -1,0 +1,531 @@
+diff --git a/ares/fc/cartridge/board/bandai-fcg.cpp b/ares/fc/cartridge/board/bandai-fcg.cpp
+index c5c35ce..902aa09 100644
+--- a/ares/fc/cartridge/board/bandai-fcg.cpp
++++ b/ares/fc/cartridge/board/bandai-fcg.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ struct BandaiFCG : Interface {
+   static auto create(string id) -> Interface* {
+     if(id == "BANDAI-FCG") return new BandaiFCG;
+@@ -23,7 +25,14 @@ struct BandaiFCG : Interface {
+   }
+ 
+   auto readPRG(n32 address, n8 data) -> n8 override {
+-    if(address < 0x8000) return data;
++    if(address < 0x8000) {
++      if(getenv("ARES_WRAM_LOG")) {
++        static std::FILE* f = nullptr;
++        if(!f) f = std::fopen(getenv("ARES_WRAM_LOG"), "a");
++        if(f) std::fprintf(f, "FCG  addr=%04X openbus=%02X\n", (unsigned)address, (unsigned)data);
++      }
++      return data;
++    }
+     n4 bank = (address < 0xc000 ? programBank : (n4)0x0f);
+     return programROM.read(bank << 14 | (n14)address);
+   }
+diff --git a/ares/fc/cartridge/board/bandai-lz93d50.cpp b/ares/fc/cartridge/board/bandai-lz93d50.cpp
+index ae8d1c6..35dcb85 100644
+--- a/ares/fc/cartridge/board/bandai-lz93d50.cpp
++++ b/ares/fc/cartridge/board/bandai-lz93d50.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ struct BandaiLZ93D50 : Interface {
+   static auto create(string id) -> Interface* {
+     if(id == "BANDAI-LZ93D50") return new BandaiLZ93D50;
+@@ -43,6 +45,13 @@ struct BandaiLZ93D50 : Interface {
+   auto readPRG(n32 address, n8 data) -> n8 override {
+     if(address < 0x6000) return data;
+     if(address < 0x8000) {
++      if(getenv("ARES_WRAM_LOG")) {
++        static std::FILE* f = nullptr;
++        if(!f) f = std::fopen(getenv("ARES_WRAM_LOG"), "a");
++        if(f) std::fprintf(f, "LZ   addr=%04X ram=%d size=%u enable=%d data=%02X\n",
++          (unsigned)address, (int)(bool)programRAM, (unsigned)programRAM.size(),
++          (int)ramEnable, (unsigned)data);
++      }
+       if(programRAM && ramEnable) return programRAM.read((n13)address);
+       if(eeprom) data.bit(4) = eeprom.read();
+       return data;
+diff --git a/ares/fc/cartridge/board/board.cpp b/ares/fc/cartridge/board/board.cpp
+index 0f3bbd8..a49208b 100644
+--- a/ares/fc/cartridge/board/board.cpp
++++ b/ares/fc/cartridge/board/board.cpp
+@@ -152,21 +152,38 @@ auto Interface::tick() -> void {
+   cartridge.synchronize(cpu);
+ }
+ 
++// Env-gated measurement probe: records which pak entries a board actually
++// loads, and at what size, independently of the iNES header. Off by default.
++static auto aresRamLoadLog(const char* kind, VFS::Pak& pak, string name, bool found, n32 size) -> void {
++  const char* path = std::getenv("ARES_RAM_LOAD_LOG");
++  if(!path) return;
++  static std::FILE* f = nullptr;
++  static bool opened = false;
++  if(!opened) { opened = true; f = std::fopen(path, "a"); }
++  if(!f) return;
++  std::fprintf(f, "board=%s kind=%s name=%s found=%d size=%u\n",
++    pak->attribute("board").data(), kind, name.data(), (int)found, (unsigned)size);
++}
++
+ auto Interface::load(Memory::Readable<n8>& memory, string name) -> bool {
+   if(auto fp = pak->read(name)) {
++    aresRamLoadLog("readable", pak, name, true, fp->size());
+     memory.allocate(fp->size(), 0xff);
+     memory.load(fp);
+     return true;
+   }
++  aresRamLoadLog("readable", pak, name, false, 0);
+   return false;
+ }
+ 
+ auto Interface::load(Memory::Writable<n8>& memory, string name) -> bool {
+   if(auto fp = pak->read(name)) {
++    aresRamLoadLog("writable", pak, name, true, fp->size());
+     memory.allocate(fp->size(), 0xff);
+     memory.load(fp);
+     return true;
+   }
++  aresRamLoadLog("writable", pak, name, false, 0);
+   return false;
+ }
+ 
+diff --git a/ares/fc/cartridge/board/hvc-sxrom.cpp b/ares/fc/cartridge/board/hvc-sxrom.cpp
+index a6d2878..c231719 100644
+--- a/ares/fc/cartridge/board/hvc-sxrom.cpp
++++ b/ares/fc/cartridge/board/hvc-sxrom.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ struct HVC_SxROM : Interface {  //MMC1
+   static auto create(string id) -> Interface* {
+     if(id == "HVC-SAROM"   ) return new HVC_SxROM(Revision::SAROM);
+@@ -133,6 +135,13 @@ struct HVC_SxROM : Interface {  //MMC1
+ 
+   auto readPRG(n32 address, n8 data) -> n8 override {
+     if((address & 0xe000) == 0x6000) {
++      if(getenv("ARES_WRAM_LOG")) {
++        static std::FILE* f = nullptr;
++        if(!f) f = std::fopen(getenv("ARES_WRAM_LOG"), "w");
++        if(f) std::fprintf(f, "MMC1 addr=%04X ram=%d size=%u disable=%d data=%02X\n",
++          (unsigned)address, (int)(bool)programRAM, (unsigned)programRAM.size(),
++          (int)ramDisable, (unsigned)data);
++      }
+       if(revision == Revision::SNROM) {
+         if(characterBank[0].bit(4)) return data;
+       }
+@@ -160,6 +169,13 @@ struct HVC_SxROM : Interface {  //MMC1
+   }
+ 
+   auto writeIO(n32 address, n8 data) -> void {
++    if(getenv("ARES_MMC1_LOG")) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_MMC1_LOG"), "w");
++      if(f) std::fprintf(f, "W %04X %02X delay=%d count=%d prg=%d clk=%llu pc=%04X\n",
++        (unsigned)address, (unsigned)data, (int)writeDelay, (int)shiftCount, (int)programBank,
++        (unsigned long long)clock(), (unsigned)cpu.PC);
++    }
+     if(writeDelay) return;
+     writeDelay = 2;
+ 
+diff --git a/ares/fc/cartridge/board/hvc-txrom.cpp b/ares/fc/cartridge/board/hvc-txrom.cpp
+index 65ac7c3..f32f65d 100644
+--- a/ares/fc/cartridge/board/hvc-txrom.cpp
++++ b/ares/fc/cartridge/board/hvc-txrom.cpp
+@@ -145,6 +145,19 @@ struct HVC_TxROM : Interface {  //MMC3
+       irqEnable = 1;
+       break;
+     }
++
++    // Diagnostic MMC3 IRQ log; off unless ARES_MMC3_IRQ_LOG names a path.
++    // Pairs with unko's UNKO_MMC3_IRQ_LOG so an IRQ that lands on a different
++    // scanline can be told apart from a scroll-register difference.
++    if(getenv("ARES_MMC3_IRQ_LOG") && (address & 0xe001) >= 0xc000) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_MMC3_IRQ_LOG"), "w");
++      if(f) std::fprintf(f, "W f=%llu y=%u x=%u a=%04X d=%02X latch=%u cnt=%u en=%u\n",
++        (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx,
++        (unsigned)(address & 0xe001), (unsigned)data,
++        (unsigned)irqLatch, (unsigned)irqCounter, (unsigned)irqEnable);
++      if(f) std::fflush(f);
++    }
+   }
+ 
+   auto addressCHR(n32 address) const -> n32 {
+@@ -246,7 +259,24 @@ struct HVC_TxROM : Interface {  //MMC3
+           irqCounter = irqLatch + 1;
+ 
+         if (--irqCounter == 0) {
+-          if (irqEnable) irqLine = 1;
++          if(getenv("ARES_MMC3_IRQ_LOG")) {
++            static std::FILE* f0 = nullptr;
++            if(!f0) f0 = std::fopen(getenv("ARES_MMC3_IRQ_LOG"), "a");
++            if(f0) std::fprintf(f0, "CNT0 f=%llu y=%u x=%u en=%u line=%u\n",
++              (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx,
++              (unsigned)irqEnable, (unsigned)irqLine);
++            if(f0) std::fflush(f0);
++          }
++          if (irqEnable) {
++            if(!irqLine && getenv("ARES_MMC3_IRQ_LOG")) {
++              static std::FILE* f = nullptr;
++              if(!f) f = std::fopen(getenv("ARES_MMC3_IRQ_LOG"), "a");
++              if(f) std::fprintf(f, "IRQ f=%llu y=%u x=%u\n",
++                (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx);
++              if(f) std::fflush(f);
++            }
++            irqLine = 1;
++          }
+         }
+       }
+     }
+diff --git a/ares/fc/cartridge/board/namco-163.cpp b/ares/fc/cartridge/board/namco-163.cpp
+index 2eae399..41e9d18 100644
+--- a/ares/fc/cartridge/board/namco-163.cpp
++++ b/ares/fc/cartridge/board/namco-163.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ struct Namco163 : Interface {
+   static auto create(string id) -> Interface* {
+     if(id == "NAMCO-163") return new Namco163;
+@@ -86,6 +88,12 @@ struct Namco163 : Interface {
+     }
+ 
+     if(address < 0x8000) {
++      if(getenv("ARES_N163_LOG")) {
++        static std::FILE* f = nullptr;
++        if(!f) f = std::fopen(getenv("ARES_N163_LOG"), "w");
++        if(f) std::fprintf(f, "read addr=%04X allocated=%d size=%u data=%02X\n",
++          (unsigned)address, (int)(bool)programRAM, (unsigned)programRAM.size(), (unsigned)data);
++      }
+       if(!programRAM) return data;
+       return programRAM.read((n13)address);
+     }
+diff --git a/ares/fc/cpu/cpu.cpp b/ares/fc/cpu/cpu.cpp
+index be47c16..d58dd40 100644
+--- a/ares/fc/cpu/cpu.cpp
++++ b/ares/fc/cpu/cpu.cpp
+@@ -1,7 +1,11 @@
++#include <cstdio>
++#include <cstdlib>
+ #include <fc/fc.hpp>
+ 
+ namespace ares::Famicom {
+ 
++extern u64 aresDbgFrame;
++
+ CPU cpu;
+ #include "memory.cpp"
+ #include "timing.cpp"
+@@ -23,6 +27,32 @@ auto CPU::unload() -> void {
+ }
+ 
+ auto CPU::main() -> void {
++  //sample the scheduler clock once per CPU instruction; the delta from the
++  //previous sample is the number of CPU cycles the instruction (and any DMA or
++  //interrupt sequence before it) took.
++  static std::FILE* cycleFile = nullptr;
++  static bool cycleOpened = false;
++  static u64 cycleIndex = 0, cyclePrev = 0, cycleTotal = 0, cycleSeq = 0;
++  if(getenv("ARES_CYCLE_TRACE") && !cycleOpened) {
++    cycleOpened = true;
++    cycleFile = std::fopen(getenv("ARES_CYCLE_TRACE"), "w");
++  }
++  //clock() is the scheduler's fixed-point time, one CPU cycle being
++  //scalar()*rate() ticks (see Thread::step and CPU::step). The scheduler
++  //subtracts a common offset from every thread clock at frame boundaries, so
++  //add back the thread's clock base before taking the delta; without it the
++  //per-frame reduction would underflow and look like millions of cycles.
++  auto cycleSample = [&](bool emit) {
++    u64 now = _clockBase + clock();
++    if(cycleSeq++) cycleTotal += (now - cyclePrev) / (scalar() * rate());
++    cyclePrev = now;
++    if(emit && cycleFile)
++      std::fprintf(cycleFile, "%llu %llu %04X\n",
++        (unsigned long long)cycleIndex++, (unsigned long long)cycleTotal, (unsigned)PC);
++  };
++  bool cycleResetting = cycleFile && io.resetPending;
++  if(cycleFile) cycleSample(!cycleResetting);
++
+   if(io.interruptPending) {
+     if(io.resetPending) {
+       debugger.interrupt("Reset");
+@@ -36,7 +66,29 @@ auto CPU::main() -> void {
+       interrupt();
+     }
+   }
++  //a reset sequence is not an instruction: emit the reset vector instruction
++  //with the reset cycles already counted, matching the unko trace origin.
++  if(cycleResetting) cycleSample(true);
+ 
++  if(getenv("ARES_PC_TRACE")) {
++    static std::FILE* pcFile = nullptr;
++    static bool pcOpened = false;
++    if(!pcOpened) { pcOpened = true; pcFile = std::fopen(getenv("ARES_PC_TRACE"), "w"); }
++    if(pcFile) std::fprintf(pcFile, "%llu %llu %04X\n", (unsigned long long)aresDbgFrame, (unsigned long long)clock(), (unsigned)PC);
++  }
++  if(getenv("ARES_PTR_LOG") && PC == 0xE020) {
++    static std::FILE* f3 = nullptr;
++    if(!f3) f3 = std::fopen(getenv("ARES_PTR_LOG"), "a");
++    if(f3) std::fprintf(f3, "E020 f=%llu Y=%02X m6D=%02X m6E=%02X\n",
++      (unsigned long long)aresDbgFrame, (unsigned)Y, (unsigned)ram[0x6D], (unsigned)ram[0x6E]);
++  }
++  if(getenv("ARES_PTR_LOG") && PC == 0xE04D) {
++    static std::FILE* pf = nullptr;
++    if(!pf) pf = std::fopen(getenv("ARES_PTR_LOG"), "w");
++    if(pf) std::fprintf(pf, "E04D f=%llu clk=%llu ram69=%02X ram6A=%02X\n",
++      (unsigned long long)aresDbgFrame, (unsigned long long)clock(),
++      (unsigned)ram[0x69], (unsigned)ram[0x6A]);
++  }
+   debugger.instruction();
+   instruction();
+ }
+diff --git a/ares/fc/cpu/memory.cpp b/ares/fc/cpu/memory.cpp
+index 5ed4331..80761d4 100644
+--- a/ares/fc/cpu/memory.cpp
++++ b/ares/fc/cpu/memory.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ //$0000-07ff = RAM (2KB)
+ //$0800-1fff = RAM (mirror)
+ //$2000-2007 = PPU
+@@ -6,23 +8,64 @@
+ //$4020-403f = FDS
+ //$4018-ffff = Cartridge
+ 
++static auto aresBusLog(char kind, n16 address, n8 value) -> void {
++  const char* readPath = getenv("ARES_READ_LOG");
++  const char* writePath = getenv("ARES_WRITE_LOG");
++  const char* path = writePath ? writePath : readPath;
++  if(!path) return;
++  // One shared handle keeps R and W records interleaved when both variables
++  // name the same file; separate handles used to clobber each other.
++  static std::FILE* f = nullptr;
++  static bool opened = false;
++  if(!opened) { opened = true; f = std::fopen(path, "w"); }
++  if(!f) return;
++  if(kind == 'R' && !readPath) return;
++  if(kind == 'W' && !writePath) return;
++  std::fprintf(f, "%c %04X %02X pc=%04X\n", kind, (unsigned)address, (unsigned)value, (unsigned)cpu.PC);
++}
++
++static auto aresReadLog(n16 address, n8 value) -> void {
++  aresBusLog('R', address, value);
++}
++
++static auto aresWriteLog(n16 address, n8 value) -> void {
++  aresBusLog('W', address, value);
++}
++
+ inline auto CPU::readBus(n16 address) -> n8 {
+-  if(auto result = platform->cheat(address)) return *result;
++  if(auto result = platform->cheat(address)) { aresReadLog(address, *result); return *result; }
+   n8 data = cartridge.readPRG(address, io.openBus);
+-  if(address <= 0x1fff) return ram.read(address);
+-  if(address <= 0x3fff) return ppu.readIO(address);
+-  if(address <= 0x4017) return cpu.readIO(address);
+-  return data;
++  n8 value = data;
++  if(address <= 0x1fff) value = ram.read(address);
++  else if(address <= 0x3fff) value = ppu.readIO(address);
++  else if(address <= 0x4017) value = cpu.readIO(address);
++  aresReadLog(address, value);
++  return value;
+ }
+ 
+ inline auto CPU::writeBus(n16 address, n8 data) -> void {
++  aresWriteLog(address, data);
+   // The EPSM can be mapped via $4016 writes, but also using a "passthrough"
+   // cartridge mapping at f.e. $401C-$401F. This kludge allows both types of
+   // writes to go through, which is required for most EPSM software around.
+   expansionPort.writeIO(address, data);
+ 
+   cartridge.writePRG(address, data);
+-  if(address <= 0x1fff) return ram.write(address, data);
++  if(address <= 0x1fff) {
++    if(getenv("ARES_PTRW_LOG") && (address == 0x0069 || address == 0x006A || address == 0x006D || address == 0x006E)) {
++      static std::FILE* wf2 = nullptr;
++      if(!wf2) wf2 = std::fopen(getenv("ARES_PTRW_LOG"), "w");
++      if(wf2) std::fprintf(wf2, "W%04X f=%llu data=%02X pc=%04X\n", (unsigned)address,
++        (unsigned long long)aresDbgFrame, (unsigned)data, (unsigned)PC);
++    }
++    if(getenv("ARES_03D7_LOG") && address == 0x03D7) {
++      static std::FILE* wf = nullptr;
++      if(!wf) wf = std::fopen(getenv("ARES_03D7_LOG"), "w");
++      if(wf) std::fprintf(wf, "%llu %llu %04X %02X\n", (unsigned long long)aresDbgFrame,
++        (unsigned long long)clock(), (unsigned)PC, (unsigned)data);
++    }
++    return ram.write(address, data);
++  }
+   if(address <= 0x3fff) return ppu.writeIO(address, data);
+   if(address <= 0x4017) return cpu.writeIO(address, data);
+ }
+diff --git a/ares/fc/fc.hpp b/ares/fc/fc.hpp
+index fe282b0..947cce5 100644
+--- a/ares/fc/fc.hpp
++++ b/ares/fc/fc.hpp
+@@ -13,6 +13,8 @@
+ #include "ymfm_opn.h"
+ 
+ namespace ares::Famicom {
++  extern u64 aresDbgFrame;
++
+   #include <ares/inline.hpp>
+   auto enumerate() -> std::vector<string>;
+   auto load(Node::System& node, string name) -> bool;
+diff --git a/ares/fc/ppu/memory.cpp b/ares/fc/ppu/memory.cpp
+index f4d8b4a..4a4b4a9 100644
+--- a/ares/fc/ppu/memory.cpp
++++ b/ares/fc/ppu/memory.cpp
+@@ -34,6 +34,13 @@ auto PPU::readIO(n16 address) -> n8 {
+     scroll.latch = 0;
+     io.nmiHold = 0;
+     cpu.nmiLine(io.nmiFlag = 0);
++    // Diagnostic $2002 read log; off unless ARES_PPU_READ_LOG names a path.
++    if(getenv("ARES_PPU_READ_LOG")) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_PPU_READ_LOG"), "w");
++      if(f) std::fprintf(f, "f=%llu y=%u x=%u r=2 d=%02X\n",
++        (unsigned long long)aresDbgFrame, (unsigned)io.ly, (unsigned)io.lx, (unsigned)result);
++    }
+     break;
+ 
+   //OAMDATA
+@@ -170,6 +177,12 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+   //PPUDATA
+   case 7:
+     address = io.busAddress;
++    if(address >= 0x3f00 && getenv("ARES_PAL_LOG")) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_PAL_LOG"), "w");
++      if(f) std::fprintf(f, "W %04X %02X ly=%u lx=%u render=%d\n",
++        (unsigned)address, (unsigned)data, (unsigned)io.ly, (unsigned)io.lx, (int)rendering());
++    }
+     if (address >= 0x3f00)
+       writeCGRAM(address, data);
+     else
+@@ -186,4 +199,20 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+     break;
+ 
+   }
++
++  // Diagnostic PPU register-write log; off unless ARES_PPU_WRITE_LOG names a
++  // path. Emits the same columns as unko's UNKO_PPU_WRITE_LOG: the frame the
++  // write happened in, the PPU position, the register and value, and the
++  // loopy t/v registers *after* the write. Scroll writes are applied by the
++  // PPU itself (cycleScroll/scrollTransferDelay), so t here is scroll.data,
++  // the same register unko calls t.
++  if(getenv("ARES_PPU_WRITE_LOG")) {
++    static std::FILE* f = nullptr;
++    if(!f) f = std::fopen(getenv("ARES_PPU_WRITE_LOG"), "w");
++    if(f) std::fprintf(f, "f=%llu y=%u x=%u r=%u d=%02X t=%04X v=%04X l=%u\n",
++      (unsigned long long)aresDbgFrame, (unsigned)io.ly, (unsigned)io.lx,
++      (unsigned)(address.bit(0,2)), (unsigned)data,
++      (unsigned)scroll.data, (unsigned)var.data, (unsigned)scroll.latch);
++    if(f) std::fflush(f);
++  }
+ }
+diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
+index 741f88b..92c02d6 100644
+--- a/ares/fc/ppu/ppu.cpp
++++ b/ares/fc/ppu/ppu.cpp
+@@ -2,6 +2,8 @@
+ 
+ namespace ares::Famicom {
+ 
++u64 aresDbgFrame = 0;
++
+ PPU ppu;
+ #include "model.cpp"
+ #include "memory.cpp"
+@@ -95,6 +97,40 @@ auto PPU::scanline() -> void {
+ 
+ auto PPU::frame() -> void {
+   io.field++;
++  aresDbgFrame++;
++  if(getenv("ARES_CHR_DUMP")) {
++    static int ct = -1;
++    if(ct < 0) { auto t = getenv("ARES_CHR_FRAME"); ct = t ? atoi(t) : 61; }
++    if((int)(aresDbgFrame-1) == ct) {
++      if(auto fp = std::fopen(getenv("ARES_CHR_DUMP"), "wb")) {
++        for(u32 a = 0; a < 16; a++) std::fputc(cartridge.readCHR(0x750 + a), fp);
++        for(u32 a = 0; a < 16; a++) std::fputc(cartridge.readCHR(0x1750 + a), fp);
++        std::fclose(fp);
++      }
++    }
++  }
++  if(getenv("ARES_CIRAM_DUMP")) {
++    static int target = -1;
++    if(target < 0) { auto t = getenv("ARES_CIRAM_FRAME"); target = t ? atoi(t) : 61; }
++    if((int)(aresDbgFrame-1) == target) {
++      if(auto fp = std::fopen(getenv("ARES_CIRAM_DUMP"), "wb")) {
++        for(u32 i = 0; i < 0x400; i++) std::fputc(ciram[i], fp);
++        std::fclose(fp);
++      }
++    }
++  }
++  if(getenv("ARES_PPU_DUMP")) {
++    static int target = -1;
++    if(target < 0) { auto t = getenv("ARES_PPU_DUMP_FRAME"); target = t ? atoi(t) : 30; }
++    if((int)(aresDbgFrame-1) == target) {
++      if(auto fp = std::fopen(getenv("ARES_PPU_DUMP"), "wb")) {
++        for(u32 a = 0; a < 0x2000; a++) std::fputc(cartridge.readCHR(a), fp);
++        for(u32 a = 0; a < 0x800; a++) std::fputc(ciram[a], fp);
++        for(u32 a = 0; a < 0x100; a++) std::fputc(oam[a], fp);
++        std::fclose(fp);
++      }
++    }
++  }
+ 
+   if(screen->overscan()) {
+     screen->setSize(283, displayHeight());
+@@ -106,6 +142,47 @@ auto PPU::frame() -> void {
+   }
+ 
+   screen->frame();
++  if(getenv("ARES_FRAME_STATE")) {
++    static std::FILE* f = nullptr;
++    if(!f) f = std::fopen(getenv("ARES_FRAME_STATE"), "ab");
++    if(f) {
++      // Canonical 2112-byte little-endian record; see the unko
++      // `trace --frame-state` help for the field table.
++      unsigned char rec[2112] = {};
++      rec[0] = 'F'; rec[1] = 'S'; rec[2] = 'T'; rec[3] = '1';
++      unsigned idx = (unsigned)(aresDbgFrame - 1);
++      rec[4] = idx; rec[5] = idx >> 8; rec[6] = idx >> 16; rec[7] = idx >> 24;
++      for(unsigned i = 0; i < 0x800; i++) rec[8 + i] = (unsigned)cpu.ram[i];
++      for(unsigned i = 0; i < 32; i++) rec[2056 + i] = (unsigned)cgram[i];
++      // Exact mappings only; anything ares cannot produce is 0xff.
++      // ctrl: bits 7-2 from io, bits 1-0 from the loopy-t nametable (the same
++      // canonical quantity unko records).
++      unsigned ctrl = (io.nmiEnable ? 0x80 : 0) | (io.masterSelect ? 0x40 : 0)
++        | (io.spriteHeight == 16 ? 0x20 : 0) | (io.bgAddress ? 0x10 : 0)
++        | (io.spriteAddress ? 0x08 : 0) | (io.vramIncrement == 32 ? 0x04 : 0)
++        | ((unsigned)scroll.nametable & 3);
++      unsigned mask = (io.grayscale ? 0x01 : 0) | (io.bgEdgeEnable ? 0x02 : 0)
++        | (io.spriteEdgeEnable ? 0x04 : 0) | (io.bgEnable ? 0x08 : 0)
++        | (io.spriteEnable ? 0x10 : 0) | (((unsigned)io.emphasis) << 5);
++      unsigned status = (io.nmiFlag ? 0x80 : 0) | (io.spriteZeroHit ? 0x40 : 0)
++        | (sprite.spriteOverflow ? 0x20 : 0);
++      rec[2088] = ctrl;
++      rec[2089] = mask;
++      rec[2090] = status;
++      // loopy-t fine Y, the same register unko reads.
++      rec[2091] = (unsigned)scroll.fineY;
++      // loopy-v low byte and loopy-t high byte, same registers as unko.
++      rec[2092] = (unsigned)var.address & 0xff;
++      rec[2093] = (unsigned)scroll.addressHi & 0xff;
++      // No generic mirroring getter on the board interface (each board maps
++      // CIRAM itself); this side cannot produce a comparable quantity.
++      rec[2094] = 0xff;
++      // 6502 stack pointer; distinct from the reconstructed PPU fields.
++      rec[2095] = (unsigned)cpu.S;
++      std::fwrite(rec, 1, sizeof(rec), f);
++      std::fflush(f);
++    }
++  }
+   scheduler.exit(Event::Frame);
+ }
+ 

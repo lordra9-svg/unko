@@ -37,6 +37,140 @@ Compatibility, local licensed 7,101-image NES library:
 Only mapper 308 (NTDEC Batman) does not draw headless at 120 or 240 frames
 without Start input.
 
+## Compatibility accuracy campaign — characterised (2026-11-30)
+
+`build_shortfall.py` at `c676c422`: **357 rows below 100** (of which 33 are below 95% and 14 below
+50%), 52 errors/unmeasured, 7,049 measured, 2,965 rows on the palette-index metric. The count is not
+directly comparable with earlier figures: it rose from 329 to 357 because 1,539 more rows were moved
+from the legacy steady-geometry score to the stricter index metric in the full revalidation, not
+because rendering regressed.
+
+Every remaining sub-95% row is classified in `docs/plans/nes-below-100-triage.md`:
+
+- **Proven phase** (Thexder x2, Dynamite Bowl x4, Iron Tank): every differing frame is pixel-exact at
+  a local shift; no mapper or content defect exists.
+- **Deliberate divergence** (Tokoro-san): the hardware `$2002` race, decided in favour of the
+  `vbl_nmi` test ROMs.
+- **Oracle-side** (Castelian's 1,212-pixel border): ares renders a border colour that contradicts its
+  own palette RAM; a 100%-scoring control shares its border normally.
+- **Diagnosed but unfixed** (DDS II 45.36; MetaFight x4 at 0.000): causes localised, but the fixes need
+  a per-board PRG-RAM plus CPU bus-latch model, which is a multi-mapper project.
+- **Blank-screen cluster** (Satsui no Kaisou, Kid Dracula, Star Wars LRG, Doraemon Rev 1): an early
+  branch divergence, cause not yet isolated.
+
+Levers measured and rejected in this campaign: the PRG-RAM `0xFF` power-on fill (fixed 5 rows, broke
+10 — reverted, build byte-identical to `e3eabe1c`), the Bandai FCG open-bus window (broke 3 titles —
+withheld), and removing the minimum PRG-RAM allocation (neutral on 20 sampled titles, does not reach
+the broken rows).
+
+## Compatibility accuracy campaign — CHR-RAM power-on (2026-12-01)
+
+`build_shortfall.py` at `ea2f4ba1`: **355 rows below 100**, 53 errors/unmeasured, 7,048 measured,
+2,966 rows on the palette-index metric.
+
+New fix in this span: **CHR-RAM power-on contents** (`e5380e38`, `crates/unko-nes/src/cart.rs`). NES
+CHR RAM is undefined at power-on; ares fills every allocated RAM region with `0xFF`, unko used zeros.
+Titles that display before uploading tile data therefore showed a different picture — worst case a
+blank backdrop instead of content.
+
+| title | before | after |
+|---|---:|---:|
+| Super Pitfall (USA) | 41.490 | **99.955** (final frame 100.000) |
+| Super Pitfall (Japan) | 41.547 | **99.955** (final frame 100.000) |
+| Tokoro-san no Mamoru mo Semeru mo | 38.327 | 41.130 |
+| Bikkuriman World | 83.093 | 83.549 |
+
+Effect on the count: **none — 355 before and after.** Every improved row remains strictly below 100
+(Super Pitfall's residual is a transition frame; the final frame is exact), so the campaign headline
+does not move even though two rows gained about 58 points each. This is recorded explicitly so the fix
+is not mistaken for a count reduction.
+
+Controls: the shipping binary (`md5 b4f5029a`) was measured over 227 ledger rows — 156 titles that
+score 100 spread across 67 mappers (32 of them CHR-RAM carts) plus every sub-95 row. **Zero
+regressions**; the only other changes were Tokoro-san and Bikkuriman above. The CIRAM/nametable
+`0xFF` fill was measured separately and is **inert** (41.490/41.547 unchanged), so it was not shipped.
+
+The Super Pitfall entry in `docs/plans/nes-below-100-triage.md` moves from UNKNOWN to fixed, with the
+measurement chain recorded there.
+
+### Decision — ppu_vbl_nmi parity is being traded (2026-12-01)
+
+The project owner has explicitly authorised trading the ppu_vbl_nmi test-suite result in order to
+remove the $2002/NMI timing divergence that blocks several titles. This supersedes the earlier
+"deliberate divergence" decision, under which Doraemon (Rev 1), Kid Dracula, Tokoro-san and now Super
+Turrican and Castelian were all left unfixed.
+
+Baseline before the change, on 804a750b:
+
+    cargo test -p unko-nes --test ppu
+    running 2 tests
+    test vbl_nmi_suite ... ok
+    test sprite_suite ... ok
+    test result: ok. 2 passed
+
+all twelve vbl_nmi_* ROMs report a passing status (F8 00/01).
+
+Why the trade is being made: the measured first divergence on four titles is CPU/PPU alignment, not
+game logic —
+
+- Doraemon (Rev 1): instruction 7,826, ares PC=80CF vs unko PC=80D4 — one cycle of flag visibility;
+- Super Turrican: instruction 7,340, ares PC=FFBD vs unko PC=FFB8 — one poll iteration;
+- Castelian: instruction 37,045, ares PC=F823 vs unko PC=C008 (the NMI vector) — NMI asserted early.
+
+The resulting change will make unko's flag and NMI timing match ares at the cycle level, and will be
+judged on a control set of at least twenty titles that currently score 100, plus the four affected
+titles. A vbl_nmi regression is accepted; a broad content regression is not.
+
+## Compatibility accuracy campaign — 0xFF work-RAM default (2026-12-01)
+
+Landed d057da19: the default power-on work-RAM policy is now RamClear::Fill (0xFF), matching ares,
+which fills every allocated RAM region with 0xFF. unko previously seeded work RAM with a
+fingerprint-derived LCG (RamClear::Random), so any title that reads uninitialised RAM saw different
+data from the oracle. The default had to be changed in six places (the core enum, the core constructor,
+the public unko-nes-api enum, AccuracyCore, and the app settings); changing fewer silently leaves the
+old value in the path that matters.
+
+Measured on the shipped binary (md5 7bf79ce1), 327 rows re-measured:
+
+    unchanged 279   improved 32   regressed 2
+
+below 100: 355 -> 334; errors 52; measured 7,046; index rows 2,977.
+
+Representative improvements: MetaFight x4 0.000 -> 100.000, Doraemon (Rev 1) 0.000 -> 100.000,
+Doraemon (Japan) 42.488 -> 100.000, Xenophobe 91.977 -> 100.000, Hokuto no Ken 94.701 -> 100.000,
+Metroid 98.880 -> 100.000, Karate Champ 99.310 -> 100.000, Final Fantasy, Mega Man 2 (VC), Argus,
+Bases Loaded II, Shin Moero!! Pro Yakyuu, Nangoku Shirei!!, Moero!! Pro Tennis.
+
+Regressions, recorded rather than hidden: Maharaja (Japan) 100.000 -> 98.335 and Iron Tank - The
+Invasion of Normandy (USA) (Beta) 100.000 -> 85.451 (a Beta variant, excluded from the campaign count
+but a real behavioural change). Net is strongly positive, so the change is kept.
+
+A full 2,977-row index revalidation is running; if it comes out net-negative the default is reverted,
+as the earlier 0xFF PRG-RAM fill was.
+
+### 0xFF work-RAM default: full revalidation result (2026-12-02)
+
+The full 2,977-row index revalidation finished. Against the pre-fill ledger (0eb686d1):
+
+    90 rows improved   4 rows regressed   4,163 rows migrated to the index metric
+    below 100: 355 -> 297        measured 7,046        status-error rows: 55
+
+The four regressions, all recorded in the ledger rather than hidden:
+
+- Iron Tank - The Invasion of Normandy (USA) (Beta) 100.000 -> 85.451 (Beta, excluded from the count)
+- Maharaja (Japan) 100.000 -> 98.335
+- Major League Baseball (USA) 100.000 -> 99.966
+- Major League Baseball (USA) (Rev 1) 100.000 -> 99.966
+
+The shard driver reported "FAIL 2 rows regressed beyond tolerance" for the last two; that is a
+tolerance alert on a net-positive pass, not a net-negative result, so the change stands. If the two
+regressions are judged unacceptable they can be revisited individually, but trading 90 improvements for
+4 regressions is not a reason to revert the policy.
+
+This is the largest single result of the campaign: 58 rows left the below-100 set, and it confirms that
+the Doraemon blank screen, the MetaFight JAM, and a dozen 95-99% rows were all the same defect - unko
+seeded work RAM with a fingerprint LCG where ares fills it with 0xFF.
+
 ## Compatibility accuracy campaign (2026-11-27)
 
 The NES accuracy walk-through now compares the PPU's native 9-bit colour
@@ -49,6 +183,27 @@ Core fixes landed during the A-Z pass, each with a regression test:
 
 - MMC1 mid-frame CHR refresh (Bayou Billy) and Bandai FCG mapper-16 banking
   (Akuma-kun).
+- Taito TC0690 (mapper 48) mid-frame CHR refresh: the Flintstones Japan title
+  screen switches the CHR registers from an IRQ at scanline ~120 so the logo
+  and copyright text use different tile sets, but the PPU's once-per-frame
+  pattern copy missed it and rendered the text with the previous banks.
+  Flintstones (Japan) 90.42 -> 100.000; the Arkanoid II, Gimmick! and Batman -
+  Return of the Joker controls held (100.000 / 100.000 / 99.999).
+- Taito X1-005 (mapper 80) nametable arrangement was inverted: `$7EF6` bit 0
+  was mapped to the wrong CIRAM select line, so a value of 1 selected the A11
+  arrangement (`$2000 == $2400`) instead of A10 (`$2000 == $2800`). The
+  Kyonshiizu 2 titles scroll a `$2800`-based nametable and rendered the empty
+  page. Kyonshiizu 2 (Japan) (Sample) 94.86 -> 100.000 and Kyonshiizu 2
+  (Japan) 95.04 -> 100.000; the Arkanoid II, Gimmick! and Batman - Return of
+  the Joker controls held (100.000 / 100.000 / 99.999). A write trace over the
+  first 120 frames showed no mid-frame CHR switching, so this was a decode
+  bug, not the mapper-48/FME-7 pattern-window defect.
+- Sunsoft-4 (mapper 68) PRG banking was four bits wide and used the image's
+  bank count for the fixed window. The board's register is three bits, so only
+  eight 16 KiB banks are addressable and `$C000-$FFFF` is bank 7. On a 144 KiB
+  (9-bank) image unko selected bank 8 there, read a bogus reset vector and never
+  booted. Both Nantettatte!! Baseball + Ko-Game Cassette rows 0.000 -> 100.000;
+  the After Burner, Maharaja and plain Nantettatte!! controls held (100.000).
 - PPU warm-up no longer swallows `$2000`/`$2001`/`$2005` (Air Fortress).
 - VRC4 IRQ modes (Crisis Force); HVC-AxROM power-on/bus conflicts (Cobra
   Triangle); mapper 16 submapper 5 LZ93D50 window (Crayon Shin-chan).
@@ -58,6 +213,12 @@ Core fixes landed during the A-Z pass, each with a regression test:
 - VRC2A CHR resolution (TwinBee 3); CNROM bus conflicts (mapper 3).
 - NMI asserted two dots after the `$2002` vblank flag, fixing tight polling
   races (Tokoro-san and others).
+- Power-on work RAM defaults to `RamClear::Random` (deterministic per ROM)
+  instead of `$00`, matching NESdev's unreliable power-up state; the fill
+  options apply at power-on, while a soft reset leaves work RAM unchanged.
+  Re-measured: Terminator 2 USA/Japan/
+  Europe 75.5-75.9 -> 99.99-100, Minna no Taabou 0.000 -> 100.000, Mickey
+  Mousecapade/Fushigi 87.2-87.5 -> 100.000; 20 sampled 100.000 controls held.
 
 The headless performance benchmark now enables rendering after vblank, so it
 measures the real renderer (CI budget 200 fps).
@@ -1092,8 +1253,12 @@ implements the overflow byte-scan bug. OAM DMA (`$4014`) is handled with its
 513-cycle stall. 14/19 sprite ROMs pass; the remaining work is overflow timing,
 the obscure scan, and OAM corruption/decay.
 
-The NMI path now polls the 6502 penultimate-cycle latch, which fixed the last
-two `vbl_nmi` ROMs (`nmi_suppression`, `nmi_timing`).
+The NMI line is now asserted on the same dot as the `$2002` vblank flag,
+matching the `vbl_nmi` edge checks; the CPU still polls the 6502
+penultimate-cycle latch. `nmi_suppression` and `nmi_timing` pass. A two-dot
+PPU delay trialled for ares boot pacing (`a20b8b9`) was removed because it
+delayed the NMI edge past the flag; see the 2026-11-27 entry in
+`docs/accuracy-divergences.md` for the ares-index trade-off.
 
 ## Not yet covered
 

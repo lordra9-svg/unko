@@ -1,0 +1,20 @@
+language: en-US
+
+# CodeRabbit skips bot-authored pull requests by default, so every Dependabot
+# dependency bump reported 'skipping' and never got a review. Review them.
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
+  review_status: true
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    ignore_bots: false
+  path_filters:
+    - '!target/**'
+    - '!**/*.lock'
+
+chat:
+  auto_reply: true

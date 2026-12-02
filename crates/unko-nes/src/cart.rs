@@ -59,6 +59,8 @@ pub struct Mmc5Aux {
     split_threshold: u8,
     split_scroll: u8,
     split_bank: u8,
+    /// PPU in-frame state exposed through the `$5204` status read.
+    in_frame: bool,
 }
 
 impl Mmc5Aux {
@@ -79,7 +81,18 @@ impl Mmc5Aux {
             split_threshold: 0,
             split_scroll: 0,
             split_bank: 0,
+            in_frame: false,
         }
+    }
+
+    /// Sets the PPU in-frame flag exposed through `$5204`.
+    pub(crate) fn set_in_frame(&mut self, in_frame: bool) {
+        self.in_frame = in_frame;
+    }
+
+    /// PPU in-frame flag exposed through `$5204`.
+    pub(crate) fn in_frame(&self) -> bool {
+        self.in_frame
     }
 
     fn set_registers(
@@ -574,6 +587,106 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Which PRG work RAM a board physically provides at `$6000-$7FFF`.
+///
+/// This is a static capability description, not a live read result: `None`
+/// means the board has no work RAM in that window (reads there return ROM, a
+/// register, or open bus), `Ram` means the window is backed by the board's
+/// PRG-RAM, and `Gated` means the RAM exists but a board register (e.g. the
+/// Bandai 153 `$800D` enable or the VS `$4016` OUT1 latch) must first expose
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkRam {
+    /// No work RAM at `$6000-$7FFF`.
+    None,
+    /// PRG work RAM directly readable in the window.
+    Ram {
+        /// Size in bytes.
+        size: usize,
+    },
+    /// Present but gated by a board register (e.g. MMC1 RAM enable, Bandai 153 `$800D`).
+    Gated {
+        /// Size in bytes.
+        size: usize,
+    },
+}
+
+/// Static [`WorkRam`] capability for an unko mapper number.
+///
+/// Derived from unko's own `prg_read` behaviour at `$6000-$7FFF`: a number is
+/// `Ram`/`Gated` only when that mapper can return bytes from a PRG-RAM buffer
+/// in the window. ares is the reference for the licensed families: 28 of the
+/// 66 `ares/fc/cartridge/board/*.cpp` boards declare
+/// `Memory::Writable<n8> programRAM` and load it, while e.g. `bandai-fcg.cpp`
+/// declares none. Unlicensed, pirate, and homebrew boards with no ares board
+/// are decided from unko's code. Unknown numbers fall back to [`WorkRam::None`].
+pub(crate) fn work_ram_for(number: u16) -> WorkRam {
+    use WorkRam::{Gated, Ram};
+    match number {
+        // Boards that expose PRG-RAM directly at `$6000-$7FFF`. Covers the
+        // ares programRAM families (hvc-sxrom/txrom/pxrom/fxrom/hkrom/exrom,
+        // konami-vrc1..7, namco-163/340, sunsoft-3/4/5b, jaleco-jf23,
+        // irem-g101, bandai-lz93d50, ave-nina-001, unl-sc127) plus unko's
+        // unlicensed boards whose `prg_read` returns a `prg_ram`/`wram` byte.
+        1 | 4 | 5 | 9 | 10 | 12 | 14 | 15 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 29
+        | 34 | 35 | 37 | 45 | 47 | 52 | 56 | 68 | 69 | 73 | 74 | 76 | 83 | 85 | 88 | 90 | 95
+        | 103 | 105 | 106 | 116 | 118 | 119 | 123 | 126 | 134 | 154 | 155 | 156 | 162 | 163
+        | 165 | 169 | 176 | 177 | 178 | 186 | 187 | 189 | 191 | 192 | 194 | 195 | 196 | 197
+        | 198 | 199 | 205 | 206 | 208 | 209 | 210 | 211 | 215 | 219 | 224 | 240 | 241 | 242
+        | 245 | 246 | 249 | 252 | 254 | 258 | 262 | 263 | 268 | 303 | 307 | 308 | 309 | 313
+        | 330 | 334 | 346 | 347 | 374 | 394 | 405 | 422 | 446 | 512 | 516 | 523 | 525 | 534
+        | 539 | 544 | 547 | 548 | 551 | 552 | 555 | 557 | 558 | 559 | 563 => Ram { size: 0x2000 },
+        // RESOLVED: mia maps 159 to ares bandai-lz93d50, whose `readPRG` gates
+        // programRAM on `ramEnable` (`$800D` bit 5). Since 1d3c3341 unko's
+        // `BandaiFcg` for 159 applies the same gate, so the window is `Gated`.
+        // DEFECT D2: FIXED in 1d3c3341 — the `ramEnable` gate is now present for
+        // 159 (default disabled).
+        // Bandai 153/159: 8 KiB WRAM enabled by `$800D` bit 5.
+        153 | 159 => Gated { size: 0x2000 },
+        // Mapper 80/207: ares taito-x1-005/017 declare programRAM; unko maps
+        // only the top 128 bytes at `$7F00-$7FFF`, gated by `$A3`-armed
+        // ramEnable.
+        // RESOLVED: ares taito-x1-005.cpp `readPRG` returns open bus below
+        // `$7F00` then `ramEnable`-gated programRAM at `$7F00-$7FFF`; unko maps
+        // the same 128 bytes and gate, so `Gated { size: 0x80 }` is correct
+        // (only the value below the window differs).
+        // DEFECT D3: unko returns `0` for `$6000-$7EFF` where ares returns open
+        // bus — fix in its own task, not in the table.
+        80 | 207 => Gated { size: 0x80 },
+        // Mapper 99: unko owns a 2 KiB wram in the mapper, exposed only while
+        // `$4016` OUT1 is high.
+        // RESOLVED: ares vs-unisystem.cpp allocates a 2 KiB `workRAM` and
+        // returns it at `$6000-$7FFF` with no gate; unko's `VsSystem` also owns
+        // 2 KiB of WRAM, so `Gated { size: 0x800 }` is correct.
+        // DEFECT D4: ares has no enable gate, so unko's `$4016` OUT1 gate is
+        // unverified — fix in its own task, not in the table.
+        99 => Gated { size: 0x800 },
+        // Supported numbers whose `prg_read` returns PRG-ROM, a register, or a
+        // constant at `$6000-$7FFF` (the ares boards that declare only optional
+        // save.ram, such as hvc-nrom/cnrom/uxrom/axrom, fall here because unko
+        // reads no RAM in the window).
+        // RESOLVED: ares sunsoft-3.cpp `readPRG` decodes the whole
+        // `$6000-$7FFF` window to `programRAM` when the cart supplies it; unko's
+        // `Sunsoft3`/`Sunsoft3r` `prg_read` has no such arm, so this maps to
+        // `None`.
+        // DEFECT D1: unko implements no PRG RAM for Sunsoft-3 — fix in its own
+        // task, not in the table.
+        0 | 2 | 3 | 7 | 11 | 13 | 16 | 28 | 30 | 31 | 32 | 33 | 36 | 38 | 40 | 41 | 42 | 43
+        | 46 | 48 | 50 | 57 | 58 | 59 | 60 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 71 | 72 | 75
+        | 77 | 78 | 79 | 81 | 86 | 87 | 89 | 91 | 92 | 93 | 94 | 96 | 97 | 101 | 104 | 107
+        | 108 | 111 | 112 | 113 | 114 | 115 | 117 | 120 | 121 | 122 | 125 | 127 | 132 | 133
+        | 136 | 137 | 138 | 139 | 140 | 141 | 142 | 143 | 144 | 145 | 146 | 147 | 148 | 149
+        | 150 | 152 | 157 | 158 | 164 | 167 | 168 | 170 | 172 | 173 | 180 | 183 | 184 | 185
+        | 188 | 190 | 193 | 212 | 213 | 216 | 218 | 221 | 222 | 225 | 226 | 227 | 228 | 229
+        | 232 | 234 | 235 | 238 | 243 | 244 | 250 | 253 | 256 | 264 | 266 | 272 | 284 | 285
+        | 286 | 289 | 290 | 292 | 298 | 299 | 301 | 302 | 304 | 305 | 306 | 312 | 314 | 319
+        | 326 | 332 | 351 | 355 | 359 | 368 | 380 | 389 | 396 | 399 | 400 | 413 | 415 | 417
+        | 418 | 470 | 487 | 493 | 513 | 515 | 517 | 518 | 519 | 521 | 522 | 526 | 529 | 530
+        | 533 | 535 | 538 | 540 | 549 | 553 | 554 | 564 | 576 | 585 | 594 => WorkRam::None,
+        _ => WorkRam::None,
+    }
+}
+
 /// Serialization contract for a mapper's mutable state.
 ///
 /// Implemented for every concrete board (generated below). The mapper 446
@@ -607,6 +720,14 @@ pub trait Mapper: fmt::Debug + MapperState {
     /// Battery-backed PRG-RAM contents, if the mapper exposes any.
     fn prg_ram(&self) -> &[u8] {
         &[]
+    }
+
+    /// Which PRG work RAM the board physically provides at `$6000-$7FFF`.
+    ///
+    /// Defaults to the static table in [`work_ram_for`], so boards whose RAM
+    /// depends on a configuration bit (e.g. mapper 16 submapper 5) override it.
+    fn work_ram(&self) -> WorkRam {
+        work_ram_for(self.number())
     }
 
     /// Per-slot 1 KiB CHR-RAM bank map for boards that bank pattern RAM.
@@ -687,6 +808,14 @@ pub trait Mapper: fmt::Debug + MapperState {
 
     /// Selects the alternate MMC3 IRQ revision.
     fn set_mmc3_alternate(&mut self, _alternate: bool) {}
+
+    /// Diagnostic MMC3 IRQ state `(latch, counter, reload_pending, enabled)`.
+    ///
+    /// `None` for mappers without an MMC3-style scanline counter. Used only
+    /// by the `UNKO_MMC3_IRQ_LOG` probe; it has no effect on emulation.
+    fn mmc3_irq_state(&self) -> Option<(u8, u8, bool, bool)> {
+        None
+    }
 
     /// Pops a pending cartridge DMA request (UM6578).
     fn take_dma(&mut self) -> Option<DmaRequest> {
@@ -1042,7 +1171,11 @@ impl Cartridge {
             };
             // Start the writable window from the ROM image where one exists
             // (hybrid mappers 165/195); plain CHR-RAM carts have none.
-            let mut ram = vec![0; size];
+            //
+            // CHR RAM has no defined power-on contents, so seed it with 0xFF:
+            // ares fills every allocated RAM region with 0xFF, and titles that
+            // display before uploading tile data (Super Pitfall) depend on it.
+            let mut ram = vec![0xFF; size];
             let keep = chr.len().min(size);
             ram[..keep].copy_from_slice(&chr[..keep]);
             ram
@@ -1369,7 +1502,7 @@ impl Cartridge {
             162 => Box::new(Fs304::new(prg_rom, chr, prg_ram, header)),
             163 => Box::new(Nanjing163::new(prg_rom, chr, header)),
             558 => Box::new(Fs558::new(prg_rom, chr, prg_ram, header)),
-            76 | 88 | 95 | 154 | 206 => Box::new(DxRom::new(prg_rom, chr, header)),
+            76 | 88 | 95 | 154 | 206 => Box::new(DxRom::new(prg_rom, chr, header, header.mapper)),
             66 => Box::new(GxRom::new(prg_rom, chr, header)),
             71 => Box::new(Camerica::new(prg_rom, chr, header)),
             7 => Box::new(AxRom::new(prg_rom, chr, header)),
@@ -1680,6 +1813,13 @@ impl Cartridge {
         self.mapper.prg_ram()
     }
 
+    /// Which PRG work RAM the board provides at `$6000-$7FFF`.
+    #[inline]
+    #[must_use]
+    pub fn work_ram(&self) -> WorkRam {
+        self.mapper.work_ram()
+    }
+
     /// Per-quadrant CIRAM selection, if the mapper provides one.
     #[must_use]
     pub fn nametable_map(&self) -> Option<[u8; 4]> {
@@ -1798,6 +1938,12 @@ impl Cartridge {
     #[must_use]
     pub fn irq_line(&self) -> bool {
         self.mapper.irq_line()
+    }
+
+    /// Diagnostic MMC3 IRQ counter state; see [`Mapper::mmc3_irq_state`].
+    #[must_use]
+    pub fn mmc3_irq_state(&self) -> Option<(u8, u8, bool, bool)> {
+        self.mapper.mmc3_irq_state()
     }
 
     /// Clocks the mapper once for a rendered scanline (PPU A12 rise).
@@ -2386,10 +2532,12 @@ impl Mapper for Mmc1 {
 /// | `$8000`/`$9000`/`$A000`/`$B000` | CHR 2 KiB banks for PPU `$0000`/`$0800`/`$1000`/`$1800` |
 /// | `$C000`/`$D000` | CHR nametable banks (ROM nametable mode) |
 /// | `$E000` | mirroring (bits 1:0), ROM nametables (bit 4) |
-/// | `$F000` | 16 KiB PRG bank (bits 3:0), PRG-RAM enable (bit 4) |
+/// | `$F000` | 16 KiB PRG bank (bits 2:0), PRG-RAM enable (bit 4) |
 ///
 /// `$8000-$BFFF` is the switchable 16 KiB bank; `$C000-$FFFF` is the fixed
-/// last 16 KiB bank. ROM nametable banking is recorded but the PPU currently
+/// last 16 KiB bank. The bank register is three bits wide, so only eight PRG
+/// banks are addressable; a 144 KiB image's ninth bank is unreachable, as on
+/// the ares board. ROM nametable banking is recorded but the PPU currently
 /// renders from CIRAM, so titles that rely on it show CIRAM contents.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Sunsoft4 {
@@ -2420,7 +2568,9 @@ impl Sunsoft4 {
     }
 
     fn prg_banks(&self) -> usize {
-        (self.prg.len() / 0x4000).max(1)
+        // The board's PRG bank register is three bits wide, so it can only
+        // address eight 16 KiB banks regardless of how many the image holds.
+        (self.prg.len() / 0x4000).clamp(1, 8)
     }
 
     fn chr_offset(&self, address: u16) -> usize {
@@ -2446,7 +2596,7 @@ impl Mapper for Sunsoft4 {
         }
         let banks = self.prg_banks();
         let bank = if address < 0xC000 {
-            usize::from(self.prg_bank & 0x0F) % banks
+            usize::from(self.prg_bank) % banks
         } else {
             banks - 1
         };
@@ -2481,7 +2631,7 @@ impl Mapper for Sunsoft4 {
                 self.rom_nametables = value & 0x10 != 0;
             }
             _ => {
-                self.prg_bank = value & 0x0F;
+                self.prg_bank = value & 0x07;
                 self.wram_enable = value & 0x10 != 0;
             }
         }
@@ -17886,10 +18036,13 @@ pub struct OekaChr {
 }
 
 impl OekaChr {
-    fn new(rom: Vec<u8>, ram_pages: bool) -> Self {
+    pub(crate) fn new(rom: Vec<u8>, ram_pages: bool) -> Self {
         Self {
             ram: if ram_pages {
-                vec![0; 0x2000]
+                // The Oeka Kids board carries a full 32 KiB CHR-RAM chip: eight
+                // 4 KiB pages selected by the outer (bit 2) and inner ($2000
+                // nametable A9/A8) bank registers.
+                vec![0; 0x8000]
             } else {
                 Vec::new()
             },
@@ -21932,6 +22085,15 @@ impl Mapper for Mmc3 {
         // not by the scanline-boundary fallback used by other boards.
     }
 
+    fn mmc3_irq_state(&self) -> Option<(u8, u8, bool, bool)> {
+        Some((
+            self.irq_latch,
+            self.irq_counter,
+            self.irq_reload,
+            self.irq_enabled,
+        ))
+    }
+
     fn chr_ram_map(&self) -> Option<[u8; 8]> {
         // CHR-RAM boards bank 1 KiB pattern slots through the MMC3 registers;
         // the PPU owns the 8 KiB buffer, so it needs the resolved map.
@@ -23772,6 +23934,16 @@ impl VrcVariant {
     }
 }
 
+/// Decodes the two-bit nametable selector shared by VRC2/VRC4.
+fn vrc_mirroring(value: u8) -> Mirroring {
+    match value & 3 {
+        0 => Mirroring::Vertical,
+        1 => Mirroring::Horizontal,
+        2 => Mirroring::SingleLower,
+        _ => Mirroring::SingleUpper,
+    }
+}
+
 /// VRC2/VRC4 (mappers 21/22/23/25): 8 KiB PRG and 1 KiB CHR banking.
 ///
 /// `$8000`/`$A000` are switchable 8 KiB PRG banks; `$C000` is fixed to the
@@ -23868,14 +24040,16 @@ impl Vrc {
     /// Sub-register index selected by the board's address-line wiring.
     fn register_index(&self, address: u16) -> usize {
         match self.variant {
-            VrcVariant::Vrc2a | VrcVariant::Vrc2c => {
+            VrcVariant::Vrc2a | VrcVariant::Vrc2c | VrcVariant::Vrc4b => {
+                // Chip A0/A1 are wired to CPU A1/A0 on these boards, so the
+                // low address bit selects chip register bit 1 and vice versa.
                 usize::from((address & 1) << 1 | ((address >> 1) & 1))
             }
             VrcVariant::Vrc4a => usize::from((address >> 1) & 3),
             VrcVariant::Vrc4c => usize::from((address >> 6) & 3),
             VrcVariant::Vrc4d => usize::from(((address >> 3) & 1) | (((address >> 2) & 1) << 1)),
             VrcVariant::Vrc4e => usize::from(((address >> 2) & 1) | (((address >> 3) & 1) << 1)),
-            VrcVariant::Vrc2b | VrcVariant::Vrc4b | VrcVariant::Vrc4f => usize::from(address & 3),
+            VrcVariant::Vrc2b | VrcVariant::Vrc4f => usize::from(address & 3),
         }
     }
 }
@@ -23973,21 +24147,22 @@ impl Mapper for Vrc {
             0x8 => {
                 self.prg_banks[0] = usize::from(value & 0x1F);
             }
-            0x9 => match (self.variant.is_vrc4(), reg) {
-                (true, 0) | (false, _) => {
-                    self.mirroring = match value & 3 {
-                        0 => Mirroring::Vertical,
-                        1 => Mirroring::Horizontal,
-                        2 => Mirroring::SingleLower,
-                        _ => Mirroring::SingleUpper,
-                    };
+            0x9 => {
+                if !self.variant.is_vrc4() {
+                    self.mirroring = vrc_mirroring(value);
+                } else {
+                    match reg {
+                        // Chip registers 0/1 are the nametable register.
+                        0 | 1 => self.mirroring = vrc_mirroring(value),
+                        // Chip registers 2/3 are PRG swap mode / WRAM control.
+                        2 | 3 => {
+                            self.wram_enable = value & 1 != 0;
+                            self.swap_mode = value & 2 != 0;
+                        }
+                        _ => {}
+                    }
                 }
-                (true, 2) => {
-                    self.wram_enable = value & 1 != 0;
-                    self.swap_mode = value & 2 != 0;
-                }
-                _ => {}
-            },
+            }
             0xA => {
                 self.prg_banks[1] = usize::from(value & 0x1F);
             }
@@ -24610,9 +24785,11 @@ impl Mapper for Mmc5 {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
             0x5204 => {
-                // In-frame is not tracked without PPU integration; expose only
-                // the pending IRQ flag.
-                (u8::from(self.irq_pending)) << 6
+                // Bit 6 is the PPU's in-frame flag; bit 7 is the pending
+                // scanline IRQ. Reading it clears the IRQ in the system read
+                // path (`acknowledge_irq`).
+                let in_frame = self.aux.as_ref().is_some_and(|aux| aux.borrow().in_frame());
+                (u8::from(in_frame) << 6) | (u8::from(self.irq_pending) << 7)
             }
             0x5205 => (u16::from(self.mul_a) * u16::from(self.mul_b)) as u8,
             0x5206 => ((u16::from(self.mul_a) * u16::from(self.mul_b)) >> 8) as u8,
@@ -25351,6 +25528,10 @@ impl Mapper for Nina79 {
 /// DxROM / Namco 118 / Tengen MIMIC-1 (mappers 206, 76, 88, 95, 154): a
 /// simplified MMC3 with no IRQ. `$C000`/`$E000` are always the last two 8 KiB
 /// banks and CHR always uses the left 2 KiB / right 1 KiB arrangement.
+///
+/// Mapper 154 is the Namco 3453 revision of the same chip: the four 1 KiB CHR
+/// banks at `$1000-$1FFF` live in the upper half of a 128 KiB CHR ROM (CHR
+/// A16 set), unlike the other revisions which read the lower half.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct DxRom {
     prg: Vec<u8>,
@@ -25359,10 +25540,11 @@ pub struct DxRom {
     select: u8,
     banks: [u8; 8],
     mirroring: Mirroring,
+    mapper: u16,
 }
 
 impl DxRom {
-    fn new(prg: Vec<u8>, chr: Vec<u8>, header: Header) -> Self {
+    fn new(prg: Vec<u8>, chr: Vec<u8>, header: Header, mapper: u16) -> Self {
         Self {
             prg,
             chr,
@@ -25370,6 +25552,7 @@ impl DxRom {
             select: 0,
             banks: [0; 8],
             mirroring: header.mirroring,
+            mapper,
         }
     }
 
@@ -25398,7 +25581,13 @@ impl DxRom {
             6 => usize::from(self.banks[4]),
             _ => usize::from(self.banks[5]),
         };
-        raw % banks
+        if self.mapper == 154 && slot >= 4 {
+            // CHR A16: the four 1 KiB banks read the upper 64 KiB of CHR.
+            let bytes = self.chr.len().max(1);
+            (raw * 0x400 + 0x10000) % bytes / 0x400
+        } else {
+            raw % banks
+        }
     }
 }
 
@@ -25460,7 +25649,7 @@ impl Mapper for DxRom {
     }
 
     fn number(&self) -> u16 {
-        206
+        self.mapper
     }
 
     fn prg_ram(&self) -> &[u8] {
@@ -26248,6 +26437,15 @@ impl Mapper for Fme7 {
 
     fn set_open_bus(&mut self, value: u8) {
         self.open_bus = value;
+    }
+
+    /// Commands `$0-$7` latch a 1 KiB CHR bank at the parameter register.
+    ///
+    /// Games switch those banks mid-frame from the CPU-cycle IRQ (Hebereke
+    /// splits at scanline ~160), so the PPU's flat 8 KiB pattern copy has to
+    /// refresh on the write instead of once per frame.
+    fn chr_mapping_write(&self, address: u16) -> bool {
+        (0xA000..=0xBFFF).contains(&address) && self.command < 8
     }
 
     fn mirroring(&self) -> Mirroring {
@@ -28501,12 +28699,16 @@ pub struct BandaiFcg {
     shared153: Option<Rc<RefCell<Bandai153>>>,
     /// Mapper 153 battery-backed 8 KiB WRAM and its `$800D` enable bit.
     wram: Vec<u8>,
+    /// `$800D` bit 5 enable for the mapper 153/lz93d50 save RAM and the
+    /// mapper 159 PRG RAM at `$6000-$7FFF`.
     wram_enabled: bool,
     /// Datach barcode scanner state (mapper 157).
     datach: Option<Datach>,
     /// Mapper 16 submapper 5 uses the LZ93D50 register window at `$8000`,
     /// while submapper 4 (FCG) puts the same registers at `$6000`.
     lz93d50: bool,
+    /// CPU bus value returned by a gated-off `$6000-$7FFF` read (mapper 159).
+    open_bus: u8,
 }
 
 impl BandaiFcg {
@@ -28540,6 +28742,7 @@ impl BandaiFcg {
                 None
             },
             lz93d50: number == 16 && header.submapper == 5,
+            open_bus: 0,
         }
     }
 
@@ -28643,6 +28846,15 @@ impl Mapper for BandaiFcg {
             };
         }
         match address {
+            // Mapper 159 (Bandai LZ93D50) gates its PRG RAM on `$800D` bit 5;
+            // a disabled or absent window floats to the CPU open bus.
+            0x6000..=0x7FFF if self.number == 159 => {
+                if self.wram_enabled && !self.prg_ram.is_empty() {
+                    self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()]
+                } else {
+                    self.open_bus
+                }
+            }
             0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
             0x8000..=0xBFFF => {
                 let banks = self.prg_bank_count();
@@ -28828,6 +29040,14 @@ impl Mapper for BandaiFcg {
             return;
         }
         if (0x6000..=0x7FFF).contains(&address) {
+            if self.number == 159 {
+                // Mapper 159: writes are dropped while `$800D` bit 5 is clear.
+                if self.wram_enabled && !self.prg_ram.is_empty() {
+                    let index = usize::from(address - 0x6000) % self.prg_ram.len();
+                    self.prg_ram[index] = value;
+                }
+                return;
+            }
             let index = usize::from(address - 0x6000) % self.prg_ram.len();
             self.prg_ram[index] = value;
         }
@@ -28861,6 +29081,7 @@ impl Mapper for BandaiFcg {
                 self.irq_latch = (self.irq_latch & 0x00FF) | (u16::from(value) << 8);
                 self.irq_counter = self.irq_latch;
             }
+            0x0D if self.number == 159 => self.wram_enabled = value & 0x20 != 0,
             _ => {}
         }
     }
@@ -28913,12 +29134,40 @@ impl Mapper for BandaiFcg {
         self.number
     }
 
+    fn work_ram(&self) -> WorkRam {
+        // Mapper 16 is either plain FCG (register window at `$6000`, no RAM)
+        // or LZ93D50 (submapper 5: save RAM at `$6000`, registers at `$8000`);
+        // `number()` alone cannot tell them apart, so specialise here.
+        match self.number {
+            16 if self.lz93d50 => WorkRam::Ram {
+                size: self.prg_ram.len(),
+            },
+            16 => WorkRam::None,
+            153 => WorkRam::Gated {
+                size: self.wram.len(),
+            },
+            // 159 reuses BandaiFcg but its PRG-RAM is gated by `$800D` bit 5,
+            // so it must not fall through to the ungated `Ram` arm below.
+            159 => WorkRam::Gated {
+                size: self.prg_ram.len(),
+            },
+            157 => WorkRam::None,
+            _ => WorkRam::Ram {
+                size: self.prg_ram.len(),
+            },
+        }
+    }
+
     fn prg_ram(&self) -> &[u8] {
         if self.number == 153 {
             &self.wram
         } else {
             &self.prg_ram
         }
+    }
+
+    fn set_open_bus(&mut self, value: u8) {
+        self.open_bus = value;
     }
 
     fn bandai153(&self) -> Option<Rc<RefCell<Bandai153>>> {
@@ -32099,6 +32348,9 @@ pub struct Taito80 {
     mirroring: Mirroring,
     single_screen: bool,
     mapper: u16,
+    /// CPU bus value returned below the RAM window and while the RAM is
+    /// disabled.
+    open_bus: u8,
 }
 
 impl Taito80 {
@@ -32113,6 +32365,7 @@ impl Taito80 {
             mirroring: header.mirroring,
             single_screen,
             mapper,
+            open_bus: 0,
         }
     }
 
@@ -32128,11 +32381,14 @@ impl Taito80 {
 impl Mapper for Taito80 {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
+            // ares taito-x1-005.cpp `readPRG`: everything below `$7F00` floats
+            // to the CPU open bus, and so does the 128-byte window while
+            // `ramEnable` is clear.
             0x7F00..=0x7FFF => {
                 if self.ram_enabled {
                     self.internal_ram[usize::from(address & 0x7F)]
                 } else {
-                    0
+                    self.open_bus
                 }
             }
             0x8000..=0xFFFF => {
@@ -32145,7 +32401,7 @@ impl Mapper for Taito80 {
                 };
                 self.prg[(bank % banks) * 0x2000 + usize::from(address & 0x1FFF)]
             }
-            _ => 0,
+            _ => self.open_bus,
         }
     }
 
@@ -32160,13 +32416,18 @@ impl Mapper for Taito80 {
             match reg {
                 0..=5 => self.chr_banks[reg] = value,
                 6 => {
+                    // Mapper 80 bit 0 selects the nametable wiring: 0 drives
+                    // CIRAM A10 from PPU A11, 1 from PPU A10 (NESdev, Taito
+                    // X1-005). `Mirroring::Vertical` is the iNES "vertical
+                    // arrangement" that selects CIRAM A10 from PPU A10, so the
+                    // register bit maps directly: 1 -> Vertical, 0 -> Horizontal.
                     self.mirroring = if value & 1 != 0 {
-                        Mirroring::Horizontal
-                    } else {
                         Mirroring::Vertical
+                    } else {
+                        Mirroring::Horizontal
                     };
                 }
-                8 => self.ram_enabled = value != 0,
+                8 => self.ram_enabled = value == 0xA3,
                 0xA => self.prg_banks[0] = value & 0x3F,
                 0xC => self.prg_banks[1] = value & 0x3F,
                 0xE => self.prg_banks[2] = value & 0x3F,
@@ -32208,6 +32469,10 @@ impl Mapper for Taito80 {
         } else {
             self.mirroring
         }
+    }
+
+    fn set_open_bus(&mut self, value: u8) {
+        self.open_bus = value;
     }
 
     fn number(&self) -> u16 {
@@ -34879,16 +35144,18 @@ impl Mapper for Vrc6 {
     }
 
     fn prg_write(&mut self, address: u16, value: u8) {
-        let address = if self.mapper == 26 {
-            (address & !0x03) | ((address & 0x01) << 1) | ((address & 0x02) >> 1)
-        } else {
-            address
-        };
         if (0x6000..=0x7FFF).contains(&address) {
             let index = usize::from(address - 0x6000) % self.prg_ram.len();
             self.prg_ram[index] = value;
             return;
         }
+        // Mapper 26 (VRC6b) swaps A0/A1 on writes to the mapper registers in
+        // $8000-$FFFF; PRG RAM at $6000-$7FFF is not part of that decode.
+        let address = if self.mapper == 26 {
+            (address & !0x03) | ((address & 0x01) << 1) | ((address & 0x02) >> 1)
+        } else {
+            address
+        };
         match address & 0xF003 {
             0x8000 => self.prg16 = value & 0x0F,
             0xB003 => {
@@ -35447,6 +35714,13 @@ impl Mapper for Taito48 {
 
     fn number(&self) -> u16 {
         48
+    }
+
+    /// The text/title split on the Flintstones title screen switches the CHR
+    /// registers at scanline 120 through an IRQ, so the PPU's 8 KiB pattern
+    /// window must be re-copied on the write rather than once per frame.
+    fn chr_mapping_write(&self, address: u16) -> bool {
+        matches!(address & 0xE003, 0x8002 | 0x8003 | 0xA000..=0xA003)
     }
 
     fn irq_line(&self) -> bool {
@@ -36631,13 +36905,11 @@ impl Mapper for Bus152 {
         if address < 0x8000 {
             return;
         }
-        let banks = (self.prg.len() / 0x4000).max(1);
-        let visible = self
-            .prg
-            .get((usize::from(self.prg_bank) % banks) * 0x4000 + usize::from(address & 0x3FFF))
-            .copied()
-            .unwrap_or(0xFF);
-        let value = value & visible;
+        // Bus conflict: the latch sees the ROM byte the CPU would read at this
+        // address. $8000-$BFFF is the switchable bank while $C000-$FFFF is the
+        // fixed last bank, so read it back through `prg_read` rather than always
+        // using `prg_bank`.
+        let value = value & self.prg_read(address);
         self.prg_bank = (value >> 4) & 0x07;
         self.chr_bank = value & 0x0F;
         self.mirroring = if value & 0x80 != 0 {
@@ -38045,6 +38317,109 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn work_ram_table_spread_matches_board_capabilities() {
+        // No PRG work RAM in the window: read returns ROM/register/constant.
+        assert_eq!(work_ram_for(0), WorkRam::None, "NROM");
+        assert_eq!(work_ram_for(3), WorkRam::None, "CNROM");
+        assert_eq!(work_ram_for(7), WorkRam::None, "AxROM");
+        assert_eq!(work_ram_for(16), WorkRam::None, "Bandai FCG (plain)");
+        assert_eq!(work_ram_for(66), WorkRam::None, "GxROM");
+        // Directly readable PRG-RAM.
+        assert_eq!(work_ram_for(1), WorkRam::Ram { size: 0x2000 }, "MMC1/SXROM");
+        assert_eq!(work_ram_for(4), WorkRam::Ram { size: 0x2000 }, "MMC3");
+        assert_eq!(work_ram_for(5), WorkRam::Ram { size: 0x2000 }, "MMC5");
+        assert_eq!(work_ram_for(19), WorkRam::Ram { size: 0x2000 }, "Namco 163");
+        assert_eq!(work_ram_for(69), WorkRam::Ram { size: 0x2000 }, "FME-7");
+        assert_eq!(work_ram_for(85), WorkRam::Ram { size: 0x2000 }, "VRC7");
+        // Present but gated by a board register.
+        assert_eq!(
+            work_ram_for(153),
+            WorkRam::Gated { size: 0x2000 },
+            "Bandai 153 $800D"
+        );
+        assert_eq!(
+            work_ram_for(159),
+            WorkRam::Gated { size: 0x2000 },
+            "Bandai 159 $800D"
+        );
+    }
+
+    #[test]
+    fn work_ram_table_falls_back_to_none_for_unknown_numbers() {
+        assert_eq!(work_ram_for(4095), WorkRam::None);
+        assert_eq!(work_ram_for(u16::MAX), WorkRam::None);
+    }
+
+    #[test]
+    fn work_ram_table_agrees_with_prg_read_at_6000() {
+        // Probe a representative subset: writing `$6000` then reading it back
+        // only round-trips when the board actually maps PRG-RAM there. Boards
+        // whose table entry is `None` must not reflect the written byte.
+        // This is a sample, not exhaustive: Gated entries (99/153/80/207) need
+        // per-board register setup before their RAM is visible, so they are
+        // asserted by exact table value above instead.
+        let ram_numbers: &[u16] = &[
+            4, 12, 15, 18, 19, 76, 88, 103, 156, 162, 209, 210, 211, 215, 240, 241, 242, 252, 303,
+            307, 308, 330, 405, 512, 544, 547, 548, 551, 552, 555, 558,
+        ];
+        for &number in ram_numbers {
+            assert!(
+                matches!(work_ram_for(number), WorkRam::Ram { .. }),
+                "table says mapper {number} has no PRG-RAM"
+            );
+            let rom = synth_banked(number, 256, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            cart.cpu_write(0x6000, 0x5A);
+            cart.cpu_write(0x6100, 0xA5);
+            assert_eq!(
+                cart.cpu_read(0x6000),
+                0x5A,
+                "mapper {number} table says Ram but $6000 did not read back"
+            );
+            assert_eq!(
+                cart.cpu_read(0x6100),
+                0xA5,
+                "mapper {number} table says Ram but $6100 did not read back"
+            );
+        }
+
+        let none_numbers: &[u16] = &[0, 3, 7, 16, 66, 67, 157, 302, 513];
+        for &number in none_numbers {
+            assert_eq!(
+                work_ram_for(number),
+                WorkRam::None,
+                "table says mapper {number} has PRG-RAM"
+            );
+            let rom = synth_banked(number, 256, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            cart.cpu_write(0x6000, 0x5A);
+            assert_ne!(
+                cart.cpu_read(0x6000),
+                0x5A,
+                "mapper {number} table says None but $6000 read back a written byte"
+            );
+        }
+    }
+
+    #[test]
+    fn work_ram_trait_default_delegates_to_table() {
+        let rom = synth_banked(0, 32, 8);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper.number(), 0);
+        assert_eq!(cart.mapper.work_ram(), work_ram_for(0));
+        assert_eq!(cart.mapper.work_ram(), WorkRam::None);
+    }
+
+    #[test]
+    fn work_ram_trait_reports_159_as_gated() {
+        let rom = synth_banked(159, 64, 64);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper.number(), 159);
+        assert_eq!(cart.mapper.work_ram(), work_ram_for(159));
+        assert!(matches!(cart.mapper.work_ram(), WorkRam::Gated { .. }));
+    }
+
+    #[test]
     fn j87_selects_chr_bank() {
         let rom = synth_banked(87, 32, 32);
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
@@ -38477,11 +38852,85 @@ pub(crate) mod tests {
         assert_eq!(cart.ppu_read(0x0000), 0x82);
         assert_eq!(cart.ppu_read(0x1000), 0x85);
         cart.cpu_write(0x7EF6, 1);
-        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
-        cart.cpu_write(0x7EF8, 1);
+        // $7EF6 bit 0 = 1 drives CIRAM A10 from PPU A10, the iNES "vertical
+        // arrangement" (`$2000` == `$2800`), not `Horizontal`.
+        assert_eq!(cart.mirroring(), Mirroring::Vertical);
+        cart.cpu_write(0x7EF8, 0xA3);
         cart.cpu_write(0x7F00, 0x5A);
         assert_eq!(cart.cpu_read(0x7F00), 0x5A);
         assert_eq!(cart.cpu_read(0x7F80), 0x5A);
+    }
+
+    #[test]
+    fn taito80_prg_ram_enable_requires_a3() {
+        // Taito X1-005 $7EF8 enables the internal PRG RAM only when written
+        // with exactly $A3; every other value disables it (ares
+        // taito-x1-005.cpp, NESdev INES Mapper 080). The register previously
+        // treated any nonzero write as an enable.
+        let rom = synth_banked(80, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+
+        // Nothing enables the RAM until $A3 is written.
+        cart.cpu_write(0x7F00, 0x5A);
+        assert_eq!(cart.cpu_read(0x7F00), 0, "RAM disabled at power-on");
+
+        cart.cpu_write(0x7EF8, 0xA3);
+        cart.cpu_write(0x7F00, 0x5A);
+        assert_eq!(cart.cpu_read(0x7F00), 0x5A, "$A3 enables the RAM");
+
+        // A nonzero value other than $A3 disables it again and writes are
+        // ignored.
+        cart.cpu_write(0x7EF8, 0x01);
+        assert_eq!(cart.cpu_read(0x7F00), 0, "0x01 disables the RAM");
+        cart.cpu_write(0x7F00, 0x99);
+        assert_eq!(
+            cart.cpu_read(0x7F00),
+            0,
+            "writes are ignored while disabled"
+        );
+
+        cart.cpu_write(0x7EF8, 0xFF);
+        assert_eq!(cart.cpu_read(0x7F00), 0, "0xFF disables the RAM");
+
+        // Returning to $A3 re-enables the retained contents.
+        cart.cpu_write(0x7EF8, 0xA3);
+        assert_eq!(cart.cpu_read(0x7F00), 0x5A, "$A3 re-enables the RAM");
+    }
+
+    #[test]
+    fn taito80_below_ram_window_reads_open_bus() {
+        let rom = synth_banked(80, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // ares taito-x1-005.cpp `readPRG`: `address < 0x7f00` returns `data`.
+        cart.set_open_bus(0x5A);
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert_eq!(cart.cpu_read(0x7EFF), 0x5A);
+    }
+
+    #[test]
+    fn taito80_disabled_ram_reads_open_bus() {
+        let rom = synth_banked(80, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Power-on: `ramEnable` is clear, so the window floats to open bus.
+        cart.set_open_bus(0x33);
+        assert_eq!(cart.cpu_read(0x7F00), 0x33);
+        // `$7EF8 = $A3` enables the 128-byte window.
+        cart.cpu_write(0x7EF8, 0xA3);
+        cart.cpu_write(0x7F00, 0x5A);
+        assert_eq!(cart.cpu_read(0x7F00), 0x5A);
+        // Any other value disables it again; reads float to open bus.
+        cart.cpu_write(0x7EF8, 0x00);
+        cart.set_open_bus(0x33);
+        assert_eq!(cart.cpu_read(0x7F00), 0x33);
+    }
+
+    #[test]
+    fn taito80_207_shares_open_bus_read() {
+        // Mapper 207 is the same `Taito80` struct, so it inherits the fix.
+        let rom = synth_banked(207, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        cart.set_open_bus(0x5A);
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
     }
 
     #[test]
@@ -38598,6 +39047,26 @@ pub(crate) mod tests {
         cart.clock_cpu();
         cart.clock_cpu();
         assert!(cart.irq_line());
+    }
+
+    #[test]
+    fn vrc6b_prg_ram_writes_are_not_address_swapped() {
+        let rom = synth_banked(26, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 26);
+        // Mapper 26 swaps A0/A1 only on the mapper-register writes in
+        // $8000-$FFFF. PRG RAM at $6000-$7FFF keeps its address: a write to
+        // $7F7D must not land on $7F7E (Esper Dream 2 keeps a loop counter at
+        // $7F7D and hangs forever when the read and write disagree).
+        cart.cpu_write(0x7F7D, 0x5A);
+        assert_eq!(cart.cpu_read(0x7F7D), 0x5A);
+        assert_eq!(cart.cpu_read(0x7F7E), 0x00);
+        // Register writes still use the swapped decode: $D001 addresses the
+        // mapper's $D000+2 latch (CHR slot 2) and $D002 addresses slot 1.
+        cart.cpu_write(0xD001, 3);
+        cart.cpu_write(0xD002, 4);
+        assert_eq!(cart.ppu_read(0x0800), 0x83);
+        assert_eq!(cart.ppu_read(0x0400), 0x84);
     }
 
     #[test]
@@ -39061,6 +39530,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bus152_c000_conflict_byte_uses_fixed_bank() {
+        // 128 KiB PRG: $8000 is the switchable bank, $C000 the fixed last bank.
+        let mut rom = synth_banked(152, 128, 32);
+        // Make the two candidate banks disagree at the offset the write hits.
+        rom[16] = 0x00; // switchable bank 0, offset 0
+        rom[16 + 7 * 0x4000] = 0x5A; // fixed last bank, offset 0
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(
+            cart.cpu_read(0xC000),
+            0x5A,
+            "last bank at the write address"
+        );
+        cart.cpu_write(0xC000, 0xFF);
+        // 0xFF & 0x5A = 0x5A -> PRG bank 5; taking the byte from the switchable
+        // bank instead would latch 0 and leave bank 0 mapped in.
+        assert_eq!(cart.cpu_read(0x8000), 10, "16 KiB bank 5");
+    }
+
+    #[test]
     fn multicart226_banks_32k() {
         let rom = synth_banked(226, 512, 0);
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
@@ -39366,10 +39854,11 @@ pub(crate) mod tests {
         // Banks past the ROM read as open bus.
         cart.cpu_write(0x83C0, 0);
         assert_eq!(cart.cpu_read(0x8000), 0xFF);
-        // Address bit 10 write-protects CHR-RAM.
+        // Address bit 10 write-protects CHR-RAM, which keeps its power-on
+        // 0xFF fill when the write is ignored.
         cart.cpu_write(0x8400, 0);
         cart.ppu_write(0x0000, 0x5A);
-        assert_eq!(cart.ppu_read(0x0000), 0x00);
+        assert_eq!(cart.ppu_read(0x0000), 0xFF);
         cart.cpu_write(0x8000, 0);
         cart.ppu_write(0x0000, 0x5A);
         assert_eq!(cart.ppu_read(0x0000), 0x5A);
@@ -41685,6 +42174,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn oeka_96_chr_ram_is_32k_with_distinct_pages() {
+        // 128 KiB PRG, CHR-RAM. The board carries a 32 KiB CHR-RAM chip, so
+        // the outer (bit 2) and inner ($2000 A9/A8) registers address eight
+        // independent 4 KiB pages.
+        let rom = synth_banked(96, 128, 0);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Outer half 1: pages 4-7. $0000 is page 4, $1000 is the fixed page 7.
+        cart.cpu_write(0x8000, 0x04);
+        cart.ppu_write(0x0000, 0x5A);
+        cart.ppu_write(0x1000, 0xA5);
+        assert_eq!(cart.ppu_read(0x0000), 0x5A);
+        assert_eq!(cart.ppu_read(0x1000), 0xA5);
+        // Outer half 0 selects pages 0-3; the bytes just written are not
+        // aliased into the other half.
+        cart.cpu_write(0x8000, 0x00);
+        assert_eq!(cart.ppu_read(0x0000), 0x00, "page 4 must not alias page 0");
+        assert_eq!(cart.ppu_read(0x1000), 0x00, "page 7 must not alias page 3");
+        // Every inner page inside one half is distinct.
+        for (page_x, value) in [(0x2100u16, 0x11u8), (0x2200, 0x22), (0x2300, 0x33)] {
+            let aux = cart.oeka_chr().unwrap();
+            aux.borrow_mut().note_address(0x0000);
+            aux.borrow_mut().note_address(page_x);
+            cart.ppu_write(0x0000, value);
+            assert_eq!(cart.ppu_read(0x0000), value);
+        }
+    }
+
+    #[test]
     fn cufrom_29_banks_prg_and_32k_chr_ram() {
         // 128 KiB PRG (8 x 16 KiB), CHR-RAM.
         let rom = synth_banked(29, 128, 0);
@@ -42304,6 +42821,29 @@ pub(crate) mod tests {
         assert_eq!(cart.ppu_read(0x0000), 0x82);
     }
 
+    #[test]
+    fn dxrom_mapper154_chr_a16_banks() {
+        // Namco 3453 (mapper 154): the 2 KiB banks at $0000-$0FFF stay in the
+        // lower 64 KiB, but the four 1 KiB banks at $1000-$1FFF set CHR A16.
+        let rom = synth_banked(154, 128, 128);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        cart.cpu_write(0x8000, 2);
+        cart.cpu_write(0x8001, 2);
+        cart.cpu_write(0x8000, 3);
+        cart.cpu_write(0x8001, 3);
+        assert_eq!(cart.ppu_read(0x0000), 0x80);
+        assert_eq!(cart.ppu_read(0x0800), 0x80);
+        assert_eq!(cart.ppu_read(0x1000), 0xC2);
+        assert_eq!(cart.ppu_read(0x1400), 0xC3);
+
+        // Mapper 206 (Namco 118) keeps reading the lower 64 KiB.
+        let rom = synth_banked(206, 128, 128);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        cart.cpu_write(0x8000, 2);
+        cart.cpu_write(0x8001, 2);
+        assert_eq!(cart.ppu_read(0x1000), 0x82);
+    }
+
     fn synthetic(mapper: u8, prg_banks: u8, chr_banks: u8) -> Vec<u8> {
         let prg_len = usize::from(prg_banks) * 16 * 1024;
         let chr_len = usize::from(chr_banks) * 8 * 1024;
@@ -42506,6 +43046,27 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), 6);
         cart.cpu_write(0x8000, 2);
         assert_eq!(cart.ppu_read(0x0000), 0x82);
+    }
+
+    #[test]
+    fn bandai_fcg_159_gates_prg_ram_on_800d_bit5() {
+        let rom = synth_banked(159, 64, 64);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Power-on: $800D bit 5 is clear, so $6000-$7FFF floats to open bus.
+        cart.set_open_bus(0xA5);
+        assert_eq!(cart.cpu_read(0x6000), 0xA5);
+        // A write while disabled is dropped, and a later read still floats.
+        cart.cpu_write(0x6000, 0x5A);
+        cart.set_open_bus(0xC3);
+        assert_eq!(cart.cpu_read(0x6000), 0xC3);
+        // Bit 5 of $800D enables the board's PRG RAM.
+        cart.cpu_write(0x800D, 0x20);
+        cart.cpu_write(0x6000, 0x5A);
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        // Clearing bit 5 gates the window off again.
+        cart.cpu_write(0x800D, 0x00);
+        cart.set_open_bus(0x3C);
+        assert_eq!(cart.cpu_read(0x6000), 0x3C);
     }
 
     #[test]
@@ -42825,7 +43386,11 @@ pub(crate) mod tests {
         assert_eq!(cart.ppu_read(0x0400), 0x5A);
         cart.cpu_write(0x8000, 0x0A); // extra register 2 -> CHR slot 1
         cart.cpu_write(0x8001, 0x02);
-        assert_eq!(cart.ppu_read(0x0400), 0, "slot 1 moved to the empty bank 2");
+        assert_eq!(
+            cart.ppu_read(0x0400),
+            0xFF,
+            "slot 1 moved to the empty bank 2 (power-on 0xFF)"
+        );
 
         // Four mirroring modes from $A000.
         cart.cpu_write(0xA000, 0);
@@ -43353,6 +43918,51 @@ pub(crate) mod tests {
         cart.cpu_write(0xB000, 3);
         cart.cpu_write(0xB001, 1);
         assert_eq!(cart.ppu_read(0x0000), 0x80 | 0x13);
+    }
+
+    #[test]
+    fn vrc4b_decodes_swapped_address_lines() {
+        // VRC4b (iNES mapper 25, NES 2.0 submapper 1) wires the chip's A0/A1
+        // pins to CPU A1/A0, so the register order within each page is
+        // $x000, $x002, $x001, $x003.
+        let mut rom = synth_banked(25, 128, 128);
+        rom[7] |= 0x08; // NES 2.0 header so the submapper is meaningful.
+        rom[8] = 0x10; // submapper 1.
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 25);
+
+        // $x000/$x002 carry the low/high nibble of the first 1 KiB bank in a
+        // group; $x001/$x003 the second. A swapped decode lands 0x1DC/0x1FE
+        // in slots 4/6 instead of 0x7C/0x7E.
+        cart.cpu_write(0xD000, 0x7C);
+        cart.cpu_write(0xD002, 0x07);
+        cart.cpu_write(0xD001, 0x7D);
+        cart.cpu_write(0xD003, 0x07);
+        assert_eq!(cart.ppu_read(0x1000), 0x80 | 0x7C);
+        assert_eq!(cart.ppu_read(0x1400), 0x80 | 0x7D);
+
+        cart.cpu_write(0xE000, 0x7E);
+        cart.cpu_write(0xE002, 0x07);
+        cart.cpu_write(0xE001, 0x7F);
+        cart.cpu_write(0xE003, 0x07);
+        assert_eq!(cart.ppu_read(0x1800), 0x80 | 0x7E);
+        assert_eq!(cart.ppu_read(0x1C00), 0x80 | 0x7F);
+
+        // Nametable arrangement is chip register 0/1: both $9000 and $9002
+        // reach it on this board.
+        cart.cpu_write(0x9002, 0);
+        assert_eq!(cart.mirroring(), Mirroring::Vertical);
+        cart.cpu_write(0x9000, 1);
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+
+        // PRG swap mode is chip register 2/3: both $9001 and $9003 reach it.
+        cart.cpu_write(0x8000, 2);
+        assert_eq!(cart.cpu_read(0xC000), 14);
+        cart.cpu_write(0x9001, 2);
+        assert_eq!(cart.cpu_read(0x8000), 14);
+        assert_eq!(cart.cpu_read(0xC000), 2);
+        cart.cpu_write(0x9003, 0);
+        assert_eq!(cart.cpu_read(0x8000), 2);
     }
 
     #[test]
@@ -44837,6 +45447,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sunsoft4_prg_bank_is_three_bits_and_caps_at_eight() {
+        // 144 KiB PRG (9 x 16 KiB), 128 KiB CHR. ares' sunsoft-4 board uses an
+        // n3 PRG bank register and a fixed $C000 bank of ~0 (7), so the ninth
+        // 16 KiB bank is not addressable and $C000 maps bank 7 on this ROM.
+        let rom = synth_banked(68, 144, 128);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 68);
+
+        // $F000 selects a 16 KiB PRG bank at $8000 using only three bits.
+        cart.cpu_write(0xF000, 0x07);
+        assert_eq!(cart.cpu_read(0x8000), 14, "bank 7 starts at 8 KiB bank 14");
+        // Bit 3 is not connected, so $0F still selects bank 7.
+        cart.cpu_write(0xF000, 0x0F);
+        assert_eq!(cart.cpu_read(0x8000), 14, "$F000 is a 3-bit bank register");
+
+        // The reset vector lives at the end of the fixed $C000 bank (bank 7),
+        // not bank 8, which a 9-bank modulo/`banks - 1` mapping would select.
+        let bank7_vector = &rom[16 + 7 * 0x4000 + 0x3FFC..16 + 7 * 0x4000 + 0x3FFE];
+        assert_eq!(cart.cpu_read(0xFFFC), bank7_vector[0]);
+        assert_eq!(cart.cpu_read(0xFFFD), bank7_vector[1]);
+    }
+
+    #[test]
     fn uxrom_switches_low_bank() {
         let mut rom = synth_banked(2, 64, 8);
         for bank in 0..4usize {
@@ -44848,6 +45481,27 @@ pub(crate) mod tests {
         cart.cpu_write(0x8000, 2);
         assert_eq!(cart.cpu_read(0x8000), 2);
         assert_eq!(cart.cpu_read(0xC000), 3);
+    }
+
+    #[test]
+    fn chr_ram_power_on_is_all_ones() {
+        // No CHR ROM means an 8 KiB CHR-RAM window. Before the cartridge is
+        // written, every byte must read as 0xFF so titles that draw from
+        // uninitialised tile RAM match the reference (Super Pitfall).
+        let mut cart = Cartridge::from_ines(&synth_banked(2, 16, 0)).expect("cart");
+        for address in 0..0x2000u16 {
+            assert_eq!(cart.ppu_read(address), 0xFF, "address {address:04X}");
+        }
+        cart.ppu_write(0x0123, 0x5A);
+        assert_eq!(cart.ppu_read(0x0123), 0x5A);
+    }
+
+    #[test]
+    fn chr_rom_is_not_seeded_with_power_on_fill() {
+        // A CHR-ROM board still returns the image bytes, not the RAM fill.
+        let cart = Cartridge::from_ines(&synth_banked(2, 16, 8)).expect("cart");
+        assert_eq!(cart.ppu_read(0x0000), 0x80);
+        assert_eq!(cart.ppu_read(0x0400), 0x81);
     }
 
     #[test]

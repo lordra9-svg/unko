@@ -6,7 +6,7 @@
 
 use crate::apu::Apu;
 use crate::bus::CpuBus;
-use crate::cart::{CartError, Cartridge, Mirroring};
+use crate::cart::{CartError, Cartridge, Mirroring, WorkRam};
 use crate::clock::Timing;
 use crate::cpu::Cpu;
 use crate::ppu::{Ppu, PpuModel};
@@ -15,12 +15,105 @@ use crate::types::Cheat;
 #[cfg(feature = "debug")]
 use crate::types::DebugSpace;
 use crate::types::{AudioFilterModel, AudioQuality, AudioSource, PpuResetBehavior, RamClear};
+use std::io::Write;
 
 /// Largest accepted save-state blob.
 pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// CPU clock in Hz (NTSC).
 pub const CPU_HZ: f64 = 1_789_773.0;
+
+/// Diagnostic CPU bus logger using the ares probe line format.
+struct BusTrace {
+    writer: Box<dyn Write>,
+}
+
+impl BusTrace {
+    #[inline]
+    fn record_read(&mut self, address: u16, value: u8, pc: u16) {
+        // A diagnostic writer; a broken trace file must not stop emulation.
+        let _ = writeln!(self.writer, "R {address:04X} {value:02X} pc={pc:04X}");
+    }
+
+    #[inline]
+    fn record_write(&mut self, address: u16, value: u8, pc: u16) {
+        let _ = writeln!(self.writer, "W {address:04X} {value:02X} pc={pc:04X}");
+    }
+}
+
+/// Destination for the diagnostic MMC3 IRQ log.
+///
+/// `UNKO_MMC3_IRQ_LOG`, when set to a path, collects one line per MMC3
+/// counter-register write (`$C000`/`$C001`/`$E000`/`$E001`) and one per IRQ
+/// assertion, carrying the PPU position and the counter state:
+///
+/// ```text
+/// W <addr> <value> f=<frame> y=<scanline> x=<dot> latch=<n> cnt=<n> reload=<0|1> en=<0|1>
+/// IRQ f=<frame> y=<scanline> x=<dot> latch=<n> cnt=<n> reload=<0|1> en=<0|1>
+/// ```
+///
+/// The ares build has a matching `ARES_MMC3_IRQ_LOG` probe (position and
+/// counter only). Diagnostic only; nothing is recorded when the variable is
+/// unset.
+fn mmc3_irq_log(
+    kind: &str,
+    frame: u64,
+    scanline: u16,
+    dot: u16,
+    state: Option<(u8, u8, bool, bool)>,
+) {
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(log) = LOG
+        .get_or_init(|| {
+            std::env::var_os("UNKO_MMC3_IRQ_LOG")
+                .and_then(|path| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .ok()
+                })
+                .map(Mutex::new)
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let (latch, cnt, reload, en) = state.unwrap_or((0, 0, false, false));
+    if let Ok(mut log) = log.lock() {
+        let _ = writeln!(
+            log,
+            "{kind} f={frame} y={scanline} x={dot} latch={latch} cnt={cnt} reload={} en={}",
+            u8::from(reload),
+            u8::from(en),
+        );
+    }
+}
+
+/// Diagnostic per-instruction CPU cycle logger.
+///
+/// Emits `<instruction_index> <cpu_cycle> <PC hex>` at the start of every
+/// instruction, where `cpu_cycle` is the cumulative CPU cycle count since
+/// reset.
+struct CycleTrace {
+    writer: Box<dyn Write>,
+    /// Index written into the next line.
+    index: u64,
+}
+
+/// Size of one canonical frame-state record (see [`System::start_frame_state_dump`]).
+///
+/// The layout is documented on [`System::start_frame_state_dump`] and in the
+/// `unko trace --frame-state` help text.
+pub const FRAME_STATE_RECORD_LEN: usize = 2112;
+
+/// Diagnostic writer for canonical per-frame state records.
+struct FrameStateDump {
+    writer: Box<dyn Write>,
+    /// Index written into the next record.
+    frame: u32,
+}
 
 /// Per-CPU-cycle APU debug trace: `(cycle, APU channels + mix, expansion
 /// channels)`.
@@ -59,6 +152,18 @@ pub struct System {
     /// `start_expansion_trace` and `take_expansion_trace`.
     #[cfg(feature = "apu-trace")]
     expansion_trace: Option<Vec<(u64, u16, u8)>>,
+    /// Diagnostic: every CPU bus access in ares probe format. `None` unless
+    /// [`System::start_bus_trace`] was called, so the disabled path is one
+    /// `Option` check per access.
+    bus_trace: Option<BusTrace>,
+    /// Diagnostic: canonical per-frame state records. `None` unless
+    /// [`System::start_frame_state_dump`] was called, so the disabled path is
+    /// one `Option` check per frame.
+    frame_state: Option<FrameStateDump>,
+    /// Diagnostic: per-instruction CPU cycle lines. `None` unless
+    /// [`System::start_cycle_trace`] was called, so the disabled path is one
+    /// `Option` check per instruction.
+    cycle_trace: Option<CycleTrace>,
     strobe: bool,
     /// Famicom 3D shutter glasses attached (`$4016` bit 1 selects the field).
     stereo_enabled: bool,
@@ -768,6 +873,17 @@ impl System {
         Ok(Self::build(Cartridge::from_ines(rom)?, timing))
     }
 
+    /// Builds a system from an iNES image with a bus trace installed *before*
+    /// the reset sequence, so the trace begins with the reset reads.
+    pub fn from_ines_traced(rom: &[u8], trace: Box<dyn Write>) -> Result<Self, CartError> {
+        let timing = Self::header_timing(rom);
+        Ok(Self::build_traced(
+            Cartridge::from_ines(rom)?,
+            timing,
+            Some(trace),
+        ))
+    }
+
     /// Timing declared by an iNES / NES 2.0 header (NTSC when absent).
     fn header_timing(rom: &[u8]) -> Timing {
         if rom.len() >= 16 {
@@ -789,11 +905,29 @@ impl System {
         Ok(Self::from_cartridge(Cartridge::from_fds(image, bios)?))
     }
 
+    /// Builds a system from an FDS image with a bus trace installed *before*
+    /// the reset sequence, so the trace begins with the reset reads.
+    pub fn from_fds_traced(
+        image: &[u8],
+        bios: &[u8],
+        trace: Box<dyn Write>,
+    ) -> Result<Self, CartError> {
+        Ok(Self::build_traced(
+            Cartridge::from_fds(image, bios)?,
+            Timing::NTSC,
+            Some(trace),
+        ))
+    }
+
     fn from_cartridge(cart: Cartridge) -> Self {
         Self::build(cart, Timing::NTSC)
     }
 
     fn build(cart: Cartridge, timing: Timing) -> Self {
+        Self::build_traced(cart, timing, None)
+    }
+
+    fn build_traced(cart: Cartridge, timing: Timing, bus_trace: Option<Box<dyn Write>>) -> Self {
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
         let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
@@ -874,6 +1008,9 @@ impl System {
             exec_trace: None,
             #[cfg(feature = "apu-trace")]
             expansion_trace: None,
+            bus_trace: bus_trace.map(|writer| BusTrace { writer }),
+            frame_state: None,
+            cycle_trace: None,
             strobe: false,
             stereo_enabled: false,
             stereo_latch: false,
@@ -898,7 +1035,7 @@ impl System {
             audio_filters: AudioFilterModel::NesRf,
             channel_gains: [1.0; 6],
             audio_source: AudioSource::Both,
-            ram_clear: RamClear::Zero,
+            ram_clear: RamClear::Fill,
             ppu_reset: PpuResetBehavior::Famicom,
             #[cfg(feature = "cheats")]
             cheats: Vec::new(),
@@ -915,6 +1052,9 @@ impl System {
             cycle_count: 0,
             dma: None,
         };
+        // Power-on work RAM is undefined on real hardware; apply the
+        // configured fill so the boot state matches the reset policy.
+        system.apply_ram_clear();
         let header = system.cart.header();
         system.ppu.set_ppu_model(if system.is_vs_system() {
             PpuModel::from_vs_nibble(header.vs_ppu)
@@ -947,6 +1087,26 @@ impl System {
         system
     }
 
+    /// Applies the configured work-RAM fill policy.
+    fn apply_ram_clear(&mut self) {
+        match self.ram_clear {
+            RamClear::Keep => {}
+            RamClear::Zero => self.ram = [0; 0x800],
+            RamClear::Fill => self.ram = [0xFF; 0x800],
+            RamClear::Random => {
+                // Seed from the cartridge fingerprint so each image gets a
+                // different pattern while a recorded run stays reproducible.
+                let mut state = self.cart.fingerprint() ^ 0x5EED_1234_ABCD_EF01;
+                for byte in &mut self.ram {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *byte = (state >> 33) as u8;
+                }
+            }
+        }
+    }
+
     /// Resets the CPU and PPU without reloading the cartridge.
     pub fn reset(&mut self) {
         self.cart.soft_reset();
@@ -956,21 +1116,7 @@ impl System {
         self.apu = Apu::new();
         self.apu.set_channel_gains(self.channel_gains);
         self.resampler.reset();
-        match self.ram_clear {
-            RamClear::Keep => {}
-            RamClear::Zero => self.ram = [0; 0x800],
-            RamClear::Fill => self.ram = [0xFF; 0x800],
-            RamClear::Random => {
-                // Deterministic per ROM so a recorded run is reproducible.
-                let mut state = 0x5EED_1234_ABCD_EF01u64;
-                for byte in &mut self.ram {
-                    state = state
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    *byte = (state >> 33) as u8;
-                }
-            }
-        }
+        // Internal RAM is unchanged by a reset on real hardware.
         if self.ppu_reset == PpuResetBehavior::Nes {
             self.ppu.soft_reset_registers();
         }
@@ -1253,9 +1399,20 @@ impl System {
         self.audio_source = source;
     }
 
-    /// Selects the work-RAM fill applied by the next soft reset.
+    /// Selects the work-RAM fill policy applied at power-on and by
+    /// [`System::reload_work_ram`].
+    ///
+    /// A soft reset never rewrites work RAM; it is left byte-identical.
     pub fn set_ram_clear(&mut self, mode: RamClear) {
         self.ram_clear = mode;
+    }
+
+    /// Applies the current work-RAM fill policy to memory immediately.
+    ///
+    /// Used while configuring a freshly built system so the selected power-on
+    /// fill takes effect without running a full reset.
+    pub fn reload_work_ram(&mut self) {
+        self.apply_ram_clear();
     }
 
     /// Selects the PPU register behaviour on a soft reset.
@@ -1440,7 +1597,7 @@ impl System {
     #[cfg(feature = "save-states")]
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"UNKOST21");
+        out.extend_from_slice(b"UNKOST22");
         out.extend_from_slice(&self.cart.fingerprint().to_le_bytes());
         let mut cart_state = Vec::new();
         self.cart.save_state(&mut cart_state)?;
@@ -1494,7 +1651,7 @@ impl System {
         if data.len() > MAX_STATE_BYTES {
             return Err("save state is larger than the 64 MiB limit".into());
         }
-        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST21" {
+        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST22" {
             return Err("not an Unko state (bad magic/version)".into());
         }
         let fingerprint = u64::from_le_bytes(
@@ -1574,6 +1731,9 @@ impl System {
         if self.first_frame_pending {
             self.first_frame_pending = false;
             self.ppu.present();
+            self.record_frame_state();
+            #[cfg(feature = "debug")]
+            self.maybe_dump_ppu_state();
             return 0;
         }
         let start = self.ppu.frames;
@@ -1607,7 +1767,37 @@ impl System {
         }
         self.ppu.present();
         self.resampler.drain_into(&mut self.audio);
+        self.record_frame_state();
+        #[cfg(feature = "debug")]
+        self.maybe_dump_ppu_state();
         steps
+    }
+
+    /// Writes a byte-for-byte PPU memory dump when `UNKO_PPU_DUMP` is set.
+    ///
+    /// Diagnostic only, and off unless the variable names a path. The named
+    /// frame (`UNKO_PPU_DUMP_FRAME`, default 30) is selected by the completed
+    /// frame counter, the same counter `--frame-state` records, so the dump
+    /// lands on the same frame boundary as the ares `ARES_PPU_DUMP` probe.
+    /// Layout: 8192 bytes CHR, then the 2048-byte physical CIRAM page, then
+    /// 256 bytes OAM. CIRAM is `vram[0..0x800]`, the two physical pages a
+    /// horizontal/vertical mirroring board maps into `$2000-$2FFF`.
+    #[cfg(feature = "debug")]
+    fn maybe_dump_ppu_state(&self) {
+        let Some(path) = std::env::var_os("UNKO_PPU_DUMP") else {
+            return;
+        };
+        let target = std::env::var("UNKO_PPU_DUMP_FRAME")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(30);
+        if self.ppu.frames != target {
+            return;
+        }
+        let mut bytes = self.debug_chr();
+        bytes.extend_from_slice(&self.ppu.vram[..0x800]);
+        bytes.extend_from_slice(&self.ppu.oam);
+        let _ = std::fs::write(path, bytes);
     }
 
     /// The most recently rendered RGBA8 frame.
@@ -1660,6 +1850,133 @@ impl System {
     #[must_use]
     pub fn take_expansion_trace(&mut self) -> Vec<(u64, u16, u8)> {
         self.expansion_trace.take().unwrap_or_default()
+    }
+
+    /// Starts a diagnostic CPU bus trace in the ares probe format.
+    ///
+    /// Every CPU read writes `R ADDR VV pc=PC` (the value actually returned)
+    /// and every CPU write writes `W ADDR VV pc=PC` (the value written), all
+    /// uppercase hex. The PC is the instruction PC. Nothing is recorded until
+    /// this is called, so the disabled path costs one `Option` check per bus
+    /// access. Call [`System::finish_bus_trace`] to flush the writer.
+    pub fn start_bus_trace(&mut self, writer: Box<dyn Write>) {
+        self.bus_trace = Some(BusTrace { writer });
+    }
+
+    /// Flushes and stops the bus trace started by [`System::start_bus_trace`].
+    pub fn finish_bus_trace(&mut self) -> std::io::Result<()> {
+        if let Some(mut trace) = self.bus_trace.take() {
+            trace.writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Starts a diagnostic dump of the canonical per-frame state record.
+    ///
+    /// At the end of every [`System::run_frame`] one fixed-size record is
+    /// appended. The record is little-endian, 2112 bytes, with no padding:
+    ///
+    /// ```text
+    /// offset  size  field
+    /// 0       4     magic "FST1"
+    /// 4       4     frame index (u32)
+    /// 8       2048  CPU work RAM $0000-$07FF
+    /// 2056    32    palette RAM $3F00-$3F1F
+    /// 2088    1     canonical ctrl (bits 7-2 of $2000, bits 1-0 loopy-t nametable)
+    /// 2089    1     PPU $2001 shadow (mask)
+    /// 2090    1     PPU $2002 shadow (status, as last exposed)
+    /// 2091    1     loopy-t fine Y (bits 12-14)
+    /// 2092    1     PPU $2006 loopy-v low byte
+    /// 2093    1     PPU $2006 loopy-t high byte
+    /// 2094    1     mirroring mode (0=one-low,1=one-high,2=vertical,3=horizontal)
+    /// 2095    1     CPU stack pointer (SP)
+    /// 2096    16    reserved, zero
+    /// ```
+    ///
+    /// The register fields are chosen so ares can produce the same quantity.
+    /// `ctrl` bits 7-2 are the last `$2000` write and bits 1-0 come from the
+    /// loopy-t nametable (`t >> 10`), because ares stores the `$2006` address
+    /// writes in the same nametable field; see the equivalence table in
+    /// `tools/ares-nes-accuracy/README.md`.
+    ///
+    /// Nothing is recorded until this is called, so the disabled path costs one
+    /// `Option` check per frame. Call [`System::finish_frame_state_dump`] to
+    /// flush the writer.
+    pub fn start_frame_state_dump(&mut self, writer: Box<dyn Write>) {
+        self.frame_state = Some(FrameStateDump { writer, frame: 0 });
+    }
+
+    /// Flushes and stops the dump started by [`System::start_frame_state_dump`].
+    pub fn finish_frame_state_dump(&mut self) -> std::io::Result<()> {
+        if let Some(mut dump) = self.frame_state.take() {
+            dump.writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Starts a diagnostic per-instruction CPU cycle trace.
+    ///
+    /// At the start of every executed instruction one line is written:
+    ///
+    /// ```text
+    /// <instruction_index> <cpu_cycle> <PC hex 4>
+    /// ```
+    ///
+    /// `cpu_cycle` is the cumulative CPU cycle count since reset at the start
+    /// of the instruction. Nothing is recorded until this is called, so the
+    /// disabled path costs one `Option` check per instruction. Call
+    /// [`System::finish_cycle_trace`] to flush the writer.
+    pub fn start_cycle_trace(&mut self, writer: Box<dyn Write>) {
+        self.cycle_trace = Some(CycleTrace { writer, index: 0 });
+    }
+
+    /// Flushes and stops the trace started by [`System::start_cycle_trace`].
+    pub fn finish_cycle_trace(&mut self) -> std::io::Result<()> {
+        if let Some(mut trace) = self.cycle_trace.take() {
+            trace.writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Appends one canonical record when a frame-state dump is active.
+    ///
+    /// A diagnostic writer; a broken output file must not stop emulation, so
+    /// write errors are ignored (as with the bus trace).
+    fn record_frame_state(&mut self) {
+        if self.frame_state.is_none() {
+            return;
+        }
+        let mut record = [0u8; FRAME_STATE_RECORD_LEN];
+        record[0..4].copy_from_slice(b"FST1");
+        let frame = self.frame_state.as_ref().map_or(0, |dump| dump.frame);
+        record[4..8].copy_from_slice(&frame.to_le_bytes());
+        record[8..8 + 0x800].copy_from_slice(&self.ram);
+        record[2056..2088].copy_from_slice(&self.ppu.palette);
+        // Canonical ctrl: bits 7-2 are the last $2000 write; bits 1-0 are the
+        // loopy-t nametable, the only quantity ares keeps for the low bits
+        // (ares folds $2006 address writes into the same register).
+        record[2088] = (self.ppu.ctrl & 0xFC) | (((self.ppu.t >> 10) & 3) as u8);
+        record[2089] = self.ppu.mask;
+        record[2090] = self.ppu.status;
+        // Fine Y is the vertical scroll latch (bits 12-14 of loopy t).
+        record[2091] = ((self.ppu.t >> 12) & 7) as u8;
+        record[2092] = (self.ppu.v & 0xFF) as u8;
+        record[2093] = ((self.ppu.t >> 8) & 0xFF) as u8;
+        record[2094] = match self.cart.mirroring() {
+            Mirroring::SingleLower => 0,
+            Mirroring::SingleUpper => 1,
+            Mirroring::Vertical => 2,
+            Mirroring::Horizontal => 3,
+            // Four-screen has no code in the canonical 0..=3 set; it is
+            // recorded as horizontal and documented as such.
+            Mirroring::FourScreen => 3,
+        };
+        // The raw 6502 stack pointer, distinct from reconstructible PPU state.
+        record[2095] = self.cpu.registers.sp;
+        if let Some(dump) = &mut self.frame_state {
+            let _ = dump.writer.write_all(&record);
+            dump.frame = frame.wrapping_add(1);
+        }
     }
 
     /// Current audio sample rate.
@@ -2267,7 +2584,18 @@ impl System {
         // MMC3-family counters clock on filtered PPU A12 edges, including
         // manual $2006/$2007 address changes while rendering is disabled.
         if self.has_mmc3_a12 {
+            let irq_before = self.cart.irq_line();
             self.cart.sync_a12();
+            // Diagnostic MMC3 IRQ probe; off unless UNKO_MMC3_IRQ_LOG is set.
+            if !irq_before && self.cart.irq_line() {
+                mmc3_irq_log(
+                    "IRQ",
+                    self.ppu.frames,
+                    self.ppu.scanline,
+                    self.ppu.dot,
+                    self.cart.mmc3_irq_state(),
+                );
+            }
         }
     }
 
@@ -2407,9 +2735,14 @@ impl System {
                 }
             }
             0x6000..=0x7FFF => {
-                if self.cart.prg_ram().is_empty() && !self.cart.prg_rom_at_6000() {
-                    self.open_bus
-                } else {
+                // Mirror the CPU read path: consult the mapper's work-RAM
+                // capability as well, so boards that keep the window in a
+                // private field still drive DMA reads. `WorkRam::None` boards
+                // keep today's behaviour exactly.
+                let drives_window = !self.cart.prg_ram().is_empty()
+                    || self.cart.prg_rom_at_6000()
+                    || self.cart.work_ram() != WorkRam::None;
+                if drives_window {
                     if self
                         .cart
                         .ram_read_window()
@@ -2419,6 +2752,8 @@ impl System {
                         self.cart.latch_cpu_ram(address, &ram);
                     }
                     self.cart.cpu_read(address)
+                } else {
+                    self.open_bus
                 }
             }
             0x8000..=0xFFFF => {
@@ -2472,6 +2807,9 @@ impl CpuBus for System {
             let value = self.ram[usize::from(address) & 0x07FF];
             self.open_bus = value;
             self.internal_bus = value;
+            if let Some(trace) = &mut self.bus_trace {
+                trace.record_read(address, value, self.cpu_pc);
+            }
             return value;
         }
         let mut drives_bus = true;
@@ -2517,10 +2855,17 @@ impl CpuBus for System {
                 }
             }
             0x6000..=0x7FFF => {
-                if self.cart.prg_ram().is_empty() && !self.cart.prg_rom_at_6000() {
-                    self.open_bus
-                } else {
+                // Consult the mapper's work-RAM capability as well: boards
+                // that keep the window in a private field (and so expose no
+                // `prg_ram()`) still drive the bus. `WorkRam::None` boards keep
+                // today's behaviour exactly.
+                let drives_window = !self.cart.prg_ram().is_empty()
+                    || self.cart.prg_rom_at_6000()
+                    || self.cart.work_ram() != WorkRam::None;
+                if drives_window {
                     self.cart.cpu_read(address)
+                } else {
+                    self.open_bus
                 }
             }
             0x8000..=0xFFFF => {
@@ -2533,6 +2878,9 @@ impl CpuBus for System {
             self.open_bus = value;
             self.internal_bus = value;
         }
+        if let Some(trace) = &mut self.bus_trace {
+            trace.record_read(address, value, self.cpu_pc);
+        }
         value
     }
 
@@ -2544,6 +2892,9 @@ impl CpuBus for System {
             self.ram[usize::from(address) & 0x07FF] = value;
             self.open_bus = value;
             self.internal_bus = value;
+            if let Some(trace) = &mut self.bus_trace {
+                trace.record_write(address, value, self.cpu_pc);
+            }
             return;
         }
         match address {
@@ -2647,8 +2998,23 @@ impl CpuBus for System {
                 if let Some(trace) = &mut self.expansion_trace {
                     trace.push((self.cycle_count, address, value));
                 }
+                // Diagnostic MMC3 IRQ probe; off unless UNKO_MMC3_IRQ_LOG is
+                // set. $C000/$C001/$E000/$E001 are the counter latch, reload
+                // and enable registers.
+                let irq_log = (self.has_mmc3_a12
+                    && matches!(address & 0xE001, 0xC000 | 0xC001 | 0xE000 | 0xE001))
+                .then_some((self.ppu.frames, self.ppu.scanline, self.ppu.dot));
                 self.cart.set_cpu_cycle(self.cycle_count);
                 self.cart.cpu_write(address, value);
+                if let Some((frame, scanline, dot)) = irq_log {
+                    mmc3_irq_log(
+                        &format!("W {address:04X} {value:02X}"),
+                        frame,
+                        scanline,
+                        dot,
+                        self.cart.mmc3_irq_state(),
+                    );
+                }
                 // FDS $4025 (and the equivalent board windows) change the
                 // nametable arrangement mid-frame; hardware applies it to the
                 // next PPU access, so it cannot wait for the per-frame sync.
@@ -2663,6 +3029,9 @@ impl CpuBus for System {
         }
         self.open_bus = value;
         self.internal_bus = value;
+        if let Some(trace) = &mut self.bus_trace {
+            trace.record_write(address, value, self.cpu_pc);
+        }
     }
 
     fn tick(&mut self) {}
@@ -2689,6 +3058,15 @@ impl CpuBus for System {
 
     fn set_cpu_pc(&mut self, pc: u16) {
         self.cpu_pc = pc;
+        if let Some(trace) = &mut self.cycle_trace {
+            // A diagnostic writer; a broken trace file must not stop emulation.
+            let _ = writeln!(
+                trace.writer,
+                "{} {} {:04X}",
+                trace.index, self.cycle_count, pc
+            );
+            trace.index += 1;
+        }
     }
 
     fn dma_event(&self) -> bool {
@@ -2732,6 +3110,119 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cycle_trace_writes_one_line_per_instruction() {
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.start_cycle_trace(Box::new(sink));
+        system.run_frame();
+        system.run_frame();
+        system.finish_cycle_trace().expect("flush");
+        let text = String::from_utf8(handle.0.lock().unwrap().clone()).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty());
+        let mut previous_cycle = 0u64;
+        for (expected, line) in lines.iter().enumerate() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 3, "line {line:?}");
+            let index: u64 = fields[0].parse().expect("index");
+            assert_eq!(index, expected as u64);
+            let cycle: u64 = fields[1].parse().expect("cycle");
+            let pc = u16::from_str_radix(fields[2], 16).expect("pc");
+            assert_eq!(fields[2].len(), 4);
+            assert!(cycle >= previous_cycle);
+            previous_cycle = cycle;
+            let _ = pc;
+        }
+    }
+
+    #[test]
+    fn frame_state_dump_writes_canonical_records() {
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.start_frame_state_dump(Box::new(sink));
+        system.run_frame();
+        system.run_frame();
+        system.finish_frame_state_dump().expect("flush");
+        let bytes = handle.0.lock().unwrap().clone();
+        assert_eq!(bytes.len(), 2 * FRAME_STATE_RECORD_LEN);
+        for frame in 0..2u32 {
+            let record =
+                &bytes[frame as usize * FRAME_STATE_RECORD_LEN..][..FRAME_STATE_RECORD_LEN];
+            assert_eq!(&record[0..4], b"FST1");
+            assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), frame);
+            // Offset 2095 is the CPU stack pointer, not reserved.
+            assert_ne!(record[2095], 0);
+            // The reserved tail after the stack pointer is always zero.
+            assert!(record[2096..].iter().all(|byte| *byte == 0));
+        }
+        // The last record carries the current work RAM and stack pointer.
+        let last = &bytes[FRAME_STATE_RECORD_LEN..];
+        assert_eq!(&last[8..8 + 0x800], &system.ram[..]);
+        assert_eq!(last[2095], system.cpu.registers.sp);
+    }
+
+    #[test]
+    fn frame_state_ctrl_uses_loopy_t_nametable() {
+        // Canonical ctrl keeps bits 7-2 of $2000 and takes bits 1-0 from the
+        // loopy-t nametable, the only low-bit quantity ares records.
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.start_frame_state_dump(Box::new(sink));
+        system.ppu.ctrl = 0xF0;
+        system.ppu.t = 0x0C00; // nametable bits 10-11 set, no fine Y
+        system.record_frame_state();
+        let bytes = handle.0.lock().unwrap().clone();
+        assert_eq!(bytes.len(), FRAME_STATE_RECORD_LEN);
+        assert_eq!(bytes[2088], 0xF3);
+    }
+
+    #[test]
+    fn traced_constructor_logs_the_reset_sequence() {
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system =
+            System::from_ines_traced(&synthetic_nrom(0), Box::new(sink)).expect("load");
+        system.finish_bus_trace().expect("flush");
+        let text = String::from_utf8(handle.0.lock().unwrap().clone()).expect("utf-8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() >= 7, "too few reset reads: {lines:?}");
+        assert!(
+            lines[0].starts_with("R 0000"),
+            "first record was not the reset read: {:?}",
+            lines[0]
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("R FFFC"))
+                .count(),
+            1,
+            "the reset vector read must appear exactly once: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("R FFFD")),
+            "the reset vector high byte read is missing: {lines:?}"
+        );
+    }
 
     #[test]
     fn boots_an_nrom_and_renders_a_frame() {
@@ -2811,6 +3302,61 @@ mod tests {
         let normal = system.ppu.debug_pixel(200, 0);
         assert_eq!(split, system.ppu.debug_palette(3), "split region wrong");
         assert_eq!(normal, system.ppu.debug_palette(0), "normal region wrong");
+    }
+
+    #[test]
+    fn mmc5_5204_reports_in_frame_and_clears_irq() {
+        // A mapper-5 frame whose PPU state we drive directly so the `$5204`
+        // status bits can be checked independently of the CPU.
+        let prg_len = 128 * 1024;
+        let mut rom = vec![0u8; 16 + prg_len];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 8;
+        rom[5] = 0; // CHR RAM.
+        rom[6] = 0x50; // Mapper 5.
+        for byte in &mut rom[16..] {
+            *byte = 0xEA;
+        }
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 5);
+
+        // Rendering enabled on a visible scanline: bit 6 asserts.
+        system.ppu.mask = 0x1E;
+        system.ppu.scanline = 0;
+        system.ppu.dot = 0;
+        system.ppu.step_dot();
+        assert_ne!(
+            CpuBus::read(&mut system, 0x5204) & 0x40,
+            0,
+            "in-frame bit clear while rendering the visible frame"
+        );
+
+        // Vblank: bit 6 clears.
+        system.ppu.scanline = 241;
+        system.ppu.step_dot();
+        assert_eq!(
+            CpuBus::read(&mut system, 0x5204) & 0x40,
+            0,
+            "in-frame bit set during vblank"
+        );
+
+        // Pending IRQ lives in bit 7 and a read clears it.
+        system.ppu.scanline = 0;
+        system.ppu.step_dot();
+        system.cart.cpu_write(0x5203, 0); // coincidence 0
+        system.cart.cpu_write(0x5204, 0x80); // enable, counter = 0
+        system.cart.clock_scanline();
+        assert!(system.cart.irq_line(), "IRQ did not fire");
+        assert_ne!(
+            CpuBus::read(&mut system, 0x5204) & 0x80,
+            0,
+            "pending IRQ not in bit 7"
+        );
+        assert_eq!(
+            CpuBus::read(&mut system, 0x5204) & 0x80,
+            0,
+            "reading $5204 did not clear the pending IRQ"
+        );
     }
 
     #[test]
@@ -3163,7 +3709,7 @@ mod tests {
     }
 
     #[test]
-    fn soft_reset_applies_ram_clear_and_ppu_behavior() {
+    fn reload_applies_ram_clear_and_soft_reset_keeps_ppu_behavior() {
         let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
         system.ram[0x10] = 0xAB;
         system.ppu.ctrl = 0x90;
@@ -3177,21 +3723,83 @@ mod tests {
         assert_eq!(system.ppu.mask, 0x1E);
 
         system.set_ram_clear(RamClear::Zero);
-        system.reset();
+        system.reload_work_ram();
         assert_eq!(system.ram[0x10], 0);
 
         system.set_ram_clear(RamClear::Fill);
-        system.reset();
+        system.reload_work_ram();
         assert_eq!(system.ram[0x10], 0xFF);
 
         system.set_ram_clear(RamClear::Random);
-        system.reset();
+        system.reload_work_ram();
         assert!(system.ram.iter().any(|byte| *byte != 0));
 
         system.set_ppu_reset_behavior(PpuResetBehavior::Nes);
         system.reset();
         assert_eq!(system.ppu.ctrl, 0);
         assert_eq!(system.ppu.mask, 0);
+    }
+
+    #[test]
+    fn soft_reset_preserves_work_ram() {
+        // Sentinel bytes the fill would never produce, so a refill during the
+        // reset is detected even though the fill itself is deterministic.
+        let sentinels = [(0x000usize, 0x5A), (0x100, 0xC3), (0x7FF, 0x3C)];
+        for mode in [RamClear::Random, RamClear::Zero, RamClear::Fill] {
+            let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+            system.set_ram_clear(mode);
+            system.reload_work_ram();
+            for (index, value) in sentinels {
+                system.ram[index] = value;
+            }
+            system.reset();
+            for (index, value) in sentinels {
+                assert_eq!(
+                    system.ram[index], value,
+                    "soft reset rewrote work RAM at {index:#05X} for {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_work_ram_fill_is_ff_at_power_on() {
+        // ares fills every allocated RAM region with `0xFF` at power-on, so
+        // the default policy must too.
+        let system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        assert_eq!(system.ram_clear, RamClear::Fill);
+        assert_eq!(
+            system.ram, [0xFF; 0x800],
+            "power-on work RAM should be filled with $FF"
+        );
+    }
+
+    #[test]
+    fn random_work_ram_is_deterministic_per_rom() {
+        let rom = synthetic_nrom(0);
+        let mut first = System::from_ines(&rom).expect("load");
+        first.set_ram_clear(RamClear::Random);
+        first.reload_work_ram();
+        let mut second = System::from_ines(&rom).expect("load");
+        second.set_ram_clear(RamClear::Random);
+        second.reload_work_ram();
+        assert_eq!(first.ram_clear, RamClear::Random);
+        assert_eq!(
+            first.ram, second.ram,
+            "same ROM must replay the same power-on fill"
+        );
+        assert!(
+            first.ram.iter().any(|byte| *byte != 0 && *byte != 0xFF),
+            "the random fill should not look like a constant fill"
+        );
+
+        let mut other = System::from_ines(&synthetic_nrom(1)).expect("load");
+        other.set_ram_clear(RamClear::Random);
+        other.reload_work_ram();
+        assert_ne!(
+            first.ram, other.ram,
+            "different ROMs must not share the same fill"
+        );
     }
 
     #[test]
@@ -3561,6 +4169,120 @@ mod tests {
         }
         // The upper half then uses 4 KiB bank 6 = 1 KiB bank 24 (0x98).
         assert_eq!(system.ppu.chr[0x1000], 0x98);
+    }
+
+    #[test]
+    fn fme7_chr_bank_write_refreshes_the_pattern_window_mid_frame() {
+        // Hebereke switches its eight 1 KiB CHR banks from a CPU-cycle IRQ at
+        // scanline ~160 so the playfield/logo below the split uses a different
+        // tile set. The FME-7 takes the bank number on the parameter register
+        // ($A000-$BFFF) after selecting command $0-$7, and the renderer reads
+        // its own `ppu.chr` copy, so that copy must refresh right away rather
+        // than once per frame.
+        let rom = crate::cart::tests::synth_banked(69, 128, 128);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 69);
+        // `synth_banked` fills 1 KiB CHR bank N with `0x80 | N`; all slots
+        // start at bank 0.
+        assert_eq!(system.ppu.chr[0], 0x80);
+        assert_eq!(system.ppu.chr[0x1000], 0x80);
+
+        // Command $0 selects CHR bank 0; the parameter lands in the PPU copy.
+        CpuBus::write(&mut system, 0x8000, 0x00);
+        CpuBus::write(&mut system, 0xA000, 0x05);
+        assert_eq!(
+            system.ppu.chr[0], 0x85,
+            "CHR bank 0 must be visible at once"
+        );
+
+        // Command $4 selects the PPU $1000 slot independently.
+        CpuBus::write(&mut system, 0x8000, 0x04);
+        CpuBus::write(&mut system, 0xA000, 0x09);
+        assert_eq!(
+            system.ppu.chr[0x1000], 0x89,
+            "CHR bank 4 must be visible at once"
+        );
+        assert_eq!(system.ppu.chr[0], 0x85, "earlier slot unchanged");
+
+        // A PRG-bank parameter must not be mistaken for a CHR change; it still
+        // leaves the pattern window intact.
+        CpuBus::write(&mut system, 0x8000, 0x09);
+        CpuBus::write(&mut system, 0xA000, 0x02);
+        assert_eq!(system.ppu.chr[0], 0x85);
+        assert_eq!(system.ppu.chr[0x1000], 0x89);
+    }
+
+    #[test]
+    fn taito48_chr_bank_write_refreshes_the_pattern_window_mid_frame() {
+        // The Flintstones title screen switches the CHR registers at scanline
+        // ~120 from an IRQ so the logo above the split and the copyright text
+        // below it use different tile sets. The renderer reads its own
+        // `ppu.chr` copy, so those writes must refresh it at once instead of
+        // once per frame.
+        let rom = crate::cart::tests::synth_banked(48, 128, 256);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 48);
+        // `synth_banked` fills 1 KiB CHR bank N with `0x80 | (N & 0x7F)`.
+        // Taito48 powers on with 2 KiB slots 0/1 and 1 KiB slots 4/5/6/7.
+        assert_eq!(system.ppu.chr[0x0000], 0x80);
+        assert_eq!(system.ppu.chr[0x1000], 0x84);
+
+        // $8002 selects the 2 KiB bank for $0000-$07FF: value 0x10 is 1 KiB
+        // bank 32, so both halves of the slot update immediately.
+        CpuBus::write(&mut system, 0x8002, 0x10);
+        assert_eq!(system.ppu.chr[0x0000], 0xA0);
+        assert_eq!(system.ppu.chr[0x0400], 0xA1);
+
+        // $A000 selects the 1 KiB bank at $1000.
+        CpuBus::write(&mut system, 0xA000, 0x20);
+        assert_eq!(system.ppu.chr[0x1000], 0xA0);
+        assert_eq!(system.ppu.chr[0x1400], 0x85, "other slot unchanged");
+
+        // A PRG-bank write ($8000/$8001) must not be treated as a CHR change.
+        CpuBus::write(&mut system, 0x8000, 0x02);
+        assert_eq!(system.ppu.chr[0x0000], 0xA0);
+        assert_eq!(system.ppu.chr[0x1000], 0xA0);
+    }
+
+    #[test]
+    fn taito80_mirror_register_selects_the_ciram_line() {
+        // Taito X1-005 $7EF6 bit 0 selects the CIRAM address line: 0 drives
+        // CIRAM A10 from PPU A11 ($2000 == $2400), 1 drives it from PPU A10
+        // ($2000 == $2800) (NESdev, Taito X1-005). The register previously
+        // selected the opposite variant, so a title that scrolled a
+        // $2800-based nametable rendered the empty page.
+        let rom = crate::cart::tests::synth_banked(80, 128, 256);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 80);
+        system.ppu.end_warmup();
+
+        let write_nt = |system: &mut System, addr: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let read_nt = |system: &mut System, addr: u16| -> u8 {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            let _ = CpuBus::read(system, 0x2007); // start the buffered read
+            system.ppu.step_dots(8);
+            CpuBus::read(system, 0x2007)
+        };
+
+        // bit 0 = 1: A10 selects, so $2000 and $2800 alias; $2400 is separate.
+        CpuBus::write(&mut system, 0x7EF6, 0x01);
+        write_nt(&mut system, 0x2000, 0x11);
+        write_nt(&mut system, 0x2400, 0x22);
+        assert_eq!(read_nt(&mut system, 0x2800), 0x11, "$2800 aliases $2000");
+        assert_eq!(read_nt(&mut system, 0x2400), 0x22, "$2400 is independent");
+
+        // bit 0 = 0: A11 selects, so $2400 aliases $2000 and $2800 is separate.
+        CpuBus::write(&mut system, 0x7EF6, 0x00);
+        write_nt(&mut system, 0x2000, 0x33);
+        assert_eq!(read_nt(&mut system, 0x2400), 0x33, "$2400 aliases $2000");
+        write_nt(&mut system, 0x2800, 0x44);
+        assert_eq!(read_nt(&mut system, 0x2800), 0x44);
+        assert_ne!(read_nt(&mut system, 0x2000), 0x44, "$2800 is independent");
     }
 
     #[test]
@@ -4048,7 +4770,7 @@ mod tests {
     fn state_magic_is_current() {
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let state = system.save_state().expect("state");
-        assert_eq!(&state[..8], b"UNKOST21");
+        assert_eq!(&state[..8], b"UNKOST22");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         restored.load_state(&state).expect("restore");
     }
@@ -4624,6 +5346,48 @@ mod tests {
     }
 
     #[cfg(feature = "save-states")]
+    #[test]
+    fn save_state_preserves_the_presented_frame() {
+        let rom = synthetic_nrom(0);
+        let mut system = System::from_ines(&rom).expect("load");
+        system.ppu.set_index_recording(true);
+        for _ in 0..30 {
+            system.run_frame();
+        }
+        let presented = system.video().to_vec();
+        let presented_indices = system.ppu.video_indices().to_vec();
+        assert_eq!(presented.len(), 256 * 240 * 4);
+        assert_eq!(presented_indices.len(), 256 * 240);
+
+        // Move the live buffer away from the latched frame the way a CPU
+        // instruction crossing the frame boundary does: write a new backdrop
+        // colour and compose a few pixels of the next frame. `video()` must
+        // still report the completed frame.
+        system.ppu.write_register(6, 0x3F);
+        system.ppu.write_register(6, 0x00);
+        system.ppu.write_register(7, 0x30);
+        // Re-writing PPUMASK refreshes the RGB palette cache, then the dots
+        // compose the new backdrop colour into the live buffer.
+        system.ppu.write_register(1, 0x00);
+        system.ppu.step_dots(20);
+
+        let saved = system.save_state().expect("save");
+        eprintln!("state size: {} bytes", saved.len());
+        let mut restored = System::from_ines(&rom).expect("fresh system");
+        restored.load_state(&saved).expect("restore");
+        assert_eq!(
+            restored.video(),
+            presented.as_slice(),
+            "restore returned the live frame instead of the presented one"
+        );
+        assert_eq!(
+            restored.ppu.video_indices(),
+            presented_indices.as_slice(),
+            "restore returned the live indices instead of the presented ones"
+        );
+    }
+
+    #[cfg(feature = "save-states")]
     fn banked_rom(mapper: u16) -> Vec<u8> {
         let prg_len = 256 * 1024;
         let chr_len = 128 * 1024;
@@ -4668,6 +5432,178 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A mapper-N image whose PRG is a `JMP $8000` loop with a valid reset
+    /// vector, so the reset sequence settles without side effects. CHR is
+    /// 8 KiB of ROM, which keeps MMC1's SNROM PRG-RAM gate out of the way.
+    fn synthetic_mapper(mapper: u8, prg_kib: usize) -> Vec<u8> {
+        let prg_len = prg_kib * 1024;
+        let mut rom = vec![0u8; 16 + prg_len + 8 * 1024];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = (prg_len / (16 * 1024)) as u8;
+        rom[5] = 1;
+        rom[6] = mapper << 4;
+        rom[7] = mapper & 0xF0;
+        for byte in &mut rom[16..16 + prg_len] {
+            *byte = 0xEA;
+        }
+        rom[16] = 0x4C;
+        rom[17] = 0x00;
+        rom[18] = 0x80;
+        let vector = 16 + prg_len - 4;
+        rom[vector] = 0x00;
+        rom[vector + 1] = 0x80;
+        rom
+    }
+
+    #[test]
+    fn ram_write_sets_open_bus_latch_for_empty_prg_ram_window() {
+        // NROM has no PRG RAM, so $6000-$7FFF floats to the CPU open bus.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x0042, 0xAB);
+        assert_eq!(
+            system.read(0x6000),
+            0xAB,
+            "a $6000 read with no PRG RAM must return the latched byte"
+        );
+    }
+
+    #[test]
+    fn taito80_window_ram_reaches_the_cpu_bus() {
+        // Mapper 80 keeps its 128-byte RAM in a private field and exposes no
+        // `prg_ram()`, so the window previously never reached the mapper.
+        let mut system = System::from_ines(&synthetic_mapper(80, 128)).expect("load");
+        // Taito X1-005 enables the window RAM only when $A3 is written to $7EF8.
+        system.write(0x7EF8, 0xA3);
+        system.write(0x7F00, 0x5A);
+        // Latch a different byte so a passing read cannot be the open bus.
+        system.write(0x0000, 0x33);
+        assert_eq!(
+            system.read(0x7F00),
+            0x5A,
+            "Taito80's 128-byte window RAM must drive $7F00"
+        );
+    }
+
+    #[test]
+    fn work_ram_none_keeps_the_window_on_open_bus() {
+        // NROM reports `WorkRam::None`, so the additive routing must be a
+        // no-op: $6000 still floats to the last byte on the CPU bus.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x0000, 0xAB);
+        assert_eq!(
+            system.read(0x6000),
+            0xAB,
+            "a WorkRam::None board must still return the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn taito80_window_ram_reaches_dma_reads() {
+        // Same dead window as the CPU path: mapper 80 keeps its RAM in a
+        // private field, so `dma_read` must route through the mapper too.
+        let mut system = System::from_ines(&synthetic_mapper(80, 128)).expect("load");
+        system.write(0x7EF8, 0xA3);
+        system.write(0x7F00, 0x5A);
+        // Latch a different byte so a passing read cannot be the open bus.
+        system.write(0x0000, 0x33);
+        assert_eq!(
+            system.dma_read(0x7F00),
+            0x5A,
+            "Taito80's window RAM must also drive DMA reads of $7F00"
+        );
+    }
+
+    #[test]
+    fn work_ram_none_keeps_the_dma_window_on_open_bus() {
+        // NROM reports `WorkRam::None`, so the DMA routing must stay a no-op
+        // and `$6000` still floats to the last byte on the CPU bus.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x0000, 0xAB);
+        assert_eq!(
+            system.dma_read(0x6000),
+            0xAB,
+            "a WorkRam::None board must still return the open-bus latch on DMA reads"
+        );
+    }
+
+    #[test]
+    fn cartridge_write_sets_open_bus_latch() {
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        // NROM ignores writes to $8000, but the CPU bus still latches the byte.
+        system.write(0x8000, 0x5C);
+        assert_eq!(
+            system.read(0x6000),
+            0x5C,
+            "a cartridge write must update the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn a_driven_read_updates_open_bus_latch() {
+        // MMC1 exposes 8 KiB of PRG RAM, so $6000 is driven by the cartridge.
+        let mut system = System::from_ines(&synthetic_mapper(1, 32)).expect("load");
+        system.write(0x6000, 0x77); // PRG RAM[0] = 0x77
+        system.write(0x0042, 0x11); // latch is now 0x11, PRG RAM untouched
+        assert_eq!(system.read(0x6000), 0x77, "PRG RAM drives $6000");
+        assert_eq!(
+            system.open_bus, 0x77,
+            "a driven read must latch the byte it drove"
+        );
+    }
+
+    #[test]
+    fn sequential_reads_leave_last_byte_on_the_bus() {
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        let rom_byte = system.read(0x8000);
+        // The synthetic image starts $8000 with a JMP, but the test only
+        // requires that the next floating read returns whatever it just read.
+        assert_eq!(
+            system.read(0x6000),
+            rom_byte,
+            "$6000 must float to the last byte read"
+        );
+    }
+
+    #[test]
+    fn prg_ram_window_returns_ram_not_open_bus() {
+        let mut system = System::from_ines(&synthetic_mapper(1, 32)).expect("load");
+        system.write(0x6000, 0x33); // PRG RAM[0]
+        system.write(0x0042, 0xAB); // open-bus latch is now 0xAB
+        assert_eq!(
+            system.read(0x6000),
+            0x33,
+            "PRG RAM contents must win over the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn ppu_register_write_sets_open_bus_latch() {
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x2000, 0x3C);
+        assert_eq!(
+            system.read(0x6000),
+            0x3C,
+            "a $2000-$3FFF write must update the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn controller_read_characterisation_drives_the_latch() {
+        // CHARACTERISATION ONLY: this pins what the current code does. A real
+        // $4016 controller read only drives the low data bits; whether that
+        // should replace the whole open-bus latch is a hardware question this
+        // test does not settle. Do not treat this assertion as hardware fact.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.write(0x0042, 0xAB);
+        let pad = system.read(0x4016);
+        assert_eq!(
+            system.read(0x6000),
+            pad,
+            "current code lets $4016 update the open-bus latch"
+        );
+        assert_eq!(system.open_bus, pad, "and the latch holds the pad byte");
     }
 
     #[cfg(feature = "save-states")]

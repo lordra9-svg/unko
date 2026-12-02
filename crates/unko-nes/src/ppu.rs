@@ -19,6 +19,18 @@ pub const STATUS_SPRITE0: u8 = 0x40;
 /// Sprite overflow.
 pub const STATUS_OVERFLOW: u8 = 0x20;
 
+/// Power-on contents of the 32-byte palette (CGRAM).
+///
+/// These are the reference core's documented power-on palette values. NES
+/// palette RAM is undefined at power-on on real hardware, so this is a
+/// convention choice that aligns unko with the oracle. Source:
+/// `ares/fc/ppu/ppu.hpp`, `PPU::cgramBootValue`, applied by `PPU::power` as
+/// `memory::copy(cgram.data(), cgramBootValue, 32)`.
+pub const CGRAM_BOOT: [u8; 32] = [
+    0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D, 0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+    0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14, 0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+];
+
 /// CHR latch state for MMC2/MMC4 (mappers 9 and 10).
 ///
 /// The four registers select a 4 KiB bank per pattern table and latch:
@@ -128,6 +140,8 @@ pub struct Ppu {
     hybrid: Option<Rc<RefCell<HybridChr>>>,
     /// Shared MMC5 state (ExRAM/nametables/CHR map).
     mmc5_aux: Option<Rc<RefCell<Mmc5Aux>>>,
+    /// Cached MMC5 in-frame flag so the shared state is only touched on change.
+    mmc5_in_frame: bool,
     /// Shared Namco 163 nametable state (mapper 19).
     n163_nt: Option<Rc<RefCell<N163Nt>>>,
     /// Shared banked CHR-RAM state (VRC7).
@@ -267,6 +281,16 @@ pub struct Ppu {
     /// the PPU's actual output before the RGB palette lookup, so two cores can
     /// be compared without their differing palettes getting in the way.
     frame_indices: Vec<u16>,
+    /// RGBA frame latched when vblank starts, i.e. once the visible area is
+    /// complete. [`frame`] keeps being composed for the next frame while the
+    /// CPU finishes the instruction that crossed the frame boundary, so the
+    /// live buffer can already hold a few pixels of the next frame's first
+    /// scanline; this buffer is what a host samples at the frame boundary.
+    presented_frame: Vec<u8>,
+    /// Colour indices latched alongside [`presented_frame`].
+    presented_indices: Vec<u16>,
+    /// Whether [`presented_frame`]/[`presented_indices`] hold a frame.
+    presented_valid: bool,
     /// Whether to maintain [`frame_indices`]. Tracing enables it; normal
     /// emulation does not pay the per-pixel cost.
     record_indices: bool,
@@ -312,11 +336,62 @@ pub struct Ppu {
     mask_delay: u8,
 }
 
+/// Destination for the diagnostic PPU register-write log.
+///
+/// `UNKO_PPU_WRITE_LOG`, when set to a path, collects one line per write to
+/// `$2000-$2007` from every PPU in the process:
+///
+/// ```text
+/// f=<frame> y=<scanline> x=<dot> r=<register 0-7> d=<value> t=<loopy-t> v=<loopy-v> l=<write latch>
+/// ```
+///
+/// Diagnostic only; the file is opened on the first register write and
+/// nothing is recorded when the variable is unset. The ares build has a
+/// matching `ARES_PPU_WRITE_LOG` probe with the same columns, so the two
+/// streams can be diffed at the PPU register instead of on the CPU bus.
+fn register_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        std::env::var_os("UNKO_PPU_WRITE_LOG")
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            })
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
+/// Destination for the diagnostic PPU-register-read log.
+///
+/// `UNKO_PPU_READ_LOG`, when set to a path, collects one line per `$2002`
+/// read: `f=<frame> y=<scanline> x=<dot> r=2 d=<value>`. Diagnostic only.
+fn read_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        std::env::var_os("UNKO_PPU_READ_LOG")
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            })
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
 impl Ppu {
     /// Creates a PPU for a region.
     #[must_use]
     pub fn new(timing: Timing, chr: Vec<u8>, vertical_mirroring: bool, chr_ram: bool) -> Self {
-        Self {
+        let mut ppu = Self {
             ctrl: 0,
             mask: 0,
             status: 0,
@@ -344,9 +419,9 @@ impl Ppu {
                 33_132u32
             }) * 3,
             vram: [0; 0x1000],
-            palette: [0; 32],
-            // Palette RAM powers on to index 0, so the backdrop starts as
-            // NES_PALETTE[0] rather than black.
+            palette: CGRAM_BOOT,
+            // Rebuilt from the power-on palette values in the constructor
+            // prologue below; this is just the field's initial storage.
             palette_rgb: [NES_PALETTE[0]; 32],
             oam: [0; 256],
             chr,
@@ -365,6 +440,7 @@ impl Ppu {
             mmc2: None,
             hybrid: None,
             mmc5_aux: None,
+            mmc5_in_frame: false,
             n163_nt: None,
             vrc7_chr: None,
             oeka_chr: None,
@@ -431,6 +507,9 @@ impl Ppu {
             custom_palette: Vec::new(),
             frame: vec![0; 256 * 240 * 4],
             frame_indices: vec![0; 256 * 240],
+            presented_frame: vec![0; 256 * 240 * 4],
+            presented_indices: vec![0; 256 * 240],
+            presented_valid: false,
             record_indices: false,
             bg_lo: 0,
             bg_hi: 0,
@@ -456,7 +535,11 @@ impl Ppu {
             hybrid_fetch: false,
             pending_mask: None,
             mask_delay: 0,
-        }
+        };
+        // The palette RAM already holds the reference power-on values, so build
+        // the RGB cache from them once rather than leaving it at its placeholder.
+        ppu.refresh_palette_rgb();
+        ppu
     }
 
     /// Shares the mapper's hybrid CHR state (mappers 165/195).
@@ -466,7 +549,23 @@ impl Ppu {
 
     /// Shares the mapper's MMC5 state (ExRAM/nametables/CHR map).
     pub fn set_mmc5_aux(&mut self, aux: Rc<RefCell<Mmc5Aux>>) {
+        aux.borrow_mut().set_in_frame(false);
+        self.mmc5_in_frame = false;
         self.mmc5_aux = Some(aux);
+    }
+
+    /// Keeps the MMC5 `$5204` in-frame flag in step with the PPU: asserted
+    /// while rendering the visible frame, clear during vblank or with
+    /// rendering disabled (matches ares `inFrame`).
+    fn sync_mmc5_in_frame(&mut self) {
+        let in_frame = self.mask & 0x18 != 0 && self.scanline < 240;
+        if in_frame == self.mmc5_in_frame {
+            return;
+        }
+        self.mmc5_in_frame = in_frame;
+        if let Some(aux) = &self.mmc5_aux {
+            aux.borrow_mut().set_in_frame(in_frame);
+        }
     }
 
     /// Shares the mapper's Namco 163 nametable state (mapper 19).
@@ -577,13 +676,9 @@ impl Ppu {
     /// Test-only framebuffer pixel hook.
     #[cfg(test)]
     pub(crate) fn debug_pixel(&self, x: usize, y: usize) -> [u8; 4] {
+        let frame = self.video();
         let i = (y * 256 + x) * 4;
-        [
-            self.frame[i],
-            self.frame[i + 1],
-            self.frame[i + 2],
-            self.frame[i + 3],
-        ]
+        [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]
     }
 
     /// Test-only expanded palette hook.
@@ -738,6 +833,7 @@ impl Ppu {
         if self.io_bus_age > 1_500_000 {
             self.io_bus = 0;
         }
+        self.sync_mmc5_in_frame();
         // OAM corruption: disabling rendering during a rendered line seeds a
         // row; the next rendered dot copies OAM row 0 into that row.
         let rendering = self.mask & 0x18 != 0;
@@ -912,19 +1008,25 @@ impl Ppu {
             }
         }
 
-        // Vblank starts at (241, 1) and ends at (261, 1). The status flag
-        // rises first; the NMI line follows two dots later, which matters to
-        // games that poll $2002 in a tight loop while NMI is enabled.
+        // Vblank starts at (241, 1) and ends at (261, 1). The status flag and
+        // the NMI line rise on the same dot: the blargg `vbl_nmi_timing`
+        // `nmi_disable` and `nmi_timing` ROMs measure the NMI edge against
+        // `$2002` and reject a line delayed past the flag (failure codes 3 and
+        // 6 respectively). The pending edge is latched separately, so a later
+        // `$2002` read does not lose it.
+        if self.scanline == 241 && self.dot == self.vblank_set_dot && !self.um6578 {
+            // The visible area of this frame is complete. Latch it before the
+            // CPU instruction in flight can step into the next frame's first
+            // scanline; a host reading `video()` after `run_frame` must not see
+            // pixels composed for the following frame.
+            self.latch_visible_frame();
+        }
         if self.scanline == 241 && self.dot == self.vblank_set_dot && !self.vblank_suppressed {
             self.status |= STATUS_VBLANK;
-        }
-        if self.scanline == 241
-            && self.dot == self.vblank_set_dot + 2
-            && self.ctrl & 0x80 != 0
-            && !self.nmi_suppressed
-        {
-            self.nmi_line = true;
-            self.nmi_pending = true;
+            if self.ctrl & 0x80 != 0 && !self.nmi_suppressed {
+                self.nmi_line = true;
+                self.nmi_pending = true;
+            }
         }
         if self.scanline == self.pre_render_line() && self.dot == self.vblank_clear_dot {
             self.status &= !(STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW);
@@ -978,6 +1080,7 @@ impl Ppu {
             self.dot = 0;
             self.scanline = 0;
             self.frames += 1;
+            self.sync_mmc5_in_frame();
             return;
         }
         if self.dot == self.timing.dots_per_line {
@@ -987,6 +1090,7 @@ impl Ppu {
                 self.scanline = 0;
                 self.frames += 1;
             }
+            self.sync_mmc5_in_frame();
         }
     }
 
@@ -1030,6 +1134,18 @@ impl Ppu {
                 self.status &= !STATUS_VBLANK;
                 self.nmi_line = false;
                 self.write_latch = false;
+                // Diagnostic $2002 read log; off unless UNKO_PPU_READ_LOG is
+                // set. Used to tell an IRQ-timed split from a sprite-0 poll.
+                if let Some(log) = read_log() {
+                    if let Ok(mut log) = log.lock() {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            log,
+                            "f={} y={} x={} r=2 d={:02X}",
+                            self.frames, self.scanline, self.dot, value,
+                        );
+                    }
+                }
                 value
             }
             4 => {
@@ -1101,6 +1217,7 @@ impl Ppu {
 
     /// Writes a PPU register in `$2000..=$2007`.
     pub fn write_register(&mut self, index: u16, value: u8) {
+        let register = index & 7;
         let index = if self.ppu_model.swaps_registers() {
             match index & 7 {
                 0 => (index & !7) | 1,
@@ -1192,6 +1309,13 @@ impl Ppu {
             6 => {
                 if !self.write_latch {
                     self.t = (self.t & 0x00FF) | ((u16::from(value) & 0x3F) << 8);
+                    // Oeka Kids (mapper 96) watches the PPU address bus. The
+                    // first $2006 write puts the high byte on the bus, which
+                    // the game uses to select a 4 KiB CHR-RAM page ($21xx ->
+                    // page 1) before uploading through $2007.
+                    if let Some(aux) = &self.oeka_chr {
+                        aux.borrow_mut().note_address(u16::from(value) << 8);
+                    }
                 } else {
                     let old_low = self.v as u8;
                     self.t = (self.t & 0xFF00) | u16::from(value);
@@ -1221,6 +1345,27 @@ impl Ppu {
                 self.observe_mmc3_a12(self.v);
             }
             _ => {}
+        }
+        // Diagnostic PPU register-write log; off unless `UNKO_PPU_WRITE_LOG`
+        // names a path. The `t`/`v` columns are the loopy registers *after*
+        // the write, and the ares companion probe
+        // (`ARES_PPU_WRITE_LOG`) emits the same columns.
+        if let Some(log) = register_log() {
+            use std::io::Write;
+            if let Ok(mut log) = log.lock() {
+                let _ = writeln!(
+                    log,
+                    "f={} y={} x={} r={} d={:02X} t={:04X} v={:04X} l={}",
+                    self.frames,
+                    self.scanline,
+                    self.dot,
+                    register,
+                    value,
+                    self.t,
+                    self.v,
+                    u8::from(self.write_latch),
+                );
+            }
         }
     }
 
@@ -2478,6 +2623,28 @@ impl Ppu {
         self.v = (self.v & !0x7BE0) | (self.t & 0x7BE0);
     }
 
+    /// Latches the completed visible frame into the presented buffers.
+    ///
+    /// The live buffers are swapped rather than copied: rendering the next
+    /// frame overwrites every visible pixel of the old buffer, so the completed
+    /// frame stays intact in the presented buffers until the next vblank.
+    fn latch_visible_frame(&mut self) {
+        // Save states now carry the presented buffers, but a freshly built PPU
+        // (or a state written before they were serialized) starts empty. Size
+        // them before the swap.
+        if self.presented_frame.len() != self.frame.len() {
+            self.presented_frame.resize(self.frame.len(), 0);
+        }
+        if self.record_indices && self.presented_indices.len() != self.frame_indices.len() {
+            self.presented_indices.resize(self.frame_indices.len(), 0);
+        }
+        std::mem::swap(&mut self.frame, &mut self.presented_frame);
+        if self.record_indices {
+            std::mem::swap(&mut self.frame_indices, &mut self.presented_indices);
+        }
+        self.presented_valid = true;
+    }
+
     /// Returns the accumulated RGBA frame.
     ///
     /// Visible scanlines are composed as they are reached so mid-frame scroll
@@ -2487,7 +2654,11 @@ impl Ppu {
         if self.um6578 {
             return self.render_um_frame();
         }
-        self.frame.clone()
+        if self.presented_valid {
+            self.presented_frame.clone()
+        } else {
+            self.frame.clone()
+        }
     }
 
     /// Renders any deferred video mode into the reusable frame buffer.
@@ -2501,14 +2672,22 @@ impl Ppu {
     /// The most recently presented RGBA8 frame.
     #[must_use]
     pub fn video(&self) -> &[u8] {
-        &self.frame
+        if self.presented_valid && !self.um6578 {
+            &self.presented_frame
+        } else {
+            &self.frame
+        }
     }
 
     /// The most recently presented frame as NES colour indices, one per pixel
     /// (`emphasis << 6 | colour`, 256x240).
     #[must_use]
     pub fn video_indices(&self) -> &[u16] {
-        &self.frame_indices
+        if self.presented_valid && !self.um6578 {
+            &self.presented_indices
+        } else {
+            &self.frame_indices
+        }
     }
 
     /// Enables or disables per-pixel NES colour-index recording.
@@ -2913,6 +3092,30 @@ mod tests {
     }
 
     #[test]
+    fn oeka_96_2006_high_byte_selects_chr_upload_page() {
+        // Mapper 96 has no CPU CHR page register: the game selects a 4 KiB
+        // CHR-RAM page by putting $2Nxx on the PPU address bus with $2006,
+        // then points $2006 back at $0000 to upload the page through $2007.
+        let aux = Rc::new(RefCell::new(OekaChr::new(Vec::new(), true)));
+        let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x8000], true, true);
+        ppu.set_oeka_chr(aux.clone());
+        ppu.write_register(6, 0x21); // first write: page 1 goes on the bus
+        ppu.write_register(6, 0x00); // second write: v = $2100
+        ppu.write_register(6, 0x00); // point v at $0000 for the upload
+        ppu.write_register(6, 0x00);
+        ppu.write_register(7, 0x5A); // lands in page 1
+
+        // Page 0 was never written.
+        aux.borrow_mut().note_address(0x0000);
+        aux.borrow_mut().note_address(0x2000);
+        assert_eq!(aux.borrow().read(0x0000), 0x00, "page 1 leaked into page 0");
+        // Page 1 holds the byte.
+        aux.borrow_mut().note_address(0x0000);
+        aux.borrow_mut().note_address(0x2100);
+        assert_eq!(aux.borrow().read(0x0000), 0x5A);
+    }
+
+    #[test]
     fn palette_presets_transform_the_canonical_table() {
         let base = [0x6A, 0x6D, 0x6A];
         assert_eq!(palette_colour(PaletteVariant::Canonical, base), base);
@@ -2929,6 +3132,9 @@ mod tests {
     #[test]
     fn generated_palettes_change_the_display_table() {
         let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x2000], false, false);
+        // The RGB cache is only built once palette state is refreshed, so
+        // snapshot the canonical table after an explicit refresh.
+        ppu.refresh_palette_rgb();
         let canonical = ppu.debug_palette_rgb();
         ppu.set_palette_variant(PaletteVariant::Vivid);
         let vivid = ppu.debug_palette_rgb();
@@ -2948,8 +3154,12 @@ mod tests {
         table[0x0F] = [4, 5, 6];
         ppu.set_palette_table(table);
         ppu.set_palette_variant(PaletteVariant::Custom);
+        // This table check only cares about entry 0 selecting NES colour 0,
+        // so override the power-on boot value (0x09) first.
+        ppu.palette[0] = 0;
+        ppu.refresh_palette_rgb();
         assert_eq!(ppu.debug_palette_rgb()[0], [1, 2, 3]);
-        // Palette RAM entry 0 maps to NES colour 0 at power-on.
+        // Palette RAM entry 0 maps to NES colour 0.
         ppu.palette[0] = 0x0F;
         ppu.refresh_palette_rgb();
         assert_eq!(ppu.debug_palette_rgb()[0], [4, 5, 6]);
@@ -3038,7 +3248,7 @@ mod tests {
         // A palette read returns the palette entry but buffers $2F00.
         ppu.v = 0x3F00;
         let palette = ppu.read_register(7);
-        assert_eq!(palette & 0x3F, 0);
+        assert_eq!(palette & 0x3F, CGRAM_BOOT[0]);
         for _ in 0..4 {
             ppu.step_dot();
         }
@@ -3247,8 +3457,52 @@ mod tests {
     }
 
     #[test]
+    fn presented_frame_excludes_next_frame_pixels_after_the_boundary() {
+        let mut ppu = ppu();
+        ppu.end_warmup();
+        // Forced blank: every visible pixel is the backdrop, so a palette
+        // change is visible on every scanline without setting up tiles.
+        ppu.mask = 0;
+        ppu.scanline = 0;
+        ppu.dot = 0;
+        ppu.frames = 0;
+        ppu.palette[0] = 0x0F;
+        ppu.refresh_palette_rgb();
+        // Run through the visible area to the frame wrap. Vblank latches the
+        // completed frame; the live buffers then begin the next frame.
+        let start = ppu.frames;
+        while ppu.frames == start {
+            ppu.step_dot();
+        }
+        // The CPU instruction that crossed the frame boundary runs a few dots
+        // into the next frame's scanline 0. A palette change there used to
+        // bleed into the frame a host had just sampled at the boundary.
+        ppu.palette[0] = 0x30;
+        ppu.refresh_palette_rgb();
+        ppu.step_dots(12);
+        assert_eq!(
+            &ppu.frame[0..3],
+            &NES_PALETTE[0x30],
+            "the live buffer has advanced into the next frame"
+        );
+        assert_eq!(
+            &ppu.video()[0..3],
+            &NES_PALETTE[0x0F],
+            "the presented frame keeps the completed frame's scanline 0"
+        );
+        assert_eq!(
+            &ppu.render_frame()[0..3],
+            &NES_PALETTE[0x0F],
+            "render_frame reports the presented frame"
+        );
+    }
+
+    #[test]
     fn rgb_ppu_palettes_and_2c05_swap_and_identifier() {
         let mut ppu = ppu();
+        // This check expects palette entry 0 to select NES colour 0; override
+        // the reference power-on boot value (0x09).
+        ppu.palette[0] = 0;
         ppu.set_ppu_model(PpuModel::Ppu2C03);
         assert_eq!(ppu.debug_palette_rgb()[0], [109, 109, 109]);
         ppu.set_ppu_model(PpuModel::Ppu2C04A);
@@ -3287,10 +3541,12 @@ mod tests {
         ppu.dot = 0;
         ppu.step_dot();
         assert_eq!(ppu.status & STATUS_VBLANK, 0);
+        assert!(!ppu.nmi_line);
         ppu.step_dot();
         assert_ne!(ppu.status & STATUS_VBLANK, 0);
-        // The NMI line follows the status flag by two dots.
-        ppu.step_dots(2);
+        // The NMI line rises on the same dot as the VBL flag. A line delayed
+        // past the flag fails the blargg `vbl_nmi_timing` `nmi_disable` and
+        // `nmi_timing` ROMs; keep them in step.
         assert!(ppu.nmi_line);
         let value = ppu.read_register(2);
         assert_ne!(value & STATUS_VBLANK, 0);
@@ -3322,6 +3578,28 @@ mod tests {
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
         assert_eq!(ppu.v, 0x3F00);
+    }
+
+    #[test]
+    fn fresh_ppu_starts_with_reference_cgram_boot_values() {
+        let ppu = ppu();
+        assert_eq!(ppu.palette, CGRAM_BOOT);
+        assert_eq!(ppu.palette[0], 0x09);
+        assert_eq!(ppu.palette[0x10], 0x09);
+        assert_eq!(ppu.palette[0x0B], 0x24);
+        assert_eq!(ppu.palette_rgb[0], NES_PALETTE[usize::from(CGRAM_BOOT[0])]);
+    }
+
+    #[test]
+    fn palette_write_overrides_cgram_boot_value() {
+        let mut ppu = ppu();
+        ppu.write_register(6, 0x3F);
+        ppu.write_register(6, 0x00);
+        ppu.write_register(7, 0x2A);
+        assert_eq!(ppu.palette[0], 0x2A);
+        assert_eq!(ppu.palette_rgb[0], NES_PALETTE[0x2A]);
+        // The rest of palette RAM keeps the power-on values.
+        assert_eq!(ppu.palette[0x10], CGRAM_BOOT[0x10]);
     }
 
     #[test]

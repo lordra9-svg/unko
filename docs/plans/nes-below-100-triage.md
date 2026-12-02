@@ -1,0 +1,1181 @@
+# NES below-100 triage (2026-11-30)
+
+State after the full ROM-list revalidation (`07e82de2`). This is a plan, not a claim: every
+classification below is marked with the evidence behind it.
+
+## The list as measured
+
+| band | rows |
+|---|---:|
+| 99.9–100 | 149 |
+| 99–99.9 | 119 |
+| 98–99 | 25 |
+| 97–98 | 20 |
+| 95–97 | 11 |
+| 90–95 | 15 |
+| 75–90 | 4 |
+| < 50 | 14 |
+| **total below 100** | **357** |
+
+268 of the 357 (75%) are at or above 99%. Only **33 rows are below 95%**, and only **14 are below
+50%**. Almost all remaining work, if any is worth doing, sits in those 33.
+
+Metric caveat: 2,965 rows are now on the palette-index metric and 4,084 still carry legacy
+steady-geometry/final-frame values. The 357 is therefore a mixed-metric count; a row's number is only
+comparable with another row on the same metric.
+
+## Data-integrity items (do these before measuring anything)
+
+1. **Truncated ROM images — untested, no score.** Seven rows are unloadable dumps in the local set:
+   `Galaxian (Japan)`, `Galaxian (Japan) (En)`, `Galaxian (Japan) (En) (Rev 1)`,
+   `Galaxian (Japan) (Rev 1)`, `Galaxian (World) (Namcot Collection, Namco Museum Archives Vol 1)`,
+   `Galaxian (World) (Rev 1) (Evercade)`, `Controller Test Program (Japan) (En) (Test Program)`.
+   All are 16,400-byte files (16-byte header + 16 KiB payload) with a malformed NES 2.0 header
+   (`34 01 00 08 00 0f …`) claiming 860,176 bytes. unko refuses them
+   (`invalid ROM: image truncated`). They are `status: error` with **no score**, which is the correct
+   state and must stay that way. Decision taken: they remain untested; we do not pad the images to
+   manufacture a number.
+2. **Failed rows must not keep old scores — fixed.** 22 rows carried `status: error` together with a
+   `video_pct` from an earlier run (e.g. `Ultima - Warriors of Destiny (USA)` = 96.0938, `New
+   Ghostbusters II (USA) (Proto)` = 100). `rerun_index.py` now nulls every score field whenever the
+   status is not `ok` (`SCORE_FIELDS` / `build_record`, tests in `test_rerun_index.py`), and the 22
+   existing rows were cleaned with the same field list. Verification:
+   `remaining non-ok rows with a score: 0`.
+
+   Known gap, recorded not fixed: the truncated-ROM path raises before a record is built, so a row
+   whose ROM later becomes unreadable would keep an older score. All seven currently affected rows
+   have no score, so nothing is falsified today.
+
+## The 33 rows below 95%, classified
+
+Legend: **PROVEN** = measured cause; **DECIDED** = accepted deliberate divergence; **UNKNOWN** = not
+yet investigated.
+
+| score | mapper | title | class | evidence |
+|---:|---:|---|---|---|
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) | PARTLY DIAGNOSED | see below; 4 rows share the cause |
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) | UNKNOWN | |
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (En) (Virtual Console) | UNKNOWN | |
+| 0.000 | 1 | Chou-Wakusei Senki - MetaFight (Japan) (Virtual Console) | UNKNOWN | |
+| 100.000 | 1 | Satsui no Kaisou - Soft House Renzoku Satsujin Jiken (Japan) | **FIXED** | power-on palette: ares' documented `cgramBootValue` has `$3F00 = 0x09`, unko had zeros; fixed in `7e7bee6a` |
+| 0.000 | 23 | Kid Dracula (World) (Castlevania Anniversary Collection) | UNKNOWN | oracle may not model this re-release |
+| 0.000 | 12 | Star Wars (USA) (Limited Run Games) | UNKNOWN | |
+| 0.000 | 66 | Doraemon (Japan) (Rev 1) | UNKNOWN | sibling scores 42.488 |
+| 38.327 | 3 | Tokoro-san no Mamoru mo Semeru mo (Japan) | DECIDED | hardware `$2002` race; 12/12 `vbl_nmi` and ≥99.99 cannot both hold |
+| 41.490 | 2 | Super Pitfall (USA) | UNKNOWN (likely power-on RAM) | policy class |
+| 41.547 | 2 | Super Pitfall (Japan) | UNKNOWN (likely power-on RAM) | policy class |
+| 42.488 | 66 | Doraemon (Japan) | UNKNOWN (likely power-on RAM) | policy class |
+| 45.360 | 19 | Digital Devil Story - Megami Tensei II (Japan) | PROVEN cause, no fix | `$7FC0-$7FFF` scan; ares has no RAM for the board (`ram=0 size=0`), unko fabricates it |
+| 45.360 | 19 | Digital Devil Story - Megami Tensei II (Japan) (Rev 1) | PROVEN cause, no fix | same |
+| 77.975 | 1 | Nintendo NTF2 System Cartridge (USA) (v1.1) (Test Program) | LOW VALUE | test program |
+| 79.629 | 2 | Castelian (Europe) | UNKNOWN | |
+| 83.093 | 1 | Bikkuriman World - Gekitou Sei Senshi (Japan) | PROVEN | work-RAM fill; `0xFF` probe → 100.000 |
+| 84.082 | 4 | Super Turrican (Europe) | UNKNOWN | |
+| 90.291 | 1 | Battle Stadium - Senbatsu Pro Yakyuu (Japan) | PROVEN | work-RAM fill; `0xFF` probe → 100.000 |
+| 90.667 | 0 | Ice Hockey (Europe) (Virtual Console) | CONTENT | no frame exact under any (dx,dy) in ±3 |
+| 91.977 | 1 | Xenophobe (USA) | PROVEN | work-RAM fill; `0xFF` probe → 99.999 |
+| 92.587 | 66 | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) | CONTENT | no frame exact; ≈2 px horizontal offset |
+| 92.733 | 66 | Super Mario Bros. + Duck Hunt (USA) | CONTENT | no frame exact under any (dx,dy) in ±3 |
+| 93.113 | 1 | Elite (Europe) (En,Fr,De) | UNKNOWN | reads `$6000` at frame 41; unaffected by the fill |
+| 93.165 | 3 | Dynamite Bowl (Japan) (En) (Rev 1) | PROVEN | transition phase; pixel-exact at local shifts |
+| 93.165 | 3 | Dynamite Bowl (Japan) (Rev 1) | PROVEN | same |
+| 93.651 | 0 | Thexder (Japan) | PROVEN phase | 37 of 46 differing frames pixel-exact at a local shift; the 3 others are transition boundaries |
+| 93.651 | 0 | Thexder (Japan) (En) | PROVEN phase | same |
+| 93.956 | 1 | Iron Tank - The Invasion of Normandy (USA) | PROVEN | transition phase; every differing frame pixel-exact at a local shift |
+| 94.155 | 0 | Nintendo NTF2 Test Cartridge (USA) (Test Program) | LOW VALUE | test program |
+| 94.508 | 3 | Dynamite Bowl (Japan) | PROVEN | transition phase |
+| 94.508 | 3 | Dynamite Bowl (Japan) (En) | PROVEN | same |
+| 94.701 | 3 | Hokuto no Ken (Japan) | UNKNOWN | ledger said 100 on 11-28; reproduces at 94.70 with the 11-28 scorer and with `RamClear::Zero` |
+
+### MetaFight (4 rows at 0.000) — first Phase 1 result
+
+Measured, not guessed:
+
+- unko renders **one colour** for all 120 frames; ares renders 9 colours from frame 15. It is not a
+  scoring artefact, unko draws nothing.
+- Per-frame PC traces from reset are identical for two frames (8,509 and 8,525 instructions), then
+  diverge at frame 2, instruction 2552: both reach `$8000` from `$BFE5 = JMP $8000`, but **unko has
+  PRG bank 4 mapped and ares bank 5**. Bank 4's bytes at `$8000` are a data table, so unko executes
+  data as code: the sequence `08 80 A1 99 …` walks off into `$8014` and the CPU halts (one
+  instruction per frame thereafter) — a JAM.
+- MMC1 register writes logged on both sides agree through the bank-5 commit (unko cycle 57315,
+  `reg=3 bank=05`). They then differ in the byte shifted into the PRG register: **unko `E9`, ares
+  `FF`** (`E9>>1=74`, `74>>1=3A` … versus `FF>>1=7F` …). unko's final commit selects bank 4; ares
+  stays on 5.
+**Hypotheses tested and refuted (all by measurement):**
+
+| hypothesis | test | result |
+|---|---|---|
+| the byte comes from uninitialised work RAM | `RamClear::Fill` probe binary (`md5 f8eaf155`) | score unchanged, still 0.000 |
+| the byte comes from PRG RAM | header check: `prg_ram_units = 0`, no battery | both engines return `0x00` for `$6000-$7FFF` |
+| the byte comes from the open bus | `UNKO_OPENBUS_LOG` probe | **refuted**: unko's `openbus=FF` at the `data=E9` write, identical to ares' |
+
+```
+W addr=FFFF data=E9 pc=EFBE openbus=FF cycle=59220     (unko)
+W FFFF FF ... openbus=FF                                (ares, same moment in its own run)
+```
+
+So the accumulator differs while the bus value agrees: the source is a **memory read that returns a
+different byte**, or a register readback, not the bus latch. The earlier note that this "points at the
+open-bus model" was wrong and is withdrawn.
+
+Status: not fixed. The planned next measurement — logging reads in `$4020-$7FFF` and diffing bytes —
+was run and produced **no reads in that window at all** during the first four frames, so the differing
+value does not come from the cartridge window, PRG RAM or I/O registers.
+
+**Bank-state comparison run (2026-11-30).** ares' MMC1 log now carries the instruction PC per write.
+Aligned by instruction (ares' PC is the address after the store, unko's is the store itself), the two
+engines execute **identical code at identical PCs** through the whole boot sequence:
+
+```
+unko (cycle)                         ares (clk)
+FFFF 05 57291  ... FFFF 00 57315  ⇔  FFFF 05 611948 ... FFFF 00 611964   -> commit PRG = 5 (both)
+FFFF E9 59220, 74, 3A, 1D, 0E      ⇔  FFFF FF 615953, 7F, 3F, 1F, 0F      -> 5th write commits
+                                      unko bank 04, ares bank 15
+```
+
+Both then run the same helper at `$EFBE`-`$EFD1` (`STA $FFFF` / `LSR A`, four times). **So this is not
+a bank-selection bug.** The first disagreeing commit is the one fed by the **accumulator**, and the
+accumulator differs at the helper's entry: `0xE9` in unko, `0xFF` in ares. Everything downstream — the
+wrong `$8000` page, executing data as code, the JAM — follows from that byte.
+
+Refuted so far as the source of that byte: open bus (both `FF`), work RAM (`Fill` and `Zero` probes),
+PRG RAM (none declared; both return `00`), and reads in `$4020-$7FFF` (no such reads occur).
+
+**IO comparison run.** ares reads `$2002` 172 times in 10 frames plus `$4016`/`$4017` 32 times each
+(both returning `$40`). unko polls `$2002` **8,163** times in the same 10 frames and never touches
+`$4016`/`$4017` in that window — a real difference in boot flow. Probing unko's `$2002` values over 20
+frames shows the vblank bit does arrive (`data=80` twice for MetaFight, 17 times for Kid Dracula), so
+"vblank never fires" is **not** the defect; unko simply polls far more before moving on, then takes the
+wrong path.
+
+**Read-value diff attempted, and one earlier claim withdrawn.** A per-read log was added to both
+engines and aligned from reset. The first apparent difference was a `$2002` read returning `0x20` in
+ares and `0x00` in unko — but that was a **probe artefact**: ares' log recorded the cartridge's
+contribution (`cartridge.readPRG`'s `data` argument) rather than the value the PPU returned. After
+correcting the probe, ares' `$2002` reads are mostly `0x00` with occasional `0x80` (7,886 x `00`,
+2 x `80`), the same distribution as unko (4,248 x `00`, 1 x `80`). **The `$2002`/sprite-overflow
+hypothesis is therefore refuted as well**, and the earlier "0x20" note in this file is withdrawn.
+
+**Read-count gap attributed — it is frame accounting, not missing dummy reads.** The ares probe had a
+second defect: each address-range branch opened its own `FILE*` static, mixing `"w"` and `"a"` handles
+on one file, which lost lines. Rewritten as a single shared logger, ares and unko then agree on the
+first **39 reads after the reset vector** and diverge only on a taken-branch dummy read (unko reads
+`$FB21`, ares goes straight to `$FB1C`).
+
+The totals are explained by how each engine counts `--frames`:
+
+| engine | reads |
+|---|---:|
+| ares `--frames 1` | 30,685 |
+| ares `--frames 2` | 63,358 (and 59,284 on an earlier run) |
+| unko `--frames 2` | 29,777 |
+
+unko's `--frames 2` executes one content frame (frame 1 is its first-frame-pending state), so its count
+matches ares `--frames 1` to within 3%. **The ~2x gap was frame accounting.** Caveat recorded: ares'
+own read count varied by ~4,000 between two identical runs, so ares is not perfectly reproducible here
+and no finer conclusion should be drawn from these counts.
+
+No fix is demonstrated by this diff: the only stream difference at the same address is a taken-branch
+dummy read, which is a bus-model detail, not a defect isolated to a title.
+
+Status: **diagnosed but unfixed.** The confirmed facts are: unko draws nothing; both engines execute
+the same code at the same PCs through boot; both commit PRG bank 5; the first disagreeing commit is
+fed by a differing accumulator (`0xE9` vs `0xFF`) entering the same helper; and open bus, work RAM,
+PRG RAM and the `$4020-$7FFF` window are all excluded as the source. The IO-access pattern differs but
+no single read has been shown to cause the accumulator difference. Pursuing it further needs a
+read-by-read value diff across the whole boot, which is out of proportion to the four rows it affects.
+
+
+
+### Phase 2 batch: four titles classified by frame diff (2026-11-30)
+
+Method: capture both engines, then for each scored frame ask whether it is pixel-exact under some
+local (frame shift, dx, dy). Exact somewhere = phase; exact nowhere = genuinely different content.
+
+| title | verdict | evidence |
+|---|---|---|
+| Thexder (Japan) / (En) | **PROVEN phase** | 37 of 46 differing frames pixel-exact at shift +6; the 3 non-exact frames (32, 109, 113) are single transition boundaries |
+| Ice Hockey (Europe) (Virtual Console) | content | 0 of 90 frames exact under any (dx,dy) in ±3; best 90.45% at (0,0); 58-row band differs |
+| Super Mario Bros. + Duck Hunt (USA) | content | 0 of 90 frames exact; best 93.85% at dx=+2, i.e. ≈2 px horizontally offset but never matching |
+| Satsui no Kaisou (Japan) | palette/backdrop | both engines blank (1 colour) but unko = 0, ares = 9 (and 44 on frames 5-15) |
+
+Thexder ×2 moves to the phase class: no mapper or content defect, not fixable without changing what
+the metric measures. The other three need probes: the SMB+Duck Hunt pair looks like a horizontal
+scroll-register difference, and Satsui looks like the game writing `$3F00` while unko keeps 0.
+
+### Blank-screen cluster: five titles, no shared cause found yet (2026-11-30)
+
+Five rows render a single colour in unko for all 120 frames: `MetaFight` x4 (see above), `Satsui no
+Kaisou`, `Kid Dracula (World) (Castlevania Anniversary Collection)`, `Star Wars (USA) (Limited Run
+Games)` and `Doraemon (Japan) (Rev 1)`. ares renders content for all of them except `Star Wars` (blank
+on both, different colour).
+
+`Doraemon (Japan) (Rev 1)` was traced to a concrete stall: unko spins in a two-instruction loop at
+`$8F5C`/`$8F5E` (`CMP $16`; `BEQ -4`) for ~4,849 iterations **every frame**, i.e. the whole frame.
+ares executes the same loop, but only from **frame 19 onward** and then leaves it — so unko reaches
+the loop far too early, through a different branch, and never exits.
+
+Hypotheses tested and **refuted**: `RamClear::Zero` (probe `md5 130d8168`) and `RamClear::Fill` (probe
+`md5 f8eaf155`) both leave the score at 0.000 on all five titles, so this is not the undefined-work-RAM
+class. unko does take exactly one NMI per frame (handler `$813C` appears once per frame), so NMI is not
+missing either.
+
+Status: open, same shape as MetaFight — an early branch/code-path divergence, not a missing interrupt
+and not RAM. Diagnosing it requires the same bank/branch comparison, so it is grouped with MetaFight
+rather than pursued title by title.
+
+### Phase 3 sample of the >=95% band (2026-11-30)
+
+The plan assumed the 324 rows at >=95% would be "sub-0.1% phase/edge effects" and that a sample would
+let us record a class ceiling. **The sample refutes that.** Twenty rows spread across the band,
+captured and tested for pixel-exactness under any local `(dx, dy)` in +/-3:
+
+| class | rows | examples |
+|---|---:|---|
+| pure phase (every frame exact at some local shift) | 1 | Daikoukai Jidai (99.999) |
+| near-exact, <=25 px differ | 2 | Challenger (4 px), Super Arabian (23 px) |
+| real content difference, 300-6,000 px | 17 | Battle Formula (339), Knight Rider (732), Hammerin' Harry (1,401), Snake Rattle n Roll (1,474) |
+
+So roughly 85% of the band has a genuine, if small, rendering difference — not frame jitter. A blanket
+"phase only" conclusion for the band would have been wrong, and the ledger's high percentages are
+partly the metric's global-shift scoring, not proof of phase.
+
+Two mid-band unknowns examined the same way:
+
+| title | verdict |
+|---|---|
+| Castelian (Europe) 79.629 | screen-wide, tile-aligned difference; at frames 30/60 both sides use the **same** colour set (`6 8 9 15 22 24`), so it is arrangement/content, not palette |
+| Super Turrican (Europe) 84.082 | screen-wide; same colour set at frame 60 (`0 6 7 15 18 22`), different placement |
+
+Both also carry a fixed **1,212-pixel border difference** — row 0, row 239 and columns 0-1 / 254-255 —
+where ares reports colour 63 and unko colour 15.
+
+**The obvious explanation was tested and refuted.** unko initialises palette RAM to `0x00`
+(`palette: [0; 32]`); ares fills allocated RAM with `0xFF`. A probe binary with `palette: [0xFF; 32]`
+(`md5 e7c3b0b5`) leaves the scores unchanged — Castelian 79.629, Super Turrican 84.082, control
+`Super Mario Bros. (World)` still 100.000 — so this is **not** the palette power-on value.
+
+Nor is it a capture-wide artefact: a title that scores 100 shares its border with ares, so the border
+agrees whenever the backdrop does. That means the game ends up with `$3F00 = 0x0F` in unko and
+`$3F00 = 0x3F` (ares' power-on fill, unmasked to `0x3F`) in ares — i.e. **unko appears to receive a
+palette write that ares does not**, which would be a PPU `$2007` palette-write difference, not a
+power-on divergence.
+
+**Palette-write comparison run — the border is an oracle inconsistency, not an unko defect.**
+Instrumented ares' `PPUDATA` path to log every write that reaches palette RAM. For Castelian it writes
+exactly 22 entries, and the two writes to `$3F00` are:
+
+```
+W 3F00 3F ly=241 lx=314 render=0     <- frame 0: the game clears the palette
+W 3F00 0F ly=241 lx=137 render=0     <- frame 1: the real backdrop
+```
+
+No later write touches `$3F00`. So at frame 60 ares' backdrop **is** `0x0F`. Yet ares' own frame-60
+border renders colour `0x3F` (63) on row 0 and column 0, while its interior uses the correct palette.
+unko's border renders `0x0F` (15) — consistent with the palette.
+
+Control: `Super Mario Bros. (World)`, which scores 100, has **identical** borders in both engines
+(row 0 = colour 34 in each, total frame diff 0). So ares' border does follow the backdrop in general;
+for Castelian it does not.
+
+Conclusion: **the 1,212-pixel border is ares-side behaviour that contradicts its own palette RAM**, not
+a demonstrated unko defect. It is not recorded as an accepted divergence (that class does not fit) and
+not as an unko bug. Its practical effect is to add ~2% of frame disagreement to titles that hit it, so
+Castelian's 79.6% and Super Turrican's 84.1% are pessimistic by that much. Fixing it would mean
+changing the oracle, which is out of scope.
+
+Status: the >=95% band cannot be dismissed as a class; it needs per-cluster triage before any claim
+that it is unactionable. Not started.
+
+### Structural lever tested: PRG-RAM presence (2026-11-30)
+
+`crates/unko-nes/src/cart.rs` fabricates at least 8 KiB of cartridge work RAM for every cartridge
+(`header.prg_ram_size.max(0x2000)`). Since the work-RAM-fill and FCG results both implicated that
+fabrication, it was tested directly: a probe binary (`md5 e1a1ab02`) with
+`vec![0; header.prg_ram_size]` (no minimum), measured against 20 titles that score 100 and declare
+`prg_ram_units = 0`, spread across mappers 0/1/4/5/18/69/87/206.
+
+Result: **all 20 still score 100.000** — `Akumajou Densetsu` (VRC6, which really has 8 KiB) included.
+So dropping the minimum is neutral on that sample, not harmful.
+
+But it does **not** reach the rows this lever was supposed to unblock:
+
+| row | header `prg_ram_units` | effect of the change |
+|---|---:|---|
+| Digital Devil Story II | 48 (384 KiB) | none — buffer still allocated |
+| Dragon Ball Z II | 80 (640 KiB) | none — buffer still allocated |
+| Battle Stadium / Bikkuriman / Ultima | 0 | buffer removed, but their scores come from the *fill value*, not the presence |
+
+So "RAM present only where the header declares it" is a safe simplification on the evidence collected,
+but it is **not** a fix for any known below-100 row. Reaching those needs per-board knowledge (which
+boards physically have RAM, which do not) plus a correct bus latch — a multi-mapper project.
+
+### Campaign status
+
+At `ba15d2cb` the campaign stands at **357 rows below 100**, 52 errors/unmeasured, 7,049 measured, with
+2,965 rows on the palette-index metric. The remaining sub-95% rows are classified as follows:
+
+- **proven phase** (Thexder x2, Dynamite Bowl x4, Iron Tank): pixel-exact at a local shift; not defects.
+- **deliberate divergence** (Tokoro-san): hardware `$2002` race, decided.
+- **oracle-side inconsistency** (Castelian's 1,212-px border): ares contradicts its own palette.
+- **diagnosed but unfixed** (DDS II 45.36, MetaFight x4 at 0.000): causes localised, fixes need the
+  structural bus/RAM model.
+- **blank-screen cluster** (Satsui, Kid Dracula, Star Wars LRG, Doraemon Rev 1): early branch
+  divergence, causes not yet isolated.
+
+Every lever tried in this span was measured and either reverted (PRG-RAM `0xFF` fill), withheld (FCG
+open bus), or found neutral (no-minimum PRG RAM). No fix is pending.
+
+### Blank-screen cluster: Satsui solved by the power-on palette (2026-11-30)
+
+`Satsui no Kaisou` was recorded as "both blank, unko colour 0, ares 9/44". The cause is the **power-on
+palette RAM**, not a lost write:
+
+- the palette log for the ROM shows ares writing only `$3F18-$3F1F` — it never writes `$3F00`, so what
+  it displays there is its power-on value;
+- ares has an explicit table, `PPU::cgramBootValue` in `ares/fc/ppu/ppu.hpp`, applied by `PPU::power`,
+  whose first entry is `0x09`;
+- unko initialised palette RAM to zeros.
+
+Fixed in `7e7bee6a`: unko uses the same 32 boot values (`CGRAM_BOOT`) and refreshes its RGB cache once
+in the constructor. Measured on that build (`md5 492098e2`): the title goes **0.0000 -> 100.0000**, and
+64 other rows are unchanged (34 mapper controls, 28 window-routing rows, Castelian, Super Turrican and
+the other blank-screen titles), with no regressions. `build_shortfall.py`: **357 -> 356**.
+
+This corrects an earlier classification: the campaign had filed "boot palette" as *not a defect*. The
+mechanism judgement was right — there is no rendering bug — but the oracle states its power-on value
+explicitly, and aligning with it is one constant. Frame the entry as a convention choice: NES palette
+RAM is undefined on hardware.
+
+The other blank-screen titles did **not** move, so their causes are elsewhere: `Doraemon (Japan)
+(Rev 1)`, `Kid Dracula (World)`, `Star Wars (USA) (LRG)` and `MetaFight` x4 remain open.
+
+### Doraemon (Rev 1): not a PPU power-on divergence (2026-11-30)
+
+Applied the Satsui method: captured both engines and compared the bus streams and the NMI path.
+
+**Budget-trace diff** (`bus_trace_diff.py`, both engines from reset): the first divergence is at record
+16 and is an **extra stack read in ares** (`R 017F FF`) during a JSR — a dummy read unko omits. That
+insertion desynchronises the two streams permanently (60,035 of 63,944 aligned positions differ purely
+by offset), so positional diffing cannot be used past it. Recorded as a tooling limitation: the differ
+needs sequence alignment rather than positional comparison to survive insertions.
+
+**Behavioural trace instead.** Both engines reach the NMI handler `$813C` and take the same path:
+
+```
+813C..8141  save registers
+8143 D0 5D  BNE -> 81A2      ($15 != 0, taken by BOTH engines)
+81A2 E6 16  INC $16          the frame-sync counter
+81A4..      PLA/TAY/PLA/TAX/PLA
+81A9 40     RTI
+```
+
+They diverge **only on where the RTI resumes**:
+
+| | resumes at | what that is |
+|---|---|---|
+| ares | `$80D2` | its `$2002` vblank wait: `LDA $2002 / BPL` then `LDA $2002 / BMI` |
+| unko | `$8F5C` | `LDA $16 / CMP $16 / BEQ` — wait for `$16` to change |
+
+So the NMI path, the `INC $16` and the counter itself are identical. unko is not missing an interrupt
+and not seeing a different PPU power-on state; its **main-loop position differs**, and it spends 4,849
+iterations of the `$8F5C` loop every frame while ares' first hits of that loop are at frame 19. unko
+stays on a single colour for all 120 frames while ares renders 4 colours by frame 90.
+
+Status: **not fixed**, and specifically **not** the power-on class that fixed Satsui.
+
+**Aligned diff, and a withdrawn conclusion (2026-12-01).** `bus_trace_diff` now aligns by sequence
+(`2f835415`), and captures were regenerated with matched content (unko `--frames 2`, ares `--frames 1`:
+29,778 vs 29,781 records). It reported `equal 25520, replaced 4254/4252` with the dominant pairs
+`80CF`/`80D4`, and I first recorded that as a vblank-phase difference.
+
+**That was wrong, and the detail refutes it.** Grouping the records by what they are:
+
+```
+$2002 reads:  ares 4249 (4248 x 00, 1 x 80)   unko 4249 (4248 x 00, 1 x 80)
+bit-7 set at: ares index 3910                 unko index 3909
+instruction fetches:  ares 25516              unko 25515
+fetches of $80CF:     ares 8496               unko 4248     <- exactly 2x
+all other fetch addresses: identical counts
+```
+
+`$80CF` is `LDA $2002` (3 bytes) with `BPL $80CF` at `$80D2`, so one loop iteration fetches `$80CF`
+once; both engines fetch `$80D0-$80D3` exactly 4,248 times. ares' doubled `$80CF` count is one extra
+read record **per taken branch** — the same class as the extra JSR stack read. The 4,248 "replaced"
+pairs are therefore a **pairing artefact**, not different control flow.
+
+So the two engines are behaviourally identical in this routine: same `$2002` read count, same bit-7
+timing to within one index, same instruction sequence. **The bus-level comparison is exhausted for this
+title**; it cannot locate the divergence, because ares logs cycle-accurate prefetch reads that unko does
+not model.
+
+The real divergence must be sought at a different level — frame/NMI timing or PPU state between frames —
+not in the bus stream.
+
+**Frame-level comparison (2026-12-01) — divergence located in the boot sequence, not the PPU.**
+Captured 120 frames on both sides and compared colour counts per frame:
+
+```
+frames 0-11:   both single colour 9 (CGRAM_BOOT[0])   frames 2-11 match 61,440/61,440
+frame ~20 on:  ares single colour 1, unko single colour 9   match 0/61,440
+frame 64+:     ares 2-4 colours, unko still 1
+```
+
+So the engines agree until roughly frame 12-19 and then are on **completely different screens**, not a
+few pixels apart.
+
+Tracing what each writes:
+
+| | ares | unko |
+|---|---|---|
+| first `$2006/$2007` pair | `$2006=20, $2006=00`, then `$2007=7F` repeated | `$2006=20, $2006=00`, then `$2007=00` repeated |
+| write sites | `pc=9162`..`916E` | `pc=9504`..`9511` |
+| `$3F00` write | `01` during vblank | **none** |
+| writes `>=$8000` (mapper-66 latch) | 68, dominant value `33` | 3, values `85`, `30` |
+
+Three separate differences, all pointing the same way: **unko is executing different code from a
+different bank**. It fills the nametable with tile `00` where ares fills `7F`, never writes `$3F00`, and
+latches different banks — which explains the blank screen completely (tile 0 is blank CHR).
+
+So Doraemon is **not** a PPU, palette or NMI divergence: it parts company during boot at the
+**mapper-66 bank latch**. Next measurement: align the `>= $8000` write sequences (bank latch values) from
+reset in both engines and find the first value that differs, then locate what computes it.
+
+**Bank-latch comparison run — and it does not localise the cause either (2026-12-01).**
+
+Extracted every write to `>= $8000` (the mapper-66 latch) from reset on both sides:
+
+```
+ares: 68 writes, first 6: 8360<-69, 826C<-32, FF0C<-FF, FF0C<-00, 826C<-32, 8270<-33
+unko:  3 writes, first 6: 833C<-85, 833C<-85, 8264<-30
+```
+
+The **first** latch write already differs in both address and value, which would suggest the engines
+diverge before any bank switch — but that cannot be the root, because the frame captures show both
+engines rendering the *same* single colour through frame 11. The latch writes therefore happen **after**
+the divergence, and the difference is a consequence.
+
+So bank selection is **eliminated as the root cause**; the divergence is upstream of the first bank
+write and of frame 12.
+
+**Frame-synchronised localisation (2026-12-01) — the divergence is frame 17, and it is an upload.**
+
+The per-frame trace already carries a comparable hash of the rendered indices (same FNV over the index
+buffer on both sides; ares frame 0 and unko frame 2 show the same value), so no new instrumentation was
+needed to find the frame:
+
+```
+frames 0-1:   differ (power-on/boot)
+frames 2-16:  IDENTICAL geometry hash  (15 consecutive frames)
+frame 17:     first differing frame; every frame after differs
+```
+
+Bisecting ares' palette log by frame count pins the event:
+
+| | `--frames 16` | `--frames 17` |
+|---|---|---|
+| ares palette writes | 0 | **32**, including `$3F00 = 01` |
+| unko `$2007` writes | **4,096** | 4,096 (no further) |
+
+So ares uploads its nametable+palette **at frame 17**, and unko has already performed its entire
+4,096-byte `$2007` upload **by frame 16** — writing `0x00` where ares writes `0x7F` — from a different
+code address (`pc=9504` vs `pc=9162`). unko fills the nametable with tile 0, which is blank CHR; that
+is the blank screen, and it is why every PPU-level probe came back empty.
+
+**Bank latch values compared (2026-12-01).** Both engines write the mapper-66 latch from the same PRG
+bank:
+
+| | latch write | PRG bank | CHR bank |
+|---|---|---|---|
+| ares | `$8360 <- 0x69` | 1 | **2** |
+| unko | `$833C <- 0x85` | 1 | **0** |
+
+So the engines select **different CHR 8 KiB banks** (2 vs 0) and reach the upload from **different code
+addresses within the same PRG bank** (`$9162` vs `$9504`). Neither tile `0x00` nor `0x7F` is blank in
+either CHR bank, so the "blank tile" reading of the fill-byte difference is wrong too.
+
+That leaves two independent divergences — a control-flow difference before the upload, and a different
+CHR bank selection — and no single-signal probe has separated them.
+
+Status: **unresolved, four eliminations, localised to a single frame and a single operation.** This
+title has had four distinct explanations proposed and each refuted: open bus, vblank phase (a pairing
+artefact), bank selection as root, plus the earlier RAM/PRG-RAM/palette candidates. What survives is a
+precise behavioural fact — the two engines run *different code* for the nametable upload, at different
+frames, with different fill bytes. Per-title tracing of this kind is no longer
+producing explanations that survive one measurement each.
+
+Recommended: stop tracing Doraemon individually. If it is pursued again, the productive approach is a
+frame-synchronised state diff (dump CPU RAM + PPU registers at the end of each frame on both sides and
+find the first frame whose state differs), not another single-signal probe.
+
+### Frame-synchronised state diff built and run (2026-12-01)
+
+`tools/ares-nes-accuracy/frame_state_diff.py` with a canonical 2112-byte per-frame record on both
+engines (CPU work RAM, palette RAM, `$2000`/`$2001`/`$2002` shadows, scroll and loopy latches,
+mirroring). unko: hidden `--frame-state`; ares: `ARES_FRAME_STATE`, folded into the committed probe
+patch. Merged as `261a6140`.
+
+Doraemon Rev 1, 20 frames, compared from frame 3:
+
+```
+status:   identical throughout
+cgram:    first differs at frame 16
+ctrl:     first differs at frame  6
+mask:     first differs at frame  4
+scroll_y / loopy_v_lo / loopy_t_hi: first differ at frame 10
+ram:      differs from frame 3, but that is the power-on seed (unko deterministic
+          random vs ares 0xFF) and is expected, not evidence
+mirroring: always differs because ares' field is written as 0 (no generic board
+          getter) - a known limitation of the dump, documented
+```
+
+Register values around the divergence:
+
+```
+frame  ares ctrl/mask   unko ctrl/mask
+  2      10 / 06          00 / 00
+  3      10 / 06          10 / 06
+  4      10 / 00          10 / 06
+  6      10 / 00          90 / 06
+ 10-17   10 / 06-00       90 / 06, scroll_y 02
+```
+
+Neither engine has `$2001` bits 3-4 set at these frames, so **rendering is disabled** and the screen is
+the backdrop colour on both — which is exactly why the video hashes match through frame 16 despite the
+registers already differing. unko reaches `ctrl = 0x90` (NMI + `$1000` background pattern table) while
+ares stays at `0x10`, and unko's `mask` never changes after frame 3 while ares toggles it.
+
+So the state diff confirms a **code-path divergence from frame 2-4**, before any upload or bank switch,
+and shows it in `$2000`/`$2001` values. It does not yet name the RAM byte that drives it — the RAM field
+is dominated by the power-on seed, and the tool reports RAM first.
+
+**Fill-seeded re-diff run (2026-12-01), and a caveat that stops interpretation.**
+
+Both engines seeded `0xFF` (unko needed *both* `unko-nes` and `unko-nes-host` defaults changed to
+`RamClear::Fill` — changing only the core had no effect, because the CLI goes through `AccuracyCore`).
+20 frames each, compared from frame 2:
+
+| frame | RAM diffs | registers | notes |
+|---:|---:|---|---|
+| 2 | 652 | ctrl/mask `10/06` vs `00/00` | unko still initialising |
+| 3 | 3 | none | caught up |
+| 5-7 | 0 | none | **identical** |
+| 8-16 | 3 | none | only `$0176-$0178` (stack page) differ |
+| 17 | 6 | scrollY `0` vs `2`, v_lo `0` vs `49`, t_hi `0` vs `33` | same frame as the video divergence |
+| 18 | 280 | ctrl `10` vs `90`, mask `06` vs `1E` | engines take different paths |
+
+**Dump-phase question raised, then closed by evidence (2026-12-01).** I suspected the two dumps were
+taken at different points in the frame (ares in `PPU::frame()` at the scanline wrap, unko at the end of
+`run_frame`) and that the frame-17 register differences might therefore be a phase artefact. **That
+suspicion is refuted by the data, and is withdrawn:**
+
+- `status` is identical (both `00`) on **every** compared frame;
+- `ctrl`/`mask` differ on only **3 of 18** frames (2, 4, 18) and `scroll`/`loopy` on **2 of 18** (17, 18).
+
+A phase offset would show up systematically: this game writes `$2000`/`$2001` during vblank on most
+frames (ctrl toggles `10`/`90` at frames 7, 8, 11, 13, 14…), and those frames **match**. So both records
+are taken at the same point in the frame.
+
+Therefore the frame-17 state difference is **real**:
+
+```
+frame 17   ares: scrollY 00  v_lo 00  t_hi 00
+           unko: scrollY 02  v_lo 49  t_hi 33
+```
+
+unko's loopy latches hold `$3349`-ish values where ares' hold zero, at exactly the frame the video hashes
+diverge, and one frame before `ctrl`/`mask` diverge (frame 18).
+
+**Per-frame `$2006`/`$2007` comparison: neither engine writes in frame 17 (2026-12-01).**
+
+Measured by differencing captures (`--frames 17` vs `--frames 18`; the delta is exactly frame 17's
+writes):
+
+```
+unko: 4098 $2006/$2007 writes by frame 16, and 0 in frame 17
+ares: 2476 by frame 16, and 0 in frame 17
+```
+
+So **neither engine touches the address latch during frame 17**. unko's non-zero `scrollY/v_lo/t_hi` at
+frame 17 is left over from its own earlier upload, and ares' zeros are its untouched state — but since
+neither wrote anything that frame, the *difference* is not a latch bug and not an upload-timing effect
+within that frame.
+
+Combined with the field definitions, the likeliest explanation is that the dump's scroll/loopy fields are
+**not equivalent between the two engines**: ares' are reconstructed (`scroll.fineY`, `var.address & 0xFF`,
+`scroll.addressHi`) while unko's are its own `t`/`v` latches. Those are different quantities, so a
+difference in them is not evidence of divergent behaviour. That is an instrumentation limitation, and it
+is the sixth interpretation of this title that has failed on inspection.
+
+What the state diff *does* show reliably (fields that are genuinely equivalent — `status`, `ctrl`, `mask`,
+and CPU RAM):
+
+- `status` identical on every frame;
+- `ctrl`/`mask` differ only at frames 2, 4, 18 — transient lag, not a persistent divergence;
+- RAM differs only in the stack page (`$0176-$0178`, `$017D-$017E`) plus the frame-2/18 transients.
+
+**Upload routine decoded (2026-12-01) — it writes the stack page.**
+
+Clarified the bank mapping (unko is on PRG 32K bank 0, not 1 — `0x85` on GxROM puts CHR in bits 4-5 and
+PRG in bits 0-1 only if read that way round; `$9511` only decodes sensibly in bank 0) and disassembled
+unko's loop:
+
+```
+$950C: A0 00      LDY #$00
+$950E: A2 10      LDX #$10
+$9510: 68         PLA
+$9511: 8D 07 20   STA $2007
+$9514: 88         DEY
+$9515: D0 FA      BNE $9510
+$9517: CA         DEX
+$9518: D0 F7      BNE $9510
+$951A: 60         RTS
+```
+
+256 iterations of the inner loop × 16 outer = **4096 `$2007` writes**, exactly matching the count
+measured — and the bytes written are **the CPU stack page** (`PLA` walks `$0100-$01FF`, wrapping 16
+times). So unko's nametable upload writes whatever is on the stack.
+
+That connects two previously separate observations: the frame-state diff showed the only persistent RAM
+differences are in the stack page (`$0176-$0178`, `$017D-$017E`), and the upload writes the stack page.
+**Different stack contents necessarily produce different upload data**, which is the 0x00-vs-0x7F
+difference and the wrong tile data.
+
+**SP added to the record and compared (2026-12-01, `9108c535`).** Offset 2095 (a reserved byte) now
+carries the 6502 SP on both sides; layout unchanged at 2112 bytes.
+
+20 frames, SP per frame:
+
+```
+frame   ares SP   unko SP
+  0       7D        FD
+  1       7F        7D
+  ...
+  4       7B        7B      <- the only matching frame
+  7       79        76
+  8       7D        7D      <- second match
+ 12-19   7B..7D     77      <- unko pinned at 77 from frame 12 on
+```
+
+SP differs on 18 of 20 frames, so **call depth at the frame boundary is not equal** — which is expected,
+since the dump is taken at the PPU frame wrap, mid-instruction-stream, and the two engines are known to
+be at different points.
+
+The useful signal is the *shape*: from frame 12 onward **unko's SP is constant `0x77`** while ares
+wanders `0x79-0x7D`. A constant SP at successive frame boundaries means unko ends every frame at the
+same call depth — consistent with it being parked in one loop — while ares is doing varied work. That
+matches the earlier observation that unko spins 4,849 iterations of one wait loop per frame.
+
+So the stack difference is a **downstream symptom of unko being parked**, not evidence of a distinct
+push/pop bug. It does not identify the call that differs.
+
+What is *not* yet established is why the stack differs — that is an upstream control-flow question, and
+it is the same question as "why do the engines reach different upload code".
+
+**Status: unresolved.** Doraemon's established facts are the upload itself: unko writes 4096 `$2007` bytes
+of `0x00` from `pc=9504` completing by frame ~12, ares writes different data from `pc=9162` around frame
+17, and they latch different CHR banks (`0x85`/bank 0 vs `0x69`/bank 2). The frame-state diff has ruled
+out a PPU register or work-RAM divergence on comparable fields, which narrows the cause to the upload
+code path itself — but the instrument's ares field mapping needs correcting before its scroll/loopy
+output can be used at all.
+
+### Instruction-index comparison: first divergence is a one-iteration poll wobble (2026-12-01)
+
+Aligned unko's `exectrace` and ares' `ARES_PC_TRACE` from reset by instruction index (unko arg 1 ==
+ares frame 0). Frame 0 of both streams is identical for **7,826 instructions**, then:
+
+```
+unko: ... 80CF 80D2 80CF 80D2 80CF 80D2 | 80D4 80D7 80D9 80A6 ...
+ares: ... 80CF 80D2 80CF 80D2 80CF 80D2 | 80CF 80D2 80D4 80D7 80D9 ...
+```
+
+`$80CF`/`$80D2` is the `LDA $2002` / `BPL` vblank-wait loop, and `$80D4`/`$80D7` the
+`LDA $2002` / `BMI` wait-for-end loop. So **unko falls out of the wait one poll iteration earlier than
+ares** — ares executes one more `80CF/80D2` pair first. They **re-align 6 instructions later**.
+
+This is a transient two-instruction difference at a `$2002` poll: a CPU/PPU cycle-alignment wobble, not a
+branch bug and not a code-path difference. Over successive frames those wobbles accumulate into unko
+ending up parked in a different loop, which is the SP-constant / stack-difference behaviour measured
+earlier.
+
+**This partially rehabilitates the earlier "vblank phase" reading, and it is worth being precise about
+why.** What I withdrew was the *interpretation of the bus-trace replace blocks* as evidence — those were
+a pairing artefact caused by ares' extra prefetch record. The instruction-index comparison is independent
+evidence, and it shows the `$2002` poll really does diverge. Both statements are true: the bus-trace
+evidence was invalid, and the underlying timing difference is real.
+
+**Consequence for the campaign:** Doraemon is not a logic bug to be fixed by a branch or a mapper
+change. It is a **cycle-level CPU/PPU alignment difference** that accumulates. Fixing it means
+cycle-accurate PPU/CPU interleaving work, which is a different order of project from anything in this
+campaign and would need the whole revalidation as a gate.
+
+### Scoping: cycle-accurate execution comparison (2026-12-01)
+
+The instruction-index comparison showed Doraemon's first divergence is a one-iteration `$2002` poll
+wobble — a timing difference, not a branch bug. Instruction index is not enough to characterise it;
+the next instrument needs a **common cycle axis**.
+
+What each side has today:
+
+| | per-instruction cycle count | source |
+|---|---|---|
+| unko | **yes** — `exectrace` prints `(cycle, pc)` | `cycle_count`, CPU cycles since reset |
+| ares | **no** — `ARES_PC_TRACE` prints `(frame, clock(), PC)` | `clock()` is the scheduler clock (a scaled double, e.g. 1.4e17), monotonic but not a CPU cycle count |
+
+ares' `CPU::main()` runs **once per instruction**, and `Thread::create(rate)` schedules it at the CPU
+frequency, so the cycle count of an instruction is the scheduler delta between consecutive `main()`
+calls. That is recoverable without touching emulation:
+
+```
+static u64 idx = 0, prev = 0, cyc = 0;
+u64 now = clock();
+if(idx) cyc += (now - prev);      // scheduler ticks since the previous instruction
+prev = now;
+fprintf(f, "%llu %llu %04X\n", idx++, cyc, PC);
+```
+
+**Proposed tool** (`cycle_trace_diff.py`):
+- input: `(instruction_index, cpu_cycle, pc)` on both sides;
+- report: the first instruction index whose `pc` differs **and the cycle delta at that point**;
+- report cumulative **cycle drift** (`ares_cycle - unko_cycle`) per 1,000 instructions, so a divergence
+  from constant drift (interleaving difference) can be distinguished from a step change (a missed or
+  extra cycle);
+- exit 0 if the `pc` streams and the drift are identical, 1 otherwise.
+
+**Why this is the right next instrument:** the current evidence says the engines execute the same code
+but see the `$2002` flag one poll apart. The only quantity that can localise that is the cycle at which
+each `$2002` read occurs. Drift-per-window is exactly that measurement.
+
+**Cost:** one ares CPU patch (a counter, no behaviour change), a Python tool with tests, and one
+comparison run. Roughly one builder task plus measurement.
+
+### Cycle-accurate comparison: Doraemon is a 1-cycle \$2002 race, not drift (2026-12-01)
+
+Built the cycle axis (`b80264c2`): both engines emit `<instruction_index> <cpu_cycle> <PC>`; unko via
+`--cycle-trace`, ares via `ARES_CYCLE_TRACE`. The ares unit was **validated, not assumed** — `clock()` is
+scheduler fixed-point time and one CPU cycle is `scalar()*rate()` ticks; the first deltas came out
+`2,2,2,4,4,6,4,3,…` matching the ROM's opcodes with zero anomalies, and both engines start at
+`0 7 8098`, so the origins align.
+
+Doraemon (Rev 1), 2 content frames, `cycle_trace_diff.py`:
+
+```
+first PC divergence at instruction 7826
+  ares: cycle 27397  PC=80CF
+  unko: cycle 27396  PC=80D4
+  cycle delta: +1
+drift: 0 through sample 16000; final drift -3; step changes: 0
+```
+
+Interpretation:
+
+- **There is no accumulated drift.** The two CPUs execute the same code at the same cycle rate; drift
+  is zero through 16,000 instructions with **zero step changes**. So this is not an interleaving defect,
+  not a lost cycle, and not a scheduling difference.
+- At instruction 7826 they are **one cycle apart** and on opposite sides of the `$2002` poll: ares at
+  `$80CF` (another `LDA $2002`), unko already at `$80D4` (the next wait loop). In other words the
+  vblank flag becomes visible to the CPU **one cycle earlier in unko**.
+
+So Doraemon's divergence is a **1-cycle `$2002` flag-visibility race**, the same class the campaign has
+already ruled on: `ppu_vbl_nmi` is 12/12 and the Tokoro-san title was accepted as a deliberate
+divergence because the hardware `$2002` race cannot satisfy both. Changing this would trade a measured
+test-suite gain for a title that the metric scores at 0.
+
+**Status: diagnosed to a 1-cycle race, not fixed, and not recommended to fix** unless the campaign
+decides to trade `vbl_nmi` parity. This is the first Doraemon interpretation that survives measurement
+and explains the whole chain (1-cycle flag visibility -> one extra poll iteration -> different main-loop
+point -> different stack -> different upload bytes -> blank screen).
+
+### The 0.000 cluster is three causes, not one (2026-12-01)
+
+Ran the validated cycle axis on the remaining 0.000 titles:
+
+| title | first divergence | cycle delta | drift | signature |
+|---|---|---:|---|---|
+| Doraemon (Rev 1) | instruction 7826, `$80CF`/`$80D4` | +1 | 0 through 16,000, 0 steps | **1-cycle `$2002` race** |
+| Kid Dracula (World) | instruction 7828, `$FCA7`/`$FCAC` | +1 | 0 through 16,000, 0 steps | **same 1-cycle race** (cycle 27397 in both, identical to Doraemon's) |
+| MetaFight (Japan) x4 | instruction 19,586, ares `$BFE8` / unko `$8000` | +4 | 0 through 19,000, 0 steps | **MMC1 bank divergence** |
+| Star Wars (USA) (LRG) | instruction 0: ares `$FFFF`, unko `$DAC7` | 0 | −2500 step | **oracle cannot run the board** |
+
+So the cluster splits three ways:
+
+1. **Doraemon + Kid Dracula (2 rows)** — the 1-cycle `$2002` flag-visibility race, the same class as the
+   accepted Tokoro-san divergence. Not fixable without trading `vbl_nmi` 12/12. *Recorded, not fixed.*
+2. **MetaFight x4** — **power-on work RAM, not a bank defect.** The serial MMC1 writes on both sides are
+   identical for the first 13 writes (`05 02 01 00 00` committing bank 5), then diverge in the *data*
+   being shifted into the PRG register: unko `E9 74 3A 1D 0E`, ares `FF 7F 3F 1F 0F` — the same right
+   shift from different starting bytes, `0xE9` vs `0xFF`. So it is the accumulator, not the banking.
+
+   Built a probe with `RamClear::Fill` on **both** `unko-nes` and `unko-nes-host` (`md5 4e583224`) and
+   measured: **all four MetaFight rows go 0.000 -> 100.000**. It is a power-on-RAM dependency, the same
+   class as Xenophobe, Dragon Ball Z II and Bikkuriman.
+
+   **This corrects an earlier refutation.** Several turns ago the `Fill` probe "did not change" MetaFight
+   and that was recorded as ruling RAM out. That probe changed only the `unko-nes` default; the CLI goes
+   through `AccuracyCore`, which has its own `ram_clear` default and overrode it. **Every earlier
+   "`Fill`/`Zero` probe did not change the score" conclusion is suspect for the same reason** and should be
+   re-checked before being relied on.
+3. **Star Wars (USA) (LRG)** — this ROM is **mapper 268** (NES 2.0: `(h[8]&0x0F)<<8 | (h[7]&0xF0) |
+   (h[6]>>4)`, not the plain iNES formula I had been using). ares does not implement mapper 268, so it
+   enters at `$FFFF` instead of the ROM's reset vector `$DAC7`, and unko runs the correct vector. The
+   0.000 was therefore a **measurement against an oracle that cannot run the ROM**, not an unko defect.
+
+**Data correction:** that row is now `status: error` with an explicit note, matching the other eight
+mapper-268 campaign rows (which were already unscored or errored). `build_shortfall.py`:
+**below 100 356 -> 355**, errors 52 -> 53, measured 7,048.
+
+### Re-running the RamClear probes properly (2026-12-01)
+
+The earlier `Fill`/`Zero` probes changed only the `unko-nes` default, which `AccuracyCore` overrode, so
+their conclusions were unsound. Rebuilt with the seed set in **both** crates (`RamClear::Zero`,
+`md5 31ba5f31`) and re-measured the titles whose classification rested on those probes:
+
+| title | shipped (`Random`) | `Zero` probe | conclusion |
+|---|---:|---:|---|
+| Xenophobe (USA) | 91.977 | **99.999** | RAM-dependent — earlier conclusion **holds** |
+| Iron Tank - The Invasion of Normandy (USA) | 93.956 | 93.956 | not RAM — **holds** |
+| Elite (Europe) | 93.113 | 93.113 | not RAM — **holds** |
+| Battle Stadium - Senbatsu Pro Yakyuu (Japan) | 90.291 | 90.291 | not RAM — **holds** |
+| Bikkuriman World | 83.093 | 83.549 | marginally RAM-dependent |
+| **Karate Champ (USA) (Rev 1)** | **99.310** | **100.000** | **newly found: power-on RAM** |
+
+So the MMC1-cluster classification survives the correction — but **Karate Champ was misclassified**. It
+was previously filed with Hokuto no Ken / Bakushou / Marble Madness as a "stale ledger" difference; it is
+in fact a power-on-RAM dependency, i.e. the settled-policy class.
+
+**Scope check on the earlier refutations:** the PRG-RAM `0xFF` fill experiment (Bikkuriman, Battle
+Stadium, Xenophobe, Dragon Ball Z II, Rokudenashi Blues, SD Gundam Gaiden) changed
+`PRG_RAM_POWER_ON` in `cart.rs`, a different code path from `RamClear`, so the `AccuracyCore` override
+never touched it. **Those results stand** — the fill fixed 5 rows and broke 10, and that remains the
+evidence that drove the revert.
+
+Net: no fix in this block, one corrected classification (Karate Champ), and the earlier refutations
+either confirmed or correctly scoped.
+
+### Next cluster: Super Pitfall x2 (41.5%) — rendering divergence, cause being isolated (2026-12-01)
+
+Super Pitfall (USA) 41.490 and (Japan) 41.547 are the largest non-RAM, non-phase, non-decided cluster
+left below 95 (`RamClear::Zero` leaves both unchanged). Both are mapper 2 (UNROM, 8 KiB CHR RAM).
+
+Measured, with the corrected instruments:
+
+- 120 frames, both engines: unko renders a **single colour (index 15, the backdrop)** for its frames
+  22-84; ares renders a full screen of colour index 55 (palette 0 entry 3) with a 4-scanline strip at
+  the top. Frames before and after match.
+- The 1-frame index offset is the known capture-accounting difference: `ares[f-1]` aligns with
+  `unko[f]`. At that offset **ctrl, mask, status, t_hi and SP match for all 119 frames**; only `v_lo`
+  differs, and exactly during the blank window.
+- **Every CPU write is identical.** `$2006`, `$2007`, `$2005`, `$2000`, `$2001`, `$4014` streams share a
+  common prefix equal to unko's entire stream (ares has extra writes only for its extra frame). All
+  10,438 `$2007` writes occur during forced blank. Reconstructing `v` from the write stream shows both
+  engines write all 8,192 CHR-RAM bytes and ~2,096 nametable bytes to the same addresses with the same
+  data.
+- CGRAM is identical at the same frame indices.
+- **Refuted:** the CHR-RAM power-on fill. A probe with `chr_ram` initialised to `0xFF` leaves both rows
+  at 41.490 / 41.547, because the game writes all 8 KiB.
+- The cycle axis reports the first PC divergence at instruction 16,268: ares `cycle=57187 PC=C0F4`,
+  unko `cycle=57184 PC=C0F3`, delta +3. `$C0F3` is the NMI handler entry (`PHA / TXA / PHA / TYA /
+  PHA`), so this is an **NMI-entry timing difference of about three cycles**, not a branch, bank or
+  upload difference.
+
+A frame-30 dump (8192 CHR + 2048 CIRAM + 256 OAM, both engines, `e5380e38` / `ea2f4ba1` probe) settled
+it: unko's CHR RAM and CIRAM were both zero-filled at power-on while ares fills allocated RAM with
+`0xFF`. The game draws the frames 21-84 screen **before** it uploads tile data, so the power-on bytes
+are the picture: `0xFF` tiles resolve to palette index 3 (colour 55, what ares shows); `0x00` tiles
+resolve to the backdrop (15, the blank unko showed).
+
+**Fixed** in `e5380e38`: the global CHR-RAM allocation (`crates/unko-nes/src/cart.rs:1166`) now seeds
+`0xFF`. The CIRAM half was measured separately and is inert (`vram` `0xFF` alone leaves both rows at
+41.490 / 41.547), so it was not shipped.
+
+| build | Super Pitfall USA / Japan |
+|---|---|
+| `main` before | 41.490 / 41.547 |
+| CHR-RAM `0xFF` only (`1dd995b8`) | 99.955 / 99.955 |
+| CIRAM `0xFF` only (`9f0eb9b5`) | 41.490 / 41.547 |
+| shipping binary (`b4f5029a`) | 99.955 / 99.955 (final frame 100.000) |
+
+Controls on the shipping binary: 227 rows re-measured, **zero regressions** (156 perfect titles across
+67 mappers, 32 CHR-RAM). The residual 0.045 is a transition frame; the final frame is exact.
+
+
+### Next cluster: Super Turrican + Castelian — split-screen band, cause being isolated (2026-12-01)
+
+After the CHR-RAM fix these are the two largest sub-95 rows that are neither proven phase nor a
+decided divergence. Both were re-captured at 120 frames on the shipping binary.
+
+**Shared, and out of scope:** ares draws a 1,212-pixel border in colour index 63 (row 0, columns
+0/1/254/255) that contradicts its own palette. Excluding those pixels only recovers 1.5-1.7 points
+(Castelian 77.104 -> 78.572, Super Turrican 85.702 -> 87.427), so it is an oracle artefact, not the
+cause of the gap.
+
+**Super Turrican (Europe), 84.082.** The interior is pixel-exact through about frame 35. From frame 36
+a band diverges, and at frame 60 **unko's rows 9-92 are identical to ares' rows 1-84** — the band
+content sits one tile (8 scanlines) higher in unko. The frame-state comparison over frames 30-51 shows
+a constant, single-bit difference:
+
+    ares  ctrl 88  mask 18  scroll_y 00  v_lo 22
+    unko  ctrl 88  mask 18  scroll_y 00  v_lo 02
+
+So ares' loopy `v` has coarse-Y bit 0 set and unko's does not, while ctrl, mask, fine-Y and t-high
+agree and `status` is identical every frame. That is exactly a one-tile vertical offset.
+
+**Castelian (Europe), 79.629.** The difference is confined to exactly rows 96-191 (12 tiles) and is
+constant from frame 10 on. It is **not** a shift: the best local alignment of that band is only 48.9%
+at dx=2, dy=-6, so the band content itself differs.
+
+**Instrument caveat recorded:** CPU-level write logs cannot be compared for PPU registers.
+`ARES_WRITE_LOG` and `unko --trace-bus` disagree in count and order for `$2005` (440 vs 448, first
+divergence at index 3) and `$2006` (736 vs 526, first divergence at 82) although `$2000` and `$2001`
+agree to the full unko length. Diagnosis must instrument at the PPU register write with
+frame/scanline/dot and the resulting `t`/`v`.
+
+Status: cause not yet located; PPU-register-write instrumentation is the next measurement.
+
+### Both split-screen titles reduce to a CPU/PPU timing race (2026-12-01)
+
+The IRQ hypothesis is refuted, and the cycle axis names the first divergence for each title.
+
+**Super Turrican (Europe).** The MMC3 IRQ is not the cause and is not even shared: ares never fires it
+(CNT0 count 0 over 40 frames; its counter sits at 19 at the next frame's reload), while unko fires at
+y=97 every frame. More importantly the game **programs different split values**: $C000 latch 0x56
+(86) in ares versus 0x62 (98) in unko, and the scroll write differs at frame 9/10 — ares
+$2005 00,08 (t=0020, coarse-Y bit 0 set) versus unko $2005 00,00 (t=0000). That is the v_lo 0x22 vs
+0x02 bit and the 8-row band, and it **pre-dates unko's first IRQ (frame 11)**.
+
+The cycle axis puts the first PC divergence at instruction 7,340, cycle 25,688, ares PC=FFBD versus
+unko PC=FFB8. Disassembling the fixed bank:
+
+    FFB6  A2 02     LDX #$02
+    FFB8  AC 02 20  LDY $2002
+    FFBB  10 FB     BPL $FFB8
+    FFBD  CA        DEX
+    FFBE  D0 F8     BNE $FFB8
+
+So it is the power-on $2002 vblank poll: ares leaves the loop one poll iteration before unko, with a
+delta of one cycle, and the streams re-converge two instructions later. That transient difference is
+what leaves the two engines with different game variables (four to five bytes per frame, e.g. $0FE
+0x4E versus 0x61) and therefore a different computed scroll and split line.
+
+**Castelian (Europe).** First PC divergence at instruction 37,045, cycle 125,427 (about frame 2), ares
+PC=F823, unko PC=C008. $C008 is the NMI vector for this image ($FFFA = 08 C0), and $F81D-$F825 is a
+$2007 upload loop (LDA ($18),Y / STA $2007 / INY / CPY #$10 / BNE). So **unko takes an NMI mid-upload
+while ares completes the loop** — again a timing difference in when the NMI is asserted relative to the
+instruction stream, not a scroll or mapper defect.
+
+**Classification.** Both titles' first divergence is CPU/PPU alignment: a one-cycle $2002 flag
+visibility on Super Turrican, an NMI taken a few cycles earlier on Castelian. This is the same class as
+Doraemon (Rev 1) and Kid Dracula, which the campaign has twice decided not to trade against
+ppu_vbl_nmi 12/12. Neither is a mapper, PRG-bank or scroll-register bug.
+
+**Work-RAM fill tested and refuted for this pair:** a RamClear::Fill probe (md5 cfaefd21, both
+crates) leaves Castelian at 79.629 and Super Turrican at 84.082 steady (its final frame drops to
+81.893), so this is not the power-on work-RAM class either.
+
+What is *not* proven: that the timing difference alone accounts for the full residual gap, and why
+Castelian's band stays wrong for the rest of the run. The chain from the first timing wobble to the
+final pixels is measured at both ends but not at every step.
+
+### The authorized ppu_vbl_nmi trade was measured and did not pay (2026-12-01)
+
+Branch feat/vbl-timing (64281d39, **not merged**) implements ares' measured $2002/NMI dot rule:
+flag set at line 241 dot 0 and visible to a read there, NMI line at dot 2, flag cleared at pre-render
+dot 0, NMI released at dot 2, and a read one dot before the set suppresses the flag. At the same CPU
+cycle unko's dot counter runs five dots ahead of ares', so the equivalent unko dots are 4 and 6.
+
+Measured with the branch binary (md5 f4911eb9):
+
+| metric | before | after |
+|---|---|---|
+| vbl_nmi_disable.nes | pass (F8 01) | **fail (F8 03)** |
+| vbl_nmi suite | 12/12 | aborts at that ROM |
+| Doraemon (Rev 1) | 0.000 | 0.000 |
+| Kid Dracula | 0.000 | 0.000 |
+| Super Turrican (Europe) | 84.082 | 84.082 |
+| Castelian (Europe) | 79.629 | 79.629 |
+| 53 same-metric control rows | — | **0 improved, 2 regressed** |
+
+The two regressions are Bionic Commando (USA) 99.999 -> 99.997 and its Beta 100.000 -> 99.996.
+
+The change *does* move the first PC divergence on Doraemon from instruction 7,826 to 41,582, and
+reduces Kid Dracula and Castelian to trace-format-only differences (ares' cycle probe omits the first
+NMI-handler instruction; handler entry cycles match). But no frame follows, so the change is not the
+fix, and on its own it is a net negative: one test ROM lost, two control rows lost, zero rows gained.
+
+Held unmerged. The trade remains authorised, but it will only be landed if a further change on top of
+it produces a demonstrated gain.
+
+### Phase C approved as a probe only (2026-12-02)
+
+After the 0xFF work-RAM default took the campaign from 355 to 297, the remaining sub-95 rows fall into
+three classes: per-board PRG-RAM presence, CPU/PPU timing (the vbl trade measured net-negative), and
+metric/phase artefacts. The owner approved a **probe** of Phase C — modelling which boards actually
+carry PRG RAM instead of fabricating 8 KiB for every cartridge — with no landing without review.
+
+Scope of the probe: gate cartridge PRG-RAM allocation on the board capability table
+(`Mapper::work_ram()`, added in 0101c7e6 with the D1-D4 notes) and fill only the RAM that exists with
+`0xFF`, leaving boards with no RAM on the open-bus path. CPU work RAM, CHR RAM and CIRAM are not to be
+touched.
+
+Targets: Digital Devil Story II x2 (45.36), Battle Stadium (90.29), Bikkuriman (83.55). Known risk from
+the previous global-fill attempt (d1dc4082, reverted in 57ed34e8, which fixed 5 and broke 10): the
+`Dragon Ball Z` family and `Rockman 2` / `Mega Man 2` variants. The probe must measure those explicitly
+plus at least 30 perfect-scoring controls across mappers 0/1/2/3/4/7/9/16/66.
+
+Decision rule: land only if the probe gains more rows than it loses and the previous breakages are gone.
+
+### Phase C probe result: fails the bar, not landed (2026-12-02)
+
+Branch probe/phasec (c1c3d2df in the probe worktree) gates the cartridge PRG-RAM buffer on the board
+capability table intersected with the NES 2.0 byte-10 declaration, excludes the Bandai LZ93D50 EEPROM
+nibble, and seeds RAM that exists with 0xFF. Measured on md5 713fe287 over 482 rows:
+
+    improved 8    regressed 4    below 100: 297 -> 296
+
+Gains: Kid Dracula (World) 0.000 -> 100.000, DDS II x2 45.360 -> 100.000, Bikkuriman 83.549 -> 100.000,
+Battle Stadium 90.291 -> 100.000, Maharaja 98.335 -> 99.9998, Elite +0.5/+0.001.
+
+Regressions, all 100.000 -> 0.000 (blank screen, status ok):
+
+- Contra (Japan) — mapper 23, byte10 0x00, no battery
+- Magical Taruruuto-kun - Fantastic World!! (Japan) and ... (Rev 1) — mapper 159, byte10 0x10
+- Magical Taruruuto-kun 2 - Mahou Daibouken (Japan) — mapper 159, byte10 0x10
+
+The four broken titles are exactly the ones whose byte-10 declaration the probe reads as "no PRG RAM":
+Contra declares nothing, and the two Taruruuto titles declare 0x10, which the mapper-159 EEPROM rule
+reduces to zero. Both groups scored 100 with the previous fabricated 8 KiB zero-filled buffer, so ares
+evidently does provide usable RAM (or a value equal to unko's old fill) for those boards. The probe's
+presence rule is therefore wrong for them, not merely incomplete.
+
+Verdict: the probe trades four perfect rows for four sub-95 rows and a net of one row, so it does not
+meet the recorded bar ("gains more rows than it loses and the previous breakages are gone"). Not landed;
+the branch stays as a probe.
+
+Next step if Phase C is pursued: stop inferring presence from the header. Measure ares directly - log
+reads in $6000-$7FFF per board and record whether ares returns RAM contents or the open bus - and build
+the presence table from that evidence. That is a larger piece of work than the probe.
+
+### Ares board-RAM presence table, from the ares database (2026-12-02)
+
+Built by joining the ledger's ROMs to ares' own database, mia/Database/Famicom.bml, on
+sha256(image without iNES header). 2,375 of 2,977 index rows matched; they collapse to **116
+(mapper, submapper, byte10, battery) groups**, and **7 of those groups have inconsistent RAM/chr-RAM
+presence**, i.e. the header alone cannot tell you what the board has.
+
+The seven inconsistent groups:
+
+| group (mapper, sub, b10, bat) | presence seen | rows |
+|---|---|---:|
+| 1, 0, 0x00, no | no-RAM / chr-RAM only | 449 |
+| 4, 0, 0x00, no | PRG RAM / no-RAM / chr-RAM only | 390 |
+| 1, 0, 0x77, yes | PRG RAM, with and without chr RAM | 9 |
+| 1, 0, 0x70, yes | PRG RAM, with and without chr RAM | 160 |
+| 4, 0, 0x70, yes | PRG RAM, with and without chr RAM | 101 |
+| 1, 0, 0x07, no | PRG RAM, with and without chr RAM | 39 |
+| 4, 0, 0x07, no | PRG RAM, with and without chr RAM | 60 |
+
+Mapper 4 is the worst: TLROM, TSROM and TKSROM all present the same header bytes but differ in RAM and
+chr-RAM. So **no header-only rule can reproduce ares**; presence is a property of the ROM in ares'
+database, not of the iNES header.
+
+What the table says about the probe's four broken rows:
+
+- **Contra (Japan)** - board KONAMI-VRC-2, memories are Program ROM and Character ROM only, **no RAM
+  and no chr RAM**. The probe's "no PRG RAM" decision was therefore *correct*; the 0.000 must come from
+  unko's open-bus read path not matching ares, not from the presence rule.
+- **Magical Taruruuto-kun x3 and Dragon Ball Z II** - board BANDAI-LZ93D50, whose $6000-$7FFF window is
+  **EEPROM** (128, 256 and 384 bytes in the samples), a separate device from PRG RAM. The probe treated
+  those as "no PRG RAM" and left the window empty; ares returns EEPROM contents. That is why Taruruuto
+  blanked while Dragon Ball Z II did not (different code paths over the same window).
+
+So Phase C needs two separate pieces, neither of which is a header rule:
+
+1. **EEPROM mapping for the LZ93D50 boards** (mapper 16/157/159) at $6000-$7FFF, sized from the
+   database entry (64<<nibble does not reproduce every sample: one mapper-157 group is 384 bytes).
+2. **A correct open-bus value** for boards with no RAM, verified against ares on one of them
+   (Contra (Japan) is the natural test).
+
+And for PRG RAM itself, a per-ROM table (the database) is the only exact source; a header rule can only
+be a heuristic that will misfire inside the mapper-1 and mapper-4 groups above.
+
+### Correction: a header rule DOES reproduce ares, with the right capability gate (2026-12-02)
+
+The database-only analysis above concluded that "no header-only presence rule can reproduce ares".
+A direct measurement contradicts that, and the earlier conclusion was wrong.
+
+Measurement: a new probe (f04e6942, ARES_RAM_LOAD_LOG) on Interface::load logged every pak entry a
+board actually loads, over 89 ares runs covering all 44 groups whose byte 10 declares RAM, all 4
+battery-with-zero groups, and 16 zero groups.
+
+Result: the rule that reproduces **all 60 sampled groups** is
+
+    declared = shift(b10 & 0x0F)                    for mapper 16 | 157 | 159
+             = shift(b10 & 0x0F) + shift(b10 >> 4)  otherwise
+    shift(0) = 0, shift(n) = 64 << n
+    absent  if declared == 0, or if the board class has no save.ram load path
+    present at exactly declared bytes, filled 0xFF
+
+The only sampled deviation from the pure byte-10 formula is **mapper 75 (VRC1)**, whose board class
+loads only program.rom, character.rom and character.ram, so ares allocates nothing regardless of the
+header. AxROM (mapper 7) has no save.ram path for the same reason.
+
+Two corrections to the earlier entry matter:
+
+1. **The capability gate cannot be WorkRam::work_ram_for()**. It returns None for mappers 0, 3 and 7,
+   yet ares' NROM and CNROM classes do load save.ram: 0/0/0x70 -> 8192, 0/0/0x07 -> 8192,
+   3/2/0x05 -> 2048. The gate must be "does this board class load save.ram", not the WRAM table.
+2. **The size is the declared size, not max(0x2000)**. Measured examples: NROM 0x50 -> 2048, 0x70 ->
+   8192; CNROM 0x05 -> 2048; SXROM 0x77 -> 16384; EWROM 0x90 -> 32768; HKROM 0x40 -> 1024.
+
+And the four rows the first Phase C probe zeroed were confirmed correct on presence: ares allocates
+**no** save.ram and no character.ram for Contra (Japan) (KONAMI-VRC-2) or for the three Magical
+Taruruuto-kun titles and Dragon Ball Z II (BANDAI-LZ93D50). Their EEPROM is a **board-internal device**
+that never appears as a pak entry, so it has to be modelled separately at $6000-$7FFF (128/256/384
+bytes in the samples), initialised 0xFF.
+
+CHR RAM is independent of byte 10 and must not be derived from it.
+
+## What the classes imply for the work
+
+- **PROVEN work-RAM class (4 rows: Bikkuriman, Battle Stadium, Xenophobe + DDS II's cousin).** The
+  `0xFF` fill fixes them but breaks Dragon Ball Z and others, because unko fabricates work RAM for
+  boards that ares models with none. The real fix is per-board RAM presence plus a CPU bus-latch
+  model (ares returns the address high byte as open bus: `0x7F` for a read of `$7F00`). That is
+  core-level and should be its own change, with the 597-title `$6000-$7FFF` sweep as the gate.
+- **PROVEN phase class (6 rows: Dynamite Bowl ×4, Iron Tank, and its neighbours).** Every differing
+  frame is pixel-exact at a local shift, so no mapper or content defect exists. Not fixable without
+  changing what the metric is for.
+- **DECIDED (1 row: Tokoro-san).** Deliberate hardware divergence. Do not chase.
+- **UNKNOWN (14 rows below 95, 8 of them at 0.000).** These are the only honest investigation
+  targets with real upside.
+- **LOW VALUE (2 test programs).** No user-visible behaviour; leave unless free.
+
+## Proposed order of work
+
+**Phase 0 — data integrity (before any measuring).** Land the score-nulling fix, clean the 22 rows,
+confirm the 7 truncated dumps stay untested with no score, rebuild the list. No accuracy claims.
+
+**Phase 1 — the 0.000 rows (8 rows, highest signal).** A score of exactly 0 with `seq 0.0` means unko
+and ares share no pixels. First question per title: does unko render *anything*? Method: capture both
+sides, count colours per frame, compare with `frame.raw`. MetaFight ×4 is a single root cause worth
+four rows. Exit criterion per title: either a demonstrated defect with a fail-before test, or a
+recorded reason it is unmeasurable.
+
+**Phase 2 — single unknown clusters with siblings.** Hokuto no Ken (ledger said 100 yesterday),
+Elite, Castelian, Super Turrican, Thexder ×2, SMB+Duck Hunt ×2, Ice Hockey VC. Method: frame-diff
+with local-shift alignment first (cheap, tells phase from content), then mapper trace only if the
+content genuinely differs.
+
+**Phase 3 — the 324 rows at or above 95%.** Do not work per title. Sample ~20 across mappers, classify
+by the same method, and if they are all sub-0.1% phase/edge-of-window effects, record that as the
+class ceiling and stop. Only escalate a cluster if the sample shows a repeated non-phase signature.
+
+**Not doing:** bending hardware behaviour to the metric, weakening the metric, accepting a change that
+trades one title for another (the `0xFF` fill lesson), or padding malformed ROM dumps to produce a
+score.
+
+## Re-triage rule
+
+A row moves out of UNKNOWN only when a measurement names the cause. A row does not move because a
+similar-looking row was explained.

@@ -1,4 +1,5 @@
 import json, os, shutil, subprocess, sys, tempfile, zipfile, hashlib, time, re
+from datetime import date
 ROOT=os.getcwd()
 UNKO=os.path.join(ROOT,'target/release/unko')
 CAPTURE=os.path.join(ROOT,'tools/snes-oracle/ares-capture.sh')
@@ -6,6 +7,7 @@ MANIFEST=os.environ.get('UNKO_MANIFEST','/tmp/opencode/compat-manifest.jsonl')
 DEFAULT_DIR=os.environ.get('UNKO_NES_DIR','/var/home/Lordra/ai/refs/Minerva_Myrient/No-Intro/Nintendo - Nintendo Entertainment System (Headered)')
 LEDGER=os.path.join(ROOT,'compatibility/accuracy-ares.jsonl')
 FRAMES=int(os.environ.get('UNKO_ACC_FRAMES','120'))
+TODAY=date.today().isoformat()
 TMP_ROOT=os.environ.get('UNKO_ACC_TMP','/var/home/Lordra/.cache/unko-nes-ares')
 os.makedirs(TMP_ROOT,exist_ok=True)
 TMP=tempfile.mkdtemp(prefix='run-',dir=TMP_ROOT)
@@ -89,7 +91,7 @@ def main(limit=None):
         if limit is not None and processed>=limit: break
         if r['path'] in done: continue
         processed+=1
-        rec={'system':'nes','format':'Headered','title':r['title'],'path':r['path'],'oracle':'ares','frames':FRAMES,'tested':'2026-11-26'}
+        rec={'system':'nes','format':'Headered','title':r['title'],'path':r['path'],'oracle':'ares','frames':FRAMES,'tested':TODAY}
         try:
             rom,sha=extract_nes(r['path'])
             if sha in done_shas:

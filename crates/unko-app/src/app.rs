@@ -6563,7 +6563,7 @@ fn advanced_tab(ui: &mut egui::Ui, settings: &mut Settings) {
     ui.heading("Advanced");
     ui.add_space(8.0);
     ui.label("Core: Unko NES accuracy core");
-    ui.label("State format: UNKOST21, ROM-fingerprinted and core-tagged");
+    ui.label("State format: UNKOST22, ROM-fingerprinted and core-tagged");
     ui.label("Settings file: unko.conf");
     ui.add_space(10.0);
     ui.separator();
@@ -6627,8 +6627,8 @@ fn advanced_tab(ui: &mut egui::Ui, settings: &mut Settings) {
     });
     ui.label(
         RichText::new(
-            "These apply on the next Emulation -> Reset (or the reset hotkey), matching the \
-             MiSTer options. A power-on load starts from zeroed work RAM.",
+            "These apply at power-on; a soft reset leaves work RAM unchanged, matching the \
+             hardware.",
         )
         .weak()
         .small(),

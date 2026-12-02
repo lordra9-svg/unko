@@ -129,7 +129,8 @@ pub trait NesCore: Core {
     /// Selects which audio sources reach the mixer.
     fn set_audio_source(&mut self, _source: AudioSource) {}
 
-    /// Selects the work-RAM fill applied by the next soft reset.
+    /// Selects the work-RAM fill policy used at power-on. A soft reset leaves
+    /// work RAM unchanged.
     fn set_ram_clear(&mut self, _mode: RamClear) {}
 
     /// Selects the PPU register behaviour on a soft reset.
@@ -242,6 +243,45 @@ pub trait NesCore: Core {
     /// Netplay uses this for GGRS time synchronization; cores may override it.
     fn frame_rate(&self) -> f64 {
         60.0988
+    }
+
+    /// Starts a hidden diagnostic CPU bus trace in ares probe format.
+    ///
+    /// Cores with a compatible bus write `R ADDR VV pc=PC` and
+    /// `W ADDR VV pc=PC` lines to `writer`; others ignore it. This is a
+    /// tooling aid for diffing against ares probes, not a stable host
+    /// feature.
+    fn start_bus_trace(&mut self, _writer: Box<dyn std::io::Write>) {}
+
+    /// Flushes and stops the trace started by [`NesCore::start_bus_trace`].
+    fn finish_bus_trace(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Starts a hidden diagnostic dump of the canonical per-frame state record.
+    ///
+    /// Cores that support it append one 2112-byte `FST1` record per frame to
+    /// `writer`. This is a tooling aid for diffing against an ares build, not a
+    /// stable host feature.
+    fn start_frame_state_dump(&mut self, _writer: Box<dyn std::io::Write>) {}
+
+    /// Flushes and stops the dump started by
+    /// [`NesCore::start_frame_state_dump`].
+    fn finish_frame_state_dump(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Starts a hidden diagnostic per-instruction CPU cycle trace.
+    ///
+    /// Cores with a compatible CPU write `<instruction_index> <cpu_cycle>
+    /// <PC hex 4>` lines to `writer`, where `cpu_cycle` is the cumulative CPU
+    /// cycle count since reset at the start of the instruction. This is a
+    /// tooling aid for diffing against ares, not a stable host feature.
+    fn start_cycle_trace(&mut self, _writer: Box<dyn std::io::Write>) {}
+
+    /// Flushes and stops the trace started by [`NesCore::start_cycle_trace`].
+    fn finish_cycle_trace(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 
     /// Downcast hook for system-specific extension surfaces.
