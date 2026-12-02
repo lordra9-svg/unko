@@ -90,3 +90,37 @@ vblank rule. Its game logic leaves rendering disabled under unko. The next step 
 change: it is repairing the NMI-cycle comparator, because with that defect in place the "everything
 matches after the fix" conclusion cannot be trusted and the real divergence cannot be located.
 
+
+## Step 1 done: the comparator is repaired, and the real divergence is NMI acceptance
+
+ARES_CYCLE_TRACE now emits the handler-entry record (ares probe commit ef754096, on
+probe/cycle-nmi-entry): when an interrupt is taken, the vector PC is logged with the cycles of the
+interrupt sequence folded into it, before the first handler instruction. The reset path is unchanged.
+
+Controlled result on the known titles - no invented divergence:
+
+| title | before the probe fix | after |
+|---|---|---|
+| Doraemon (Rev 1) | instr 7826, ares 80CF @27397 vs unko 80D4 @27396, +1 | identical |
+| Castelian | instr 37045, ares F823 @125427 vs unko C008 @125432, -5 | identical |
+
+Kid Dracula on feat/vbl-timing, before the probe fix: first divergence at 25058 with ares FCFB @86967 vs
+unko FCF0 @86962 - which read like a logging offset. After the fix:
+
+    instruction 25058
+      ares  PC=FCFA (the NMI vector, $FFFA = FA FC)  cycle=86964
+      unko  PC=FCF0                                  cycle=86962
+
+So this is **not** a trace artefact. unko is still executing FCF0 at the moment ares accepts the NMI, and
+unko takes the NMI one instruction later (entry FCFA at cycle 86969). Later NMIs whose acceptance agrees
+show identical handler-entry cycles (206091 on both), which confirms the new record is faithful.
+
+**Therefore:** Kid Dracula's remaining defect is **NMI-acceptance timing** - the same family as the
+$2002/vblank race, one level up: not when the flag becomes visible, but at which instruction boundary
+the interrupt is taken. That is the mechanism step 2 was looking for.
+
+Note the vbl timing branch already implements ares' flag/NMI dot rule and still scores 0.000, so the
+remaining fix is specifically the interrupt-acceptance boundary (whether an NMI pending at the end of an
+instruction is taken before or after the following fetch), not the flag visibility rule. The next
+measurement is the CPU's interrupt-poll point around FCF0 in both engines.
+
