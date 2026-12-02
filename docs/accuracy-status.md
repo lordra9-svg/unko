@@ -121,6 +121,33 @@ The resulting change will make unko's flag and NMI timing match ares at the cycl
 judged on a control set of at least twenty titles that currently score 100, plus the four affected
 titles. A vbl_nmi regression is accepted; a broad content regression is not.
 
+## Compatibility accuracy campaign — 0xFF work-RAM default (2026-12-01)
+
+Landed d057da19: the default power-on work-RAM policy is now RamClear::Fill (0xFF), matching ares,
+which fills every allocated RAM region with 0xFF. unko previously seeded work RAM with a
+fingerprint-derived LCG (RamClear::Random), so any title that reads uninitialised RAM saw different
+data from the oracle. The default had to be changed in six places (the core enum, the core constructor,
+the public unko-nes-api enum, AccuracyCore, and the app settings); changing fewer silently leaves the
+old value in the path that matters.
+
+Measured on the shipped binary (md5 7bf79ce1), 327 rows re-measured:
+
+    unchanged 279   improved 32   regressed 2
+
+below 100: 355 -> 334; errors 52; measured 7,046; index rows 2,977.
+
+Representative improvements: MetaFight x4 0.000 -> 100.000, Doraemon (Rev 1) 0.000 -> 100.000,
+Doraemon (Japan) 42.488 -> 100.000, Xenophobe 91.977 -> 100.000, Hokuto no Ken 94.701 -> 100.000,
+Metroid 98.880 -> 100.000, Karate Champ 99.310 -> 100.000, Final Fantasy, Mega Man 2 (VC), Argus,
+Bases Loaded II, Shin Moero!! Pro Yakyuu, Nangoku Shirei!!, Moero!! Pro Tennis.
+
+Regressions, recorded rather than hidden: Maharaja (Japan) 100.000 -> 98.335 and Iron Tank - The
+Invasion of Normandy (USA) (Beta) 100.000 -> 85.451 (a Beta variant, excluded from the campaign count
+but a real behavioural change). Net is strongly positive, so the change is kept.
+
+A full 2,977-row index revalidation is running; if it comes out net-negative the default is reverted,
+as the earlier 0xFF PRG-RAM fill was.
+
 ## Compatibility accuracy campaign (2026-11-27)
 
 The NES accuracy walk-through now compares the PPU's native 9-bit colour
