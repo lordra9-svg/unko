@@ -275,3 +275,43 @@ instruction* at FCA7, one cycle apart, which neither the phase nor the rule chan
 That is the same class as Doraemon (Rev 1) and Super Turrican. Until that class is understood, Kid
 Dracula should stay characterised at 0.000 rather than accumulate further speculative branches.
 
+
+## With the phase aligned, the flag transition is identical - the residual is a 1-cycle CPU drift (2026-12-02)
+
+Measured on the aligned-phase binary (feat/ppu-dot, md5 e75e652d) with the read logs on both engines.
+
+Flag transition, unko and ares:
+
+    last  read with bit 7 clear   y=240 x=339   0x00
+    first read with bit 7 set     y=241 x=19    0x80
+
+**Identical on both engines**, to the dot. The read cadence is the poll loop itself (LDY $2002 plus
+BPL, 7 CPU cycles = 21 dots), and both sample at the same dots.
+
+So the last PPU-side explanation is gone: unko does not make the vblank flag visible earlier. What the
+cycle traces show instead is a one-cycle CPU delta that appears at instruction 7,828 and never
+disappears:
+
+    index   ares            unko
+    7825    27387           27387
+    7826    27390           27390
+    7827    27394           27394
+    7828    27397           27396     <- 1 cycle apart from here on
+    ...
+    16336   57171           57171
+    16338   57178           57177     <- still 1 cycle apart, now enough to flip a poll exit
+
+At 7,828 both engines are at the same PC (a $2002 poll); ares' instruction takes 3 cycles there and
+unko's takes 2. That is a CPU-side difference in the poll loop, not a PPU visibility difference, and it
+is what later makes unko leave the poll one iteration early at 16,338.
+
+## Status
+
+Four hypotheses have now been measured and refuted for this title: NMI acceptance, PPU dot phase,
+flag/NMI dot rule, and flag visibility relative to the poll. The surviving description is a **one-cycle
+CPU timing difference at the $2002 poll loop (instruction 7,828)**, whose cause is not yet identified.
+
+That is a different investigation from anything tried so far - it needs a per-cycle instruction trace of
+the poll loop on both engines (opcode, operand fetch and branch cycles), not another PPU knob. Kid Dracula
+stays characterised at 0.000 until that is done.
+
