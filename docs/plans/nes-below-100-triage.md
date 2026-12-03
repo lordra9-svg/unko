@@ -1825,3 +1825,32 @@ count is unchanged.
 
 The harness defect is fixed: `rerun_index.oracle_env()` selects the `Dendy` machine for DENDY rows and no
 longer sets the ignored `ARES_REGION` (fail-before unit tests plus an end-to-end Dendy capture).
+## Elite (Europe) (En,Fr,De) 93.113: the same $2002 vblank-bit phase as Mito (2026-12-03)
+
+mapper 1 (MMC1), PAL, 128 KiB PRG, CHR-RAM. Untried 90-95 row, chosen for its mapper/CHR-RAM combination.
+
+**Two phases, both clean when separated by the PAL mask:**
+
+    frames 1-9   1,212 px differ, and every one is outside the scoring mask (ares writes colour 63 in a
+                 border scatter over rows 0-239 / cols 0-255; inside the mask the frames are identical)
+    frames 40-60 pixel-exact under a constant (-2,-1) shift, 100.0% of masked pixels
+    frames 70-119 no shift helps: 96.1% at frame 70 falling to a stable 89.5% from frame 80 on
+
+So there is a constant small offset while the picture is static, then a genuine state divergence between
+frames 60 and 70 that a shift cannot recover.
+
+**The divergence is the known vblank-visibility phase.** Cycle trace, first data difference:
+
+    cycle 191,913  same instruction LDA $2002 (opcode AD, pc C05F)
+      ares reads 00   (bit 7 clear, so the BPL at C062 loops again)
+      unko reads 80   (bit 7 set, so it falls through to C064)
+    cycle 191,916  PC diverges: ares still in the BPL, unko already at C064
+
+That is the Mito signature exactly - unko sees the vblank flag one 21-dot poll iteration (7 CPU cycles)
+early because its PPU dot runs 5 ahead at the same CPU cycle - and it is the third row where the first
+divergence is this bit.
+
+Classification: $2002 vblank-bit phase. The set-dot-4 experiment removed this divergence at Mito and
+moved Mito's control flow to cycle 147,299, so the mechanism is confirmed; it cannot land because it breaks
+vbl_nmi_even_odd_timing (clear dot) and spr_overflow_emulator (set dot), and its best measured Mito score
+was 99.983, not 100.
