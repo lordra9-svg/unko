@@ -41,6 +41,99 @@ impl BusTrace {
     }
 }
 
+/// One in-flight CPU cycle for [`CpuCycleTrace`].
+struct CpuCycleRecord {
+    cpu_cycle: u64,
+    address: u16,
+    write: bool,
+    data: u8,
+}
+
+/// Diagnostic per-cycle CPU trace shared with the ares probe.
+///
+/// One ASCII line per CPU cycle, with no padding:
+///
+/// ```text
+/// <cpu_cycle> <addr:04X> <rw> <data:02X> <opcode:02X> <pc:04X>
+/// ```
+///
+/// `cpu_cycle` counts from 1 at the first instruction cycle after the reset
+/// vector is fetched. `addr`/`rw`/`data` describe the bus access this cycle
+/// (an internal cycle that performs no access records `0000 R 00`). `opcode`
+/// is the byte fetched by the instruction's first cycle (`00` for an
+/// interrupt sequence, which fetches no opcode) and `pc` is that
+/// instruction's start PC. `None` unless `UNKO_CPU_CYCLE_TRACE` names a path,
+/// so the disabled path is one `Option` check per cycle.
+struct CpuCycleTrace {
+    writer: Box<dyn Write>,
+    started: bool,
+    base_cycle: u64,
+    instr_pc: u16,
+    opcode: u8,
+    expect_opcode: bool,
+    pending: Option<CpuCycleRecord>,
+}
+
+impl CpuCycleTrace {
+    /// Marks the start of an instruction at `pc`.
+    fn begin_instruction(&mut self, pc: u16, cycle_count: u64) {
+        if !self.started {
+            self.started = true;
+            self.base_cycle = cycle_count;
+        }
+        self.instr_pc = pc;
+        self.opcode = 0;
+        self.expect_opcode = true;
+    }
+
+    /// Captures the bus access for one cycle.
+    fn begin_cycle(&mut self, cycle_count: u64, address: Option<u16>, write: Option<u8>) {
+        if !self.started {
+            return;
+        }
+        self.pending = Some(CpuCycleRecord {
+            cpu_cycle: cycle_count.wrapping_sub(self.base_cycle),
+            address: address.unwrap_or(0),
+            write: write.is_some(),
+            data: write.unwrap_or(0),
+        });
+    }
+
+    /// Fills in a read value and captures the opcode fetched by cycle one.
+    fn note_read(&mut self, address: u16, value: u8) {
+        if !self.started {
+            return;
+        }
+        if self.expect_opcode && address == self.instr_pc {
+            self.opcode = value;
+            self.expect_opcode = false;
+        }
+        if let Some(pending) = &mut self.pending {
+            if !pending.write {
+                pending.data = value;
+            }
+        }
+    }
+
+    /// Emits the pending cycle. Called from `end_cycle` after the bus access.
+    fn end_cycle(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        // A diagnostic writer; a broken trace file must not stop emulation.
+        let _ = writeln!(
+            self.writer,
+            "{} {:04X} {} {:02X} {:02X} {:04X}",
+            pending.cpu_cycle,
+            pending.address,
+            if pending.write { 'W' } else { 'R' },
+            pending.data,
+            self.opcode,
+            self.instr_pc,
+        );
+    }
+}
+
 /// Destination for the diagnostic MMC3 IRQ log.
 ///
 /// `UNKO_MMC3_IRQ_LOG`, when set to a path, collects one line per MMC3
@@ -164,6 +257,10 @@ pub struct System {
     /// [`System::start_cycle_trace`] was called, so the disabled path is one
     /// `Option` check per instruction.
     cycle_trace: Option<CycleTrace>,
+    /// Diagnostic: per-cycle CPU bus trace. `None` unless
+    /// `UNKO_CPU_CYCLE_TRACE` names a path, so the disabled path is one
+    /// `Option` check per cycle.
+    cpu_cycle_trace: Option<CpuCycleTrace>,
     strobe: bool,
     /// Famicom 3D shutter glasses attached (`$4016` bit 1 selects the field).
     stereo_enabled: bool,
@@ -1044,6 +1141,7 @@ impl System {
             bus_trace: bus_trace.map(|writer| BusTrace { writer }),
             frame_state: None,
             cycle_trace: None,
+            cpu_cycle_trace: None,
             strobe: false,
             stereo_enabled: false,
             stereo_latch: false,
@@ -1117,6 +1215,12 @@ impl System {
         // cycle, so drop its sample once to keep the sub-sample phase aligned.
         system.drop_leading_audio_sample = true;
         system.cpu = cpu;
+        // Per-cycle CPU bus trace, off unless the variable names a path.
+        if let Some(path) = std::env::var_os("UNKO_CPU_CYCLE_TRACE") {
+            if let Ok(file) = std::fs::File::create(path) {
+                system.start_cpu_cycle_trace(Box::new(std::io::BufWriter::new(file)));
+            }
+        }
         system
     }
 
@@ -1966,6 +2070,41 @@ impl System {
     /// Flushes and stops the trace started by [`System::start_cycle_trace`].
     pub fn finish_cycle_trace(&mut self) -> std::io::Result<()> {
         if let Some(mut trace) = self.cycle_trace.take() {
+            trace.writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Starts a diagnostic per-cycle CPU bus trace.
+    ///
+    /// One line per CPU cycle, with no padding:
+    ///
+    /// ```text
+    /// <cpu_cycle> <addr:04X> <rw> <data:02X> <opcode:02X> <pc:04X>
+    /// ```
+    ///
+    /// `cpu_cycle` starts at 1 for the first cycle after the reset vector is
+    /// fetched. `addr`/`rw`/`data` are the bus access for that cycle; an
+    /// internal cycle that performs no access is `0000 R 00`. `opcode` is the
+    /// byte fetched by the instruction's first cycle and `pc` is the
+    /// instruction-start PC. Normally started from `UNKO_CPU_CYCLE_TRACE`;
+    /// this method exists so tests can supply a sink.
+    pub fn start_cpu_cycle_trace(&mut self, writer: Box<dyn Write>) {
+        self.cpu_cycle_trace = Some(CpuCycleTrace {
+            writer,
+            started: false,
+            base_cycle: 0,
+            instr_pc: 0,
+            opcode: 0,
+            expect_opcode: false,
+            pending: None,
+        });
+    }
+
+    /// Flushes and stops the trace started by
+    /// [`System::start_cpu_cycle_trace`].
+    pub fn finish_cpu_cycle_trace(&mut self) -> std::io::Result<()> {
+        if let Some(mut trace) = self.cpu_cycle_trace.take() {
             trace.writer.flush()?;
         }
         Ok(())
@@ -2844,6 +2983,9 @@ impl CpuBus for System {
             if let Some(trace) = &mut self.bus_trace {
                 trace.record_read(address, value, self.cpu_pc);
             }
+            if let Some(trace) = &mut self.cpu_cycle_trace {
+                trace.note_read(address, value);
+            }
             return value;
         }
         let mut drives_bus = true;
@@ -2915,6 +3057,9 @@ impl CpuBus for System {
         }
         if let Some(trace) = &mut self.bus_trace {
             trace.record_read(address, value, self.cpu_pc);
+        }
+        if let Some(trace) = &mut self.cpu_cycle_trace {
+            trace.note_read(address, value);
         }
         value
     }
@@ -3074,11 +3219,17 @@ impl CpuBus for System {
     #[inline]
     fn begin_cycle(&mut self, address: Option<u16>, write: Option<u8>) {
         self.cycle_count = self.cycle_count.wrapping_add(1);
+        if let Some(trace) = &mut self.cpu_cycle_trace {
+            trace.begin_cycle(self.cycle_count, address, write);
+        }
         self.begin_dma_cycle(address, write);
     }
 
     #[inline]
     fn end_cycle(&mut self) {
+        if let Some(trace) = &mut self.cpu_cycle_trace {
+            trace.end_cycle();
+        }
         if self.end_dots == 0 {
             return;
         }
@@ -3093,6 +3244,9 @@ impl CpuBus for System {
 
     fn set_cpu_pc(&mut self, pc: u16) {
         self.cpu_pc = pc;
+        if let Some(trace) = &mut self.cpu_cycle_trace {
+            trace.begin_instruction(pc, self.cycle_count);
+        }
         if let Some(trace) = &mut self.cycle_trace {
             // A diagnostic writer; a broken trace file must not stop emulation.
             let _ = writeln!(
@@ -3187,6 +3341,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cpu_cycle_trace_writes_six_columns_per_cycle() {
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.start_cpu_cycle_trace(Box::new(sink));
+        system.run_frame(); // power-on frame: no CPU cycles executed
+        system.run_frame();
+        system.finish_cpu_cycle_trace().expect("flush");
+        let text = String::from_utf8(handle.0.lock().unwrap().clone()).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() >= 6, "too few cycle records: {lines:?}");
+        for (index, line) in lines.iter().enumerate() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 6, "line {line:?}");
+            let cycle: u64 = fields[0].parse().expect("cycle");
+            assert_eq!(
+                cycle,
+                index as u64 + 1,
+                "cycles must run from 1 without gaps"
+            );
+            assert_eq!(fields[1].len(), 4);
+            assert!(matches!(fields[2], "R" | "W"));
+            assert_eq!(fields[3].len(), 2);
+            assert_eq!(fields[4].len(), 2);
+            assert_eq!(fields[5].len(), 4);
+        }
+        // The reset vector points at an infinite JMP $8000: every three-cycle
+        // instruction fetches 4C at $8000, then the two operand bytes.
+        let first: Vec<&str> = lines[0].split_whitespace().collect();
+        assert_eq!(&first[1..], &["8000", "R", "4C", "4C", "8000"]);
+        for line in &lines[..6] {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(fields[4], "4C", "opcode column: {line:?}");
+            assert_eq!(fields[5], "8000", "start PC column: {line:?}");
+        }
+    }
     #[test]
     fn frame_state_dump_writes_canonical_records() {
         let sink = SharedBuf::default();

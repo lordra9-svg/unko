@@ -252,3 +252,21 @@ report the same first divergence as before the change, and Kid Dracula's real di
 as NMI-acceptance timing.
 
 The reset path is unchanged: a reset emits exactly one record at the reset vector.
+
+### ARES_CPU_CYCLE_TRACE / UNKO_CPU_CYCLE_TRACE - shared per-cycle CPU trace
+
+One line per CPU cycle, identical columns and conventions on both engines:
+
+    <cpu_cycle> <addr> <R|W> <data> <opcode> <pc>
+
+- cpu_cycle - cumulative CPU cycles since reset, same origin on both sides;
+- addr - the address on the CPU bus this cycle;
+- R|W - direction;
+- data - byte read, or byte written;
+- opcode - opcode of the instruction in progress (00 for interrupt sequences);
+- pc - PC at the START of that instruction (not the post-instruction PC).
+
+This exists because the older bus and PC traces do not share conventions: ares logged the
+post-instruction PC and omitted some dummy reads, which made cross-engine cycle comparison unsound and
+produced at least one wrong hypothesis. Compare with tools/ares-nes-accuracy/cpu_cycle_diff.py, which
+aligns strictly on cpu_cycle.
