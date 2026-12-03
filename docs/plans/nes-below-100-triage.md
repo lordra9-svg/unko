@@ -1438,3 +1438,34 @@ rendering defect: the same shape as Back to the Future, Dynamite Bowl, Thexder a
 
 Recorded as characterised; no fix attempted.
 
+## Bakushou's band is sprite composition; America Daitouryou Senkyo added (2026-12-02)
+
+**Bakushou!! Jinsei Gekijou 2, rows 144-223.** The band is not background-only: OAM holds **24 sprites**
+there (slot 1 y=160 tile 2E attr 01 x=52, slot 2 y=160 tile 2F attr 01 x=60, slot 3 y=160 tile 2E attr 41
+x=68, and so on), all in sprite palette 1, some with the horizontal-flip bit.
+
+unko draws colour 5 in that band where ares draws 15. Colour 15 is the backdrop ($3F00 = 0x0F); colour 5
+is sprite palette 1's first entry. So the two engines disagree about **sprite composition in those rows** -
+whether the sprite is drawn at all, or drawn above the background - while the background data (CHR,
+nametables, attributes), the OAM contents and the registers are identical.
+
+That narrows the remaining candidates to sprite evaluation and priority in those scanlines (the per-line
+sprite count, the 8-per-line limit, or the priority bit), not to tile or attribute data.
+
+**America Daitouryou Senkyo (Japan) 95.833** - fourth untried row.
+
+    81 of 120 identical, 32 full-frame and 7 partial differences
+    frames 4-19 differ by 61,376 pixels each - a 16-frame stretch, not a transition
+    frame 38: unko colour 16 for 59,840 px, ares colour 15
+
+Colour 16 is $3F01 (background palette 0, entry 1), colour 15 the backdrop. So unko renders a non-backdrop
+colour where ares renders the backdrop, over most of the screen, for sixteen consecutive frames.
+
+The CGRAM dump again shows a difference only at $3F10/$3F14/$3F18/$3F1C - the sprite-palette-0 mirrors -
+and that is the same dump convention already established on Bakushou: unko mirrors those indices onto
+0x00/0x04/0x08/0x0C on access and keeps unread shadows. So the palette is functionally equal and does not
+explain the colour.
+
+Needs the same scanline-composition treatment as Bakushou: which layer produces colour 16 in unko, and why
+ares has the backdrop there instead.
+
