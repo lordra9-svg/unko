@@ -2402,3 +2402,26 @@ With an identical DMA source and no post-DMA pokes, the only remaining explanati
 relative to the frame being rendered: one engine's copy lands before the rendered frame and the other's
 after, or the copy is interleaved with rendering differently. That needs a probe that logs OAM writes with
 their scanline/dot and the PPU frame each lands in - not another state dump.
+## Silent Service and DuckTales: nametable difference versus render-time difference (2026-12-03)
+
+PPU dumps at frame 50 on both engines (same 10,496-byte layout: 8 KiB CHR, 2 KiB CIRAM, 256 B OAM):
+
+| title | CHR | CIRAM | OAM |
+|---|---|---|---|
+| DuckTales (Europe) | identical (08b184ac) | identical (07254542) | identical (0 bytes differ) |
+| Silent Service (Europe) | identical (f5a68325) | **DIFFERS** (c22a8f74 vs 6be4c771) | identical |
+
+**Silent Service is a background-content difference.** With identical CHR and OAM but a different CIRAM, the
+two engines hold different nametable or attribute data. Its band (rows 11-31, cols 96-161) is a text-shaped
+region, so the likely cause is a differing byte in a RAM-backed text buffer being uploaded, or a wrong write
+into the nametable - a VRAM-side defect, not timing. Next probe: frame-state WRAM at frame 50 for this title,
+to see whether the game's buffer differs or only the uploaded result.
+
+**DuckTales is a render-time difference with identical memory.** CHR, CIRAM and OAM all match, yet 640 masked
+pixels differ in a tall narrow strip (cols 70-105, rows 27-144). If the PPU memory is identical, the
+difference must come from PPU registers or from their mid-frame timing - a scroll or nametable select
+applied at a different scanline (a scanline split), which is exactly the shape a vertical strip takes. Next
+probe: the existing `$2005`/`$2006`/`$2000` write logs compared across the split, and the `loopy_v_lo`
+frame-state field for this title.
+
+Neither row is the flag-dot phase class: both were exactly unchanged by the phase build.
