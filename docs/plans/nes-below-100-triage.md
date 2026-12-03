@@ -2007,3 +2007,36 @@ what the full-ledger measurement showed.
 **So the 99-100 band is mixed.** Of its 231 rows, **144 were unchanged** by the phase build; at least one of
 those (Life Force) is the interrupt class. The phase trade therefore gains 23 rows, not the band, and the
 remaining 99-100 and interrupt-class rows need a different mechanism that the same gate blocks.
+## The phase-unchanged 99-100 rows: two interrupt, one still open (2026-12-03)
+
+Took the three lowest-scoring rows that the full-ledger run left **exactly unchanged** by the phase build
+(verified 99.0152 -> 99.0152, 99.0204 -> 99.0204, 99.0322 -> 99.0322), so none of them is the flag-dot
+class.
+
+**City Connection (Europe) 99.0204 - interrupt acceptance.**
+
+    cycle 125,456  ares fetches EA (NOP) at 839F; unko reads 00 with opcode 00 (interrupt sequence)
+    cycle 125,971  PC diverges
+
+**Dr. Mario (Europe) 99.0322 - interrupt acceptance.**
+
+    cycle 92,212   ares fetches 60 (RTS) at B79B; unko reads 00 with opcode 00 (interrupt sequence)
+    cycle 92,731   PC diverges (ares 800C, unko 800D)
+
+Both are the same family as Life Force: an interrupt taken at a different point, so the phase change cannot
+help and the recorded scores are unchanged.
+
+**Gremlins 2 (Europe) 99.0152 - not yet classified, and the one genuinely open row.** Its first divergence
+*is* the `$2002` bit:
+
+    cycle 25,675  BIT $2002 (opcode 2C, pc E3D4): ares 00, unko 80
+    cycle 25,678  PC diverges (ares E3D7, unko E3D9)
+
+But the phase build leaves its score **exactly** unchanged, so that early difference must reconverge and the
+scored gap lies elsewhere. Over 90 frames: 0 identical frames; frames 30-88 differ by 1,700-3,000 px
+(3-5%), and frames 1-11 differ only by the 1,212-px colour-63 border that the PAL mask excludes.
+
+So the remaining gap of ~1-3k px per frame in the steady state has a cause not yet identified - it is neither
+the flag-dot phase (proved: score unchanged) nor the first-divergence interrupt pattern (its first
+divergence reconverges). This is the first row in the band that is *not* explained by either known class,
+and it is the right next thread.
