@@ -2488,3 +2488,33 @@ Honest options for the PAL portion of the backlog: score PAL rows with sprite-aw
 single global shift, record them as known-oracle-divergent, or leave them uncounted. The first changes the
 metric; the second changes the gate; the third changes nothing. All three are user decisions - they are about
 what the number means, not about the emulator.
+## Dendy: a capture viewport offset, worth +3.3 points but not the whole gap (2026-12-03)
+
+The sprite investigation's second finding explains why Ice Hockey (VC) still shows dx=-2 despite `UA6538` having
+`visibleLeft = 0`.
+
+**ares' Dendy raster has a viewport/output mismatch.** In `ares/fc/ppu/model.cpp`:
+
+    ua6538Raster   visibleLeft 0, viewportX 16, outputOffset 18
+    rp2c02Raster   visibleLeft 0, viewportX 16, outputOffset 16   (aligned)
+
+The presentation starts at `output + viewportX`, so ares' captured Dendy frame is the PPU picture shifted
+**two columns right**, with two filler columns at the left. Ares' internal PPU output is correct - a sprite
+with X=212 is emitted at x=212 - so this is a capture artefact, not a PPU difference, and it shifts the
+background and the sprites together.
+
+**Measured on Ice Hockey (Europe) (Virtual Console), frames 30-119:**
+
+    shift ares -2   90.513%
+    shift ares -1   88.250%
+    shift ares  0   87.201%   (the recorded 87.2669)
+    shift ares +1   86.760%
+    shift ares +2   86.404%
+
+So the capture offset accounts for **+3.3 points**, and a residual of about 9.5% remains - the banded
+difference in rows 48-127 identified earlier, which is a separate question.
+
+Correcting the offset would raise the row's recorded score but not move the count (it stays below 100), so no
+metric change was made. Unlike the PAL sprite artefact, this one is fixable on the harness side - align
+`viewportX` and `outputOffset` in ares, or crop the Dendy capture at the real origin - and it should be fixed
+if Dendy work continues, because it currently misaligns every Dendy comparison by two columns.
