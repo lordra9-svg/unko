@@ -315,3 +315,58 @@ That is a different investigation from anything tried so far - it needs a per-cy
 the poll loop on both engines (opcode, operand fetch and branch cycles), not another PPU knob. Kid Dracula
 stays characterised at 0.000 until that is done.
 
+
+## Bus-level trace corrects the "1-cycle CPU drift" reading (2026-12-02)
+
+Traced the poll loop at bus level on both engines (unko --trace-bus, ares ARES_READ_LOG), which records
+one line per bus cycle with its PC.
+
+unko, at the transition:
+
+    R FCA7 2C pc=FCA7     ; BIT $2002 (opcode 2C)
+    R FCA8 02
+    R FCA9 20
+    R 2002 80             ; first read with bit 7 set
+    R FCAA 10 pc=FCAA     ; BPL, not taken (2 cycles)
+    R FCAB FB
+    R FCAC 2C pc=FCAC     ; exit path
+
+ares, at the same moment:
+
+    R FCA9 20 pc=FCAA
+    R 2002 00 pc=FCAA
+    R FCAA 10 pc=FCAB
+    R FCAB FB pc=FCAC
+    R FCA7 2C pc=FCA7
+    R FCA7 2C pc=FCA8
+    R FCA8 02 pc=FCA9
+    R FCA9 20 pc=FCAA
+    R 2002 80 pc=FCAA     ; first read with bit 7 set, same loop iteration
+
+Both engines first read 0x80 on the same BIT $2002 of the same loop iteration, at essentially the same
+bus line (unko line 27,394, ares line 27,399). unko's loop is BIT $2002 / BPL at 7 bus cycles per
+iteration, and the values agree.
+
+**This corrects the previous entry.** ares' probe logs the PC after the instruction and records extra
+prefetch/dummy cycles, while unko logs the instruction's own PC; the "1 cycle apart at instruction 7828"
+therefore coincides with the poll exit and with the probes' differing accounting. It is not established
+that unko's CPU spends fewer cycles there, and the earlier claim that this is a one-cycle CPU timing
+defect is withdrawn.
+
+## What is actually established for Kid Dracula
+
+- the same code runs in both engines (BIT $2002 / BPL at FCA7/FCAA);
+- the same loop iteration first reads 0x80 in both;
+- the same read dot (line 241 dot 19) and the same last-clear read (line 240 dot 339);
+- and yet the instruction streams still split permanently at 16,338, which is a second poll exit.
+
+The contradiction is not resolved by any measurement taken so far, and resolving it needs a CPU trace
+that records, per cycle, the opcode, the operand fetches and the branch decision on both sides - the two
+existing probes do not share conventions, so cross-engine cycle comparison is not currently sound.
+
+## Status
+
+Kid Dracula stays characterised at 0.000. Five hypotheses have now been tested; four were refuted
+outright and the fifth (a CPU cycle-count difference) is withdrawn on the evidence above. Building the
+per-cycle CPU trace is a tooling project in its own right and is the only sound next step.
+
