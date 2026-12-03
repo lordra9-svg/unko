@@ -2040,3 +2040,36 @@ So the remaining gap of ~1-3k px per frame in the steady state has a cause not y
 the flag-dot phase (proved: score unchanged) nor the first-divergence interrupt pattern (its first
 divergence reconverges). This is the first row in the band that is *not* explained by either known class,
 and it is the right next thread.
+## Gremlins 2 (Europe) 99.0152: a 4-cycle execution offset sampled through $1E (2026-12-03)
+
+Frame-state comparison, using the documented one-frame offset (ares[i] vs unko[i+1]) because the
+index-aligned diff is meaningless here:
+
+    ctrl / mask / status   identical across all 90 frames
+    cgram                  differs only at $3F10, $3F14, $3F18, $3F1C - the known sprite-palette mirror
+                           convention, not a real difference
+    ram                    first differs at frame 7, and in exactly **one byte**: $1E, ares 00, unko C0
+    sp                     differs by one from frame 20 (f6 vs f7)
+
+**$1E is not written differently - it is written at a different time.** Both engines write it from the
+same code with the same values (`STA $1E`, pc C506), but unko writes 4 cycles earlier, consistently:
+
+    ares writes: 59544 00, 116113 0F, 116195 22, 116273 35, 116351 48, 116438 5B ... (715 writes)
+    unko writes: 59544 00, 116109 0F, 116191 22, 116269 35, 116347 48, 116434 5B ... (711 writes)
+
+So the game samples $1E between writes in a tight loop; a 4-cycle offset makes one engine read the value
+just written and the other the previous one, and the difference propagates into the picture (1,700-3,000
+px per steady frame).
+
+The offset originates at the very first divergence - cycle 25,675, `BIT $2002` (pc E3D4), ares 00 vs unko
+80 - after which the two streams reconverge on the same code but stay 4 cycles apart.
+
+**Why this is a separate finding:** the phase build (set-dot 4) leaves this row's score *exactly* unchanged
+(99.0152 -> 99.0152), so whatever it fixes, it does not remove this 4-cycle offset. And it is not the
+interrupt-acceptance pattern either (ctrl/status match, SP differs by only one, no interrupt-sequence
+divergence in the stead state). A 4-cycle execution offset is a different quantity from the 5-dot vblank
+phase and is not addressed by any change tried so far.
+
+Next probe for this row: find the cycle where the two streams reconverge after 25,678 and measure the
+offset there - if it is already 4 cycles, the $2002 branch itself is the source; if it grows, something
+between them adds cycles.
