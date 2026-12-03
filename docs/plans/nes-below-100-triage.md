@@ -2103,3 +2103,35 @@ measured (6-cycle execution offset sampled through $1E), and both candidate buil
 outcome. The next probe would need to watch the flag and the loop exit around cycle 25,675 directly (a
 dot-level probe on both engines), which is a new instrument rather than another measurement of an existing
 one.
+## The dot-level probe shows Gremlins' early divergence is a red herring (2026-12-03)
+
+Used the existing `$2002` read-log probes (they already record scanline, dot and value on both engines), so
+no new instrument was needed. First read returning `80`:
+
+    unko (main)     line 241 dot 2      <- one poll iteration early
+    ares            line 241 dot 20
+    unko set-dot-4  line 241 dot 24     <- matches ares' iteration
+
+So the phase build *does* remove the early loop-exit difference. But its 90-frame output is **bit-identical**
+to main's:
+
+    main      frames 30-88: 2991, 1707, 2111, 1670, 1794, 1716, 2294, 1769, 1882, 1854
+    set-dot-4 frames 30-88: 2991, 1707, 2111, 1670, 1794, 1716, 2294, 1769, 1882, 1854
+    masked diffs at 40/60/80: 495 / 504 / 670 px
+
+**Conclusion: Gremlins' first divergence is not causal.** The 6-cycle lead reconverges without changing a
+pixel, and the 0.98% gap comes from somewhere in the steady state. Cycle tracing this row was the wrong
+instrument; the difference has to be localised in the composed picture first.
+
+## Jackie Chan's Action Kung Fu (Europe) 99.0802: the same pattern (2026-12-03)
+
+Next untried phase-unchanged 99-100 row. Its first divergence is also `$2002`:
+
+    cycle 58,923  LDA $2002 (pc E01B): ares 00, unko 80; PC diverges at 58,926
+
+and the phase build leaves its score exactly unchanged (99.0802 -> 99.0802), so by the Gremlins result the
+early divergence is again very unlikely to be the scored cause.
+
+**Method consequence for the 144 phase-unchanged 99-100 rows:** their first cycle divergence is usually the
+`$2002` bit and is a poor guide - it can be fixed without moving a pixel. These rows must be triaged from
+the steady-state picture (row band, colour pairs, CHR/CIRAM/attribute comparison) before any cycle work.
