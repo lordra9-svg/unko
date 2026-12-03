@@ -2611,3 +2611,30 @@ finding about the probe.
 Next step for this row: reconcile the write-log semantics on this ROM first - determine what those
 scanline-246-251 ares entries actually are (DMA-window accesses, a register-decode difference, or a probe
 artifact) - and only then ask whether OAM corruption differs.
+## The `$2001` write-log asymmetry is a probe artefact; the streams actually match (2026-12-03)
+
+Two independent instruments disagree, and the cycle trace is the one that can be trusted here.
+
+**PPU write log** (60 frames): unko 60 `$2001` writes, ares 465 - a 7.75x gap that made the OAM-corruption
+candidate look supported.
+
+**CPU cycle trace** (45 frames, every bus write with its address) - PPU-range writes by address:
+
+    ares   2004: 11264  2007: 3224  2006: 102  2000: 94  2005: 88  2001: **47**  2003: 44
+    unko   2004: 0      2007: 3224  2006: 102  2000: 90  2005: 84  2001: **45**  2003: 42
+
+`$2006` and `$2007` are identical; `$2001` is 47 versus 45 - a difference of two over 45 frames, not 405.
+`$2004` differs only because ares surfaces its DMA bytes as bus writes and unko does not (already known).
+
+The ares hook is in `PPU::writeIO`, whose only caller is the CPU bus (`cpu/memory.cpp:107`, addresses
+<= `$3FFF`), so the 465 entries cannot be phantom *reads*; and the full-address trace shows only 47 real
+`$2001` writes. The write log therefore over-reports for this title - a probe/build artefact, not emulator
+behaviour.
+
+**Consequence:** the OAM-corruption candidate loses its only support. Rendering enable/disable toggles match
+between the engines (47 vs 45 writes, and `$2000` 94 vs 90 with the same picture), so the corruption path is
+not being triggered asymmetrically. Gremlins' +3 sprite-Y offset is still unexplained, but it is not this.
+
+Also worth noting for future work: the `ARES_PPU_WRITE_LOG` counts should be cross-checked against the CPU
+cycle trace before being used to argue an asymmetry - this is the first title where they disagreed, and the
+disagreement was large enough to have produced a false lead.
