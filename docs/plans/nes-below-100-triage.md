@@ -1814,6 +1814,14 @@ Measured behaviour with the current harness:
 - DENDY: `ARES_SYSTEM="Famicom"` hangs (600 s, no frames); `ARES_SYSTEM="Dendy"` captures in 4 s.
 
 So NTSC/PAL are header-driven and the metric is unaffected, but Dendy is not auto-detected. The ledger
-has exactly **one** DENDY row (Ice Hockey VC), and its recorded 90.667 is consistent with the corrected
-Dendy capture, so no recorded score is invalidated. Any future Dendy work must pass
-`ARES_SYSTEM=Dendy` (and `ARES_REGION` should be removed from the harness or honoured by the script).
+has exactly **one** DENDY row (Ice Hockey VC).
+
+**Correction (same day).** The recorded 90.667 was stale, not consistent with the corrected capture. With
+`ARES_SYSTEM=Dendy` the row measures **87.2669** (25 s; the old path hung for 600 s). The pre-existing
+manual Dendy artifacts reproduce 87.2669 bit-for-bit through the harness, and the 90.6672 was last written
+on 2026-11-27, 42 `unko-nes` commits ago, when the row could not be re-measured because Dendy captured
+with the wrong machine. The ledger now carries 87.2669. It remains below 100 either way, so the headline
+count is unchanged.
+
+The harness defect is fixed: `rerun_index.oracle_env()` selects the `Dendy` machine for DENDY rows and no
+longer sets the ignored `ARES_REGION` (fail-before unit tests plus an end-to-end Dendy capture).
