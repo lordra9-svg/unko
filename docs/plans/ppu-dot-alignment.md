@@ -102,3 +102,33 @@ the ares database (joined on sha256 without the header) finds **exactly one** vi
 this row. The fix belongs in the harness and the trace CLI, not in the header mapping: a blanket
 "0x2 means PAL" rule would be wrong for other multi-region images.
 
+
+## Correction: Super Turrican's score was measured against the wrong video standard (2026-12-02)
+
+The row read 84.082 because the two engines were running different standards: the ROM is NES 2.0
+timing byte 12 = 0x2 (multi-region), unko mapped only 1 -> PAL and 3 -> DENDY and therefore ran NTSC,
+while the ares database says PAL for that image. The comparison was unko-NTSC against ares-PAL.
+
+Measured properly, with both engines in PAL and the harness PAL mask applied (which is what the mask is
+for - ares' PAL raster leaves a border unko does not replicate):
+
+    84.0823  ->  99.9478
+
+Two intermediate numbers that appeared while fixing this were artefacts and are recorded so they are not
+mistaken for results:
+
+- **97.976** came from a header-patched probe run through the NTSC path, i.e. PAL-vs-PAL but without the
+  PAL mask;
+- **99.948 from a post-construction set_region** was PAL timing applied after the PPU/APU phase had been
+  primed with NTSC.
+
+The landed fix is a constructor-level one: System::from_ines_timed, from_ines_traced_timed,
+from_fds_timed and from_fds_traced_timed, routed through AccuracyCore::load and unko trace
+--region ntsc|pal|dendy; rerun_index.py now passes the region to unko as well as setting ARES_REGION for
+the oracle. The default path (no override, no ledger region) is unchanged, and twenty perfect NTSC
+controls re-measured unchanged.
+
+Effect on the campaign: **the count does not move**. 99.9478 is still below 100, so below-100 stays at
+291. This corrects a wrong number on one row and removes the only video-standard mismatch in the ledger
+(a scan of all 7,047 ok rows against the ares database found exactly this one).
+

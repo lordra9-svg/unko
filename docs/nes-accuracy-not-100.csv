@@ -1,7 +1,6 @@
 title,status,accuracy_pct,metric,steady_geometry_pct,video_pct,final_video_pct,frame_seq_pct,palette_pct,best_geometry_pct,same_index_geometry_pct,frames,error,sha256
 Kid Dracula (World) (Castlevania Anniversary Collection),ok,0.0,index,,0.0,0.0,0.0,,,,120,,da3981562721db98dbb306ccb9d22b49ce5f3be75f6a9be629298ef23f29df37
 Castelian (Europe),ok,79.6291,index,,79.6291,79.6291,,,,,120,,697a5fde60965cd1d8e14f503a753eec23eeb0021d3f9e6b8f698e2a6b4970fd
-Super Turrican (Europe),ok,84.0823,index,,84.0823,81.8929,0.0,,,,120,,2c7d648bebb4fbebe77cee9b50a9c1a7dbf024f2d7b85bf769bc3e94d82ac773
 Ice Hockey (Europe) (Virtual Console),ok,90.6672,index,,90.6672,90.2458,0.0,,,,120,,8adbdd972a2662d8253b32a0384934c71781641f347fda2022514993e42261c1
 "Super Mario Bros. + Duck Hunt (Europe, Asia) (En)",ok,92.5869,index,,92.5869,85.872,,,,,120,,f9c263815ea90e629242f93746f26cbe13e42a553d03c9cc204e492a8a91b619
 Super Mario Bros. + Duck Hunt (USA),ok,92.7331,index,,92.7331,86.1507,0.0,,,,120,,ded208cee37d9a0b48fd7bf41930c6d115e13bead5b07aa1a0a2ec02f7d430ca
@@ -183,6 +182,7 @@ Golf (Europe) (Animal Crossing),ok,99.9386,index,,99.9386,99.9386,,,,,120,,295a5
 Golf (Europe) (GameCube Edition),ok,99.9386,index,,99.9386,99.9386,,,,,120,,295a507fe84ef03b58a4039fb71d532d906b5795985a99ee2a2e6a61b9554d65
 Days of Thunder (USA),ok,99.9391,index,,99.9391,0.0,94.4444,,,,120,,206e1781c684dc46c3f0561a7ac2c40992560d600c36662497b262148ec509d5
 Snake's Revenge (Europe),ok,99.9469,index,,99.9469,99.9469,,,,,120,,d221b4c7d16d2f7943713b9f72876d239d37b22c0bd798e5ca4fee9c6c6e5015
+Super Turrican (Europe),ok,99.9478,index,,99.9478,99.9386,0.0,,,,120,,2c7d648bebb4fbebe77cee9b50a9c1a7dbf024f2d7b85bf769bc3e94d82ac773
 Super Spike V'Ball (Europe),ok,99.9499,index,,99.9499,0.0,,,,,120,,7259828c1f14ebaf1116538886a6a675293945a9ae74722ccecb1a37ab0ba980
 Tokoro-san no Mamoru mo Semeru mo (Japan),ok,99.9508,index,,99.9508,0.0,94.4444,,,,120,,4994d4be777dc60f131ed2c74e302485eb955af260055d2925fd999ca8f56dd0
 Mario Bros. (Europe) (PAL-MA-0),ok,99.9535,index,,99.9535,99.9535,,,,,120,,4d9cec13321c3a5325c1f88a541e0a7fa918ccab59adde14c343abc6d2f034ba
