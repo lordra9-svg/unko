@@ -2744,6 +2744,8 @@ impl System {
     /// hardware split position; clocking at dot 0 put the split one line early.
     #[inline]
     fn advance_ppu_cycle(&mut self, dots: u32) {
+        // Only the diagnostic event log reads this; the emulation does not.
+        self.ppu.cpu_cycle = self.cycle_count;
         let line = self.ppu.scanline;
         let dot = self.ppu.dot;
         self.ppu.step_dots(dots);

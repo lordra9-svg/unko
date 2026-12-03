@@ -178,6 +178,11 @@ pub struct Ppu {
     mmc3_a12: Option<Rc<RefCell<Mmc3A12>>>,
     /// Absolute PPU dot counter, used by the MMC3 A12 low-time filter.
     dots: u64,
+    /// CPU cycle at which the current dot is being executed. Set by
+    /// `System::advance_ppu_cycle`; used only by the diagnostic event log, so
+    /// it is skipped by save states.
+    #[serde(skip)]
+    pub cpu_cycle: u64,
     /// UM6578 enhanced-mode flag (mapper 405).
     um6578: bool,
     /// UM6578 10 KiB video RAM.
@@ -387,6 +392,64 @@ fn read_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     .as_ref()
 }
 
+/// Destination for the diagnostic PPU-event log.
+///
+/// `UNKO_PPU_EVENT_LOG`, when set to a path, records the dot-level events that
+/// decide vblank/NMI visibility and the odd-frame skip, one line per event:
+///
+/// ```text
+/// c=<cpu-cycle> f=<frame> y=<scanline> x=<dot> ev=<event> [key=value ...]
+/// ```
+///
+/// Events are `vblank_set`, `vblank_clear` (`reason=pre_render|read2002`),
+/// `nmi_assert`/`nmi_release` (with the reason), `odd_sample`,
+/// `odd_skip` and `read2002` (`d=<value>`). Diagnostic only: the file is
+/// opened on the first event, each line is flushed, and nothing is recorded
+/// when the variable is unset. The ares build has a matching
+/// `ARES_PPU_EVENT_LOG` probe with the same columns.
+struct EventLogState {
+    /// The environment has been sampled once; the file is never reopened.
+    opened: bool,
+    file: Option<std::fs::File>,
+}
+
+fn event_log_state() -> &'static std::sync::Mutex<EventLogState> {
+    static LOG: std::sync::OnceLock<std::sync::Mutex<EventLogState>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        std::sync::Mutex::new(EventLogState {
+            opened: false,
+            file: None,
+        })
+    })
+}
+
+/// Writes one event line if `UNKO_PPU_EVENT_LOG` is set.
+fn event_log_write(cpu_cycle: u64, frame: u64, scanline: u16, dot: u16, body: &str) {
+    let Ok(mut state) = event_log_state().lock() else {
+        return;
+    };
+    if !state.opened {
+        // Initialise once per process: either the variable names a file or the
+        // probe stays off for the rest of the run.
+        state.opened = true;
+        state.file = std::env::var_os("UNKO_PPU_EVENT_LOG").and_then(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+        });
+    }
+    let Some(file) = state.file.as_mut() else {
+        return;
+    };
+    use std::io::Write;
+    let _ = writeln!(file, "c={cpu_cycle} f={frame} y={scanline} x={dot} {body}");
+    // The headless hosts can end on a path that never runs the stdio flush at
+    // exit, so flush each line (a few per frame).
+    let _ = file.flush();
+}
+
 impl Ppu {
     /// Creates a PPU for a region.
     #[must_use]
@@ -430,6 +493,7 @@ impl Ppu {
             a12: None,
             mmc3_a12: None,
             dots: 0,
+            cpu_cycle: 0,
             um6578: false,
             um_vram: vec![0; 0x10000],
             um_ctrl: 0,
@@ -822,6 +886,27 @@ impl Ppu {
         }
     }
 
+    /// Drives the NMI output line, recording a transition in the diagnostic
+    /// event log. The emulation state is identical to a direct assignment.
+    fn set_nmi_line(&mut self, line: bool, reason: &str) {
+        if self.nmi_line == line {
+            return;
+        }
+        self.nmi_line = line;
+        let event = if line {
+            "ev=nmi_assert"
+        } else {
+            "ev=nmi_release"
+        };
+        event_log_write(
+            self.cpu_cycle,
+            self.frames,
+            self.scanline,
+            self.dot,
+            &format!("{event} reason={reason}"),
+        );
+    }
+
     /// Ends the post-reset warm-up window immediately.
     pub fn end_warmup(&mut self) {
         self.warmup_dots = 0;
@@ -1034,14 +1119,28 @@ impl Ppu {
         }
         if self.scanline == 241 && self.dot == self.vblank_set_dot && !self.vblank_suppressed {
             self.status |= STATUS_VBLANK;
+            event_log_write(
+                self.cpu_cycle,
+                self.frames,
+                self.scanline,
+                self.dot,
+                "ev=vblank_set reason=set_dot",
+            );
             if self.ctrl & 0x80 != 0 && !self.nmi_suppressed {
-                self.nmi_line = true;
+                self.set_nmi_line(true, "vblank_set");
                 self.nmi_pending = true;
             }
         }
         if self.scanline == self.pre_render_line() && self.dot == self.vblank_clear_dot {
             self.status &= !(STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW);
-            self.nmi_line = false;
+            event_log_write(
+                self.cpu_cycle,
+                self.frames,
+                self.scanline,
+                self.dot,
+                "ev=vblank_clear reason=pre_render",
+            );
+            self.set_nmi_line(false, "pre_render");
             self.nmi_suppressed = false;
             self.vblank_suppressed = false;
         }
@@ -1081,6 +1180,17 @@ impl Ppu {
         // skipped one.
         if self.scanline == self.pre_render_line() && self.dot == 339 {
             self.rendering_at_339 = self.mask & 0x18 != 0;
+            event_log_write(
+                self.cpu_cycle,
+                self.frames,
+                self.scanline,
+                self.dot,
+                &format!(
+                    "ev=odd_sample rendering={} frame_odd={}",
+                    u8::from(self.rendering_at_339),
+                    self.frames & 1
+                ),
+            );
         }
         if self.timing.region == crate::clock::Region::Ntsc
             && self.scanline == self.pre_render_line()
@@ -1088,6 +1198,13 @@ impl Ppu {
             && self.frames & 1 == 1
             && self.rendering_at_339
         {
+            event_log_write(
+                self.cpu_cycle,
+                self.frames,
+                self.scanline,
+                self.dot,
+                "ev=odd_skip",
+            );
             self.dot = 0;
             self.scanline = 0;
             self.frames += 1;
@@ -1141,9 +1258,26 @@ impl Ppu {
                     (sampled & 0xE0) | (self.io_bus & 0x1F)
                 };
                 self.io_bus = value;
+                event_log_write(
+                    self.cpu_cycle,
+                    self.frames,
+                    self.scanline,
+                    self.dot,
+                    &format!("ev=read2002 d={value:02X}"),
+                );
+                let was_vblank = self.status & STATUS_VBLANK != 0;
                 // A $2002 read does not refresh the low five decaying bits.
                 self.status &= !STATUS_VBLANK;
-                self.nmi_line = false;
+                if was_vblank {
+                    event_log_write(
+                        self.cpu_cycle,
+                        self.frames,
+                        self.scanline,
+                        self.dot,
+                        "ev=vblank_clear reason=read2002",
+                    );
+                }
+                self.set_nmi_line(false, "read2002");
                 self.write_latch = false;
                 // Diagnostic $2002 read log; off unless UNKO_PPU_READ_LOG is
                 // set. Used to tell an IRQ-timed split from a sprite-0 poll.
@@ -1265,11 +1399,11 @@ impl Ppu {
                     let on_clear_dot = self.scanline == self.pre_render_line()
                         && self.dot == self.vblank_clear_dot;
                     if !self.nmi_suppressed && !on_clear_dot {
-                        self.nmi_line = true;
+                        self.set_nmi_line(true, "ctrl_enable");
                         self.nmi_pending = true;
                     }
                 } else if value & 0x80 == 0 {
-                    self.nmi_line = false;
+                    self.set_nmi_line(false, "ctrl_disable");
                     if self.scanline == 241 && self.dot <= self.disable_cancel_dot {
                         self.nmi_pending = false;
                     }
