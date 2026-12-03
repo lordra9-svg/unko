@@ -2135,3 +2135,36 @@ early divergence is again very unlikely to be the scored cause.
 **Method consequence for the 144 phase-unchanged 99-100 rows:** their first cycle divergence is usually the
 `$2002` bit and is a poor guide - it can be fixed without moving a pixel. These rows must be triaged from
 the steady-state picture (row band, colour pairs, CHR/CIRAM/attribute comparison) before any cycle work.
+## Gremlins 2 localised: a moving 40x40 band on an MMC3/CHR-ROM cart (2026-12-03)
+
+Steady-state localisation of the masked differences (the method the probe result forced):
+
+| frame | masked px | rows | cols | top colour pairs |
+|---|---|---|---|---|
+| 40 | 495 | 8-46 | 208-244 | (6,15) (15,6) (48,6) (48,38) |
+| 60 | 504 | 28-68 | 207-243 | (15,6) (6,48) (48,15) (6,15) |
+| 80 | 670 | 60-104 | 201-247 | (15,6) (38,48) (6,15) (48,6) |
+
+One moving object, about 40x40, pinned to columns 201-247 and descending ~1-1.5 rows per frame. Not a
+full-frame or attribute-table difference.
+
+**What the state says about that region:**
+
+    ctrl, mask, status, fineY, t_hi   identical for all 90 frames
+    v_lo                             first differs at frame 25
+    sp                               differs by one from frame 20
+    cgram                            only $3F10/$3F14/$3F18/$3F1C - the known mirror convention
+    cart                             mapper 4 (MMC3), 128 KiB PRG, 256 KiB CHR-ROM (not CHR RAM)
+
+**MMC3 IRQ writes are aligned**, within the known phase: unko `f=2 y=241 x=135` corresponds to ares
+`f=1 y=241 x=130` - same scanline, 5-dot offset, and the $E000 C0/00 sequence matches for the frames
+sampled. So the IRQ counter is not obviously mistimed at the start.
+
+**Working hypothesis, not yet proven:** a mid-frame CHR bank switch. The cart has CHR-ROM and MMC3, the
+wrong region is a compact band rather than the whole screen, and all PPU registers agree - the classic
+signature of the two engines selecting different CHR banks for part of the frame, most likely because
+`v_lo` (loopy-v low byte) diverges from frame 25 onward and the bank write lands against a different
+raster position.
+
+Next probe: compare the MMC3 bank-register writes ($8000/$8001) and $2006/$2007 sequences between frames
+20 and 40 on both engines, and see which CHR bank the differing columns fetch from in each.
