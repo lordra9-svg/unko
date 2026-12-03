@@ -1,38 +1,104 @@
 name: CI retry
 
 # GitHub occasionally fails to allocate a hosted runner, most often the macOS
-# arm64 pool: the job sits in 'not acquired by Runner of type hosted' and the
-# run fails after ~15 minutes without a single step executing. That marked main
-# red twice on 2026-12-02 (runs 46858360828 and 46915326281, both in
-# 'check (macos-latest)') with no code fault.
+# arm64 pool: the job sits in 'not acquired by Runner of type hosted', never
+# executes a single step, and the run fails after ~15 minutes. That marked main
+# red with no code fault (runs 46858360828, 46915326281 and 46950931992, all in
+# 'check (macos-latest)'). A single re-run was not enough when the retry hit the
+# same capacity wall.
 #
-# Re-run the failed jobs exactly once. A real failure fails again on the retry
-# and stays red, so the signal is preserved; a transient one goes green.
+# Retry policy: allocation failures only, at most twice (three attempts total).
+#   * attempt 1 fails -> re-run into attempt 2
+#   * attempt 2 fails -> re-run into attempt 3
+#   * attempt 3 fails -> stop, leave the run red
+# A failed job qualifies as an allocation failure only when it recorded zero
+# steps (it never started) or one of its annotations contains
+# 'not acquired by Runner'. If any failed job actually executed steps and has
+# no such annotation, the run is a genuine failure: print the reason and leave
+# it red without spending a re-run.
+#
+# Note: allocation failures are reported by the API as conclusion 'cancelled'
+# with zero steps, not 'failure', so both conclusions are inspected.
+# Annotations come from the check-run endpoint (which needs 'checks: read',
+# granted below) because the Actions API has no job-annotations endpoint.
 
-on:
+'on':
   workflow_run:
     workflows: ["CI"]
     types: [completed]
 
 permissions:
   actions: write
+  checks: read
   contents: read
 
 jobs:
   retry:
-    name: re-run failed jobs once
-    # First attempt only; the retry completes as attempt 2 and is not
-    # eligible again, so this cannot loop.
+    name: re-run allocation failures (max 3 attempts)
     if: >-
       github.event.workflow_run.conclusion == 'failure' &&
-      github.event.workflow_run.run_attempt == 1
+      github.event.workflow_run.run_attempt < 3
     runs-on: ubuntu-latest
     steps:
-      - name: Re-run failed jobs
+      - name: Decide whether every failed job is an allocation failure
+        id: decide
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           REPO: ${{ github.repository }}
         run: |
-          echo "Re-running failed jobs of run" $RUN_ID
+          set -euo pipefail
+
+          failed_jobs=$(gh run view "$RUN_ID" --repo "$REPO" --json jobs \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | [.databaseId, .name, (.steps | length)] | @tsv')
+
+          if [ -z "$failed_jobs" ]; then
+            echo "No failed jobs recorded for run $RUN_ID; nothing to retry."
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          allocation_only=true
+          while IFS=$'\t' read -r job_id job_name step_count; do
+            [ -n "${job_id:-}" ] || continue
+            if [ "$step_count" -eq 0 ]; then
+              echo "$job_name: 0 steps recorded (never started) - allocation failure."
+              continue
+            fi
+            if ! annotations=$(gh api "repos/$REPO/check-runs/$job_id/annotations" --jq '.[].message' 2>&1); then
+              echo "$job_name: could not read annotations; refusing to retry."
+              allocation_only=false
+              continue
+            fi
+            case "$annotations" in
+              *"not acquired by Runner"*)
+                echo "$job_name: $step_count step(s) recorded, annotation 'not acquired by Runner' - allocation failure."
+                ;;
+              *)
+                echo "$job_name: $step_count step(s) recorded and no allocation annotation - genuine failure."
+                allocation_only=false
+                ;;
+            esac
+          done <<< "$failed_jobs"
+
+          if [ "$allocation_only" != true ]; then
+            echo "At least one failed job actually ran; leaving the run red and not re-running."
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "All failed jobs are allocation failures; eligible to re-run."
+          echo "retry=true" >> "$GITHUB_OUTPUT"
+
+      - name: Re-run failed jobs after a short backoff
+        if: steps.decide.outputs.retry == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          attempt=${{ github.event.workflow_run.run_attempt }}
+          echo "Attempt $attempt failed on runner allocation; starting attempt $((attempt + 1)) of 3 after a 60s backoff."
+          sleep 60
           gh run rerun "$RUN_ID" --failed --repo "$REPO"
