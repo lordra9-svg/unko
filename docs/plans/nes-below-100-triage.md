@@ -1387,3 +1387,30 @@ selection - in that band, and needs a scanline-level comparison rather than anot
 
 Recorded as characterised; no fix attempted.
 
+## Back to the Future Part II & III (USA) 95.274: fade/emphasis timing (2026-12-02)
+
+Second untried 95-99 row, measured after the usual preflight (rebuild, check_run OK, 4.8 GB free).
+
+    96 of 120 frames identical
+    19 full-frame differences, 5 partial
+
+The differing frames are transitions, and the cause is visible in the colour histograms:
+
+| frame | unko | ares |
+|---:|---|---|
+| 0 | colour 0 | colour 9 |
+| 17-19 | colour 9 (whole frame) | colour 0 (whole frame) |
+| 24 | colour 0 | 256 (colour 0 with an emphasis bit) |
+| 30 | colour 15 plus 6,531 px of 463 | colour 15 only |
+| 37 | colour 15 only | colour 15 plus 50,944 px of 463 |
+
+Colour 463 is index 15 with all three emphasis bits set. So the two engines apply the same fades and the
+same emphasis, **one frame apart**, and a backdrop transition lands on 0 in one and 9 in the other.
+
+That is the transition/phase class already recorded for Dynamite Bowl, Thexder and Iron Tank: every
+differing frame is a fade boundary, and the steady frames match exactly. It is not a rendering, mapper or
+palette defect, and a fix would mean matching ares' exact frame phase for fades - the same underdetermined
+family as before.
+
+Recorded as characterised; no fix attempted.
+
