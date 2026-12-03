@@ -1289,3 +1289,31 @@ But the evidence now says the payoff is not one row. If a correct fix exists, it
 SMB+Duck Hunt and likely Castelian and Super Turrican together. That makes a careful re-attempt worth
 scoping - with the parity gate as the first test, not the last.
 
+## SMB+Duck Hunt: per-frame impact of the divergence (2026-12-02)
+
+Captured 120 frames on both engines after clearing a disk-quota failure that had been silently aborting
+runs (unko exited 101 with "Disk quota exceeded"; the earlier shard sweep's "20 failed" chunks were the
+same cause, not code).
+
+    identical frames: 17 of 120
+
+| frame | differing pixels | note |
+|---:|---:|---|
+| 0 | 61,440 | whole frame; warm-up/boot screen, and the metric excludes a differing uniform leading frame |
+| 5-6 | 27,648 | half-frame; best local shift dx=-3 dy=-2 matches only 55% |
+| 8 | 61,440 | whole frame, another transition |
+| 9-21 | 0 | identical |
+| 22 | 14 | first small difference |
+| 118-119 | ~13,300 | large, late |
+
+**This partly contradicts the NMI hypothesis.** The first cycle-trace divergence is the NMI at instruction
+43,285 (about frame 5), yet frames 9-21 are pixel-identical afterwards. So unko entering the NMI one
+instruction early does not by itself change what is drawn - both engines end up rendering the same frames
+for another dozen frames. The visible divergence starts later, small (14 pixels at frame 22), and grows.
+
+So the NMI divergence is either benign for this title or masked, and the frames that cost points are the
+late ones. The next measurement is the cycle divergence in the window that produces frame 22's first
+difference, not the NMI at frame 5.
+
+Neither the 0.000 nor the 92.733 title is explained by a single mechanism yet.
+
