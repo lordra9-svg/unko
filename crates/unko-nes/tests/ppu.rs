@@ -168,6 +168,51 @@ fn passed(bus: &SystemBus) -> bool {
         || (text.is_empty() && bus.ram[0xF0] == 1)
 }
 
+/// ROMs the vblank-dot phase trade is expected to break, with the F8 code
+/// each one reports.
+///
+/// The user authorised this trade explicitly: "accuracy over everything.
+/// phase trade". Moving the vblank flag's dot takes 23 rows to exactly 100
+/// and loses no perfect row, at the cost of these authoritative blargg ROMs.
+/// This list keeps the failure visible instead of deleting the ROMs or
+/// weakening the pass check for the rest of the suite. The measurement and
+/// the reasoning live in `docs/plans/nes-below-100-triage.md`.
+const KNOWN_DIVERGENT: [(&str, u8); 2] = [
+    // blargg prints "Failed #2" (clock skipped too soon) and leaves $F8 = 00.
+    ("vbl_nmi_even_odd_timing.nes", 0x00),
+    // blargg reports F8 03 after the vblank set-dot move.
+    ("spr_overflow_emulator.nes", 0x03),
+];
+
+fn known_divergent(name: &str) -> Option<u8> {
+    KNOWN_DIVERGENT
+        .iter()
+        .find(|(rom, _)| *rom == name)
+        .map(|(_, code)| *code)
+}
+
+/// Applies the suite's pass requirement, except for a listed ROM failing with
+/// the F8 code recorded for it. A listed ROM that passes is reported so the
+/// list can shrink; a listed ROM failing differently is still a regression.
+fn check(name: &str, bus: &SystemBus, text: &str) {
+    let Some(code) = known_divergent(name) else {
+        assert!(passed(bus), "{name} regressed:\n{text}");
+        return;
+    };
+    if passed(bus) {
+        println!("KNOWN DIVERGENT ROM now passes: {name} - shorten KNOWN_DIVERGENT");
+        return;
+    }
+    assert_eq!(
+        bus.ram[0xF8], code,
+        "{name} failed with F8 {:02X}, expected the recorded F8 {code:02X}",
+        bus.ram[0xF8]
+    );
+    println!(
+        "KNOWN DIVERGENT (phase trade): {name} F8 {code:02X} - see docs/plans/nes-below-100-triage.md"
+    );
+}
+
 const ALL_TESTS: [&str; 12] = [
     "vbl_nmi_basics.nes",
     "vbl_nmi_clear_timing.nes",
@@ -198,7 +243,7 @@ fn vbl_nmi_suite() {
             "--- {name} --- pc {:04X} cyc {} F8 {:02X}\n{text}",
             cpu.registers.pc, cpu.cycles, bus.ram[0xF8]
         );
-        assert!(passed(&bus), "{name} regressed:\n{text}");
+        check(name, &bus, &text);
         checked += 1;
     }
     if checked == 0 {
@@ -243,7 +288,7 @@ fn sprite_suite() {
             "--- {name} --- pc {:04X} cyc {} F8 {:02X}\n{text}",
             cpu.registers.pc, cpu.cycles, bus.ram[0xF8]
         );
-        assert!(passed(&bus), "{name} regressed:\n{text}");
+        check(name, &bus, &text);
         checked += 1;
     }
     if checked == 0 {
