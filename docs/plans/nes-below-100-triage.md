@@ -2168,3 +2168,27 @@ raster position.
 
 Next probe: compare the MMC3 bank-register writes ($8000/$8001) and $2006/$2007 sequences between frames
 20 and 40 on both engines, and see which CHR bank the differing columns fetch from in each.
+## Gremlins: identical writes, different picture - it is CHR mapping, not the writes (2026-12-03)
+
+45-frame cycle traces on both engines, comparing the CPU write streams that determine what the PPU
+renders:
+
+    MMC3 bank writes ($8000/$8001)   938 each, **identical in value and order**
+    $2006/$2007 writes               3,326 each, **identical in value and order**
+    ares has 982 bank writes; all 44 extras land after unko's trace ends (first at cycle 1,476,496 vs
+    unko's last cycle 1,462,881) - a trace-length artifact, not a divergence
+
+So the game uploads exactly the same VRAM data and selects exactly the same MMC3 banks, while the picture
+still differs in a moving 40x40 band. Combined with the earlier state comparison (ctrl/mask/status/fineY/t_hi
+identical; v_lo differs from frame 25; CGRAM only the known mirrors), that leaves the **mapping from bank
+number to CHR tile bytes** - i.e. how the mapper turns those identical writes into tile fetches - or the
+PPU's fetch of the affected columns.
+
+The cart is mapper 4 (MMC3) with 256 KiB CHR-ROM, so the candidate is the CHR banking layout: the $8000 bit 7
+mode (2 KiB pairs at R0/R1 with 1 KiB at R2-R5, versus the mirrored layout), the 1 KiB/2 KiB slot assignment,
+and the bank mask for a 256 KiB image (64 x 4 KiB). A single wrong slot mapping would produce exactly this
+shape: most of the screen correct, one band wrong.
+
+This is now a code-comparison task rather than a measurement task: compare unko's `Mmc3` `chr_read`/bank
+mapping against ares' MMC3 board, then write a fail-before test that maps a known bank pair and asserts the
+tile byte, with the 31-ROM gate and the 24 perfect controls before any title measurement.
