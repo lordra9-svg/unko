@@ -455,6 +455,12 @@ impl Ppu {
     /// Creates a PPU for a region.
     #[must_use]
     pub fn new(timing: Timing, chr: Vec<u8>, vertical_mirroring: bool, chr_ram: bool) -> Self {
+        // ares fills the physical 2 KiB CIRAM with 0xFF at power-on
+        // (fc/ppu/ppu.cpp: `ciram.allocate(2048)` then `ciram.fill()`). The
+        // array holds a second 2 KiB page for four-screen boards, which ares
+        // does not model here, so that page starts cleared.
+        let mut vram = [0xFFu8; 0x1000];
+        vram[0x0800..].fill(0);
         let mut ppu = Self {
             ctrl: 0,
             mask: 0,
@@ -482,7 +488,7 @@ impl Ppu {
             } else {
                 33_132u32
             }) * 3,
-            vram: [0; 0x1000],
+            vram,
             palette: CGRAM_BOOT,
             // Rebuilt from the power-on palette values in the constructor
             // prologue below; this is just the field's initial storage.
@@ -3471,6 +3477,35 @@ mod tests {
         for (index, address) in [0x2000u16, 0x2400, 0x2800, 0x2C00].into_iter().enumerate() {
             assert_eq!(ppu.read_vram(address), index as u8);
         }
+    }
+
+    #[test]
+    fn power_on_fills_ciram_with_ff_and_keeps_2007_working() {
+        // ares fills the physical 2 KiB CIRAM with 0xFF at power-on
+        // (fc/ppu/ppu.cpp: `ciram.allocate(2048)` then `ciram.fill()`). The
+        // upper 2 KiB exists only on four-screen boards and starts cleared.
+        let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x2000], true, false);
+        assert!(
+            ppu.vram[..0x0800].iter().all(|&byte| byte == 0xFF),
+            "physical CIRAM should power on as 0xFF"
+        );
+        assert!(ppu.vram[0x0800..].iter().all(|&byte| byte == 0x00));
+
+        // A `$2007` write then read still round-trips over the new fill.
+        ppu.end_warmup();
+        ppu.write_register(6, 0x24);
+        ppu.write_register(6, 0x00);
+        ppu.write_register(7, 0x42);
+        assert_eq!(ppu.read_vram(0x2400), 0x42);
+
+        ppu.write_register(6, 0x24);
+        ppu.write_register(6, 0x00);
+        ppu.read_register(7); // discard the stale buffer and start a read
+        for _ in 0..4 {
+            ppu.step_dot();
+        }
+        assert_eq!(ppu.read_buffer, 0x42);
+        assert_eq!(ppu.read_register(7), 0x42);
     }
 
     #[test]
