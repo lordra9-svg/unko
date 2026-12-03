@@ -2518,3 +2518,27 @@ Correcting the offset would raise the row's recorded score but not move the coun
 metric change was made. Unlike the PAL sprite artefact, this one is fixable on the harness side - align
 `viewportX` and `outputOffset` in ares, or crop the Dendy capture at the real origin - and it should be fixed
 if Dendy work continues, because it currently misaligns every Dendy comparison by two columns.
+## CIRAM 0xFF fill matches ares exactly and changes nothing (2026-12-03)
+
+Filled the physical CIRAM page with `0xFF` at power-on to match ares (`ciram.fill()` -> 0xFF; CHR RAM and
+OAM also fill 0xFF in ares, CGRAM does not). Branch `fix/ciram-fill`, commit `ef8d9bd4`, not merged.
+
+**The 968 bytes now match ares byte-for-byte - and not one pixel changes.** Silent Service still measures
+99.0918, and the per-frame index sequences for the old and new binaries are identical at frames 40, 48, 49,
+50, 51 and 100 (0 differing pixels).
+
+So the CIRAM difference was real but **not rendered**: the 968 bytes lie in nametable memory the PPU never
+displays at the game's scroll, which is why matching them cannot move the score. The premise for the fix was
+falsified by the measurement, not by the change being wrong.
+
+Gate was clean: 31 ROMs with only the documented harness exception, `cargo test --workspace` green, clippy,
+fmt and no-default-features clean; 27-title control set unchanged, no previously-perfect row dropped.
+
+**Open follow-ups from the ares comparison:** OAM powers on as `0xFF` in ares and is still `0x00` in unko;
+CHR RAM is loaded with `0xFF` by ares' board loader and unko's cart fill is unchanged. Either could matter
+where CIRAM did not, and each needs its own measurement - the CIRAM result shows that 'the memory matches'
+is not the same as 'the pixels move'.
+
+Decision: keep the branch unmerged for now, as with the `$2006` delay and the I/O latch - a correct parity
+change with no demonstrated gain. It should be merged together with the OAM/CHR-RAM fills once something
+measures, not on correctness alone, given the dot-4 lesson about landing unmeasured benefit.
