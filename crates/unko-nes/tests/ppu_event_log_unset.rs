@@ -21,7 +21,7 @@ fn is_silent_when_the_variable_is_unset() {
     ppu.end_warmup();
     ppu.write_register(0, 0x80);
     ppu.scanline = 241;
-    ppu.dot = 3;
+    ppu.dot = 0;
     ppu.step_dot();
     ppu.step_dot();
     let _ = ppu.read_register(2);

@@ -23,9 +23,9 @@ fn records_vblank_set_and_2002_read_at_their_dots() {
     ppu.end_warmup();
     ppu.write_register(0, 0x80); // NMI enabled, so the flag drives the line
     ppu.scanline = 241;
-    ppu.dot = 3;
-    ppu.step_dot(); // dot 3 -> 4
-    ppu.step_dot(); // executes dot 4: the flag is set here
+    ppu.dot = 0;
+    ppu.step_dot(); // dot 0 -> 1
+    ppu.step_dot(); // executes dot 1: the flag is set here
     let value = ppu.read_register(2); // sampled after the dot's event
 
     assert_eq!(value & 0x80, 0x80, "vblank must be visible at the read");
@@ -35,17 +35,17 @@ fn records_vblank_set_and_2002_read_at_their_dots() {
 
     assert!(
         text.lines()
-            .any(|line| line.contains("y=241 x=4 ev=vblank_set")),
-        "no vblank_set at (241,4):\n{text}"
+            .any(|line| line.contains("y=241 x=1 ev=vblank_set")),
+        "no vblank_set at (241,1):\n{text}"
     );
     assert!(
         text.lines()
-            .any(|line| line.contains("y=241 x=4 ev=nmi_assert")),
-        "no nmi_assert at (241,4):\n{text}"
+            .any(|line| line.contains("y=241 x=1 ev=nmi_assert")),
+        "no nmi_assert at (241,1):\n{text}"
     );
     assert!(
         text.lines()
-            .any(|line| line.contains("y=241 x=5 ev=read2002 d=80")),
-        "no $2002 read at (241,5) returning $80:\n{text}"
+            .any(|line| line.contains("y=241 x=2 ev=read2002 d=80")),
+        "no $2002 read at (241,2) returning $80:\n{text}"
     );
 }
