@@ -4485,11 +4485,13 @@ mod tests {
         let write_nt = |system: &mut System, addr: u16, value: u8| {
             CpuBus::write(system, 0x2006, (addr >> 8) as u8);
             CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3); // the $2006 transfer lands three dots later
             CpuBus::write(system, 0x2007, value);
         };
         let read_nt = |system: &mut System, addr: u16| -> u8 {
             CpuBus::write(system, 0x2006, (addr >> 8) as u8);
             CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3); // the $2006 transfer lands three dots later
             let _ = CpuBus::read(system, 0x2007); // start the buffered read
             system.ppu.step_dots(8);
             CpuBus::read(system, 0x2007)
@@ -4535,11 +4537,13 @@ mod tests {
         let write_nt = |system: &mut System, addr: u16, value: u8| {
             CpuBus::write(system, 0x2006, (addr >> 8) as u8);
             CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3); // the $2006 transfer lands three dots later
             CpuBus::write(system, 0x2007, value);
         };
         let read_nt = |system: &mut System, addr: u16| -> u8 {
             CpuBus::write(system, 0x2006, (addr >> 8) as u8);
             CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3); // the $2006 transfer lands three dots later
             let _ = CpuBus::read(system, 0x2007); // start the buffered read
             system.ppu.step_dots(8);
             CpuBus::read(system, 0x2007)
@@ -5618,6 +5622,7 @@ mod tests {
         // still report the completed frame.
         system.ppu.write_register(6, 0x3F);
         system.ppu.write_register(6, 0x00);
+        system.ppu.step_dots(3);
         system.ppu.write_register(7, 0x30);
         // Re-writing PPUMASK refreshes the RGB palette cache, then the dots
         // compose the new backdrop colour into the live buffer.

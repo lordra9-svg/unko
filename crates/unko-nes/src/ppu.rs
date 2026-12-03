@@ -98,6 +98,14 @@ pub struct Ppu {
     pub fine_x: u8,
     /// First/second write latch.
     pub write_latch: bool,
+    /// Dots until the queued second `$2006` write reaches `v`.
+    ///
+    /// ares sets `scroll.transferDelay = 3` and copies `t` into `v` on the
+    /// third following dot (`PPU::scrollTransferDelay()`). The window is
+    /// three dots long, so it stays out of the save-state stream; a state
+    /// saved inside it restores with `v` still holding the pre-write address.
+    #[serde(skip)]
+    transfer_delay: u8,
     /// Read buffer for $2007.
     pub read_buffer: u8,
     /// PPU data state-machine countdown (0 = idle).
@@ -400,6 +408,7 @@ impl Ppu {
             t: 0,
             fine_x: 0,
             write_latch: false,
+            transfer_delay: 0,
             read_buffer: 0,
             data_read: 0,
             data_read_address: 0,
@@ -827,6 +836,15 @@ impl Ppu {
                 self.refresh_palette_rgb();
             } else {
                 self.mask_delay -= 1;
+            }
+        }
+        // ares runs `PPU::scrollTransferDelay()` at the top of every dot: the
+        // second `$2006` write queues `v <- t` and it lands three dots later,
+        // so the fetches in between still read the previous address.
+        if self.transfer_delay != 0 {
+            self.transfer_delay -= 1;
+            if self.transfer_delay == 0 {
+                self.transfer_scroll_delay();
             }
         }
         self.io_bus_age = self.io_bus_age.saturating_add(1);
@@ -1319,8 +1337,10 @@ impl Ppu {
                 } else {
                     let old_low = self.v as u8;
                     self.t = (self.t & 0xFF00) | u16::from(value);
-                    self.v = self.t;
-                    self.observe_mmc3_a12(self.v);
+                    // ares defers the transfer: the second write only arms
+                    // `scrollTransferDelay`, and the copy happens three dots
+                    // later (see `transfer_scroll_delay`).
+                    self.transfer_delay = 3;
                     if (self.scanline < 240 || self.scanline == self.pre_render_line())
                         && self.mask & 0x18 != 0
                     {
@@ -2623,6 +2643,39 @@ impl Ppu {
         self.v = (self.v & !0x7BE0) | (self.t & 0x7BE0);
     }
 
+    /// Applies the deferred second-`$2006` transfer.
+    ///
+    /// Mirrors ares `PPU::scrollTransferDelay()` (`fc/ppu/scroll.cpp:53`):
+    /// both halves of `t` are always copied into `v`. The
+    /// `isTransferX`/`isTransferY` guards do not gate that copy; they gate
+    /// an extra AND of the half being latched with the live `v` when the dot
+    /// is a background-fetch boundary. So a mid-frame write always reaches
+    /// `v`, but on a boundary dot the coarse X (or, at dot 256, the Y half)
+    /// written is first ANDed with what the PPU is already holding.
+    fn transfer_scroll_delay(&mut self) {
+        let rendering = (self.scanline < 240 || self.scanline == self.pre_render_line())
+            && self.mask & 0x18 != 0;
+        let is_transfer_x = rendering
+            && self.dot != 0
+            && self.dot.is_multiple_of(8)
+            && (self.dot <= 256 || self.dot > 320);
+        let is_transfer_y = rendering && self.dot == 256;
+        if is_transfer_x {
+            self.t = (self.t & !0x041F) | (self.t & self.v & 0x041F);
+        }
+        if is_transfer_y {
+            self.t = (self.t & !0x7BE0) | (self.t & self.v & 0x7BE0);
+        }
+        self.copy_horizontal();
+        self.copy_vertical();
+        if !rendering {
+            // ares drives the cartridge address bus from the deferred write
+            // only in forced blank; while rendering the fetch pipeline owns
+            // the bus.
+            self.observe_mmc3_a12(self.v);
+        }
+    }
+
     /// Latches the completed visible frame into the presented buffers.
     ///
     /// The live buffers are swapped rather than copied: rendering the next
@@ -3100,9 +3153,11 @@ mod tests {
         let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x8000], true, true);
         ppu.set_oeka_chr(aux.clone());
         ppu.write_register(6, 0x21); // first write: page 1 goes on the bus
-        ppu.write_register(6, 0x00); // second write: v = $2100
+        ppu.write_register(6, 0x00); // second write: v = $2100 after 3 dots
+        ppu.step_dots(3);
         ppu.write_register(6, 0x00); // point v at $0000 for the upload
         ppu.write_register(6, 0x00);
+        ppu.step_dots(3);
         ppu.write_register(7, 0x5A); // lands in page 1
 
         // Page 0 was never written.
@@ -3574,9 +3629,11 @@ mod tests {
         let mut ppu = ppu();
         ppu.write_register(6, 0x21);
         ppu.write_register(6, 0x08);
+        ppu.step_dots(3); // the second write's transfer lands three dots later
         assert_eq!(ppu.v, 0x2108);
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
+        ppu.step_dots(3);
         assert_eq!(ppu.v, 0x3F00);
     }
 
@@ -3595,6 +3652,7 @@ mod tests {
         let mut ppu = ppu();
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
+        ppu.step_dots(3);
         ppu.write_register(7, 0x2A);
         assert_eq!(ppu.palette[0], 0x2A);
         assert_eq!(ppu.palette_rgb[0], NES_PALETTE[0x2A]);
@@ -3607,9 +3665,79 @@ mod tests {
         let mut ppu = ppu();
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x10);
+        ppu.step_dots(3);
         ppu.write_register(7, 0x2A);
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
+        ppu.step_dots(3);
         assert_eq!(ppu.read_register(7), 0x2A);
+    }
+
+    #[test]
+    fn second_2006_write_defers_the_v_transfer() {
+        let mut ppu = ppu();
+        ppu.mask = 0x18;
+        ppu.scanline = 100;
+        // The write lands just after dot 0, so the three-dot countdown ticks
+        // on dots 1, 2 and 3. Dot 3 is not a fetch boundary, so the boundary
+        // AND in ares' scrollTransferDelay() is not in play.
+        ppu.dot = 1;
+        ppu.v = 0x2405;
+        ppu.t = 0x2C1A;
+        ppu.write_register(6, 0x2C);
+        ppu.write_register(6, 0x1A);
+        assert_eq!(ppu.t, 0x2C1A);
+        assert_eq!(ppu.v, 0x2405, "the second $2006 write must not move v yet");
+        ppu.step_dot();
+        assert_eq!(ppu.v, 0x2405, "v still holds the old address one dot later");
+        ppu.step_dot();
+        assert_eq!(ppu.v, 0x2405);
+        ppu.step_dot();
+        assert_eq!(ppu.v, 0x2C1A, "the queued transfer lands on the third dot");
+        assert_eq!(ppu.t, 0x2C1A, "a non-boundary transfer leaves t alone");
+    }
+
+    #[test]
+    fn second_2006_write_on_a_fetch_boundary_ands_t_with_v() {
+        let mut ppu = ppu();
+        ppu.mask = 0x18;
+        ppu.scanline = 100;
+        // The write lands just after dot 5, so the countdown ticks on dots 6,
+        // 7 and 8 and the transfer lands on dot 8, a coarse-X boundary.
+        ppu.dot = 6;
+        ppu.v = 0x2405;
+        ppu.t = 0x2C1A;
+        ppu.write_register(6, 0x2C);
+        ppu.write_register(6, 0x1A);
+        ppu.step_dot(); // dot 6
+        ppu.step_dot(); // dot 7
+        assert_eq!(ppu.v, 0x2405);
+        // Dot 8 is a coarse-X boundary: ares ANDs the latched X half with the
+        // live v first (t.tileX = 5 & 26 = 0, t.nametableX = 0 & 1 = 0), then
+        // copies unconditionally, then the dot-8 coarse-X step bumps v.
+        ppu.step_dot();
+        assert_eq!(ppu.t, 0x2C00, "the boundary AND applies to t");
+        assert_eq!(
+            ppu.v, 0x2C01,
+            "v gets the ANDed t plus the dot-8 coarse-X step"
+        );
+    }
+
+    #[test]
+    fn second_2006_write_transfers_with_rendering_off() {
+        let mut ppu = ppu();
+        ppu.mask = 0;
+        ppu.scanline = 100;
+        ppu.dot = 1;
+        ppu.v = 0x2405;
+        ppu.t = 0x2C1A;
+        ppu.write_register(6, 0x2C);
+        ppu.write_register(6, 0x1A);
+        assert_eq!(ppu.v, 0x2405);
+        ppu.step_dots(3);
+        // ares' isTransferX/isTransferY guards need rendering; the guards do
+        // not gate the copy, so a forced-blank write still reaches v.
+        assert_eq!(ppu.v, 0x2C1A, "the delayed copy runs in forced blank too");
+        assert_eq!(ppu.t, 0x2C1A, "no boundary AND without rendering");
     }
 }
