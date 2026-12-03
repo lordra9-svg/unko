@@ -1349,3 +1349,41 @@ the vbl_nmi gate on main, this title is subject to the same blocker as Kid Dracu
 
 That closes the last uncharacterised below-100 lead I had outside the settled classes.
 
+## Bakushou!! Jinsei Gekijou 2 (Japan) 95.103: characterised, cause not yet found (2026-12-02)
+
+First untried row from the 95-99 band, measured after rebuilding and verifying the binary (another stale
+binary had been caught by check_run.py, and /tmp had free space - the quota fault from the previous block
+is cleared).
+
+Per-frame, 120 frames:
+
+    identical 6 of 120
+    frames 2-7 identical; frame 9-17 a constant 2,285-pixel difference; frame 18 jumps to 57,351
+
+The constant difference is confined to **rows 144-223** (bottom band), 2,285 pixels, with no spatial shift
+(best dx,dy = 0,0 at 95.48%). It is a colour difference: unko uses colour 5 where ares uses 15.
+
+Dumps at frame 12:
+
+    CHR   identical
+    OAM   identical
+    CIRAM page 0 identical; page 1 differs, but only because neither engine wrote it -
+          unko holds 0x00 (power-on fill), ares holds 0xFF
+    ctrl 0x88/0x1E, scroll_y 0, v_lo 2, t_hi 0 - all identical
+
+Two leads were tested and both are dead:
+
+- **CIRAM power-on fill.** A probe filling CIRAM with 0xFF makes the dump match ares exactly and leaves
+  the score at 95.103 - the page is not displayed. So the earlier "CIRAM fill is inert" result stands,
+  and it is inert here too.
+- **The 2-byte CGRAM difference** ($3F10, $3F18) is a dump convention, not rendering. unko's
+  palette_index mirrors 0x10/0x14/0x18/0x1C onto 0x00/0x04/0x08/0x0C on every access, so palette[0x10]
+  keeps a stale boot shadow that is never read; ares' dump shows the mirrored slot. Functionally the
+  palettes agree.
+
+So with identical tiles, nametables, sprites, registers and effective palette, the bottom band still
+renders different colours. That points at composition - background versus sprite priority, or attribute
+selection - in that band, and needs a scanline-level comparison rather than another memory dump.
+
+Recorded as characterised; no fix attempted.
+
