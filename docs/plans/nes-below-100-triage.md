@@ -1907,3 +1907,48 @@ from one to the other without going red. Every phase lever this project has is n
 
 Nothing further can be done on this class without changing the gate itself, which the project rules
 forbid ("do not disable or weaken a check to make a test pass").
+## Full-ledger measurement of the phase build: +23 rows to 100 (2026-12-03)
+
+Corrects the earlier "worth less than it costs" conclusion, which was based on 26 titles. The set-dot-4
+build (md5 4bd9a98b) was measured over **all 291 below-100 rows plus 21 perfect controls** (312 titles,
+6 workers, 2,049 s), in an isolated worktree, checkpoint at /tmp/opencode/phasefull/phase.jsonl.
+
+| result | count |
+|---|---|
+| improved | 55 |
+| regressed | 55 |
+| unchanged | 202 |
+| **crossed to 100** | **23** |
+| fell from 100 to below | **0** |
+
+**The headline would move 291 -> 268.** No row that was at 100 fell below it, so the campaign's own rule
+("gains rows and loses no perfect row") is satisfied on row count.
+
+Rows that become perfect are exactly the band rows this session had classified as unfixable phase:
+
+    Yoshi (USA)                95.8079 -> 100.0000
+    Yoshi no Tamago (Japan)    95.6965 -> 100.0000
+    Back to the Future II & III 95.2743 -> 100.0000
+    Dynamite Bowl (Japan/En) x2 94.5078 -> 100.0000
+    Dynamite Bowl (Rev 1) x2   93.1655 -> 100.0000
+    Iron Tank (USA)            93.9564 -> 100.0000
+    Iron Tank (Europe)         97.6415 -> 100.0000
+    Bakushou!! Jinsei Gekijou  99.7828 -> 100.0000
+    Day Dreamin' Davey         99.9665 -> 100.0000
+    Dragon Quest III           99.9703 -> 100.0000
+    Eliminator Boat Duel x2    99.7201 -> 100.0000
+
+**The cost is also real.** 55 rows regress, 52 beyond the harness tolerance, and shard_run exits FAIL:
+
+    100 Man Dollar Kid   99.9906 -> 98.8041   (-1.19)
+    Tecmo Bowl (Japan/USA/Rev 1/World) 99.8178..99.9575 -> 99.2831..99.5283   (-0.43..-0.53)
+    Bayou Billy (Europe/USA) 99.7314..99.8105 -> 99.5524..99.5935
+    Fantasy Zone, Flying Hero, Heracles no Eikou II, World Grand-Prix ... smaller losses
+
+None of them cross 100 downward, so the below-100 count is unaffected - but they are genuine score losses
+and a reviewer must know they exist.
+
+**The remaining obstacle is unchanged:** the 31-ROM gate drops `vbl_nmi_even_odd_timing` (from the clear-dot
+move) and `spr_overflow_emulator` (from the set-dot move). So the trade is now quantified rather than
+asserted: **23 rows gained, 0 perfect rows lost, 52 rows lowered but still below 100, 2 authoritative ROMs
+broken.**
