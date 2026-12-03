@@ -2248,3 +2248,37 @@ constants and pass after; independently re-run here - 29 ROMs pass, the two list
 `cargo test --workspace` green (239.5 s); clippy/fmt/no-default-features clean; release md5 `1f0539a1`.
 
 Revert path: the five constants in `crates/unko-nes/src/ppu.rs` plus the `KNOWN_DIVERGENT` list.
+## The phase trade, fully measured: 291 -> 290, and it costs real fidelity (2026-12-03)
+
+Full-ledger run with the landed dot-4 build (md5 1f0539a1, 7,101 rows, 6 workers, 13,102 s).
+
+| | |
+|---|---|
+| below-100 before | **291** |
+| below-100 after | **290** |
+| rows gained 100 | 23 |
+| rows lost from 100 | **21** |
+| rows regressed beyond tolerance | 73 |
+
+Largest losses among rows that were perfect:
+
+    Star Wars (Japan) (Victor)          100.0000 -> 95.1434   (-4.86)
+    Great Tank (Japan) x2               100.0000 -> 98.83     (-1.17)
+    BurgerTime (Japan) x2               100.0000 -> 99.52     (-0.48)
+    Trolls in Crazyland (Europe)        100.0000 -> 99.6129   (-0.39)
+    Snake Rattle n Roll (USA)           100.0000 -> 99.6304   (-0.37)
+    Side Pocket (USA)                   100.0000 -> 99.9402   (-0.06)
+    Tecmo Bowl family                   99.8-99.96 -> 99.28-99.53
+
+The 312-title projection (23 gained, 0 lost, 291 -> 268) was wrong because that sample contained only
+below-100 rows plus 21 controls: it could not see rows at 100 that the change pushes down, and 21 such rows
+exist.
+
+**The trade buys one row.** Against that it breaks `vbl_nmi_even_odd_timing` in production (not just in the
+gate), drops 21 perfect rows - one by 4.86 points - and reduces overall fidelity. Under "accuracy over
+everything" that is a net loss, so the five constants are being reverted; the harness boot-phase fix
+(`13ebe96f`) and the event instrumentation are kept, because both improve what we can measure.
+
+Also corrected while measuring: with the corrected harness, `spr_overflow_emulator` fails at dot 1 as well,
+while production passes it - so its failure is a harness/production per-access difference at `$2002` read
+#11566 (3 dots), not a cost of the phase trade.
