@@ -99,5 +99,31 @@ class BuildRecordTests(unittest.TestCase):
         self.assertEqual(record['video_pct'], 75.0)
 
 
+class OracleEnvTests(unittest.TestCase):
+    def test_dendy_selects_dendy_machine(self):
+        env = rerun_index.oracle_env('DENDY')
+        self.assertEqual(env['ARES_SYSTEM'], 'Dendy')
+
+    def test_pal_stays_header_driven_on_famicom(self):
+        env = rerun_index.oracle_env('PAL')
+        self.assertEqual(env['ARES_SYSTEM'], 'Famicom')
+
+    def test_ntsc_none_and_empty_stay_on_famicom(self):
+        for region in ('NTSC', None, ''):
+            with self.subTest(region=region):
+                env = rerun_index.oracle_env(region)
+                self.assertEqual(env['ARES_SYSTEM'], 'Famicom')
+
+    def test_audio_rate_is_set(self):
+        self.assertEqual(rerun_index.oracle_env('NTSC')['ARES_AUDIO_RATE'], '44100')
+
+    def test_region_variable_is_never_set(self):
+        # ares-capture.sh does not read ARES_REGION; the machine name is the
+        # only region control. A stray ARES_REGION would be silently ignored.
+        for region in ('DENDY', 'PAL', 'NTSC', None, ''):
+            with self.subTest(region=region):
+                self.assertNotIn('ARES_REGION', rerun_index.oracle_env(region))
+
+
 if __name__ == '__main__':
     unittest.main()

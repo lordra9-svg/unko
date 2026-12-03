@@ -407,6 +407,22 @@ def build_record(base, metrics):
     return record
 
 
+def oracle_env(region):
+    """Environment for the ares capture; the machine name selects the region.
+
+    ares-capture.sh reads only ``ARES_SYSTEM``; ares then derives the video
+    standard from the ROM header for the Famicom machine, so PAL and NTSC need
+    no override and stay on ``Famicom``. Dendy cannot be expressed by the
+    header the way the oracle loads it, so it needs the dedicated ``Dendy``
+    machine instead. ``ARES_REGION`` is never read by the capture script and
+    must not be set.
+    """
+    return {
+        'ARES_SYSTEM': 'Dendy' if region == 'DENDY' else 'Famicom',
+        'ARES_AUDIO_RATE': '44100',
+    }
+
+
 def process(title, rom, sha, region, tmp):
     ours_seq = os.path.join(tmp, 'ours.idxseq')
     ours_trace = os.path.join(tmp, 'ours.trace')
@@ -420,9 +436,8 @@ def process(title, rom, sha, region, tmp):
     ref_dir = os.path.join(tmp, 'ares')
     shutil.rmtree(ref_dir, ignore_errors=True)
     env = os.environ.copy()
-    env.update({'ARES_SYSTEM': 'Famicom', 'ARES_AUDIO_RATE': '44100', 'TMPDIR': tmp})
-    if region in ('PAL', 'DENDY'):
-        env['ARES_REGION'] = region
+    env.update(oracle_env(region))
+    env['TMPDIR'] = tmp
     subprocess.run([CAPTURE, rom, str(FRAMES), ref_dir], check=True,
                    capture_output=True, env=env)
     ours = load_seq(ours_seq)
