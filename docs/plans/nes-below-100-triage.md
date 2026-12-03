@@ -2192,3 +2192,33 @@ shape: most of the screen correct, one band wrong.
 This is now a code-comparison task rather than a measurement task: compare unko's `Mmc3` `chr_read`/bank
 mapping against ares' MMC3 board, then write a fail-before test that maps a known bank pair and asserts the
 tile byte, with the 31-ROM gate and the 24 perfect controls before any title measurement.
+## MMC3 CHR mapping is equivalent; Gremlins is a sprite-Y game-state divergence (2026-12-03)
+
+Code comparison (unko `Mmc3` at cart.rs:21859 vs ares `hvc-txrom.cpp`, `HVC_TLROM`/MMC3B):
+
+    $8000        both store the byte, index = bits 0-2, bit 6 = PRG mode, bit 7 = CHR mode
+    $8001        both store raw; ares masks R0/R1 bit 0 at write, unko at read - no observable difference
+    CHR layout   both: mode 0 = R0/R1 as 2 KiB pairs at slots 0-3, R2-R5 1 KiB at 4-7; mode 1 mirrored
+    masking      both no-ops for a 256 KiB image
+
+A synthetic 256 KiB CHR image with bank N filled with byte N passes for both modes, including the R0/R1
+odd-bit case and the top bank - and the negative-control variant fails as designed. So unko's mapping
+matches ares' formula: **the mapper hypothesis is disproved**.
+
+**The real difference is in OAM.** `UNKO_PPU_DUMP` vs `ARES_PPU_DUMP` at frames 25, 40, 60 and 80:
+
+    CHR window    md5 identical at all four frames (ec41769b...)
+    CIRAM         md5 identical at all four frames (73bb043b...)
+    CHR slots     banks 168-175 contiguous 8 KiB page in both engines at every sampled frame
+    OAM           differs **only in the Y byte**, ares = unko + 1 at frame 25 and +3 at frames 40/60/80,
+                  on all 23 sprites; tile, attribute and X are identical
+    work RAM      102 bytes differ at frame 40
+    bbox          the rendered difference (x 208-244, y 8-46) is exactly the sprite object's X/Y extent
+
+So both engines upload the same tiles, select the same banks, and read the same nametables - the sprites
+are simply three pixels lower in ares. That is a **game-state** divergence (the variable that positions the
+sprite object, inside those 102 WRAM bytes), not a mapper, CHR or PPU-fetch fault.
+
+Note this also means the earlier $2002/6-cycle lead does not explain the picture difference (the set-dot-4
+build removed the lead and produced bit-identical frames), so the 102-byte WRAM divergence and the 3-pixel
+sprite offset remain the open thread for this row.
