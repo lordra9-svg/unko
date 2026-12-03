@@ -410,17 +410,19 @@ def build_record(base, metrics):
 def process(title, rom, sha, region, tmp):
     ours_seq = os.path.join(tmp, 'ours.idxseq')
     ours_trace = os.path.join(tmp, 'ours.trace')
-    subprocess.run(
-        [UNKO, 'trace', rom, '--frames', str(FRAMES), '--out', ours_trace,
-         '--indices-seq', ours_seq, '--no-state'],
-        check=True, capture_output=True,
-    )
+    trace_cmd = [UNKO, 'trace', rom, '--frames', str(FRAMES), '--out', ours_trace,
+                 '--indices-seq', ours_seq, '--no-state']
+    # The ledger's region is what the oracle is told to use; give unko the same
+    # timing override so the two runs are not scored across video standards.
+    if region in ('PAL', 'DENDY'):
+        trace_cmd += ['--region', region.lower()]
+    subprocess.run(trace_cmd, check=True, capture_output=True)
     ref_dir = os.path.join(tmp, 'ares')
     shutil.rmtree(ref_dir, ignore_errors=True)
     env = os.environ.copy()
     env.update({'ARES_SYSTEM': 'Famicom', 'ARES_AUDIO_RATE': '44100', 'TMPDIR': tmp})
-    if region == 'PAL':
-        env['ARES_REGION'] = 'PAL'
+    if region in ('PAL', 'DENDY'):
+        env['ARES_REGION'] = region
     subprocess.run([CAPTURE, rom, str(FRAMES), ref_dir], check=True,
                    capture_output=True, env=env)
     ours = load_seq(ours_seq)
@@ -545,8 +547,8 @@ def main():
             sha = hashlib.sha256(data).hexdigest()
             record = by_sha.get(sha)
             region = detect_region(data)
-            if record and record.get('region') == 'PAL':
-                region = 'PAL'
+            if record and record.get('region') in ('PAL', 'DENDY'):
+                region = record['region']
             metrics = process(title, rom, sha, region, tmp)
             targets = [row for row in rows if row.get('sha256') == sha]
             if not targets:

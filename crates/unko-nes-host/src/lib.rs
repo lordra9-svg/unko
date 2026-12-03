@@ -12,7 +12,7 @@ use unko_core::{
     Accuracy, AudioBuffer, AudioQuality, Core, CoreError, CoreInfo, CoreRegistration, Features,
     FrameBuffer, FrameStats, InputState, LoadOptions, PixelFormat, Region as HostRegion, SystemId,
 };
-use unko_nes::clock::Region as ClockRegion;
+use unko_nes::clock::Timing as ClockTiming;
 use unko_nes::{
     AudioFilterModel as NesAudioFilterModel, AudioQuality as NesAudioQuality,
     AudioSource as NesAudioSource, CartError, Cheat as NesCheat, DebugSpace as NesDebugSpace,
@@ -133,14 +133,6 @@ impl AccuracyCore {
         system.set_famicom_3d_glasses(self.stereo_glasses);
         system.set_bandai_microphone(self.bandai_microphone);
         system.set_vs_input(self.vs_input.0, self.vs_input.1, self.vs_input.2);
-        // `Auto` keeps the timing the header declares; an explicit choice
-        // overrides it.
-        match options.region {
-            HostRegion::Auto => {}
-            HostRegion::Ntsc => system.set_region(ClockRegion::Ntsc),
-            HostRegion::Pal => system.set_region(ClockRegion::Pal),
-            HostRegion::Dendy => system.set_region(ClockRegion::Dendy),
-        }
         system.set_palette(palette_variant(self.palette));
         if let Some(table) = self.palette_table {
             system.set_palette_table(table);
@@ -339,15 +331,32 @@ fn map_err(err: CartError) -> CoreError {
     CoreError::InvalidRom(err.to_string())
 }
 
+/// Maps a host region override onto NES timing; `Auto` leaves the timing to
+/// the image header.
+fn timing_for(region: HostRegion) -> Option<ClockTiming> {
+    match region {
+        HostRegion::Auto => None,
+        HostRegion::Ntsc => Some(ClockTiming::NTSC),
+        HostRegion::Pal => Some(ClockTiming::PAL),
+        HostRegion::Dendy => Some(ClockTiming::DENDY),
+    }
+}
+
 impl Core for AccuracyCore {
     fn info(&self) -> CoreInfo {
         info()
     }
 
     fn load(&mut self, rom: &[u8], options: &LoadOptions) -> Result<(), CoreError> {
-        let system = match self.pending_bus_trace.take() {
-            Some(trace) => System::from_ines_traced(rom, trace).map_err(map_err)?,
-            None => System::from_ines(rom).map_err(map_err)?,
+        // Build with the requested timing so the PPU and APU power-on phase is
+        // primed with it, not corrected after construction.
+        let system = match (self.pending_bus_trace.take(), timing_for(options.region)) {
+            (Some(trace), Some(timing)) => {
+                System::from_ines_traced_timed(rom, timing, trace).map_err(map_err)?
+            }
+            (Some(trace), None) => System::from_ines_traced(rom, trace).map_err(map_err)?,
+            (None, Some(timing)) => System::from_ines_timed(rom, timing).map_err(map_err)?,
+            (None, None) => System::from_ines(rom).map_err(map_err)?,
         };
         self.configure_system(system, options)
     }
@@ -519,9 +528,13 @@ impl NesCore for AccuracyCore {
         bios: &[u8],
         options: &LoadOptions,
     ) -> Result<(), CoreError> {
-        let system = match self.pending_bus_trace.take() {
-            Some(trace) => System::from_fds_traced(disk, bios, trace).map_err(map_err)?,
-            None => System::from_fds(disk, bios).map_err(map_err)?,
+        let system = match (self.pending_bus_trace.take(), timing_for(options.region)) {
+            (Some(trace), Some(timing)) => {
+                System::from_fds_traced_timed(disk, bios, timing, trace).map_err(map_err)?
+            }
+            (Some(trace), None) => System::from_fds_traced(disk, bios, trace).map_err(map_err)?,
+            (None, Some(timing)) => System::from_fds_timed(disk, bios, timing).map_err(map_err)?,
+            (None, None) => System::from_fds(disk, bios).map_err(map_err)?,
         };
         self.configure_system(system, options)
     }
@@ -883,6 +896,27 @@ mod tests {
     fn rejects_missing_rom() {
         let mut core = AccuracyCore::new();
         assert!(core.load(b"not a rom", &LoadOptions::default()).is_err());
+    }
+
+    #[test]
+    fn load_builds_with_the_requested_region_timing() {
+        let rom = debug_nrom();
+
+        let mut core = AccuracyCore::new();
+        core.load(&rom, &LoadOptions::default()).expect("load");
+        let system = core.system.as_ref().expect("loaded");
+        assert_eq!(system.timing(), unko_nes::Timing::NTSC);
+
+        let mut core = AccuracyCore::new();
+        let options = LoadOptions {
+            region: HostRegion::Pal,
+            ..LoadOptions::default()
+        };
+        core.load(&rom, &options).expect("load");
+        let system = core.system.as_ref().expect("loaded");
+        assert_eq!(system.timing(), unko_nes::Timing::PAL);
+        // The PPU was constructed with the requested timing.
+        assert_eq!(system.ppu.timing, unko_nes::Timing::PAL);
     }
 
     fn debug_nrom() -> Vec<u8> {

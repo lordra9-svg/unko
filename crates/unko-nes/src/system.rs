@@ -869,14 +869,32 @@ impl System {
     /// NTSC/PAL/Dendy, and a legacy iNES image can set the PAL bit in byte 9.
     /// [`System::set_region`] still overrides it.
     pub fn from_ines(rom: &[u8]) -> Result<Self, CartError> {
-        let timing = Self::header_timing(rom);
+        Self::from_ines_timed(rom, Self::header_timing(rom))
+    }
+
+    /// Builds a system from an iNES image with explicit regional timing,
+    /// ignoring the timing the header declares.
+    ///
+    /// Use this when a caller selects the region itself (a command-line
+    /// override or a measurement ledger) so the PPU and APU are primed with
+    /// the requested timing from power-on rather than corrected afterwards.
+    pub fn from_ines_timed(rom: &[u8], timing: Timing) -> Result<Self, CartError> {
         Ok(Self::build(Cartridge::from_ines(rom)?, timing))
     }
 
     /// Builds a system from an iNES image with a bus trace installed *before*
     /// the reset sequence, so the trace begins with the reset reads.
     pub fn from_ines_traced(rom: &[u8], trace: Box<dyn Write>) -> Result<Self, CartError> {
-        let timing = Self::header_timing(rom);
+        Self::from_ines_traced_timed(rom, Self::header_timing(rom), trace)
+    }
+
+    /// Builds a traced iNES system with explicit regional timing, ignoring the
+    /// timing the header declares.
+    pub fn from_ines_traced_timed(
+        rom: &[u8],
+        timing: Timing,
+        trace: Box<dyn Write>,
+    ) -> Result<Self, CartError> {
         Ok(Self::build_traced(
             Cartridge::from_ines(rom)?,
             timing,
@@ -901,8 +919,17 @@ impl System {
     }
 
     /// Builds a system from a raw FDS disk image and its 8 KiB BIOS.
+    ///
+    /// An FDS image carries no region header, so this uses NTSC timing as
+    /// before; `System::from_fds_timed` takes it explicitly.
     pub fn from_fds(image: &[u8], bios: &[u8]) -> Result<Self, CartError> {
-        Ok(Self::from_cartridge(Cartridge::from_fds(image, bios)?))
+        Self::from_fds_timed(image, bios, Timing::NTSC)
+    }
+
+    /// Builds a system from a raw FDS disk image and its 8 KiB BIOS with
+    /// explicit regional timing.
+    pub fn from_fds_timed(image: &[u8], bios: &[u8], timing: Timing) -> Result<Self, CartError> {
+        Ok(Self::build(Cartridge::from_fds(image, bios)?, timing))
     }
 
     /// Builds a system from an FDS image with a bus trace installed *before*
@@ -912,15 +939,21 @@ impl System {
         bios: &[u8],
         trace: Box<dyn Write>,
     ) -> Result<Self, CartError> {
-        Ok(Self::build_traced(
-            Cartridge::from_fds(image, bios)?,
-            Timing::NTSC,
-            Some(trace),
-        ))
+        Self::from_fds_traced_timed(image, bios, Timing::NTSC, trace)
     }
 
-    fn from_cartridge(cart: Cartridge) -> Self {
-        Self::build(cart, Timing::NTSC)
+    /// Builds a traced FDS system with explicit regional timing.
+    pub fn from_fds_traced_timed(
+        image: &[u8],
+        bios: &[u8],
+        timing: Timing,
+        trace: Box<dyn Write>,
+    ) -> Result<Self, CartError> {
+        Ok(Self::build_traced(
+            Cartridge::from_fds(image, bios)?,
+            timing,
+            Some(trace),
+        ))
     }
 
     fn build(cart: Cartridge, timing: Timing) -> Self {
@@ -4669,6 +4702,33 @@ mod tests {
             System::from_ines(&rom).expect("load").timing(),
             Timing::NTSC
         );
+    }
+
+    #[test]
+    fn explicit_timing_applies_at_construction_not_after() {
+        use crate::clock::Timing;
+        // The header declares NTSC; the constructor's timing must win, and the
+        // PPU must start at that timing's pre-render phase.
+        let mut rom = vec![0u8; 16 + 16 * 1024 + 8 * 1024];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 1;
+        rom[5] = 1;
+        rom[7] = 0x08;
+        rom[12] = 0;
+        for timing in [Timing::NTSC, Timing::PAL, Timing::DENDY] {
+            let system = System::from_ines_timed(&rom, timing).expect("load");
+            assert_eq!(system.timing(), timing);
+            // The PPU was built with this timing, so its line count and dot
+            // clock are the requested region's from power-on.
+            assert_eq!(system.ppu.timing, timing);
+            assert_eq!(system.ppu.timing.scanlines, timing.scanlines);
+            assert_eq!(system.ppu.timing.cpu_divider, timing.cpu_divider);
+        }
+
+        let traced =
+            System::from_ines_traced_timed(&rom, Timing::PAL, Box::new(Vec::new())).expect("load");
+        assert_eq!(traced.timing(), Timing::PAL);
+        assert_eq!(traced.ppu.timing, Timing::PAL);
     }
 
     #[test]

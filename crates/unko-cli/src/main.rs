@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use unko_core::{Core, LoadOptions, Registry, SystemId};
+use unko_core::{Core, LoadOptions, Region as HostRegion, Registry, SystemId};
 use unko_nes_api::{NesButtons, NesCore, Palette, PortDevice, VideoFilter};
 
 fn main() {
@@ -769,6 +769,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 trace_bus,
                 frame_state,
                 cycle_trace,
+                region,
             } = parse_trace_args(&mut args)?;
             if let Some(dir) = &audio_dir {
                 fs::create_dir_all(dir)?;
@@ -776,12 +777,24 @@ fn run() -> Result<(), Box<dyn Error>> {
             if let Some(bios) = bios {
                 let disk = fs::read(&path)?;
                 let bios = fs::read(&bios)?;
-                let mut system = match &trace_bus {
-                    Some(path) => {
+                let timing = region.and_then(clock_timing);
+                let mut system = match (&trace_bus, timing) {
+                    (Some(path), Some(timing)) => unko_nes::System::from_fds_traced_timed(
+                        &disk,
+                        &bios,
+                        timing,
+                        open_bus_trace(path)?,
+                    )
+                    .map_err(|e| e.to_string())?,
+                    (Some(path), None) => {
                         unko_nes::System::from_fds_traced(&disk, &bios, open_bus_trace(path)?)
                             .map_err(|e| e.to_string())?
                     }
-                    None => unko_nes::System::from_fds(&disk, &bios).map_err(|e| e.to_string())?,
+                    (None, Some(timing)) => unko_nes::System::from_fds_timed(&disk, &bios, timing)
+                        .map_err(|e| e.to_string())?,
+                    (None, None) => {
+                        unko_nes::System::from_fds(&disk, &bios).map_err(|e| e.to_string())?
+                    }
                 };
                 system.ppu.set_index_recording(true);
                 if let Some(path) = &frame_state {
@@ -836,8 +849,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             // The reference captures run at 44.1 kHz; use the same rate so
             // per-frame audio sample counts are comparable.
             let options = LoadOptions {
+                region: region.unwrap_or(HostRegion::Auto),
                 sample_rate: 44_100.0,
-                ..LoadOptions::default()
             };
             // Install the trace before loading so the reset reads are the
             // first records, matching the ares probe.
@@ -1363,6 +1376,8 @@ struct TraceArgs {
     /// Hidden diagnostic: `--cycle-trace <FILE>` logs one line per executed
     /// instruction. `-` selects stderr.
     cycle_trace: Option<String>,
+    /// Timing override for this run; the default keeps the header's timing.
+    region: Option<HostRegion>,
 }
 
 fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs, Box<dyn Error>> {
@@ -1379,6 +1394,7 @@ fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs
         trace_bus: None,
         frame_state: None,
         cycle_trace: None,
+        region: None,
     };
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -1410,6 +1426,24 @@ fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs
                         .map_err(|_| "--press-start needs a frame")?,
                 );
             }
+            "--region" => {
+                parsed.region = Some(
+                    match args
+                        .next()
+                        .ok_or("--region needs ntsc, pal or dendy")?
+                        .as_str()
+                    {
+                        "ntsc" => HostRegion::Ntsc,
+                        "pal" => HostRegion::Pal,
+                        "dendy" => HostRegion::Dendy,
+                        other => {
+                            return Err(
+                                format!("--region needs ntsc, pal or dendy, got {other}").into()
+                            )
+                        }
+                    },
+                );
+            }
             "--trace-bus" => {
                 parsed.trace_bus = Some(args.next().ok_or("--trace-bus needs a path")?)
             }
@@ -1432,6 +1466,17 @@ fn parse_trace_args(args: &mut impl Iterator<Item = String>) -> Result<TraceArgs
         }
     }
     Ok(parsed)
+}
+
+/// Maps a host timing override onto NES timing; `Auto` means the header
+/// decides.
+fn clock_timing(region: HostRegion) -> Option<unko_nes::Timing> {
+    match region {
+        HostRegion::Auto => None,
+        HostRegion::Ntsc => Some(unko_nes::Timing::NTSC),
+        HostRegion::Pal => Some(unko_nes::Timing::PAL),
+        HostRegion::Dendy => Some(unko_nes::Timing::DENDY),
+    }
 }
 
 /// Opens the hidden `--trace-bus` destination (`-` is stderr).
@@ -1477,7 +1522,7 @@ fn usage() -> String {
   unko text <rom|archive> [--frames N] [--bios PATH] [--region ntsc|pal|dendy] [--mmc3-alt]
   unko verify <rom|archive> [frames]
   unko trace <rom|archive> [--frames N] [--core ID] [--out trace.txt] [--no-state] [--bios PATH] [--press-start N] [--audio-dir DIR]
-          [--frame-state FILE]
+          [--region ntsc|pal|dendy] [--frame-state FILE]
           --cycle-trace FILE logs one line per executed instruction:
             <instruction_index> <cpu_cycle> <PC hex 4>
             cpu_cycle is the cumulative CPU cycle count since reset at the start of the instruction.
@@ -1942,6 +1987,26 @@ mod tests {
         assert_eq!(parsed.frames, 600);
         assert!(parsed.with_state);
         assert!(parsed.trace_bus.is_none());
+    }
+
+    #[test]
+    fn trace_region_defaults_to_auto_and_parses_overrides() {
+        let mut args = std::iter::empty::<String>();
+        let parsed = parse_trace_args(&mut args).expect("defaults");
+        assert!(parsed.region.is_none());
+
+        for (value, expected) in [
+            ("ntsc", HostRegion::Ntsc),
+            ("pal", HostRegion::Pal),
+            ("dendy", HostRegion::Dendy),
+        ] {
+            let mut args = ["--region", value].into_iter().map(String::from);
+            let parsed = parse_trace_args(&mut args).expect("region value");
+            assert_eq!(parsed.region, Some(expected));
+        }
+
+        let mut args = ["--region", "sega"].into_iter().map(String::from);
+        assert!(parse_trace_args(&mut args).is_err());
     }
 
     #[test]
