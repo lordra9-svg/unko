@@ -1564,3 +1564,32 @@ I am not going to build that probe on speculation: the last two probes built for
 each and returned negatives (CIRAM fill inert, transfer delay faithful-but-neutral). The honest assessment
 is that the band is not yielding defects at a rate that justifies the instrumentation.
 
+## The offline reference render cannot adjudicate Bakushou's band (2026-12-02)
+
+Attempted the cheap route: render row 144 from the dumped CHR, CIRAM and CGRAM with the coarse X taken
+from v_lo (= 2) and fine X swept 0-7, then compare against both engines' rows.
+
+    fine_x=0  match unko 180/256  ares 167/256
+    fine_x=1  match unko 180/256  ares 165/256
+    fine_x=7  match unko 178/256  ares 172/256
+
+**No fine X reproduces either engine** - the best is about 70%. So the reference render cannot say which
+engine departs from the PPU data, and the earlier conclusion that the pixels are background (palette 0
+entry 1 vs entry 3) is all that stands.
+
+The obvious causes of the mismatch, both of which make this approach unsound here:
+
+- the row carries up to six sprites, so a background-only render is wrong for up to ~48 pixels by
+  construction, and the observed gap is larger than that;
+- the PPU dump and the index sequence are not guaranteed to be the same frame, and a one-frame offset
+  moves the whole nametable window.
+
+Making the reference trustworthy means modelling sprites and pinning the dump to the exact frame - i.e.
+building the layer probe this was meant to avoid.
+
+## Recommendation
+
+The band has now had five characterisations and three negative probes. I do not think more work on it is
+justified without new instrumentation, and I am not going to build that instrument on speculation after
+three straight negatives.
+
