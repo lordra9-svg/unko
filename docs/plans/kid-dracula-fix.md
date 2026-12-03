@@ -370,3 +370,32 @@ Kid Dracula stays characterised at 0.000. Five hypotheses have now been tested; 
 outright and the fifth (a CPU cycle-count difference) is withdrawn on the evidence above. Building the
 per-cycle CPU trace is a tooling project in its own right and is the only sound next step.
 
+
+## Aligned-phase run: the $2002 gap is gone, the next defect is NMI acceptance (2026-12-02)
+
+Ran the new cpu_cycle_diff.py on the aligned-phase binary (feat/ppu-dot plus the trace, md5 ab8687e0)
+against ares, same ROM, 10 frames.
+
+**Fixed by the phase alignment:**
+
+- the 16-dot $2002 data divergence is gone. In the 57,150-57,200 window the two traces are in strict
+  lockstep cycle for cycle, both reading 0x00 at 57,154 and every other poll in between;
+- the cycle drift is gone: 268,021 common cycles, all aligned by cpu_cycle with no offset.
+
+**What remains, first by column** (scanning the whole run):
+
+| first difference | cycle | ares | unko |
+|---|---:|---|---|
+| data | 27,407 | FCA7 R 2C ... | FCB4 R 20 ... (different address in the branch dummy, so a different byte) |
+| **opcode** | **86,951** | FCEE R E6 00 (opcode 00 = interrupt sequence) | FCEE R E6 E6 (still executing INC) |
+| pc | 86,956 | FFFA R FA (reading the NMI vector) | 0000 R 00 |
+
+So with the phase aligned, the first real difference is an **NMI acceptance** one instruction apart:
+ares has already entered the interrupt sequence at cycle 86,951 while unko is still executing the INC
+at FCEE. 8,165 cycles differ only in the address column, and those are the branch dummy-fetch addresses
+(ares logs the target where unko logs PC+2) - a trace-visible convention difference, not state.
+
+That is a much sharper target than anything before it: the flag is now sampled at the same dot on both
+engines, yet the NMI line is still asserted early enough for ares to take it one instruction sooner.
+The next measurement is the NMI line's assertion dot on the aligned build versus ares, not the flag's.
+
