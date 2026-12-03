@@ -2333,3 +2333,21 @@ boundary) produces exactly a uniform offset on every active sprite while the fra
 Next probe for this row: log `$4014` OAM DMA on both engines (CPU cycle, scanline, dot, and the OAMADDR used)
 and compare where in the frame each DMA completes; that is a small, non-phase-dependent difference and it is
 not blocked by the ROM gate.
+## Silent Service and DuckTales (Europe): born-and-bred steady-state localisations (2026-12-03)
+
+Both were phase-unchanged in the full-ledger run (99.0918 and 99.1145 exactly before and after), so neither is
+the flag-dot class. PAL-matched captures, 60 frames, steady-state localisation at frame 50 (masked region):
+
+| title | score | masked px @50 | rows | cols | top colour pairs |
+|---|---|---|---|---|---|
+| Silent Service (Europe) | 99.0918 | 547 | 11-31 | 96-161 | (15,40) (40,15) (23,15) |
+| DuckTales (Europe) | 99.1145 | 640 | 27-144 | 70-105 | (32,15) (15,32) (17,15) |
+
+Silent Service's difference is a **wide, short band** (66 x 21, rows 11-31) - the shape of a text/readout row,
+with colour pairs that swap between backdrop and two palette entries. DuckTales' is a **tall, narrow strip**
+(36 x 118, cols 70-105) - the shape of a vertical object or a scrolling column.
+
+Neither is a frame-phase pattern: Silent Service's per-frame count is a constant 1,759 and DuckTales' is
+1,212 (border, masked out) growing to 1,852, i.e. static regions rather than transitions. Both remain open;
+the next step for each is the same as Gremlins' - dump CHR/CIRAM/OAM at frame 50 on both engines and compare
+with the one-frame offset, then identify whether the band is background (attribute/nametable) or sprites.
