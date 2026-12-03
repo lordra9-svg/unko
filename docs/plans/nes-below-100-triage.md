@@ -1787,3 +1787,33 @@ Castelian, unchanged.
 
 Classification: interrupt-acceptance divergence, same family as Kid Dracula, Super Mario Bros. + Duck Hunt
 and the Mito poll exit. No fix attempted; the class's candidate fixes have all failed the 31-ROM gate.
+## Ice Hockey (Europe) (Virtual Console) 90.667: the only DENDY row, a -2 px offset plus a band (2026-12-03)
+
+The single ledger row with region DENDY (NES 2.0 timing byte 12 = 0x3), mapper 0, 32 KiB PRG, CHR-ROM.
+
+    4 of 120 identical, 114 partial, about 7,700 px per frame from frame 7 on
+    best alignment is a stable dx = -2 at every sampled frame (20/40/60/80/100), 88.7-90.4% after shift
+    the residual is banded: rows 48-127 carry the difference, colour pairs (15,34) and (15,49) where ares
+    draws something unko renders as the backdrop, and (48,15) the other way at the edges
+
+Same shape as Bubble Bobble (Europe): a constant horizontal phase of two pixels, but with a compositional
+residual a shift cannot explain. Not investigated further; the band is where the players and the rink
+markings are drawn, so the next question is sprite/background composition there, not alignment.
+
+## Tooling: the ares capture script ignores ARES_REGION, and Dendy needs ARES_SYSTEM (2026-12-03)
+
+Found while capturing the row above. `tools/snes-oracle/ares-capture.sh` reads only `ARES_SYSTEM`; it
+never reads `ARES_REGION`. `rerun_index.py:423-425` sets `ARES_SYSTEM='Famicom'` plus `ARES_REGION=region`,
+so for PAL and DENDY rows the region variable has no effect at capture time.
+
+Measured behaviour with the current harness:
+
+- PAL: `ARES_SYSTEM="Famicom"` captures Bubble Bobble (Europe) fine and matches unko's PAL run at 99.7%
+  under dx=-2 on every sampled frame, with no drift across 120 frames - so ares is running PAL there
+  (header auto-detection); forcing `ARES_SYSTEM="Famicom (PAL)"` **hangs** (300 s, no frames).
+- DENDY: `ARES_SYSTEM="Famicom"` hangs (600 s, no frames); `ARES_SYSTEM="Dendy"` captures in 4 s.
+
+So NTSC/PAL are header-driven and the metric is unaffected, but Dendy is not auto-detected. The ledger
+has exactly **one** DENDY row (Ice Hockey VC), and its recorded 90.667 is consistent with the corrected
+Dendy capture, so no recorded score is invalidated. Any future Dendy work must pass
+`ARES_SYSTEM=Dendy` (and `ARES_REGION` should be removed from the harness or honoured by the script).
