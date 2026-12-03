@@ -1252,3 +1252,40 @@ interpret - the game is 64 KiB PRG in two 32 KiB banks, and 813F holds C9 D2 EF 
 That is a clean, bounded next step: log the mapper-66 bank select on both engines and disassemble 813F and
 C086 in the bank actually mapped at that instruction.
 
+## SMB+Duck Hunt's divergence is NMI acceptance, not a mapper bug (2026-12-02)
+
+Followed the lead: log the mapper-66 bank select on both engines and disassemble the two PCs at
+instruction 43,285.
+
+**Not a bank divergence.** The ROM selects its PRG bank exactly once in seven frames, and both engines
+perform the same write:
+
+    8002 11    unko
+    8002 11    ares
+
+Value 0x11 selects PRG bank 1 (bits 4-5 = 01), and both engines run that bank. Bank state is identical.
+
+**The PCs are an NMI.** In bank 1 the vector table reads:
+
+    NMI   = $C086
+    RESET = $8000
+    IRQ   = $C000
+
+So C086 is the NMI handler entry and 813F is main-loop code. At instruction 43,285 unko has already taken
+the NMI (PC = C086) while ares is still executing the main loop at 813F, four cycles behind (delta -4).
+
+That is the same class as Kid Dracula: an interrupt accepted one instruction early by unko, not a mapper,
+bank or scroll defect. It also raises the stakes on that class - this is a 92.733 title, not a 0.000 one,
+so the acceptance difference costs real points on at least two titles rather than one.
+
+## What this changes about the trade
+
+The earlier fixes for this class each cost blargg parity on their own:
+
+- moving the poll point before the bus access broke vbl_nmi_disable (F8 01 -> F8 02);
+- changing the latch test broke vbl_nmi_control.
+
+But the evidence now says the payoff is not one row. If a correct fix exists, it should move Kid Dracula,
+SMB+Duck Hunt and likely Castelian and Super Turrican together. That makes a careful re-attempt worth
+scoping - with the parity gate as the first test, not the last.
+
