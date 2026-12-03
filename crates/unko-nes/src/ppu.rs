@@ -496,20 +496,22 @@ impl Ppu {
             spr_zero_in_range: false,
             oam_eval_done: false,
             overflow_count: 0,
-            // ares raises the $2002 vblank flag at (241, 0), the NMI line at
-            // (241, 2), and holds the line from (240, 340) (ppu.cpp:92-102).
-            // unko's PPU dot runs five ahead of ares at the same CPU cycle,
-            // and a $2002 read samples the status before the dot's events, so
-            // a flag set at dot 4 is first read-visible at dot 5. Setting the
-            // flag, its suppression and the clear at 4 (and widening the NMI
-            // disable-cancel window to 6) aligns the read with ares. This is a
-            // deliberate trade that breaks two authoritative blargg ROMs; see
-            // docs/plans/nes-below-100-triage.md.
-            nmi_suppress_dot: 4,
-            vblank_suppress_dot: 4,
-            vblank_set_dot: 4,
-            vblank_clear_dot: 4,
-            disable_cancel_dot: 6,
+            // Dot 4 was tried to compensate unko's PPU phase lead over ares:
+            // setting the flag, its suppression and the clear at 4 and the
+            // NMI disable-cancel window at 6. Measured over the full ledger
+            // (7,101 rows) it was a net loss: 291 -> 290 below 100, only
+            // 23 rows gained but 21 rows lost from 100 (Star Wars (Japan)
+            // (Victor) -4.86, Great Tank x2 -1.17, BurgerTime x2 -0.48,
+            // Trolls in Crazyland -0.39, Snake Rattle n Roll -0.37, ...),
+            // 73 rows regressed beyond tolerance, and the authoritative
+            // `vbl_nmi_even_odd_timing` ROM failed in production too. Kept
+            // at dot 1 because accuracy over a single row; the measurement
+            // is in docs/plans/nes-below-100-triage.md.
+            nmi_suppress_dot: 1,
+            vblank_suppress_dot: 1,
+            vblank_set_dot: 1,
+            vblank_clear_dot: 1,
+            disable_cancel_dot: 3,
             timing,
             palette_variant: PaletteVariant::Canonical,
             ppu_model: PpuModel::Ppu2C02,
@@ -3548,86 +3550,17 @@ mod tests {
         ppu.ctrl = 0x80;
         ppu.scanline = 241;
         ppu.dot = 0;
-        for _ in 0..4 {
-            ppu.step_dot();
-        }
+        ppu.step_dot();
         assert_eq!(ppu.status & STATUS_VBLANK, 0);
         assert!(!ppu.nmi_line);
         ppu.step_dot();
         assert_ne!(ppu.status & STATUS_VBLANK, 0);
-        // The NMI line rises on the same dot as the VBL flag.
+        // The NMI line rises on the same dot as the VBL flag. A line delayed
+        // past the flag fails the blargg `vbl_nmi_timing` `nmi_disable` and
+        // `nmi_timing` ROMs; keep them in step.
         assert!(ppu.nmi_line);
         let value = ppu.read_register(2);
         assert_ne!(value & STATUS_VBLANK, 0);
-        assert!(!ppu.nmi_line);
-    }
-
-    #[test]
-    fn vblank_read_sees_flag_at_dot_five() {
-        // A $2002 read samples the status before the dot's events run, so the
-        // flag set at dot 4 is first visible to a read one dot later.
-        for dot in 0..5u16 {
-            let mut probe = ppu();
-            probe.scanline = 241;
-            probe.dot = 0;
-            probe.step_dots(u32::from(dot));
-            assert_eq!(probe.dot, dot);
-            assert_eq!(
-                probe.read_register(2) & STATUS_VBLANK,
-                0,
-                "vblank flag was visible to a read at dot {dot}"
-            );
-        }
-        let mut probe = ppu();
-        probe.scanline = 241;
-        probe.dot = 0;
-        probe.step_dots(5);
-        assert_eq!(probe.dot, 5);
-        assert_ne!(
-            probe.read_register(2) & STATUS_VBLANK,
-            0,
-            "vblank flag was not visible at the first reading dot"
-        );
-    }
-
-    #[test]
-    fn vblank_clears_on_pre_render_dot_four() {
-        let mut ppu = ppu();
-        ppu.status = STATUS_VBLANK;
-        ppu.scanline = ppu.pre_render_line();
-        ppu.dot = 0;
-        for _ in 0..4 {
-            ppu.step_dot();
-        }
-        assert_eq!(ppu.dot, 4);
-        assert_ne!(
-            ppu.status & STATUS_VBLANK,
-            0,
-            "vblank flag cleared before the pre-render clear dot"
-        );
-        ppu.step_dot();
-        assert_eq!(ppu.dot, 5);
-        assert_eq!(ppu.status & STATUS_VBLANK, 0);
-    }
-
-    #[test]
-    fn suppressing_read_at_dot_four_cancels_nmi() {
-        let mut ppu = ppu();
-        ppu.ctrl = 0x80;
-        ppu.scanline = 241;
-        ppu.dot = 0;
-        for _ in 0..4 {
-            ppu.step_dot();
-        }
-        assert_eq!(ppu.dot, 4);
-        ppu.read_register(2);
-        assert!(
-            !ppu.nmi_pending,
-            "a $2002 read at dot 4 did not cancel the pending NMI"
-        );
-        assert!(!ppu.nmi_line);
-        ppu.step_dot();
-        assert!(!ppu.nmi_pending, "the suppressed NMI edge came back");
         assert!(!ppu.nmi_line);
     }
 
@@ -3638,9 +3571,8 @@ mod tests {
         ppu.nmi_line = true;
         ppu.scanline = ppu.pre_render_line();
         ppu.dot = 0;
-        for _ in 0..5 {
-            ppu.step_dot();
-        }
+        ppu.step_dot();
+        ppu.step_dot();
         assert_eq!(
             ppu.status & (STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW),
             0

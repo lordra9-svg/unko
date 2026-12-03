@@ -188,24 +188,24 @@ fn passed(bus: &SystemBus) -> bool {
         || (text.is_empty() && bus.ram[0xF0] == 1)
 }
 
-/// ROMs the vblank-dot phase trade is expected to break, with the F8 code
-/// each one reports.
+/// ROMs the gate harness is known to get wrong, with the F8 code each one
+/// reports.
 ///
-/// The user authorised this trade explicitly: "accuracy over everything.
-/// phase trade". Moving the vblank flag's dot takes 23 rows to exactly 100
-/// and loses no perfect row, at the cost of these authoritative blargg ROMs.
-/// This list keeps the failure visible instead of deleting the ROMs or
-/// weakening the pass check for the rest of the suite. The measurement and
-/// the reasoning live in `docs/plans/nes-below-100-triage.md`.
-const KNOWN_DIVERGENT: [(&str, u8); 2] = [
-    // blargg prints "Failed #2" (clock skipped too soon) and leaves $F8 = 00.
-    ("vbl_nmi_even_odd_timing.nes", 0x00),
-    // blargg reports F8 03 after the vblank set-dot move.
+/// The vblank flag is back at dot 1 and the rest of the suite passes. This
+/// entry is a harness divergence, not an emulator defect: the gate harness
+/// and the production `System` differ by one CPU cycle at `$2002` read
+/// #11566 (three PPU dots), production passes the ROM, and the gap is in
+/// this harness's per-access and OAM-DMA modelling. The list keeps the
+/// failure visible instead of deleting the ROM or weakening the pass check
+/// for the rest of the suite. The measurement is in
+/// `docs/plans/nes-below-100-triage.md`.
+const KNOWN_HARNESS_DIVERGENT: [(&str, u8); 1] = [
+    // blargg reports F8 03; production passes the same ROM.
     ("spr_overflow_emulator.nes", 0x03),
 ];
 
-fn known_divergent(name: &str) -> Option<u8> {
-    KNOWN_DIVERGENT
+fn known_harness_divergent(name: &str) -> Option<u8> {
+    KNOWN_HARNESS_DIVERGENT
         .iter()
         .find(|(rom, _)| *rom == name)
         .map(|(_, code)| *code)
@@ -215,12 +215,14 @@ fn known_divergent(name: &str) -> Option<u8> {
 /// the F8 code recorded for it. A listed ROM that passes is reported so the
 /// list can shrink; a listed ROM failing differently is still a regression.
 fn check(name: &str, bus: &SystemBus, text: &str) {
-    let Some(code) = known_divergent(name) else {
+    let Some(code) = known_harness_divergent(name) else {
         assert!(passed(bus), "{name} regressed:\n{text}");
         return;
     };
     if passed(bus) {
-        println!("KNOWN DIVERGENT ROM now passes: {name} - shorten KNOWN_DIVERGENT");
+        println!(
+            "KNOWN HARNESS DIVERGENT ROM now passes: {name} - remove it from KNOWN_HARNESS_DIVERGENT"
+        );
         return;
     }
     assert_eq!(
@@ -229,7 +231,7 @@ fn check(name: &str, bus: &SystemBus, text: &str) {
         bus.ram[0xF8]
     );
     println!(
-        "KNOWN DIVERGENT (phase trade): {name} F8 {code:02X} - see docs/plans/nes-below-100-triage.md"
+        "KNOWN HARNESS DIVERGENT: {name} F8 {code:02X} - see docs/plans/nes-below-100-triage.md"
     );
 }
 
