@@ -1245,6 +1245,9 @@ impl Ppu {
             self.dot = 0;
             self.scanline = 0;
             self.frames += 1;
+            // ares clears the PPU I/O latch (io.mdr) when io.ly wraps to 0
+            // (ppu.cpp:112-117); $2002 bits 4-0 must not leak across frames.
+            self.io_bus = 0;
             self.sync_mmc5_in_frame();
             return;
         }
@@ -1254,6 +1257,7 @@ impl Ppu {
             if self.scanline == self.timing.scanlines {
                 self.scanline = 0;
                 self.frames += 1;
+                self.io_bus = 0;
             }
             self.sync_mmc5_in_frame();
         }
@@ -3793,5 +3797,69 @@ mod tests {
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
         assert_eq!(ppu.read_register(7), 0x2A);
+    }
+
+    #[test]
+    fn io_bus_decays_at_frame_boundary() {
+        // ares clears the PPU's io.mdr latch when io.ly wraps to 0
+        // (ppu.cpp:112-117), so $2002 bits 4-0 cannot leak from the previous
+        // frame. Drive one complete frame and read $2002 right after the wrap.
+        let mut ppu = ppu();
+        ppu.scanline = 0;
+        ppu.dot = 0;
+        ppu.write_register(0, 0x1F); // $2000 drives the low five I/O lines
+        assert_eq!(ppu.io_bus & 0x1F, 0x1F, "write must latch the low lines");
+        while ppu.frames == 0 {
+            ppu.step_dot();
+        }
+        let value = ppu.read_register(2);
+        assert_eq!(
+            value & 0x1F,
+            0,
+            "the PPU I/O latch must decay to zero at the frame boundary, got ${value:02X}"
+        );
+    }
+
+    #[test]
+    fn io_bus_refreshes_on_write_and_persists_within_a_frame() {
+        let mut ppu = ppu();
+        ppu.scanline = 0;
+        ppu.dot = 0;
+        ppu.write_register(0, 0x1F);
+        while ppu.frames == 0 {
+            ppu.step_dot();
+        }
+        assert_eq!(ppu.read_register(2) & 0x1F, 0, "decayed at the boundary");
+        // A register write after the boundary puts new bits on the bus.
+        ppu.write_register(5, 0x15);
+        assert_eq!(ppu.read_register(2) & 0x1F, 0x15);
+        // The low bits persist across later $2002 reads inside the same frame.
+        assert_eq!(ppu.frames, 1);
+        ppu.step_dots(10_000);
+        assert_eq!(ppu.frames, 1, "still inside the frame");
+        assert_eq!(ppu.read_register(2) & 0x1F, 0x15);
+    }
+
+    #[test]
+    fn io_bus_decays_on_odd_frame_skip() {
+        // The odd-frame skipped dot also wraps io.ly to 0, so ares clears
+        // io.mdr there too.
+        let mut ppu = ppu();
+        ppu.scanline = ppu.pre_render_line();
+        ppu.dot = 0;
+        ppu.write_register(1, 0x1E); // rendering on, low bits set
+        ppu.frames = 1; // odd frame
+        ppu.dot = 338;
+        let frames = ppu.frames;
+        while ppu.frames == frames {
+            ppu.step_dot();
+        }
+        assert_eq!(ppu.scanline, 0);
+        let value = ppu.read_register(2);
+        assert_eq!(
+            value & 0x1F,
+            0,
+            "the skipped-dot frame wrap must also decay the I/O latch, got ${value:02X}"
+        );
     }
 }
