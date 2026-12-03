@@ -1854,3 +1854,23 @@ Classification: $2002 vblank-bit phase. The set-dot-4 experiment removed this di
 moved Mito's control flow to cycle 147,299, so the mechanism is confirmed; it cannot land because it breaks
 vbl_nmi_even_odd_timing (clear dot) and spr_overflow_emulator (set dot), and its best measured Mito score
 was 99.983, not 100.
+## NTF2 Test Cartridge (USA) 94.155: the same $2002 signature, fourth row (2026-12-03)
+
+NTSC, mapper 0, NROM. Its v1.1 and System Cartridge siblings both score 100.0, so the base dump's 5.8-point
+gap is narrow and comparable.
+
+    75 of 120 frames identical, 2 full-frame, 43 partial
+    frame 70 is 100.00% identical at dx=0 dy=0
+    the partial frames are the test program's scheduled display updates: 7,680 px at the mid-run frames,
+    15,360 px at the largest
+
+Cycle trace:
+
+    cycle 325,194  same instruction LDA $2002 (opcode AD, pc D015)
+      ares reads 00   (BPL at D018 loops)
+      unko reads 80   (falls through to D01A)
+    cycle 325,197  PC diverges
+
+Fourth row whose first divergence is that single bit, after Mito (116,729), Elite (191,913) and the Mito
+poll sequence. The test cart's own display schedule then amplifies the one-frame offset into the scored
+frames, which is why an otherwise identical picture costs 5.8 points.
