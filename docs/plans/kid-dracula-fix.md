@@ -239,3 +239,39 @@ project made the read offset exactly 0 on NTSC and the title still did not move,
 sufficient - the remaining difference is in what the $2002 read returns or in the CPU-side handling of
 the interrupt that follows, not in the PPU dot phase.
 
+
+## The permanent split at 16,338 is the same $2002 poll, not a new mechanism (2026-12-02)
+
+Followed the objective's fallback: with the $2002 values at the first divergence matching, look at
+instruction 16,338 where the streams split for good.
+
+    index   ares            unko
+    16330   FCA7 57150      FCA7 57150
+    16336   FCA7 57171      FCA7 57171
+    16338   FCA7 57178      FCAC 57177
+    16340   FCAC 57184      FCB1 57183
+    16344   FCB4 57194      FE39 57195
+
+Both engines are polling $2002 at FCA7. At 16,338 ares is still inside the loop (FCA7) while unko has
+already left it (FCAC) - the identical signature to instruction 7,828, one cycle earlier on unko's side.
+
+So the "permanent split" is a second instance of the same vblank-poll exit, not a distinct defect. It
+becomes permanent because after this exit the game branches into different code and never comes back.
+
+The $2002 values themselves match at the divergence: both read 0x80 at line 241. The only value
+differences anywhere are the low five open-bus bits, and they occur at other times (vblank, line 247):
+ares returns 0x08 twice and 0x06 five times where unko returns 0x00/0x06 twice. unko composes those bits
+from the PPU's own I/O latch; ares appears to use the wider CPU open bus. That is a real modelling
+difference worth its own investigation, but it is not what makes the poll exit early, because the
+deciding reads at the divergence are 0x80 on both sides.
+
+## Where the title stands
+
+Three hypotheses have now been measured and refuted: NMI acceptance (the CPU poll matches ares exactly),
+the PPU dot phase (aligned to 0 on every NTSC read, title unmoved), and the flag/NMI dot rule alone
+(net-negative). The concrete remaining difference is the vblank flag's visibility *relative to the poll
+instruction* at FCA7, one cycle apart, which neither the phase nor the rule change altered.
+
+That is the same class as Doraemon (Rev 1) and Super Turrican. Until that class is understood, Kid
+Dracula should stay characterised at 0.000 rather than accumulate further speculative branches.
+
