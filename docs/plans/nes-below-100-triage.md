@@ -2638,3 +2638,22 @@ not being triggered asymmetrically. Gremlins' +3 sprite-Y offset is still unexpl
 Also worth noting for future work: the `ARES_PPU_WRITE_LOG` counts should be cross-checked against the CPU
 cycle trace before being used to argue an asymmetry - this is the first title where they disagreed, and the
 disagreement was large enough to have produced a false lead.
+## Athletic World is the PAL artefact; Jetsons has a residual (2026-12-03)
+
+Two more untried phase-unchanged 99-100 rows, PAL, 60 frames, tested with the method used for Silent
+Service: compare the differing pixels against ares shifted +2.
+
+| title | score | masked px @50 | rows / cols | pixels matching ares at +2 |
+|---|---|---|---|---|
+| Athletic World (Europe) | 99.1661 | 510 | 35-220 / 35-240 | **505 = 99.0%** |
+| Jetsons, The - Cogswell's Caper (Europe) | 99.1326 | 718 | 28-176 / 81-141 | 394 = 54.9% |
+
+**Athletic World is fully explained by the PAL sprite artefact** - 99.0% of its differing pixels equal ares
+shifted by the two columns that `pixelVisible`/`visibleLeft=2` introduces. That is the fourth PAL row verified
+to the pixel after DuckTales, Silent Service and Bubble Bobble.
+
+**Jetsons is only half explained.** 54.9% match the +2 shift, and the best single offset is 60.4%, so roughly
+40% of its differing pixels are not the artefact. Its band (rows 28-176, cols 81-141) is also taller and
+narrower than a sprite cluster, so there is a second cause on this row that has not been identified. It is the
+first sampled 99-100 row where the PAL artefact does not account for the whole difference, and therefore the
+most promising remaining NTSC-and-PAL candidate for a real defect.
