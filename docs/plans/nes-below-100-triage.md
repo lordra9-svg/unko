@@ -2584,3 +2584,30 @@ and `feat/io-bus-decay`: correct ares-parity state with no demonstrated gain.
 **What this settles about power-on state:** three memories now match ares exactly (CIRAM, OAM, CHR RAM) and
 none of them moves a pixel on any title measured. Power-on garbage is not where the remaining differences
 live, which is worth knowing before anyone spends another cycle on it.
+## Gremlins' $2001 comparison is confounded by a logging asymmetry (2026-12-03)
+
+Counted `$2001` writes from `UNKO_PPU_WRITE_LOG` / `ARES_PPU_WRITE_LOG`, 60 PAL frames:
+
+    unko  60 writes total, 3 with rendering off (bits 3-4 clear)
+    ares  465 writes total, 342 with rendering off
+
+Per matched frame the gap is systematic, not a one-off:
+
+    frame 4   unko 2 (153,124 = 1E; 246,103 = 1E)   ares 9 (246,99 = 1E; 246,323 = 00; 248,25 = 02; ...)
+    frame 5   unko 1 (246,111 = 1E)                 ares 9 (246,101 = 1E; 246,325 = 00; 248,27 = 1E; ...)
+    frame 10  unko 1 (246,100 = 1E)                 ares 5 (246,102 = 1E; 246,326 = CE; 248,28 = D0; ...)
+
+ares records entries unko never sees, at scanlines 246-251, with data that varies per entry (00, 02, 0A, 1E,
+26, CE, D0, D6). Those do not look like game writes to `$2001`: the register is written once per frame by the
+game and unko shows exactly that. The most likely explanation is that the ares probe logs accesses during the
+DMA window that unko's bus does not surface as `$2001` writes.
+
+So this comparison **cannot** settle whether the OAM-corruption path fires asymmetrically, which was the last
+candidate for Gremlins' +3 sprite-Y offset. Recording it rather than concluding from it: an asymmetry in the
+probe looks exactly like an asymmetry in the emulator until proven otherwise, and the earlier title
+comparisons (Mito, Castelian, DuckTales) matched well enough that this title's divergence is itself a
+finding about the probe.
+
+Next step for this row: reconcile the write-log semantics on this ROM first - determine what those
+scanline-246-251 ares entries actually are (DMA-window accesses, a register-decode difference, or a probe
+artifact) - and only then ask whether OAM corruption differs.
