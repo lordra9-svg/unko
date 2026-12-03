@@ -1504,3 +1504,34 @@ Unlike the phase and interrupt attempts, this one has a specific mechanism, a bo
 plausible reason to help several titles at once (Bakushou, America Daitouryou, and the mid-frame-write
 family generally).
 
+## The $2006 transfer delay is faithful but not Bakushou's cause (2026-12-02)
+
+Implemented ares' scroll transfer delay on feat/v-transfer (8f055a05): the $2006 second write arms a
+three-dot countdown, the transfer applies unconditionally on the delayed tick, and the boundary AND is
+applied to t first at X boundaries (dot != 0, multiple of 8, <= 256 or > 320) and at dot 256 for Y.
+
+I initially told the builder the transfer was conditional; that was **my** error - transferScrollX() and
+transferScrollY() sit outside the if (isTransferX) / if (isTransferY) blocks in ares' scroll.cpp, so the
+copy is unconditional and only the AND is gated. The builder checked the source and was right.
+
+Gate: **31/31 ROMs pass** (12 vbl_nmi, 19 sprite), clippy/fmt/no-default-features clean.
+
+Measurement on the branch binary (md5 81fd39db):
+
+    Bakushou!! Jinsei Gekijou 2   95.103 -> 95.103    (no change)
+    America Daitouryou Senkyo     95.833 -> 95.833    (no change)
+
+24 perfect controls unchanged (Bionic Commando 99.999, the rest 100.000).
+
+So the change is faithful and safe but moves nothing. The reason is in the builder's own oracle log: every
+$2006 pair it captured for Bakushou happens in forced blank (mask = 0), where the boundary guards are
+inactive and the three-dot delay only shifts a copy that completes before rendering resumes. The mid-frame
+write difference I found is real, but it is not what produces the band's colours.
+
+Decision: **not merged.** The campaign rule is that a change gains rows and loses no perfect row; this
+gains none, and it carries one unmeasured risk (MMC3 A12 observation for $2006 moves three dots, which
+could shift IRQ edges on MMC3 titles outside the control set). Kept on the branch as a correct,
+gate-clean improvement that could be landed later if that risk is measured away.
+
+That is the fifth mechanism examined for the 95-99 band and the second that was real-but-irrelevant.
+
