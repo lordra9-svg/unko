@@ -1469,3 +1469,38 @@ explain the colour.
 Needs the same scanline-composition treatment as Bakushou: which layer produces colour 16 in unko, and why
 ares has the backdrop there instead.
 
+## Bakushou's band: the engines differ on the v-to-t transfer delay (2026-12-02)
+
+Chased the band with the PPU write logs. Two candidate explanations were eliminated first:
+
+- **the 8-sprites-per-line limit is not involved**: OAM's 24 sprites give at most **6 per line**, so the
+  limit is never reached;
+- **it is not a shift**: best alignment of the band is dx,dy = 0,0 at 89.8%, and the differing pixels are
+  scattered colour swaps (0/15, 15/0, 5/0, 1/0) across x 32-223, y 144-223.
+
+The logs show mid-frame VRAM writes right at the band boundary, and they differ in one specific way. At
+scanline 146, the two $2006 writes set t = 0x2040:
+
+    unko   r=6 d=20 t=2048 v=2259 l=1
+           r=6 d=40 t=2040 v=2040 l=0     <- v becomes t immediately
+    ares   r=6 d=20 t=2048 v=2259 l=1
+           r=6 d=40 t=2040 v=2259 l=0     <- v still holds the old address
+
+ares defers the v-to-t copy by a few dots (its scroll.transferDelay); unko applies it on the write. Both
+converge a few writes later, but during that window the PPU is fetching from different addresses while
+rendering is active - which is exactly the band whose colours differ.
+
+That is a real, documented model difference with a hardware basis in ares, and it is a small, localised
+change: give the $2006 second write the same transfer delay ares uses.
+
+## Next step (needs the standard gate)
+
+Implement the transfer delay with a fail-before test, then:
+- all 12 vbl_nmi and 19 sprite ROMs must still pass (the phase experiment showed this gate is mandatory);
+- >=24 perfect controls across mappers 0/1/2/3/4/7/9/66 must not move;
+- then measure Bakushou, America Daitouryou Senkyo and the other mid-frame-write titles.
+
+Unlike the phase and interrupt attempts, this one has a specific mechanism, a bounded change, and a
+plausible reason to help several titles at once (Bakushou, America Daitouryou, and the mid-frame-write
+family generally).
+
