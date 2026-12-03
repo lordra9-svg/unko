@@ -1317,3 +1317,35 @@ difference, not the NMI at frame 5.
 
 Neither the 0.000 nor the 92.733 title is explained by a single mechanism yet.
 
+## SMB+Duck Hunt: the late differences are accumulated interrupt-timing drift (2026-12-02)
+
+Captured 26 frames with the shared per-cycle trace on both engines and diffed by cpu_cycle.
+
+The tool's first reported divergence (cycle 35) is the branch dummy-fetch address convention, not state.
+Scanning for the first **opcode** difference instead:
+
+    cycle 146,512
+      ares  addr 813D  data A5  opcode A5  pc 813D   (executing LDA $xx)
+      unko  addr 0000  data 00  opcode 00  pc 813D   (interrupt sequence initiated)
+
+So unko begins an interrupt about nine cycles before ares reaches the same point - the same
+interrupt-acceptance family already measured on Kid Dracula, and the same one whose fixes fail the
+vbl_nmi gate.
+
+By cycle 600,000 (about frame 20) the two streams are running the same main loop **three cycles apart**:
+
+    599,998  ares 84FB AD   unko 2002 11    <- same loop, offset
+    600,001  ares 2002 00   unko 84FF D0
+
+That drift is consistent with the per-frame capture: frames 9-21 are pixel-identical, then frame 22 shows
+14 differing pixels and the gap grows to ~13,300 by frame 119. The interrupt difference does not change
+the picture immediately; it accumulates into a cycle offset that eventually changes what a frame shows.
+
+## Conclusion
+
+SMB+Duck Hunt has no separate defect. Its divergence is the interrupt-acceptance class, and its late pixel
+cost is that class accumulating - not a mapper, bank, scroll or content bug. Since the class's fixes fail
+the vbl_nmi gate on main, this title is subject to the same blocker as Kid Dracula, not a new opportunity.
+
+That closes the last uncharacterised below-100 lead I had outside the settled classes.
+
