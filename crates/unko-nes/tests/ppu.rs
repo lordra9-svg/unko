@@ -33,7 +33,17 @@ impl SystemBus {
             prg,
             ram: [0; 0x800],
             wram: [0; 0x2000],
-            ppu: Ppu::new(Timing::NTSC, chr, true, chr_ram),
+            ppu: {
+                // Mirror `System::from_ines`: the console powers on at the
+                // end of the pre-render line, not at the raw `Ppu::new`
+                // phase of (0, 40). Starting elsewhere shifts every PPU
+                // event by the difference and made the gate disagree with
+                // the production system on the same ROMs.
+                let mut ppu = Ppu::new(Timing::NTSC, chr, true, chr_ram);
+                ppu.scanline = Timing::NTSC.scanlines - 1;
+                ppu.dot = 340;
+                ppu
+            },
             before_dots: 2,
             stall: 0,
         }
@@ -137,13 +147,23 @@ fn result_text(bus: &SystemBus) -> String {
     text
 }
 
+/// Boots the harness CPU the way `System::from_ines` boots the production
+/// system: the reset sequence, then the one extra CPU cycle `from_ines`
+/// clocks before the first instruction so its frame boundary matches the
+/// reference. On NTSC that cycle is three PPU dots.
+fn reset_cpu(bus: &mut SystemBus) -> Cpu {
+    let mut cpu = Cpu::new();
+    cpu.reset(bus);
+    bus.ppu.step_dots(3);
+    cpu
+}
+
 /// Runs until the ROM falls into its completion trap or the step budget ends.
 fn run(name: &str, max_steps: u64) -> Option<(SystemBus, Cpu)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-roms");
     let rom = fs::read(root.join(name)).ok()?;
     let mut bus = SystemBus::new(&rom);
-    let mut cpu = Cpu::new();
-    cpu.reset(&mut bus);
+    let mut cpu = reset_cpu(&mut bus);
     let mut last_pc = cpu.registers.pc;
     let mut same = 0u32;
     for _ in 0..max_steps {
@@ -249,6 +269,46 @@ fn vbl_nmi_suite() {
     if checked == 0 {
         eprintln!("skipping vbl_nmi suite: no test ROMs in test-roms/");
     }
+}
+
+/// Minimal NROM image for exercising the boot path without a test ROM.
+fn synthetic_nrom() -> Vec<u8> {
+    let prg_len = 16 * 1024;
+    let mut rom = vec![0u8; 16 + prg_len + 8 * 1024];
+    rom[0..4].copy_from_slice(b"NES\x1a");
+    rom[4] = 1;
+    rom[5] = 1;
+    for byte in &mut rom[16..16 + prg_len] {
+        *byte = 0xEA;
+    }
+    rom[16] = 0x4C; // JMP $8000
+    rom[17] = 0x00;
+    rom[18] = 0x80;
+    let vector = 16 + prg_len - 4;
+    rom[vector] = 0x00;
+    rom[vector + 1] = 0x80;
+    rom
+}
+
+/// Pins the gate harness's boot phase to `System::from_ines`.
+///
+/// `SystemBus::new` used to leave the PPU at the raw `Ppu::new` phase of
+/// (0, 40) and start the CPU there, so every PPU event ran 38 dots later than
+/// the production system and the gate disagreed with it on the same ROMs.
+/// The harness now starts at the end of the pre-render line and clocks the
+/// same post-reset cycle `System::from_ines` does.
+#[test]
+fn harness_boot_phase_matches_the_system() {
+    let rom = synthetic_nrom();
+    let mut bus = SystemBus::new(&rom);
+    let _cpu = reset_cpu(&mut bus);
+
+    let system = unko_nes::System::from_ines(&rom).expect("load synthetic ROM");
+    assert_eq!(bus.ppu.scanline, system.ppu.scanline, "boot scanline");
+    assert_eq!(bus.ppu.dot, system.ppu.dot, "boot dot");
+    assert_eq!(bus.ppu.ctrl, system.ppu.ctrl, "boot PPUCTRL");
+    assert_eq!(bus.ppu.mask, system.ppu.mask, "boot PPUMASK");
+    assert_eq!(bus.ppu.status, system.ppu.status, "boot PPUSTATUS");
 }
 
 const SPRITE_PASSING: [&str; 19] = [
