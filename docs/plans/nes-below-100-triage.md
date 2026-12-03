@@ -1748,3 +1748,42 @@ passes.
 
 The harness steps 2 PPU dots before each CPU bus access and 1 after (tests/ppu.rs:57-75), which matches
 the real system (system.rs:2732-2736), so the gate measures the same interleaving the emulator uses.
+## Castelian (Europe) 79.629: a structural-looking gap that is the interrupt class (2026-12-03)
+
+Worst eligible row after Kid Dracula, chosen because a 20% pixel gap should be a real defect rather than
+frame phase. PAL, NES 2.0 timing byte 12 = 0x1, mapper 2 (UxROM), CHR-RAM, ledger region PAL.
+
+    4 of 120 frames identical, 113 partial; from frame 10 every frame differs by exactly 13,481 px
+    rows 96-191 carry the difference; rows 0-95 and 192-239 differ only by 4 px at the edges
+    the band does not align under any shift: best 51.5% at dx=0 dy=+1, 59.6% over a +-96 row search
+
+A constant, row-bounded, non-shifting difference looked like different content rather than phase, so it was
+chased with the state and cycle probes.
+
+**Frame state:** RAM, CGRAM, ctrl and SP all first differ at record 2; mask at 8; scroll_y at 4. The CPU-side
+game state diverges early, so this is not a compositing-only difference.
+
+**Cycle trace (first PC-field divergence, which is not fooled by dummy-read conventions):**
+
+    cycle 125,421  (about frame 3.5 on PAL's 35,464 cycles/frame), both records opcode 00 = interrupt sequence
+      ares  addr F823 R C0  pc F823   (already fetching the handler's next opcode)
+      unko  addr 011D W F8  pc F822   (still pushing the stacked return address)
+
+Same interrupt, caught at different stages - the acceptance-point class. That also explains the size: an
+early NMI accepted a few cycles apart sends the game down a different path, and 110 frames of different
+game state follow.
+
+**The later bus difference is downstream, not a mapper bug.** At cycle 291,700 both engines report addr FC81,
+but ares reads C6 and unko reads 00. Checked rather than assumed:
+
+    PRG at FC81 by bank:  0=FF 1=C0 2=FF 3=01 4=FF 5=00 6=10 7=C6
+
+C6 is the fixed bank (7), which is what UxRom maps at $C000-$FFFF (`banks - 1`), so unko's mapper is
+correct and the 00 is not a bank-selection bug: unko's own record at that cycle carries opcode 00, i.e. it
+is inside an interrupt sequence and executing different code by then.
+
+**The I/O-latch change is not it either:** the gate-clean feat/io-bus-decay binary scores 79.629 on
+Castelian, unchanged.
+
+Classification: interrupt-acceptance divergence, same family as Kid Dracula, Super Mario Bros. + Duck Hunt
+and the Mito poll exit. No fix attempted; the class's candidate fixes have all failed the 31-ROM gate.
