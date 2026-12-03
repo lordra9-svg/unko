@@ -2311,3 +2311,25 @@ hits a bad phase, which is why every offset fails.
 interleave 3+0 alone, interleave + moved dots (this), and ares' hold/NMI model. The remaining route to the
 5-dot lead is a scheduler-level change - phase-locked or fractional PPU/CPU stepping that keeps the
 line-start phase fixed while preserving dot-level ordering - which is an architectural change, not a constant.
+## Gremlins: WRAM is identical; the whole difference is OAM Y (2026-12-03)
+
+Re-checked the state with the documented one-frame offset (ares[f] vs unko[f+1]) instead of index-aligned:
+
+    frame 40 / 60 / 80   WRAM differs in **0** bytes      (the earlier '102 bytes' was index-aligned)
+    CHR window           md5 ec41769b, identical
+    CIRAM                md5 73bb043b, identical
+    OAM                  **23 bytes differ, all Y**, ares = unko + 3 (39->42, 31->34, 23->26, ...)
+
+So the game's sprite table in RAM is the same, the tiles are the same, the nametables are the same - only the
+sprite Y values in OAM are three lower in unko.
+
+A one-frame sampling offset was tested and ruled out: ares40 vs unko40 = 23 differing bytes, ares40 vs
+unko41 = **23**, ares41 vs unko41 = 69. So it is not a dump-alignment artefact.
+
+That leaves **when OAM is written**, not what is written: OAM comes from `$4014` DMA out of a RAM page the
+game updates during the frame, so a difference in DMA timing relative to that update (or to the frame
+boundary) produces exactly a uniform offset on every active sprite while the frame-boundary RAM matches.
+
+Next probe for this row: log `$4014` OAM DMA on both engines (CPU cycle, scanline, dot, and the OAMADDR used)
+and compare where in the frame each DMA completes; that is a small, non-phase-dependent difference and it is
+not blocked by the ROM gate.
