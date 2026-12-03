@@ -1623,3 +1623,36 @@ alignment term turns it into 2.6 points.
 
 Recorded as characterised; no fix attempted, and no candidate mechanism yet that is not another guess.
 
+## Mito Koumon: a real $2002 open-bus defect, and it is causal (2026-12-02)
+
+Seventh untried 95-99 row. It has a genuine symptom rather than a phase difference:
+
+    frames 48-54: unko renders the backdrop (colour 15) across the whole frame
+                  while ares renders content (colour 24 over 33,080 px, 15 over 25,745, 48 over 1,695)
+
+The PPU write logs explain the blank: unko's first non-zero $2001 write is at **frame 54** (value 0x18),
+so rendering is off until then, while ares has $2001 = 0x0F from frame 3. The game is on a different path.
+
+The cycle trace names why, and it is the first causal defect this band has produced:
+
+    cycle 59,561   same instruction: LDA $2002 at C1BE (opcode AD, pc C1BE)
+      ares reads 0x00
+      unko reads 0x10
+
+$2002 bit 4 is **open bus**, not a PPU flag. unko composes bits 4-0 from the PPU's own I/O latch
+(io_bus, updated only by PPU register accesses); ares returns the wider CPU data bus value. Here the
+difference decides a branch, the game takes different paths, and unko stays blank for 46 extra frames
+before catching up at frame 54.
+
+That is a concrete, fixable mechanism - not a phase, not a transition, not a scroll offset:
+**$2002 bits 4-0 should reflect the CPU data bus, as ares returns them.**
+
+It also explains the earlier low-bit observations on Kid Dracula (ares 0x08/0x06 where unko had 0x00/0x06),
+which were recorded as a modelling difference worth its own investigation. This row shows it is causal.
+
+## Proposed fix
+
+Pass the CPU open-bus byte into the PPU at the $2002 read and compose the low five bits from it, matching
+ares. Gate: 12 vbl_nmi + 19 sprite ROMs plus >=24 perfect controls before any title is measured, then
+Mito Koumon, Kid Dracula and the low-bit titles.
+
