@@ -1593,3 +1593,33 @@ The band has now had five characterisations and three negative probes. I do not 
 justified without new instrumentation, and I am not going to build that instrument on speculation after
 three straight negatives.
 
+## Bubble Bobble (Europe) 97.352: a constant 2-pixel horizontal offset (2026-12-02)
+
+Sixth untried 95-99 row. Preflight clean; the ROM is mapper 1, NES 2.0 timing byte 12 = 0x1, and the
+ledger region is PAL, so both sides were captured with matching standards (unko --region pal, ARES_REGION=PAL)
+- the region fix landed earlier makes this correct rather than accidental.
+
+    0 of 120 frames identical, 1 full-frame difference, 119 partial
+
+The partial differences are ~1,500 pixels per frame, and they collapse under a translation:
+
+    frame 20: dx=-2 dy=1  match 99.71%
+    frame 30: dx=-2 dy=0  match 99.66%
+    frame 40: dx=-2 dy=1  match 99.87%
+    frame 60: dx=-2 dy=1  match 99.81%
+    frame 90: dx=-2 dy=0  match 99.79%
+    histogram: (-2,1) x5, (-2,0) x4
+
+So the two frames are the same picture with unko two pixels left of ares, and the vertical component
+alternates between 0 and 1 on alternate frames.
+
+**This is not a general PAL convention.** The same test on Life Force - Salamander (Europe), another PAL
+title captured the same way, gives dx=0 dy=0 at 98.97% on every frame tested. So the 2-pixel offset is
+specific to Bubble Bobble, not to ares' PAL raster.
+
+That makes it a per-title horizontal phase difference of exactly two pixels - the same family as the
+frame-phase cases, but spatial rather than temporal, and small enough that the metric's lack of a spatial
+alignment term turns it into 2.6 points.
+
+Recorded as characterised; no fix attempted, and no candidate mechanism yet that is not another guess.
+
