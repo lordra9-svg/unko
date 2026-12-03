@@ -1985,3 +1985,25 @@ gate and the metric.
 The quantified trade is therefore a policy decision, not a design one: 23 rows to 100 (291 -> 268), 0
 perfect rows lost, 52 rows lowered but still below 100, net +51.5 pp across the 312 measured titles, at the
 cost of `vbl_nmi_even_odd_timing` and `spr_overflow_emulator`.
+## Band check: Yoshi no Tamago is phase; Life Force is not (2026-12-03)
+
+**Yoshi no Tamago (Japan) 95.6965 - phase class, confirmed on main.** Captured NTSC with the cycle trace:
+
+    cycle  29,779  LDA $2002 (pc D8F7): ares 00, unko 10   - low nibble only, bit 7 equal (benign)
+    cycle 176,294  ares still in the BPL at D8FA, unko has fallen through to D8FC (DEX)
+
+The second is the vblank poll exiting one iteration early - the $2002 visibility phase. Consistent with
+the full-ledger run, which took this row from 95.6965 to **100.0000**.
+
+**Life Force - Salamander (Europe) 99.0071 - a different class.** Chosen because the phase build left it
+unchanged, and the trace says why:
+
+    cycle 92,221   ares fetches A4 at E786; unko is inside an interrupt sequence (opcode 00) at the same PC
+    cycle 92,737   PC diverges (ares E788 BNE, unko 001B)
+
+That is interrupt acceptance, not vblank visibility, so the phase change cannot help it - which is exactly
+what the full-ledger measurement showed.
+
+**So the 99-100 band is mixed.** Of its 231 rows, **144 were unchanged** by the phase build; at least one of
+those (Life Force) is the interrupt class. The phase trade therefore gains 23 rows, not the band, and the
+remaining 99-100 and interrupt-class rows need a different mechanism that the same gate blocks.
