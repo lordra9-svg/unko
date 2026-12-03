@@ -1700,3 +1700,51 @@ incompatible with its own test gate.
 Disposition: branch kept, **not merged** (no row gained, and the trace shows it does not even reduce
 divergence). Recorded so the next attempt does not re-derive it.
 
+## The vblank-dot phase experiment: causal, but worth less than it costs (2026-12-03)
+
+Authorised narrow experiment on feat/vbl-phase (no commit; tree reverted to 4322d0ec). Moved the
+vblank set/suppress/clear/disable-cancel dots together, keeping the NMI edge on the flag dot.
+
+**The trace proves causality.** Swapping only the dots while keeping everything else:
+
+| constant | $2002 vblank-bit divergences | first control-flow divergence |
+|---|---|---|
+| main (1/1/1/1/3) | 1 (cycle 116,729) | 116,732 |
+| set/suppress/clear = 4 | **0** | **147,299** |
+| 5 or 6 | 1 at cycle 27,388 (overshoot) | 27,391 |
+
+At set-dot 4 the vblank-bit divergence disappears entirely and the control-flow divergence moves past
+the cycle that was sending Mito down the wrong path. The 5-dot lead is therefore the real cause of its
+blank window, and 4 is the exact compensation (unko's read samples before the dot's events, so set 4 is
+visible at 5).
+
+**The gate rejects it, and the two failures separate:**
+
+- moving the *clear* dot breaks vbl_nmi_even_odd_timing (Failed #2, "Clock is skipped too soon, relative
+  to enabling BG");
+- moving the *set* dot breaks spr_overflow_emulator (F8 03), independently of the clear.
+
+No combination in 4..6 passes 31/31, so it was reverted.
+
+**And the payoff would not have moved the count.** Measured with the set-4 binary (md5 4bd9a98b,
+measurement only, nothing landed):
+
+    Mito Koumon   steady 97.407 -> 99.983    final 99.987 -> 0.000
+    Kid Dracula   steady  0.000 ->  0.000
+    Bionic Commando (USA) 99.999 -> 99.998 (control regressed)
+
+build_shortfall score() uses video_pct (steady), so Mito would remain below 100 at 99.983 - no row
+leaves the set - while a perfect control regresses and two authoritative ROMs fail. The phase is closed on
+net value, not merely on the gate.
+
+## What this establishes about ares and our gate
+
+Direct evidence that the gate is not stricter than ares: vbl_nmi_disable, vbl_nmi_timing,
+vbl_nmi_control and vbl_nmi_suppression render **pixel-identically** in unko (main) and ares at frames
+60/90/199/199, and unko passes all four. ares asserts NMI two dots after the flag (ppu.cpp:95-96, flag at
+(241,0), aresNmiLine at (241,2)) and still passes them, so the 12/12 gate tolerates the split. The earlier
+note that blargg "rejects a line delayed past the flag" is not supported by this test: ares delays it and
+passes.
+
+The harness steps 2 PPU dots before each CPU bus access and 1 after (tests/ppu.rs:57-75), which matches
+the real system (system.rs:2732-2736), so the gate measures the same interleaving the emulator uses.
