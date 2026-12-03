@@ -2282,3 +2282,32 @@ everything" that is a net loss, so the five constants are being reverted; the ha
 Also corrected while measuring: with the corrected harness, `spr_overflow_emulator` fails at dot 1 as well,
 while production passes it - so its failure is a harness/production per-access difference at `$2002` read
 #11566 (3 dots), not a cost of the phase trade.
+## The combined sampling+dots lever is refuted: the interleave fails on phase rotation (2026-12-03)
+
+Attempted `before = dots`, `end_dots = 0` (3 PPU dots before each CPU bus access) with every vblank event
+dot shifted +1 to keep the read/flag relation, plus the **matching** harness change (`before_dots: 3`) and the
+`$2004` extra-dot step removed. NMI was not split from the flag.
+
+Event log, `vbl_nmi_even_odd_timing.nes`:
+
+    baseline   unko c=27394 (241,1) vblank_set;  c=27398 (241,14) read2002 80   |  ares c=27394 (241,0); c=27397 (241,9) 80
+    candidate  unko c=27394 (241,2) vblank_set;  c=27398 (241,15) read2002 80   |  ares unchanged
+
+So the 'same CPU cycle' criterion was **already met at baseline** (27398 vs 27397) and the candidate does not
+improve it; it moves the sampled dot from +5 to +6 relative to ares. The brief's premise - that the sampling
+point is what to move - is therefore measured false.
+
+**Gate: fails at every offset.** Sweeping the event-dot offset S = 0..4 (suppress = set = clear = S,
+cancel = S+2) gives `vbl_nmi_disable.nes` **F8 07** every time; `vbl_nmi_control` passes at all of them.
+Production agrees: `disable FAILED #7`, `even_odd_timing Failed #2`, `off_timing Failed`, `suppression
+FAILED #10`, `timing FAILED #7` - five vbl ROMs, not two. Reverted; tree clean at a6870a24.
+
+**Why it cannot work as a fixed split:** a 341-dot line on a 3-dot CPU grid means the line-start phase
+rotates every frame. A dot that used to be processed *after* the bus access (inside `end_dots`) is now
+processed *before* the next access, which changes NMI-acceptance ordering on some frames. Any fixed dot set
+hits a bad phase, which is why every offset fails.
+
+**All phase levers are now measured and refuted:** flag/clear dot move (net +1 row, 21 perfect rows lost),
+interleave 3+0 alone, interleave + moved dots (this), and ares' hold/NMI model. The remaining route to the
+5-dot lead is a scheduler-level change - phase-locked or fractional PPU/CPU stepping that keeps the
+line-start phase fixed while preserving dot-level ordering - which is an architectural change, not a constant.
