@@ -1414,3 +1414,27 @@ family as before.
 
 Recorded as characterised; no fix attempted.
 
+## Yoshi (USA) 95.808: blank-frame and transition phase (2026-12-02)
+
+Third untried 95-99 row, preflight clean (rebuild, check_run OK, 4.8 GB free).
+
+    96 of 120 identical, 7 full-frame and 17 partial differences - every one a blank
+    or transition frame; the steady frames are exact
+
+| frame | unko | ares |
+|---:|---|---|
+| 0 | colour 0 | colour 9 |
+| 19 | colour 1 (whole frame) | colour 9 |
+| 20-23 | colour 15 (whole frame) | colour 9 |
+| 28-29 | content (colours 0 and 8) | colour 15 (blank) |
+| 40, 60, 90, 110 | colours 32 and 40 | identical |
+
+Colour 9 is the CGRAM boot value of $3F00 and colour 15 is the value the game writes there. So during the
+blank frames the two engines are holding different backdrop palette entries, and the frame at which
+content first appears differs by a frame or two.
+
+Steady gameplay frames (40 onward) are pixel-identical. This is the transition/phase class again, not a
+rendering defect: the same shape as Back to the Future, Dynamite Bowl, Thexder and Iron Tank.
+
+Recorded as characterised; no fix attempted.
+
