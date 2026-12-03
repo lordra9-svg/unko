@@ -132,3 +132,35 @@ Effect on the campaign: **the count does not move**. 99.9478 is still below 100,
 291. This corrects a wrong number on one row and removes the only video-standard mismatch in the ledger
 (a scan of all 7,047 ok rows against the ares database found exactly this one).
 
+## The PPU dot phase cannot land: it breaks the authoritative test ROMs (2026-12-02)
+
+Starting the phase work turned up a blocking fact rather than a merge.
+
+CI runs cargo test --workspace, and the ppu suite is part of it. On main that suite is 12/12 vbl_nmi plus
+19/19 sprite. The aligned-phase branch is **7/12 vbl_nmi** (disable, even_odd_timing, off_timing,
+suppression, timing all fail; the suite aborts at vbl_nmi_disable with F8 03).
+
+That means the phase change cannot be merged at all: it would leave main's CI red permanently, and
+AGENTS.md forbids weakening a check to make it pass. The "five ROM trade" is not a policy choice we can
+take - it is a build that does not pass its own tests.
+
+**What that implies about the 5-dot offset.** blargg's vbl_nmi suite is the authority on vblank/NMI
+timing; if unko's current timing passes 12/12 and shifting the PPU five dots breaks five ROMs, then the
+current timing is the correct one and the earlier "unko runs 5 dots ahead of ares" reading must be a
+logging-convention difference between the two probes, not a phase error. The test harness mirrors
+production exactly (ppu.dot = 35, before_dots = 2, 3 - before_dots after), so the failures are the
+emulation's, not a harness artefact.
+
+This also explains why aligning the phase fixed the $2002 read positions in the logs yet moved none of the
+target titles: it was aligning two different measurement conventions, not the hardware.
+
+## Consequence
+
+The phase hypothesis is refuted by the authoritative suite, not merely unprofitable. feat/ppu-dot should
+not be merged, and the revalidation started for it was stopped rather than spend compute proving a build
+that cannot pass CI.
+
+Kid Dracula, SMB+Duck Hunt, Castelian and Super Turrican therefore remain without a proven mechanism. What
+is known is that main is blargg-correct, and that comparing unko and ares dot numbers across the two
+probes is not a sound basis for a change.
+
