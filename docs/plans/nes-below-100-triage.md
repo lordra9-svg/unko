@@ -1535,3 +1535,32 @@ gate-clean improvement that could be landed later if that risk is measured away.
 
 That is the fifth mechanism examined for the 95-99 band and the second that was real-but-irrelevant.
 
+## Bakushou's band is background attribute selection, not sprites (2026-12-02)
+
+Checked the differing pixels offline against the dumped PPU memory instead of building a layer probe.
+Taking pixels where unko renders 5 and ares renders 15, all in the band's first row:
+
+    (89,144) (90,144) (94,144) (112,144) (113,144) (136,144)
+    background tile pixel 1, palette 0 at every one
+
+Palette 0 is [00, 05, 00, 0F], so **entry 1 is colour 5 and entry 3 is colour 15**. unko's 5 is the
+background's own colour; ares' 15 is what palette 0 entry 3 would give.
+
+So the difference is in *background* composition, not sprites - which reverses the previous entry's sprite
+hypothesis - and it is an attribute or pattern selection difference, since CHR and CIRAM are identical.
+
+Caveat, stated because it matters: my offline fetch assumed scroll (0,0), but the frame-state for that
+moment has fine X = 2 (v_lo = 2), so the sampled pixels are approximately two columns off. That does not
+change the conclusion that both pixels belong to the background layer, but it means the exact palette entry
+at x is not yet nailed down.
+
+## Where the band stands
+
+Five rows examined, five characterisations, zero fixes. The mechanism hypotheses have narrowed to
+"background attribute/pattern selection differs in a horizontal band", which is the kind of difference that
+needs a per-pixel layer probe (which layer produced each pixel on each engine) rather than more dumps.
+
+I am not going to build that probe on speculation: the last two probes built for this band cost a block
+each and returned negatives (CIRAM fill inert, transfer delay faithful-but-neutral). The honest assessment
+is that the band is not yielding defects at a rate that justifies the instrumentation.
+
