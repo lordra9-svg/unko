@@ -1656,3 +1656,47 @@ Pass the CPU open-bus byte into the PPU at the $2002 read and compose the low fi
 ares. Gate: 12 vbl_nmi + 19 sprite ROMs plus >=24 perfect controls before any title is measured, then
 Mito Koumon, Kid Dracula and the low-bit titles.
 
+## The $2002 I/O-latch decay: correct, gate-clean, and it merely relocates the difference (2026-12-03)
+
+Implemented on feat/io-bus-decay (af0d4ba6): clear io_bus at both frame-start paths in step_dot, matching
+ares clearing io.mdr when io.ly wraps (ppu.cpp:112-117). Two lines plus three unit tests; io_bus_age and the
+save-state layout untouched. Fail-before: three tests failed on 05990746 with the retained latch visible
+($1F/$1E instead of 0).
+
+Gate: 31/31 ROMs pass (12 vbl_nmi, 19 sprite), clippy/fmt/no-default-features clean, release md5
+2fcd56fa, check_run OK.
+
+Measurement: Mito Koumon 97.4068 -> 97.407, final 99.987 -> 99.987; Kid Dracula 0.000 -> 0.000; 24 controls
+unchanged (Bionic 99.999, SMB3 99.996, Zelda II 99.999, the rest 100.000).
+
+**Re-trace on the branch binary is decisive about why.** Before the change the first data difference was
+cycle 59,561 (ares $2002 -> 00, unko -> 10). After it, 59,561 matches and the first data difference moves
+to 59,554, where ares still reads 10 and unko now reads 00. The two engine frame boundaries fall inside the
+same 7-cycle poll window, so the change removes one boundary window and creates an equivalent one. It is
+correct and it reduces nothing.
+
+## Mito's real divergence is the 5-dot PPU phase, and it is behaviourally visible (2026-12-03)
+
+The control-flow divergence is at cycle 116,742: ares is finishing the RTS of the $2002 poll routine at
+C1C8 while unko has already returned and is executing the next JSR. Both engines read $2002 at the same
+cycles (the poll period is 7 CPU cycles = 21 dots), but at cycle 116,729 **ares reads 00 and unko reads
+80**. Same instruction, same CPU cycle, different vblank bit.
+
+The read logs give the offset directly: at every matched $2002 read in frames 0-3, unko's PPU dot is
+**exactly 5 ahead of ares'** (y identical, x = ares + 5). With a 21-dot poll period, a 5-dot lead makes the
+poll catch vblank one iteration - 7 cycles - earlier, which is precisely the observed divergence. Because
+the game's initialisation is cycle-tight, that early exit sends it down a different path: ares has
+$2001 = 0F by frame 3, unko writes nothing until frame 54 and renders blank until then.
+
+This contradicts the earlier note that the 5-dot offset is "a probe logging-convention difference": at the
+same CPU cycle the two engines return **different flag bits**, which is state, not log formatting. The
+offset is real.
+
+It is also unlandable by the existing evidence: aligning the phase is what feat/ppu-dot (2556dffc) and
+feat/vbl-timing (64281d39) did, and both fail 5 of 12 vbl_nmi ROMs against main's 12/12. So the one band
+row with a causal chain to a visible game-state difference has a cause this project has already measured as
+incompatible with its own test gate.
+
+Disposition: branch kept, **not merged** (no row gained, and the trace shows it does not even reduce
+divergence). Recorded so the next attempt does not re-derive it.
+
