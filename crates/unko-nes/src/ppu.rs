@@ -487,7 +487,11 @@ impl Ppu {
             // Rebuilt from the power-on palette values in the constructor
             // prologue below; this is just the field's initial storage.
             palette_rgb: [NES_PALETTE[0]; 32],
-            oam: [0; 256],
+            // ares' `PPU::power()` calls `oam.fill()`, and Memory::Writable's
+            // default fill value is `~0ull` truncated to a byte, so primary
+            // OAM powers on as 0xFF. Games that render before uploading OAM
+            // (or that read it through `$2004`) see that value.
+            oam: [0xFF; 256],
             chr,
             chr_ram_map: None,
             nt_map: None,
