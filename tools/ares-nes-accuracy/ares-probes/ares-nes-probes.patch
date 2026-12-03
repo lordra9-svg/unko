@@ -203,7 +203,7 @@ index 2eae399..41e9d18 100644
        return programRAM.read((n13)address);
      }
 diff --git a/ares/fc/cpu/cpu.cpp b/ares/fc/cpu/cpu.cpp
-index be47c16..c06933b 100644
+index be47c16..cbd5534 100644
 --- a/ares/fc/cpu/cpu.cpp
 +++ b/ares/fc/cpu/cpu.cpp
 @@ -1,7 +1,11 @@
@@ -218,7 +218,7 @@ index be47c16..c06933b 100644
  CPU cpu;
  #include "memory.cpp"
  #include "timing.cpp"
-@@ -23,20 +27,91 @@ auto CPU::unload() -> void {
+@@ -23,24 +27,103 @@ auto CPU::unload() -> void {
  }
  
  auto CPU::main() -> void {
@@ -310,6 +310,32 @@ index be47c16..c06933b 100644
    debugger.instruction();
    instruction();
  }
+ 
++auto CPU::cycleCount() const -> u64 {
++  // One CPU cycle is scalar() * rate() scheduler ticks. The scheduler
++  // subtracts a common offset at frame boundaries, so add the thread's clock
++  // base back before dividing.
++  u64 divisor = scalar() * rate();
++  return divisor ? (_clockBase + clock()) / divisor : 0;
++}
++
+ auto CPU::step(u32 clocks) -> void {
+   assert(clocks == rate());
+   io.oddCycle ^= 1;
+diff --git a/ares/fc/cpu/cpu.hpp b/ares/fc/cpu/cpu.hpp
+index f082a8f..d611e68 100644
+--- a/ares/fc/cpu/cpu.hpp
++++ b/ares/fc/cpu/cpu.hpp
+@@ -20,6 +20,9 @@ struct CPU : MOS6502, Thread {
+ 
+   auto rate() const -> u32 { return system.cpuDivider(); }
+ 
++  /// Absolute CPU cycle count since power-on, for the diagnostic probes.
++  auto cycleCount() const -> u64;
++
+   //cpu.cpp
+   auto load(Node::Object) -> void;
+   auto unload() -> void;
 diff --git a/ares/fc/cpu/memory.cpp b/ares/fc/cpu/memory.cpp
 index 5ed4331..5253a8d 100644
 --- a/ares/fc/cpu/memory.cpp
@@ -443,13 +469,26 @@ index fe282b0..947cce5 100644
    auto enumerate() -> std::vector<string>;
    auto load(Node::System& node, string name) -> bool;
 diff --git a/ares/fc/ppu/memory.cpp b/ares/fc/ppu/memory.cpp
-index f4d8b4a..4a4b4a9 100644
+index f4d8b4a..facaef4 100644
 --- a/ares/fc/ppu/memory.cpp
 +++ b/ares/fc/ppu/memory.cpp
-@@ -34,6 +34,13 @@ auto PPU::readIO(n16 address) -> n8 {
+@@ -26,15 +26,26 @@ auto PPU::readIO(n16 address) -> n8 {
+   switch(address.bit(0,2)) {
+ 
+   //PPUSTATUS
+-  case 2:
++  case 2: {
++    bool wasVblank = io.nmiFlag;
+     result.bit(5) = sprite.spriteOverflow;
+     result.bit(6) = io.spriteZeroHit;
+     result.bit(7) = io.nmiFlag;
+     result = model->status(result);
      scroll.latch = 0;
      io.nmiHold = 0;
-     cpu.nmiLine(io.nmiFlag = 0);
+-    cpu.nmiLine(io.nmiFlag = 0);
++    aresPpuEventLog("ev=read2002 d=%02X", (unsigned)result);
++    if(wasVblank) aresPpuEventLog("ev=vblank_clear reason=read2002");
++    aresNmiLine(io.nmiFlag = 0, "read2002");
 +    // Diagnostic $2002 read log; off unless ARES_PPU_READ_LOG names a path.
 +    if(getenv("ARES_PPU_READ_LOG")) {
 +      static std::FILE* f = nullptr;
@@ -458,9 +497,20 @@ index f4d8b4a..4a4b4a9 100644
 +        (unsigned long long)aresDbgFrame, (unsigned)io.ly, (unsigned)io.lx, (unsigned)result);
 +    }
      break;
++  }
  
    //OAMDATA
-@@ -170,6 +177,12 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+   case 4:
+@@ -93,7 +104,7 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+     io.spriteHeight  = data.bit(5) ? 16 : 8;
+     io.masterSelect  = data.bit(6);
+     io.nmiEnable     = data.bit(7);
+-    cpu.nmiLine(io.nmiEnable && io.nmiHold && io.nmiFlag);
++    aresNmiLine(io.nmiEnable && io.nmiHold && io.nmiFlag, "ctrl");
+     break;
+ 
+   //PPUMASK
+@@ -170,6 +181,12 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
    //PPUDATA
    case 7:
      address = io.busAddress;
@@ -473,7 +523,7 @@ index f4d8b4a..4a4b4a9 100644
      if (address >= 0x3f00)
        writeCGRAM(address, data);
      else
-@@ -186,4 +199,20 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+@@ -186,4 +203,20 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
      break;
  
    }
@@ -495,19 +545,98 @@ index f4d8b4a..4a4b4a9 100644
 +  }
  }
 diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
-index 741f88b..92c02d6 100644
+index 741f88b..9194b51 100644
 --- a/ares/fc/ppu/ppu.cpp
 +++ b/ares/fc/ppu/ppu.cpp
-@@ -2,6 +2,8 @@
+@@ -1,8 +1,62 @@
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
+ #include <fc/fc.hpp>
  
  namespace ares::Famicom {
  
 +u64 aresDbgFrame = 0;
 +
  PPU ppu;
++
++// Env-gated dot/cycle event log, the ares counterpart of unko's
++// UNKO_PPU_EVENT_LOG. One line per event:
++//   c=<cpu-cycle> f=<frame> y=<scanline> x=<dot> ev=<event> [key=value ...]
++// The file is opened once; with ARES_PPU_EVENT_LOG unset nothing is written.
++static auto aresPpuEventLog(const char* format, ...) -> void {
++  static std::FILE* f = nullptr;
++  static bool opened = false;
++  if(!opened) {
++    opened = true;
++    if(const char* path = getenv("ARES_PPU_EVENT_LOG")) f = std::fopen(path, "w");
++  }
++  if(!f) return;
++  std::fprintf(f, "c=%llu f=%llu y=%u x=%u ",
++    (unsigned long long)cpu.cycleCount(), (unsigned long long)aresDbgFrame,
++    (unsigned)ppu.io.ly, (unsigned)ppu.io.lx);
++  va_list args;
++  va_start(args, format);
++  std::vfprintf(f, format, args);
++  va_end(args);
++  std::fputc('\n', f);
++  // The headless capture can end on a signal path that never runs the stdio
++  // flush at exit, so flush each line.
++  std::fflush(f);
++}
++
++// Env-gated NMI-line edge log: one line per transition of the level the PPU
++// hands to the CPU, `<frame> <scanline> <dot> <0|1>`. Off by default. Every
++// cpu.nmiLine() call goes through here so a level that is re-driven without
++// changing is not recorded as an edge; the same transition is also written to
++// ARES_PPU_EVENT_LOG with the caller's reason.
++static bool aresNmiLineState = false;
++auto aresNmiLine(bool line, const char* reason) -> void {
++  if(line != aresNmiLineState) {
++    aresNmiLineState = line;
++    aresPpuEventLog("ev=%s reason=%s", line ? "nmi_assert" : "nmi_release", reason);
++    if(getenv("ARES_NMI_LINE_LOG")) {
++      static std::FILE* f = nullptr;
++      if(!f) f = std::fopen(getenv("ARES_NMI_LINE_LOG"), "w");
++      if(f) std::fprintf(f, "%llu %u %u %u\n",
++        (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx, (unsigned)line);
++      // The headless capture can end on a signal path that never runs the
++      // stdio flush at exit, so flush each line (a few per frame).
++      if(f) std::fflush(f);
++    }
++  }
++  cpu.nmiLine(line);
++}
++
  #include "model.cpp"
  #include "memory.cpp"
-@@ -95,6 +97,40 @@ auto PPU::scanline() -> void {
+ #include "render.cpp"
+@@ -67,14 +121,20 @@ auto PPU::step(u32 clocks) -> void {
+     u32 vbs = vblankScanline();
+     if(io.ly == vbs - 1 && io.lx ==   1) io.busAddress = var.address, cartridge.ppuAddressBus(io.busAddress);
+     if(io.ly == vbs - 1 && io.lx == 340) io.nmiHold = 1;
+-    if(io.ly == vbs     && io.lx ==   0) io.nmiFlag = io.nmiHold;
+-    if(io.ly == vbs     && io.lx ==   2) cpu.nmiLine(io.nmiEnable && io.nmiFlag);
++    if(io.ly == vbs     && io.lx ==   0) {
++      io.nmiFlag = io.nmiHold;
++      aresPpuEventLog("ev=%s reason=set_dot", io.nmiFlag ? "vblank_set" : "vblank_clear");
++    }
++    if(io.ly == vbs     && io.lx ==   2) aresNmiLine(io.nmiEnable && io.nmiFlag, "vblank_set");
+ 
+     if(io.ly == L-2 && io.lx == 340) io.spriteZeroHit = 0, sprite.spriteOverflow = 0;
+ 
+     if(io.ly == L-2 && io.lx == 340) io.nmiHold = 0;
+-    if(io.ly == L-1 && io.lx ==   0) io.nmiFlag = io.nmiHold;
+-    if(io.ly == L-1 && io.lx ==   2) cpu.nmiLine(io.nmiEnable && io.nmiFlag);
++    if(io.ly == L-1 && io.lx ==   0) {
++      io.nmiFlag = io.nmiHold;
++      aresPpuEventLog("ev=vblank_clear reason=pre_render");
++    }
++    if(io.ly == L-1 && io.lx ==   2) aresNmiLine(io.nmiEnable && io.nmiFlag, "pre_render");
+ 
+     Thread::step(rate());
+     Thread::synchronize(cpu);
+@@ -95,6 +155,40 @@ auto PPU::scanline() -> void {
  
  auto PPU::frame() -> void {
    io.field++;
@@ -548,7 +677,7 @@ index 741f88b..92c02d6 100644
  
    if(screen->overscan()) {
      screen->setSize(283, displayHeight());
-@@ -106,6 +142,47 @@ auto PPU::frame() -> void {
+@@ -106,6 +200,47 @@ auto PPU::frame() -> void {
    }
  
    screen->frame();
@@ -596,3 +725,26 @@ index 741f88b..92c02d6 100644
    scheduler.exit(Event::Frame);
  }
  
+diff --git a/ares/fc/ppu/render.cpp b/ares/fc/ppu/render.cpp
+index af50740..984f24f 100644
+--- a/ares/fc/ppu/render.cpp
++++ b/ares/fc/ppu/render.cpp
+@@ -212,6 +212,10 @@ auto PPU::renderScanline() -> void {
+   //337-338
+   loadCHR(0x2000 | (n12)var.address);
+   bool skip = model->raster.oddFrameCycleSkip && enable() && io.field == 1 && io.ly == vlines() - 1;
++  if(io.ly == vlines() - 1) {
++    aresPpuEventLog("ev=odd_sample rendering=%d skip=%d field=%d",
++      (int)enable(), (int)skip, (int)io.field);
++  }
+   step(2);
+ 
+   //339
+@@ -223,6 +227,7 @@ auto PPU::renderScanline() -> void {
+ 
+   //340
+   if(!skip) step(1);
++  else aresPpuEventLog("ev=odd_skip");
+ 
+   return scanline();
+ }

@@ -8,6 +8,13 @@ The instrumentation is **inert unless the relevant environment variable is
 set.** Every hook is a `getenv()` guard around a `fprintf`/`fwrite`; with the
 variables unset the emulator behaviour is unchanged.
 
+The regenerated patch includes the `aresNmiLine()` wrapper used by
+`ARES_NMI_LINE_LOG`. That wrapper was already present in the reference tree and
+is kept deliberately: it centralises every `cpu.nmiLine()` call so the PPU
+event log below can report NMI-line transitions with their reason. It replaces
+direct `cpu.nmiLine()` calls but does not change the level or timing of the
+line.
+
 Each variable below is enumerated from the patch itself, not from memory.
 
 Note on the set: the patch actually contains 22 unique `getenv()` names.
@@ -155,6 +162,34 @@ poll.
   ```
   Bit 6 of `d` is the sprite-0 hit and bit 7 the vblank flag, so a polling loop
   shows up as repeated reads at the same scanline with bit 6 clear then set.
+
+### `ARES_PPU_EVENT_LOG` / `UNKO_PPU_EVENT_LOG`
+Dot/cycle event tracing for the vblank flag, the NMI line and the odd-frame
+skip. The two engines write the same columns, so they can be aligned by CPU
+cycle:
+
+```text
+c=<cpu-cycle> f=<frame> y=<scanline> x=<dot> ev=<event> [key=value ...]
+```
+
+Events: `vblank_set`; `vblank_clear` with `reason=set_dot|pre_render|read2002`;
+`nmi_assert`/`nmi_release` with the reason; `odd_sample`
+(`rendering=<0|1>`, `frame_odd=<n>`, and on ares `skip=<0|1> field=<n>`);
+`odd_skip` when the pre-render dot 340 is actually skipped; and `read2002`
+with the value sampled (`d=<value>`) on every `$2002` read.
+
+- ares: `ares/fc/ppu/ppu.cpp` (flag set at `(vbs,0)`, clear at `(L-1,0)`, the
+  `aresNmiLine()` transitions) and `ares/fc/ppu/memory.cpp` (`$2002` reads);
+  the skip sample/skip are in `ares/fc/ppu/render.cpp`. `c` is
+  `CPU::cycleCount()`, i.e. `(clockBase+clock())/(scalar()*rate())`.
+- unko: `crates/unko-nes/src/ppu.rs`; `c` is `System`'s CPU `cycle_count`
+  stamped onto the PPU before each advance. The file is opened once and each
+  line is flushed.
+- At the same CPU cycle unko's `cycle_count` is one above ares' `cycleCount()`
+  in these runs; subtract one before comparing.
+- Note that `x` is each engine's own PPU dot. unko's dot runs ahead of ares's
+  at the same CPU cycle, so compare event *cycles* and relative order, not
+  absolute `x`.
 
 ### `ARES_MMC3_IRQ_LOG` / `UNKO_MMC3_IRQ_LOG`
 MMC3 (`$C000`/`$C001`/`$E000`/`$E001`) counter-register writes and IRQ
