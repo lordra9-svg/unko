@@ -1874,3 +1874,36 @@ Cycle trace:
 Fourth row whose first divergence is that single bit, after Mito (116,729), Elite (191,913) and the Mito
 poll sequence. The test cart's own display schedule then amplifies the one-frame offset into the scored
 frames, which is why an otherwise identical picture costs 5.8 points.
+## The interleaving lever: 3-before/0-after also breaks the same two ROMs (2026-12-03)
+
+Second and last untried phase lever, run after NTF2 became the fourth row with the $2002 signature. Change:
+`system.rs` `before = dots.min(2)` -> `before = dots`, `end_dots = 0`, i.e. all of a cycle's PPU dots advance
+before the CPU bus access, matching ares' scheduler. The ROM harness was mirrored to `before_dots: 3` so the
+gate measures the interleaving the emulator actually uses.
+
+Gate: **FAIL**, both suites aborting at their first failure:
+
+    vbl_nmi_disable.nes        F8 07   (baseline F8 01, pass)
+    spr_overflow_emulator.nes  F8 03   (baseline F8 01, pass)
+
+Reverted; the worktree is clean at f17afd22 and nothing was committed.
+
+**Two independent levers, the same two ROMs.** Moving the vblank set/clear dots (set-dot 4) broke
+`vbl_nmi_even_odd_timing` and `spr_overflow_emulator`; changing the before/after split breaks
+`vbl_nmi_disable` and `spr_overflow_emulator`. `spr_overflow_emulator` fails under both, and the
+nmi-timing family fails under whichever lever is applied.
+
+That pins the conclusion: the 31-ROM gate is not phase-neutral. It passes at 2-dots-before with the vblank
+flag at line 241 dot 1, and a one-dot change in either the dots or the split moves the ROM results. ares
+passes the same ROMs at its own phase, so both arrangements are individually green, but unko cannot move
+from one to the other without going red. Every phase lever this project has is now measured:
+
+| lever | result |
+|---|---|
+| vblank set/clear dots +3..+5 | gate fails (even_odd_timing, spr_overflow_emulator) |
+| CPU/PPU split 2+1 -> 3+0 | gate fails (vbl_nmi_disable, spr_overflow_emulator) |
+| NMI acceptance / latch / poll point | refuted earlier, gate fails |
+| dot-phase branch (2556dffc) | 7/12 vbl_nmi |
+
+Nothing further can be done on this class without changing the gate itself, which the project rules
+forbid ("do not disable or weaken a check to make a test pass").
