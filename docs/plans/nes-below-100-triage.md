@@ -1217,3 +1217,38 @@ Ball Z II are all still 100.000, verified on the shipped binary (md5 f645fcb0) a
 sweep. Kid Dracula remains 0.000 - its cause is the NMI-acceptance boundary, not PRG RAM (see
 kid-dracula-fix.md).
 
+# Error-row triage and the next below-100 candidate (2026-12-02)
+
+## The 35 error rows (54 including ignored categories)
+
+Every one falls into two non-recoverable buckets, or is a one-off:
+
+| count | message | recoverable? |
+|---:|---|---|
+| 28 | unko: invalid ROM: image truncated (expected N bytes, got M) | no - malformed dumps, the Galaxian-style NES 2.0 headers already documented |
+| 23 | ares capture is a uniform blank frame (board unsupported by the oracle) | no - ares cannot run the board; unko is not at fault |
+| 1 | ROM is larger than the 67108864-byte limit | no - deliberate guard |
+| 1 | oracle cannot run this board: mapper 268 unimplemented in ares | no - oracle gap, already recorded |
+| 1 | ares: frame dump missing | no - capture glitch |
+
+Nothing here is fixable in unko, and padding truncated images would manufacture numbers rather than
+restore them. The error class is closed: it is dump quality and oracle coverage, not emulation.
+
+## Next candidate: Super Mario Bros. + Duck Hunt (USA) at 92.733
+
+First measurement with the new cycle tooling. 12-frame captures from reset:
+
+    unko 100,800 instructions   ares 104,512
+    first PC divergence at instruction 43,285
+      ares  cycle 146,521  PC 813F
+      unko  cycle 146,525  PC C086
+      delta -4 cycles
+
+So the engines execute identically for about 4.9 frames, then take different jumps. The PCs at that
+point land in regions that look like data in the wrong bank, which needs the mapper-66 bank state to
+interpret - the game is 64 KiB PRG in two 32 KiB banks, and 813F holds C9 D2 EF C7 E0 C5 while C086 holds
+0E 12 00 00.
+
+That is a clean, bounded next step: log the mapper-66 bank select on both engines and disassemble 813F and
+C086 in the bank actually mapped at that instruction.
+
