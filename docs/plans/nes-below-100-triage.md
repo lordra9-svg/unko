@@ -1952,3 +1952,36 @@ and a reviewer must know they exist.
 move) and `spr_overflow_emulator` (from the set-dot move). So the trade is now quantified rather than
 asserted: **23 rows gained, 0 perfect rows lost, 52 rows lowered but still below 100, 2 authoritative ROMs
 broken.**
+## The ares hold/NMI model also fails the gate: both parity routes are closed (2026-12-03)
+
+Last untried shape, run after the full-ledger measurement showed +23 rows available. Implemented ares'
+mechanism rather than moving dots: hold latched at ares' (240, 340), flag copied from the hold at (241, 0),
+NMI line driven on its own dot two later, `$2002` reads clearing hold/flag/line, pre-render clear via the
+hold. Four fail-before unit tests (all four fail on b7699972). Reverted; no commit, worktree removed.
+
+Gate result - the literal model does not pass:
+
+    vbl_nmi_disable            F8 03
+    vbl_nmi_even_odd_timing    failure #2
+    vbl_nmi_off_timing         fail
+    vbl_nmi_on_timing          fail
+    vbl_nmi_suppression        02/04
+    vbl_nmi_timing             06
+    spr_overflow_emulator      F8 03
+
+Two measured diagnoses, both consistent with the earlier dot experiment:
+
+- `vbl_nmi_disable` passes only when the NMI line rises on the **same dot as the flag copy**; any delay
+  (dot 5 or 6) fails it. unko samples the line through its 2-before/1-after CPU/PPU split, so ares'
+  2-dot separation cannot be reproduced without changing that split - and the split change fails too.
+- `spr_overflow_emulator` fails whenever the flag set dot is 4, independent of the NMI dot and independent
+  of the sprite/vblank clear dot. This reproduces my own independent set-dot-4 run (F8 03).
+
+**Conclusion: the 31-ROM gate pins unko's current vblank model at 1-dot resolution.** Every route to the
+measured +23 rows - moving flag/clear dots, changing the CPU/PPU split, or adopting ares' hold mechanism -
+turns at least one authoritative ROM red. There is no remaining engineering path that satisfies both the
+gate and the metric.
+
+The quantified trade is therefore a policy decision, not a design one: 23 rows to 100 (291 -> 268), 0
+perfect rows lost, 52 rows lowered but still below 100, net +51.5 pp across the 312 measured titles, at the
+cost of `vbl_nmi_even_odd_timing` and `spr_overflow_emulator`.
