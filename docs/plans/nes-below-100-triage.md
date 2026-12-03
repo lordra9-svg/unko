@@ -2425,3 +2425,28 @@ probe: the existing `$2005`/`$2006`/`$2000` write logs compared across the split
 frame-state field for this title.
 
 Neither row is the flag-dot phase class: both were exactly unchanged by the phase build.
+## DuckTales: no mid-frame register writes on either engine (2026-12-03)
+
+`UNKO_PPU_WRITE_LOG` / `ARES_PPU_WRITE_LOG`, 55 frames, PAL. Filtering `$2000`/`$2005`/`$2006` writes and
+aligning by the documented one-frame offset (ares[f-1] -> unko[f]):
+
+| frame | unko writes | ares writes | first entry |
+|---|---|---|---|
+| 40 | 4 | 4 | unko (241,148) `$2000=10`, ares (241,146) `$2000=10` |
+| 45 | 4 | 4 | unko (241,152), ares (241,151) |
+| 50 | 4 | 4 | unko (241,151), ares (241,150) |
+
+All four writes land on scanline 241 (vblank) in both engines, with identical values; the only difference is
+the known few-dot horizontal offset in the log. **There is no mid-frame `$2000`/`$2005`/`$2006` write in
+either engine**, so the 'scanline split applied at a different row' hypothesis is refuted for this title.
+
+Combined with the frame-50 dumps (CHR identical, CIRAM identical, OAM identical) and identical CGRAM apart
+from the mirror convention, every *input* to rendering matches. The 640 differing pixels in the tall strip
+therefore come from the PPU's **internal fetch state** - `v`/fine-X during rendering, or sprite evaluation -
+not from anything the game wrote. That is the same class as the `$2006` v<-t transfer-delay finding (a
+correct-but-neutral change on branch `feat/v-transfer`) and the `loopy_v_lo` difference seen in frame state
+on other titles.
+
+Next probe: compare the PPU's per-scanline `v` and fine-X through the strip - the event log can be extended
+with a per-line `v` sample, or the existing frame-state `loopy_v_lo` can be sampled on consecutive frames to
+see whether the internal scroll diverges during rendering.
