@@ -16,8 +16,8 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 | Band | Games |
 |---|---:|
 | 0-50% | 1 |
-| 50-90% | 1 |
-| 90-99% | 58 |
+| 50-90% | 2 |
+| 90-99% | 57 |
 | 99-100% | 231 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -28,7 +28,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 |---:|---|---|
 | 0.00% | index | Kid Dracula (World) (Castlevania Anniversary Collection) |
 | 79.63% | index | Castelian (Europe) |
-| 90.67% | index | Ice Hockey (Europe) (Virtual Console) |
+| 87.27% | index | Ice Hockey (Europe) (Virtual Console) |
 | 92.59% | index | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) |
 | 92.73% | index | Super Mario Bros. + Duck Hunt (USA) |
 | 93.11% | index | Elite (Europe) (En,Fr,De) |
