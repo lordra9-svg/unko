@@ -202,3 +202,40 @@ The honest options are: leave Kid Dracula at 0.000 as a characterised divergence
 alignment as its own project with a full revalidation gate. A CPU poll change must not be attempted - it
 would diverge from ares, not converge.
 
+
+## The missing $2001/$2000 writes are downstream of the early divergence (2026-12-02)
+
+Chased the concrete symptom: unko performs only four $2001 writes in 30 frames (00 06 06 06) while ares
+writes $2001 every frame and reaches 0x1E.
+
+The PPU write logs show the first divergence in the register stream at frame 3-4, around scanline 97-99:
+
+    unko  f=4 y=97  x=191 r=1 d=06   ...   (no further writes until f=6 y=2)
+    ares  f=3 y=97  x=183 r=1 d=06
+          f=3 y=98  x=193 r=0 d=11   $2000 = 0x11
+          f=3 y=98  x=220 r=1 d=11   $2001 = 0x11
+          f=3 y=99  x=68  r=0 d=11
+          f=3 y=99  x=95  r=1 d=11   ...
+
+So the missing writes are mid-frame $2000/$2001 pairs with value 0x11 (a raster effect) that ares performs
+and unko never reaches. Both engines do the identical $2001 = 06 at scanline 97 first.
+
+**It is not a sprite-0 or raster poll.** The $2002 read logs contain no reads at all between scanlines 90
+and 105 in either engine, so nothing at that point is gated on reading the status register.
+
+**It is downstream of the early split.** The engines diverge at instruction 7,828 (the $2002 vblank poll),
+re-converge briefly, and then split permanently from instruction 16,338 - roughly cycle 57,000, i.e.
+before frame 3. By the time of the scanline-97 write the two runs are already in different code, so unko
+walks past the routine that issues those $2000/$2001 pairs and falls straight through to the next
+frame's vblank.
+
+That closes the "missing write" thread: the writes are a symptom of the state divergence, not an
+independent defect, and there is no register-level fix.
+
+## Consequence
+
+Kid Dracula reduces entirely to the early $2002 divergence at instruction 7,828. The phase-alignment
+project made the read offset exactly 0 on NTSC and the title still did not move, so even that is not
+sufficient - the remaining difference is in what the $2002 read returns or in the CPU-side handling of
+the interrupt that follows, not in the PPU dot phase.
+
