@@ -175,8 +175,13 @@ c=<cpu-cycle> f=<frame> y=<scanline> x=<dot> ev=<event> [key=value ...]
 Events: `vblank_set`; `vblank_clear` with `reason=set_dot|pre_render|read2002`;
 `nmi_assert`/`nmi_release` with the reason; `odd_sample`
 (`rendering=<0|1>`, `frame_odd=<n>`, and on ares `skip=<0|1> field=<n>`);
-`odd_skip` when the pre-render dot 340 is actually skipped; and `read2002`
-with the value sampled (`d=<value>`) on every `$2002` read.
+`odd_skip` when the pre-render dot 340 is actually skipped; `read2002`
+with the value sampled (`d=<value>`) on every `$2002` read; and `vsample`
+once per scanline at dot 0, the start-of-line internal scroll:
+`v=<loopy-v 0..7FFF> fx=<fine-x> nt=<nametable 0..3>` (the nametable is
+`(v>>10)&3`, so it is redundant but convenient). Dot 0 runs before any
+background fetch or address increment, so `v` is exactly the address the line
+begins with rather than a mid-fetch value.
 
 - ares: `ares/fc/ppu/ppu.cpp` (flag set at `(vbs,0)`, clear at `(L-1,0)`, the
   `aresNmiLine()` transitions) and `ares/fc/ppu/memory.cpp` (`$2002` reads);

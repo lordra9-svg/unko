@@ -403,10 +403,11 @@ fn read_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
 ///
 /// Events are `vblank_set`, `vblank_clear` (`reason=pre_render|read2002`),
 /// `nmi_assert`/`nmi_release` (with the reason), `odd_sample`,
-/// `odd_skip` and `read2002` (`d=<value>`). Diagnostic only: the file is
-/// opened on the first event, each line is flushed, and nothing is recorded
-/// when the variable is unset. The ares build has a matching
-/// `ARES_PPU_EVENT_LOG` probe with the same columns.
+/// `odd_skip`, `read2002` (`d=<value>`) and `vsample`
+/// (`v=<loopy-v> fx=<fine-x> nt=<nametable>`) once per scanline. Diagnostic
+/// only: the file is opened on the first event, each line is flushed, and
+/// nothing is recorded when the variable is unset. The ares build has a
+/// matching `ARES_PPU_EVENT_LOG` probe with the same columns.
 struct EventLogState {
     /// The environment has been sampled once; the file is never reopened.
     opened: bool,
@@ -914,6 +915,25 @@ impl Ppu {
 
     /// Advances one PPU dot.
     pub fn step_dot(&mut self) {
+        // Start-of-line sample of the internal scroll registers, for comparing
+        // the two engines' fetch state. Dot 0 runs before any background fetch
+        // or address increment, so `v` is exactly the address the line begins
+        // with (not mid-fetch); dot 257 would already have copied the
+        // horizontal bits from `t`.
+        if self.dot == 0 {
+            event_log_write(
+                self.cpu_cycle,
+                self.frames,
+                self.scanline,
+                self.dot,
+                &format!(
+                    "ev=vsample v={:04X} fx={} nt={}",
+                    self.v,
+                    self.fine_x,
+                    (self.v >> 10) & 3
+                ),
+            );
+        }
         self.dots = self.dots.wrapping_add(1);
         self.warmup_dots = self.warmup_dots.saturating_sub(1);
         if let Some(value) = self.pending_mask {

@@ -545,7 +545,7 @@ index f4d8b4a..facaef4 100644
 +  }
  }
 diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
-index 741f88b..9194b51 100644
+index 741f88b..0308da9 100644
 --- a/ares/fc/ppu/ppu.cpp
 +++ b/ares/fc/ppu/ppu.cpp
 @@ -1,8 +1,62 @@
@@ -611,7 +611,25 @@ index 741f88b..9194b51 100644
  #include "model.cpp"
  #include "memory.cpp"
  #include "render.cpp"
-@@ -67,14 +121,20 @@ auto PPU::step(u32 clocks) -> void {
+@@ -55,6 +109,17 @@ auto PPU::step(u32 clocks) -> void {
+     if (var.blockingRead) --var.blockingRead;
+     scrollTransferDelay();
+ 
++    // Per-scanline start-of-line sample of the internal scroll registers, the
++    // ares counterpart of unko's `ev=vsample`. Dot 0 runs before any
++    // background fetch or address increment, so var.data is exactly the
++    // address the line begins with; fine X is the $2005 value. Emitted after
++    // any deferred scroll transfer so it matches the rendering state unko
++    // samples at dot 0.
++    if(io.lx == 0) {
++      aresPpuEventLog("ev=vsample v=%04X fx=%u nt=%u",
++        (unsigned)var.data, (unsigned)scroll.fineX, (unsigned)var.nametable);
++    }
++
+     if (enable() && io.ly == L - 1)
+       cyclePrepareSpriteEvaluation();
+ 
+@@ -67,14 +132,20 @@ auto PPU::step(u32 clocks) -> void {
      u32 vbs = vblankScanline();
      if(io.ly == vbs - 1 && io.lx ==   1) io.busAddress = var.address, cartridge.ppuAddressBus(io.busAddress);
      if(io.ly == vbs - 1 && io.lx == 340) io.nmiHold = 1;
@@ -636,7 +654,7 @@ index 741f88b..9194b51 100644
  
      Thread::step(rate());
      Thread::synchronize(cpu);
-@@ -95,6 +155,40 @@ auto PPU::scanline() -> void {
+@@ -95,6 +166,40 @@ auto PPU::scanline() -> void {
  
  auto PPU::frame() -> void {
    io.field++;
@@ -677,7 +695,7 @@ index 741f88b..9194b51 100644
  
    if(screen->overscan()) {
      screen->setSize(283, displayHeight());
-@@ -106,6 +200,47 @@ auto PPU::frame() -> void {
+@@ -106,6 +211,47 @@ auto PPU::frame() -> void {
    }
  
    screen->frame();
