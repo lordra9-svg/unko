@@ -2351,3 +2351,26 @@ Neither is a frame-phase pattern: Silent Service's per-frame count is a constant
 1,212 (border, masked out) growing to 1,852, i.e. static regions rather than transitions. Both remain open;
 the next step for each is the same as Gremlins' - dump CHR/CIRAM/OAM at frame 50 on both engines and compare
 with the one-frame offset, then identify whether the band is background (attribute/nametable) or sprites.
+## Gremlins' OAM difference is not the DMA content or its 4-cycle offset (2026-12-03)
+
+`$4014` writes from the 45-frame traces:
+
+    ares  92209, 125456, 158705, 191950, 225198, 258448 ...   (44 writes, page 02 every time)
+    unko  92206, 125452, 158701, 191946, 225194, 258444 ...   (42 writes, page 02 every time)
+    delta unko - ares: -4 cycles on 41 of 42 writes, -3 on the first
+
+So OAM DMA starts four CPU cycles earlier in unko, with the same source page and the same cadence.
+
+**But the copy cannot differ.** Neither engine writes to page `$02` in the 400 cycles preceding its DMA (zero
+writes in both), so both DMAs read the same RAM snapshot - consistent with WRAM being byte-identical at the
+frame boundary. A four-cycle earlier start on identical source data yields identical OAM.
+
+Therefore the +3 OAM Y difference arises **after** the DMA. Two candidates remain, both cheap to test:
+
+1. `$2004` writes after the DMA (the game pokes sprite Y directly), which the CPU trace can show and compare;
+2. the PPU dump's intra-frame position differs between the probes, so one engine's dump lands before the
+   frame's sprite update and the other after it - note ares[f] vs unko[f+1] did **not** reconcile OAM, so if
+   this is it, the offset is sub-frame rather than a whole frame.
+
+Either way the row is now narrowed to 'when/where OAM is written after DMA', with the DMA, RAM, CHR and CIRAM
+all excluded by measurement.
