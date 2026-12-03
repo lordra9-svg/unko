@@ -2835,6 +2835,8 @@ impl System {
                         if dma.oam_counter == 0 {
                             dma.remaining = 0;
                             ended = true;
+                            self.ppu
+                                .oam_dma_event("done", (dma.page >> 8) as u8, dma.oam_start);
                         }
                     } else if let Some(address) = dma.cpu_address {
                         let value = self.dma_read(address);
@@ -3115,13 +3117,15 @@ impl CpuBus for System {
             0x4014 => {
                 // One halt cycle plus 256 get/put pairs = 513 cycles, during
                 // which the CPU is stalled.
+                let oam_start = self.ppu.oam_addr;
+                self.ppu.oam_dma_event("start", value, oam_start);
                 self.dma = Some(Dma {
                     kind: DmaKind::Oam,
                     total: 0,
                     remaining: 1,
                     cpu_address: None,
                     page: u16::from(value) << 8,
-                    oam_start: self.ppu.oam_addr,
+                    oam_start,
                     oam_counter: 0,
                     oam_buffer: 0,
                     oam_write_ready: false,

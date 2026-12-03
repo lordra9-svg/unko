@@ -403,11 +403,13 @@ fn read_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
 ///
 /// Events are `vblank_set`, `vblank_clear` (`reason=pre_render|read2002`),
 /// `nmi_assert`/`nmi_release` (with the reason), `odd_sample`,
-/// `odd_skip`, `read2002` (`d=<value>`) and `vsample`
-/// (`v=<loopy-v> fx=<fine-x> nt=<nametable>`) once per scanline. Diagnostic
-/// only: the file is opened on the first event, each line is flushed, and
-/// nothing is recorded when the variable is unset. The ares build has a
-/// matching `ARES_PPU_EVENT_LOG` probe with the same columns.
+/// `odd_skip`, `read2002` (`d=<value>`), `vsample`
+/// (`v=<loopy-v> fx=<fine-x> nt=<nametable>`) once per scanline, and
+/// `oamdma` (`phase=start|done page=<hex> oam_addr=<hex>`) when a `$4014`
+/// write starts a sprite transfer and when its 256-byte copy completes.
+/// Diagnostic only: the file is opened on the first event, each line is
+/// flushed, and nothing is recorded when the variable is unset. The ares
+/// build has a matching `ARES_PPU_EVENT_LOG` probe with the same columns.
 struct EventLogState {
     /// The environment has been sampled once; the file is never reopened.
     opened: bool,
@@ -911,6 +913,21 @@ impl Ppu {
     /// Ends the post-reset warm-up window immediately.
     pub fn end_warmup(&mut self) {
         self.warmup_dots = 0;
+    }
+
+    /// Records a `$4014` OAM-DMA start or completion in the event log.
+    ///
+    /// Diagnostic only. `page` is the source page and `oam_addr` the OAM
+    /// address the transfer began at; the address wraps back to that same
+    /// value after 256 writes, so both lines report the transfer's base.
+    pub(crate) fn oam_dma_event(&self, phase: &str, page: u8, oam_addr: u8) {
+        event_log_write(
+            self.cpu_cycle,
+            self.frames,
+            self.scanline,
+            self.dot,
+            &format!("ev=oamdma phase={phase} page={page:02X} oam_addr={oam_addr:02X}"),
+        );
     }
 
     /// Advances one PPU dot.
