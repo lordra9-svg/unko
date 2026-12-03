@@ -435,3 +435,39 @@ Kid-Dracula-correct, which the nmi_control failure already hints at.
 Kid Dracula stays characterised at 0.000. The branch is left at 01747d8c (instrumentation only, unmerged)
 and the working tree restored to a compiling state; the half-applied refactor was discarded.
 
+
+## The poll-point move fails the gate; the premise was wrong (2026-12-02)
+
+Tried on a fresh branch from main (feat/nmi-poll, from 155195f0), with a fail-before test that reproduces
+the final-cycle edge and the requirement that all 12 vbl_nmi ROMs keep passing.
+
+**It fails the gate.** With the sampling point moved to before the bus access, vbl_nmi_disable regresses
+from F8 01 to F8 02. The harness change was verified neutral on main (all 31 ROMs identical pc/cyc/F8), so
+the sampling move itself causes it.
+
+**Why the premise was wrong.** ares orders a CPU cycle as bus access first, then PPU dots (CPU::read does
+readBus, then step(rate())), and lastCycle() runs before the final access. So ares polls the line as of
+the *previous* cycle's dots - which is exactly what main's prev_latched already models. Moving the poll
+before the access makes unko latch a vblank rise that the same cycle's later $2000 disable write would
+have cleared.
+
+The brief's statement that ares polls "after the cycle's dots but before the access" is contradicted by
+both the ares source and the blargg ROM. That is the seventh hypothesis for this title to be tested and
+refuted.
+
+## Reverted
+
+The worktree was restored to its base commit and re-verified: cargo check passes and the ppu suite passes
+(2 tests, all 31 ROMs) - i.e. back to the 12/12 baseline. Nothing was committed, nothing was merged.
+
+## Where Kid Dracula stands
+
+Seven measured approaches: NMI acceptance via the latch, dot phase, flag/NMI rule, flag visibility, the
+1-cycle CPU delta (withdrawn), the latch-test change (broke vbl_nmi_control), and now the poll-point move
+(broke vbl_nmi_disable). Every one either failed to move the title or cost blargg parity.
+
+The single remaining lead from all of this is the aligned-phase branch, whose 5 vbl_nmi regressions are a
+larger parity cost than the one-ROM trade originally authorised. Until that cost is accepted or reduced,
+Kid Dracula cannot be fixed without knowingly spending test parity - a decision for the owner, not a
+technical step.
+
