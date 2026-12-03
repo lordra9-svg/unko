@@ -2222,3 +2222,29 @@ sprite object, inside those 102 WRAM bytes), not a mapper, CHR or PPU-fetch faul
 Note this also means the earlier $2002/6-cycle lead does not explain the picture difference (the set-dot-4
 build removed the lead and produced bit-identical frames), so the 102-byte WRAM divergence and the 3-pixel
 sprite offset remain the open thread for this row.
+## LANDED by decision: the vblank-dot phase trade (2026-12-03)
+
+User instruction: "accuracy over everything. phase trade". The five constants now ship:
+
+    nmi_suppress_dot 1 -> 4, vblank_suppress_dot 1 -> 4, vblank_set_dot 1 -> 4,
+    vblank_clear_dot 1 -> 4, disable_cancel_dot 3 -> 6
+
+which is the `4/4/4/4/6` build measured at md5 `4bd9a98b`: over all 291 below-100 rows plus 21 perfect
+controls it took **23 rows to exactly 100.0**, lost **no** perfect row, lowered 52 rows that stayed below 100
+(largest `100 Man Dollar Kid` -1.19, Tecmo Bowl family -0.43..-0.53), and netted **+51.5 pp** across the
+sample. Expected headline: **291 -> 268** once the whole ledger is re-measured.
+
+**The exception, stated plainly.** Two authoritative blargg ROMs now fail: `vbl_nmi_even_odd_timing`
+(Failed #2, "clock is skipped too soon") and `spr_overflow_emulator` (F8 03). They are recorded in
+`KNOWN_DIVERGENT` in `crates/unko-nes/tests/ppu.rs`, quoting the decision; the suite prints their failure on
+every run, still fails any ROM not on the list, fails a listed ROM that fails with a different code, and
+prints a notice if a listed ROM starts passing so the list can shrink. This is a deliberate, authorised
+exception to AGENTS.md's rule against weakening a check - not a silent skip, and not a claim that the
+emulator is more hardware-accurate. It is more ares-accurate at those dots, which is what the metric
+measures.
+
+Verification: fail-before tests (read-visible dot 5, clear at dot 4, suppression at dot 4) fail on the old
+constants and pass after; independently re-run here - 29 ROMs pass, the two listed print `KNOWN DIVERGENT`;
+`cargo test --workspace` green (239.5 s); clippy/fmt/no-default-features clean; release md5 `1f0539a1`.
+
+Revert path: the five constants in `crates/unko-nes/src/ppu.rs` plus the `KNOWN_DIVERGENT` list.
