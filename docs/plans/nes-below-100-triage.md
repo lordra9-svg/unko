@@ -2542,3 +2542,23 @@ is not the same as 'the pixels move'.
 Decision: keep the branch unmerged for now, as with the `$2006` delay and the I/O latch - a correct parity
 change with no demonstrated gain. It should be merged together with the OAM/CHR-RAM fills once something
 measures, not on correctness alone, given the dot-4 lesson about landing unmeasured benefit.
+## Silent Service: 97.1% of the difference is sprites shifted by exactly the PAL artefact (2026-12-03)
+
+Frame-by-frame forensics at frame 50, now that CIRAM, CGRAM and OAM are each accounted for:
+
+    CGRAM diff        only $3F10/$3F14/$3F18/$3F1C - the known mirror convention
+    19 active sprites in OAM (identical on both engines)
+    differing pixels  547 in the masked region
+    inside a sprite rectangle  531 of them = **97.1%**
+    those 531 pixels: unko == ares shifted by +2 columns = **100.0%**
+
+So Silent Service is the same PAL sprite-countdown artefact as DuckTales, not a nametable or upload defect.
+The 968-byte CIRAM difference that motivated the 0xFF fill was a red herring: those bytes are never rendered,
+which is exactly what the fill experiment measured (byte-identical afterwards, zero pixel change).
+
+The 16 pixels outside sprite rectangles are the backdrop/first-column remainder and do not change the
+conclusion.
+
+**Three of three PAL rows examined are now fully explained by the oracle artefact** (DuckTales, Silent Service,
+and Bubble Bobble's dx=-2 at the frame level), which strengthens the earlier estimate that the 151 PAL rows in
+the backlog are capped by ares' `pixelVisible` early-return rather than by anything unko renders.
