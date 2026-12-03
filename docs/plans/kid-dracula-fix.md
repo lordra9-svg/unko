@@ -399,3 +399,39 @@ That is a much sharper target than anything before it: the flag is now sampled a
 engines, yet the NMI line is still asserted early enough for ares to take it one instruction sooner.
 The next measurement is the NMI line's assertion dot on the aligned build versus ares, not the flag's.
 
+
+## NMI acceptance: the candidate fix was tried and rejected; the branch is net-negative (2026-12-02)
+
+Verified on the aligned branch (feat/ppu-dot, HEAD 01747d8c):
+
+- main passes 12/12 vbl_nmi ROMs;
+- the phase branch fails **five** (disable, even_odd_timing, off_timing, suppression, timing), and the
+  suite aborts at vbl_nmi_disable with F8 03 (confirmed by running the suite here).
+
+So the branch already costs more test parity than the single ROM earlier assumed, before any acceptance
+change.
+
+**Candidate fix rejected.** Changing the acceptance test from prev_latched to nmi_latched does make the
+new final-cycle test pass, but it newly breaks vbl_nmi_control:
+
+    Failed #11 - "Immediate occurence should be after NEXT instruction"
+
+Failing ROMs go from five to six. ares' own source explains why the change is wrong: lastCycle() runs
+before the final cycle's bus access (instructionStore, instructionModify, addressAbsoluteJMP), so an edge
+raised by that cycle's own register write must not count.
+
+**Root cause, measured.** On Kid Dracula, unko latches the vblank edge at the sample after the final-cycle
+read of JMP $FCEE (pc FCF9: nmi_latched=1, prev_latched=0). system.rs::begin_dma_cycle runs two PPU dots
+before the bus access and one after; ares polls after the cycle's dots but before the access. The poll
+point is wrong, not the latch test.
+
+## Decision
+
+Not pursued further. Fixing that means changing where the CPU samples the PPU within a bus cycle - a
+core interleave change - on a branch that already costs five vbl_nmi ROMs, to chase one title that has
+resisted six measured hypotheses. The risk is that a poll change cannot be both blargy-correct and
+Kid-Dracula-correct, which the nmi_control failure already hints at.
+
+Kid Dracula stays characterised at 0.000. The branch is left at 01747d8c (instrumentation only, unmerged)
+and the working tree restored to a compiling state; the half-applied refactor was discarded.
+
