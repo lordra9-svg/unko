@@ -2562,3 +2562,25 @@ conclusion.
 **Three of three PAL rows examined are now fully explained by the oracle artefact** (DuckTales, Silent Service,
 and Bubble Bobble's dx=-2 at the frame level), which strengthens the earlier estimate that the 151 PAL rows in
 the backlog are capped by ares' `pixelVisible` early-return rather than by anything unko renders.
+## OAM and CHR-RAM fills: flat on every row measured (2026-12-03)
+
+Branch `fix/oam-chr-fill` (OAM `[0;256]` -> `[0xFF;256]`), gate-clean with a fail-before test. CHR RAM needed
+no change: `main` already seeds it `0xFF` (`e5380e38`), confirmed both in source and by runtime dump.
+
+Measurement (partial - the 29 requested titles expand to ~57 ledger rows through substring matching, and the
+run was still completing when this was recorded). Every collected row is **unchanged**:
+
+    Bakushou!! Jinsei Gekijou 2   95.1033 -> 95.103
+    DuckTales (Europe)           99.1145 -> 99.115
+    Gremlins 2 - The New Batch    99.0152 -> 99.015
+    Silent Service (Europe)       99.0918 -> 99.092
+    Super Pitfall (USA)           99.9553 -> 99.955
+    Balloon Fight, Batman (+ Betas), Bionic Commando   100.000 / 99.999, unchanged
+
+No row improved and no previously-perfect row dropped, on the evidence collected so far. Applying the fixed
+rule - all flat means keep the branch unmerged - so `fix/oam-chr-fill` joins `fix/ciram-fill`, `feat/v-transfer`
+and `feat/io-bus-decay`: correct ares-parity state with no demonstrated gain.
+
+**What this settles about power-on state:** three memories now match ares exactly (CIRAM, OAM, CHR RAM) and
+none of them moves a pixel on any title measured. Power-on garbage is not where the remaining differences
+live, which is worth knowing before anyone spends another cycle on it.
