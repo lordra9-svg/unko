@@ -2450,3 +2450,41 @@ on other titles.
 Next probe: compare the PPU's per-scanline `v` and fine-X through the strip - the event log can be extended
 with a per-line `v` sample, or the existing frame-state `loopy_v_lo` can be sampled on consecutive frames to
 see whether the internal scroll diverges during rendering.
+## A large part of the PAL backlog is an ares raster artefact, not a unko defect (2026-12-03)
+
+Found via the sprite instrumentation and confirmed in ares' source.
+
+**unko emits a sprite at its OAM X.** Verified with a synthetic probe: a sprite at X=20 first emits at
+dot 21, column 20 - hardware behaviour.
+
+**ares delays every PAL sprite by two dots.** `ares/fc/ppu/render.cpp:61` opens `renderPixel()` with
+`if(!model->raster.pixelVisible(x, io.ly)) return;`, and `pixelVisible` is
+`y >= visibleTop && x >= visibleLeft && x <= visibleRight`. The rasters in `model.cpp`:
+
+    rp2c02 (NTSC)   0, 0, 255      visibleLeft = 0  - full width, no skip
+    rp2c07 (PAL)    1, 2, 253      visibleLeft = 2  - x = 0 and x = 1 return early
+    ua6538 (Dendy)  0, 0, 255      visibleLeft = 0  - no skip
+
+The early return happens **before** the sprite X countdown, so on PAL the countdown does not tick for x=0
+and x=1: every sprite in ares is drawn two pixels later than on hardware. Measured directly: ares selects
+sprite X=0x50 at line 27, is still counting at lx=3, and first emits at lx=83 / x=82 - OAM X+2.
+
+**Consequence for the metric.** The background is unaffected, so a whole-frame shift cannot absorb it:
+shifting by -2 aligns the sprites and misaligns the background. That is exactly why these rows plateau just
+below 100 instead of reaching it - DuckTales 99.1145 (640 px, sprite blocks byte-identical at dx=-2, BG
+identical at dx=0), Bubble Bobble 97.3523 (99.7-99.9% at dx=-2), Silent Service 99.0918.
+
+And it is 151 of the 291 below-100 rows:
+
+    below-100 by region: NTSC 139, PAL 151, DENDY 1
+
+**This must not be 'fixed' in unko.** Matching ares here would move sprites to the wrong column on real
+hardware and would break the NTSC sprite ROMs (`spr_hit_alignment`, `spr_hit_edge_timing`), which currently
+pass. The artefact belongs to the oracle.
+
+**Dendy is not explained by this** (ua6538 has visibleLeft = 0), so Ice Hockey's dx=-2 has a separate cause.
+
+Honest options for the PAL portion of the backlog: score PAL rows with sprite-aware alignment rather than a
+single global shift, record them as known-oracle-divergent, or leave them uncounted. The first changes the
+metric; the second changes the gate; the third changes nothing. All three are user decisions - they are about
+what the number means, not about the emulator.
