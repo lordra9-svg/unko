@@ -2073,3 +2073,33 @@ phase and is not addressed by any change tried so far.
 Next probe for this row: find the cycle where the two streams reconverge after 25,678 and measure the
 offset there - if it is already 4 cycles, the $2002 branch itself is the source; if it grows, something
 between them adds cycles.
+## Gremlins' $2002 bit is the flag, not the latch; neither candidate build moves it (2026-12-03)
+
+Followed the 6-cycle lead to its source and tested the two builds that address $2002 visibility.
+
+**The offset is 6 cycles, not 4.** Matching PCs across the traces at the $1E writes:
+
+    ares pc C4B6 at 116113  -> unko same pc at 116107  (-6)
+    ares pc C506 at 116195  -> unko same pc at 116189  (-6)
+    ares pc C506 at 116273  -> unko same pc at 116267  (-6)
+
+and after cycle 25,678 only 52.8% of cycles carry the same PC — the streams run the same code six cycles
+apart, so a mid-loop read of $1E sees the previous value in one engine.
+
+**Neither candidate is landable as a fix here.** Measured with the gate-clean feat/io-bus-decay binary
+(md5 2fcd56fa, which clears the I/O latch at the frame boundary):
+
+    Gremlins 2 (Europe)            99.0152 -> 99.015   (unchanged)
+    City Connection (Europe)       99.0204 -> 99.020   (unchanged)
+    Dr. Mario (Europe)             99.0322 -> 99.032   (unchanged)
+    Life Force - Salamander (EU)   99.0071 -> 99.007   (unchanged)
+
+And the earlier set-dot-4 build also left all of them exactly unchanged. So the 0x80 read at cycle 25,675
+is the **vblank flag** (the latch fix would have changed it), yet neither the flag-dot change nor the latch
+change removes the resulting 6-cycle lead or the picture difference.
+
+That makes Gremlins the one row where the first divergence is identified, the mechanism downstream is
+measured (6-cycle execution offset sampled through $1E), and both candidate builds fail to change the
+outcome. The next probe would need to watch the flag and the loop exit around cycle 25,675 directly (a
+dot-level probe on both engines), which is a new instrument rather than another measurement of an existing
+one.
