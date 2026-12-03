@@ -2374,3 +2374,31 @@ Therefore the +3 OAM Y difference arises **after** the DMA. Two candidates remai
 
 Either way the row is now narrowed to 'when/where OAM is written after DMA', with the DMA, RAM, CHR and CIRAM
 all excluded by measurement.
+## Gremlins: the +3 is real, not a dump artefact (2026-12-03)
+
+`$2004` query over the dump frames, from the existing 45-frame traces:
+
+    ares  11,264 accesses, exactly 44 DMAs x 256 bytes - all DMA traffic, no game pokes
+    unko       0 accesses - its DMA is implemented without emitting bus-level $2004 cycles
+
+So there are no game-issued `$2004` writes in either engine; the sprite table reaches OAM only through `$4014`.
+
+Dump sites were also compared: unko dumps when `ppu.frames == target`; ares dumps inside `PPU::frame()` when
+`(aresDbgFrame-1) == target`. They are not identical hooks, so a dump-position difference was a live
+hypothesis - **until the rendered frames refute it.** The differing pixels are exactly the sprite object's
+bbox (x 208-244, y 8-46), which means the sprite is genuinely drawn three pixels lower in ares. A
+dump-position artefact would leave the rendered frames identical; they are not.
+
+So the state of this row is now:
+
+    WRAM            byte-identical at the frame boundary (one-frame offset applied)
+    CHR / CIRAM     md5-identical
+    $4014 source    same page, same cadence, no page-$02 writes within 400 cycles of either DMA
+    $2004           no game writes in either engine
+    OAM at render   Y differs by +3 on all 23 active sprites
+    rendered        the sprite really is 3 px lower (bbox-exact)
+
+With an identical DMA source and no post-DMA pokes, the only remaining explanation is the DMA's position
+relative to the frame being rendered: one engine's copy lands before the rendered frame and the other's
+after, or the copy is interleaved with rendering differently. That needs a probe that logs OAM writes with
+their scanline/dot and the PPU frame each lands in - not another state dump.
