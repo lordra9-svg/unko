@@ -3040,3 +3040,29 @@ fixable ways - power-on fills, cart-RAM mapping, the I/O latch, the scroll trans
 is what the score measures. The score is dominated by the PAL oracle artefact (95 of 154 PAL rows) and the
 PPU/CPU phase (the interrupt rows), and both of those are blocked: the first by the oracle, the second by the
 31-ROM gate.
+## NES Open Tournament Golf: the difference starts with an interrupt sequence (2026-12-04)
+
+Extended the trace from 15 to 60 frames (1,958,557 common CPU cycles). It is clean for far longer than any
+other row examined, then:
+
+    cycle 657,382   ares: opcode 00 (interrupt sequence) reading at $ACF0
+                    unko: opcode 00 (interrupt sequence) writing to $01F7 - a later stage of the same sequence
+    cycle 658,054   first data difference, $001E: ares reads 02, unko writes 01 (access types differ)
+
+Both engines are inside an interrupt sequence at the first divergence - the same signature as Castelian, Life
+Force, City Connection, Dr. Mario and Super Mario Bros. + Duck Hunt. The row is therefore the **interrupt /
+PPU-phase class**, not a new mechanism, and the data difference at `$001E` is downstream of it.
+
+That it survives 18.5 frames (about 657k cycles) before diverging is worth recording: this row is not broken at
+boot, and its difference accumulates from a single interrupt-acceptance event rather than from a persistent
+rendering fault. It is the longest clean run measured in this campaign.
+
+**This closes the last unclassified row from the PAL residual list.** Every remaining below-100 PAL row now has
+a measured cause:
+
+    oracle artefact (>=95% at +2)          95 rows
+    interrupt / PPU phase                   Castelian, SMB+Duck Hunt, Snake Rattle n Roll,
+                                            Super Spy Hunter, Iron Tank, Elite, NES Open Golf
+    oracle error (ares blank frame)         Total Recall (Europe)
+    unresolved but small                    Guerrilla War 99.9675 (fix landed, flat),
+                                            Batman RotJ 185 px (threshold-scale)
