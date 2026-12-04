@@ -2733,3 +2733,43 @@ been measured as matching, which is why the artefact was the only consistent exp
 The lesson is recorded with the rest: before comparing PPU memory between engines, sample at a matched
 intra-frame point and verify the frame-label correspondence from the event log; a one-frame offset with a
 moving sprite produces a plausible-looking, uniform, entirely fictitious defect.
+## Full PAL scan: 95 oracle-capped, 47 partial, 10 unexplained (2026-12-04)
+
+`pal_artefact_scan.py` over all 154 PAL rows in `docs/nes-accuracy-not-100.csv` (2 workers, 307 s, results in
+`/tmp/opencode/pal-scan.jsonl`). Classification: what fraction of a row's steady-frame differing pixels are
+explained by shifting ares +2 columns - the ares `pixelVisible`/`visibleLeft=2` sprite artefact.
+
+    oracle_capped (>=95% at +2)   95
+    partial       (50-95%)        47
+    unexplained   (<50%)          10
+    error (no steady frames)       2   Rod Land (Retro-Bit) 256/512 KiB
+
+The 10 unexplained rows, by difference size - these are the only PAL rows where a real emulator difference
+could be hiding rather than the oracle:
+
+| title | differing px | best offset |
+|---|---|---|
+| Castelian (Europe) | 1,104,210 | -3 |
+| Total Recall (Europe) | 475,064 | 0 |
+| Super Mario Bros. + Duck Hunt (Europe, Asia) | 401,830 | +3 |
+| Elite (Europe) (En,Fr,De) | 360,852 | +3 |
+| NES Open Tournament Golf (Europe) | 170,282 | +2 |
+| Iron Tank - The Invasion of Normandy (Europe) | 127,842 | -3 |
+| Super Spy Hunter (Europe) | 27,853 | +2 |
+| Snake Rattle n Roll (Europe) | 21,468 | -3 |
+| Guerrilla War (Europe) | 1,702 | -3 |
+| Batman - Return of the Joker (Europe) | 185 | +3 |
+
+**What this establishes:** the PAL artefact explains the great majority of the PAL backlog - 95 rows at 95%+ -
+so those cannot be fixed in unko. It also identifies a small, ordered target list. Several names are already
+known from other work: Super Mario Bros. + Duck Hunt and Snake Rattle n Roll are the interrupt-acceptance
+rows that regressed under the dot-4 phase build, and Castelian was classified earlier as an interrupt
+divergence. That consistency is a good sign for the classifier rather than a coincidence.
+
+Two caveats, stated because the numbers are easy to over-read: `diff_pixels` is summed over the steady
+frames, so it is a size ordering rather than a per-frame count; and Batman RotJ's 185 px is small enough that
+a threshold artefact is plausible, so it should be read as 'not explained' rather than 'a defect'.
+
+Next: work the unexplained list top-down. Castelian's 1.1M px is the largest single difference in the
+campaign and it is not the oracle; Total Recall's 0% at every offset suggests a rendering failure rather
+than a shift.
