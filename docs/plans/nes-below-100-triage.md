@@ -3066,3 +3066,30 @@ a measured cause:
     oracle error (ares blank frame)         Total Recall (Europe)
     unresolved but small                    Guerrilla War 99.9675 (fix landed, flat),
                                             Batman RotJ 185 px (threshold-scale)
+## NTSC screen: the same two signatures (2026-12-04)
+
+First pass over the lowest-scoring NTSC below-100 rows with the `$2002`-first method (15-frame trace pair,
+first same-address data divergence and first PC divergence):
+
+| title | score | first data divergence | first PC divergence | class |
+|---|---:|---|---|---|
+| Thexder (Japan) | 93.65 | cycle 64,329 `$2002` read: ares `00`, unko `20` | cycle 265,635, interrupt sequence | `$2002` latch / phase |
+| Iron Tank (USA) | 93.96 | cycle 176,315 `$2002` read: ares `80`, unko `90` | cycle 235,857, interrupt sequence | `$2002` latch / phase |
+| Super Mario Bros. + Duck Hunt (USA) | 92.73 | cycle 146,550 read of `$C096`: ares `A5`, unko `00` | cycle 146,515, **both opcode 00 (interrupt sequences)** | interrupt class |
+
+Three different shapes, one family:
+
+- Thexder's and Iron Tank's first divergence is a `$2002` read whose **low bits** differ (`20` vs `00`, `90` vs
+  `80`) - bit 7 matches, so this is the I/O-latch low nibble, the same quantity the `feat/io-bus-decay` branch
+  addresses (measured inert on Mito/Kid Dracula, unmerged).
+- SMB + Duck Hunt diverges inside an **interrupt sequence** before any data difference, exactly like Castelian,
+  NES Open Golf and the rest of the phase class.
+
+**So the NTSC backlog is not a different population.** The rows screened so far split the same way as PAL:
+`$2002` visibility (vblank bit or latch) and interrupt acceptance, both consequences of the PPU/CPU phase and
+both blocked by the ROM gate. The notable detail is that two of the three first-diverge on the **latch** rather
+than the flag - which is the one variant the phase work did not cover, and whose fix (`io_bus` decay at the
+frame boundary) is implemented, gate-clean and measured flat on the only two titles it was tested against.
+
+Next: measure `feat/io-bus-decay` against these two rows specifically (Thexder, Iron Tank USA). If the latch is
+their cause, that branch should move them - and unlike the phase class it passes the 31-ROM gate.
