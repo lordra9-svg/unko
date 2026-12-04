@@ -585,3 +585,62 @@ The manifest is intentionally not committed; compare two CSVs instead.
 The manifest is a regression guard, not a pass/fail oracle: compare two runs of
 the same build inputs to detect changes, then use ares for the actual parity
 comparison.
+
+## NES: Mesen headless capture (PAL sprite placement)
+
+`mesen-capture.sh` mirrors `ares-capture.sh` for the local Mesen 2 build and
+writes the same index layout:
+
+```sh
+tools/snes-oracle/mesen-capture.sh ROM.nes 124 /tmp/mesen-cap
+# frame.raw.idxseq  all frames, u16 LE NES palette indices, 256x240 each
+# frame.raw.idx       last captured frame
+# trace.txt           frame <absolute Mesen frame> <fnv1a of the u16 bytes>
+# info.txt            region, absolute frame range, unmatched-pixel count
+```
+
+**Mechanism.** Mesen's Lua sandbox disables `io`/`os`/`dofile`, so a script
+passed with `--lua` is the automation path and stdout is the only output. The
+script must call `emu.resume()`; without it the registered `endFrame` callback
+never fires. A window has to exist, so the harness runs Mesen under `cage` with
+the headless Wayland backend, and `DOTNET_ROOT` must point at the runtime.
+Mesen's Lua host attaches a few frames after boot, so the capture starts at an
+absolute frame of 1-5 rather than 0; `trace.txt` records the real number and
+`mesen_compare.py` aligns on it.
+
+The frame is Mesen's RGB screen buffer, inverted back to NES palette bytes with
+`mesen-palette.lua`. That table is derived from the emulator itself, not from
+its source: `derive-mesen-palette.py` builds a first-party NROM that paints the
+backdrop with each colour and records `emu.getPixel(0, 0)`. Regenerating it
+reproduces the committed file byte for byte. Pixels with no palette entry
+(emphasis or greyscale) are written as `0xFF` and counted in `info.txt`; none of
+the titles below produced any.
+
+```sh
+tools/snes-oracle/mesen_compare.py --mesen /tmp/mesen-cap --mask pal \
+  --index ares=/tmp/ares-cap/frame.raw.idxseq --index unko=/tmp/unko.idxseq
+```
+
+`mesen_compare.py` reports the best per-pixel agreement over a shift range and
+the sprite-offset test: among pixels that differ at offset 0 on the scoring
+mask, how many match when the engine is sampled two columns to the left of
+Mesen (the engine drew the pixel 2 px **late**) or to the right (2 px **early**).
+
+**Measured (frames 30..119, PAL mask for PAL titles).**
+
+| Title | ares vs Mesen | unko vs Mesen | ares 2 px late? |
+|---|---|---|---|
+| Super Mario Bros. (World), NTSC control | 99.999891% (shift 0, 89/90 exact) | 99.999891% (shift -1, 89/90 exact) | n/a (6 px on row 0 only) |
+| DuckTales (Europe), PAL | 99.102669% (14/90 exact) | **100.000000%** (shift -1, 90/90) | 48,564 / 48,640 = **99.844%** |
+| Silent Service (Europe), PAL | 99.091785% (0/90 exact) | **100.000000%** (90/90) | 49,230 / 49,230 = **100.000%** |
+
+The NTSC control's single non-identical frame differs by six pixels on row 0:
+Mesen draws the top row of a sprite that ares and unko clip. Every other scored
+frame is pixel-identical across all three engines, so the harness is sound. On
+both PAL titles Mesen matches unko exactly and the entire ares difference is
+the 2 px-late PAL sprite artefact, i.e. **Mesen places PAL sprites at the
+hardware columns, not two pixels late**.
+
+NES ares captures use the same `ares-capture.sh` with `ARES_SYSTEM=Famicom`;
+see `tools/ares-nes-accuracy/README.md` for the ledger and scoring tooling.
+
