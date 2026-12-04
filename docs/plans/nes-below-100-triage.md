@@ -2987,3 +2987,30 @@ fail-before test that asserts the first read after reset.
 
 Elite stays on the phase list; NES Open Tournament Golf needs a longer trace before anything can be said -
 its first 465,460 cycles are identical, which itself is useful: the row is not broken at boot.
+## Guerrilla War: the $6000 divergence is a cart-RAM mapping difference (2026-12-04)
+
+Source comparison for mapper 67 (Sunsoft-3):
+
+- unko's `Sunsoft3` struct has **no PRG-RAM field at all**, and its `prg_read` returns `0` for every address
+  below `$8000`. Yet the trace shows unko returning `0x60` at `$6000`, so the read is being served **before**
+  the mapper - by the system bus, which maps `$6000-$7FFF` to a writable work-RAM buffer
+  (`system.rs:2356/2957`).
+- ares' `sunsoft-3` board declares `Memory::Writable<n8> programRAM` and loads it from `save.ram`; when that
+  file is absent the buffer is not populated, so writes have nowhere to go and reads fall back to the bus
+  value (`00`).
+
+Net effect: the game writes `0x60` to `$6000`; unko stores it in system WRAM and reads it back, ares drops the
+write and reads `00`. The first divergence at cycle 60,226 is therefore a **cartridge-RAM mapping** difference,
+not a power-on fill and not the phase class.
+
+**Which side is right depends on the board, and that is the open question.** Sunsoft-3 titles differ: some
+boards carry 8 KiB PRG RAM at `$6000-$7FFF`, others do not. If this title's board has none, ares is correct and
+unko should ignore writes there (returning open bus); if it has RAM, unko is correct and ares is missing it.
+The header and the ares board database (`mia/Database/Famicom.bml`) settle it, and the answer decides whether
+the fix is in unko's bus mapping or is not ours to make.
+
+**This is the first row in the backlog whose divergence is neither phase, nor oracle, nor sampling.** It is
+also the first with a genuinely open correctness question rather than a closed class.
+
+NES Open Tournament Golf remains clean at boot - 465,460 cycles identical - so its difference starts later and
+needs a longer trace before it can be classified.
