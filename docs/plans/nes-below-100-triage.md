@@ -2707,3 +2707,29 @@ rendering defect.
 This does not prove unko's OAM handling is perfect - it removes Jetsons as evidence of a defect. To settle it
 properly the dumps would have to be taken at a matched intra-frame point (after the line-246 DMA completion on
 both engines), which the current `UNKO_PPU_DUMP`/`ARES_PPU_DUMP` hooks do not guarantee.
+## Gremlins and Jetsons were both dump-sampling artefacts (2026-12-04)
+
+The `dma_done` dump point settles both rows, and the answer is the same for each:
+
+    matched point (unko FRAME=51 / ares FRAME=50, both at OAM-DMA completion)
+
+    jetsons    CHR same   CIRAM same   **OAM differing bytes: 0**
+    gremlins   CHR same   CIRAM same   **OAM differing bytes: 0**
+
+Against the frame-boundary dumps, which reported OAM X +8 on five Jetsons sprites and OAM Y +3 on all 23
+Gremlins sprites.
+
+**Why the earlier comparison was wrong:** the frame counters are not label-aligned at the DMA point -
+`ares f=48` and `unko f=49` are the same transfer (`c=1622111` vs `1622108`). Comparing `FRAME=50` on both
+therefore compared two different transfers, and the games move their sprites 8 px (Jetsons) and 3 px
+(Gremlins) per frame - exactly the offsets measured. The old frame-boundary hooks were offset differently
+again, so the artefact appeared in both directions.
+
+**Consequence:** there is no remaining unexplained rendered difference from this session. Both rows are
+measurement artefacts of the same family as the harness boot phase and the write-log counts. Every input to
+OAM on both titles - WRAM, CHR, CIRAM, DMA page, DMA landing frame, absence of `$2004` pokes - had already
+been measured as matching, which is why the artefact was the only consistent explanation.
+
+The lesson is recorded with the rest: before comparing PPU memory between engines, sample at a matched
+intra-frame point and verify the frame-label correspondence from the event log; a one-frame offset with a
+moving sprite produces a plausible-looking, uniform, entirely fictitious defect.
