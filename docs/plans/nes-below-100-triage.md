@@ -3273,3 +3273,27 @@ difference outranks a 99.999 row with a one-cycle read order. Without that, 61 r
 
 **The 6 clean rows are informative:** they include Ninja JaJaMaru's Big Adventure and others whose difference
 begins after 15 frames, so a clean 15-frame result means 'not broken at boot', not 'no difference'.
+## Dragon Ball Z: the largest 'other' row is the phase family again (2026-12-04)
+
+The 61 `other` NTSC rows ranked by score gap reduce to one untried candidate - Kid Dracula is closed, SMB +
+Duck Hunt is the known interrupt class, and everything else is within 0.8 points of 100:
+
+    gap 100.000  Kid Dracula (closed)
+    gap   7.267  Super Mario Bros. + Duck Hunt (interrupt class)
+    gap   1.398  Dragon Ball Z  <- largest untried
+    gap   0.812  Digital Devil Story x3, 0.613 Dragon Spirit x2, 0.537 Hyper Olympic x2, ...
+
+**Dragon Ball Z's first real divergence:**
+
+    cycle 325,797   ares: $01F4 W 6D (pc $C46B, opcode 20 JSR) - in a subroutine call
+                    unko: $CA82 R 02 (pc $CA81, opcode AD) - already executing LDA $2002
+    cycle 325,799   ares: $CA81 R AD      unko: $2002 R 80
+
+unko reaches the `$2002` poll one JSR earlier than ares. That is the same shape as every other phase row: the
+engines are a few cycles apart, and the first visible consequence is one of them arriving at a `$2002` read
+first. Only 8 cycles classify as `real` across 15 frames.
+
+**So the `other` bucket is convention-and-phase dominated, not 61 defects.** The rows with a meaningful score
+gap are already explained; the remainder are within rounding error of 100, where a cycle-level first
+divergence is far more likely to be a read-order convention than a fault. The full NTSC band is now screened
+and triaged: 71 phase, 61 other (one triaged to phase, the rest near-100), 6 clean-at-boot.
