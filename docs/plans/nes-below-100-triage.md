@@ -2804,3 +2804,35 @@ cycle and becomes CPU-visible, whereas ares' 2-dot lag stays inside one.
 PPU/CPU phase, and every lever that moves it (flag dot, line dot, interleave, hold model) breaks the
 authoritative ROMs. Combined with the PAL scan (95 of 154 PAL rows oracle-capped), the remaining
 `unexplained` list is dominated by rows whose cause is this phase.
+## Total Recall (Europe) is an oracle error, not a defect - and the scan misclassified it (2026-12-04)
+
+The PAL scan listed it as `unexplained` with 475,064 differing pixels and 0% explained at every offset, which
+made it look like the largest real defect in the campaign. It is not.
+
+The ledger already records it as an error:
+
+    Total Recall (Europe)   status error   region PAL
+      error: "ares capture is a uniform blank frame (board unsupported by the oracle)"
+    Total Recall (USA)      status ok      score 100.0
+
+Measured directly (90-frame capture, PAL):
+
+    ares   frame 0: 2 colours (colour 9 + the 1,212-px 63 border); frames 4-89: **all colour 63** (blank)
+    unko   frame 30: all 63; frames 60-89: 6 colours, 53,947 px of 63 plus colours 22 and 54
+
+So the oracle renders a blank screen for this board while unko produces a picture - which is what the
+recorded error says. The comparison is meaningless: the scan was diffing unko against an ares that never
+drew anything.
+
+**There is nothing to fix in unko.** The USA dump of the same game scores 100.0, so unko runs the game; only
+the PAL/board combination defeats ares. The real defect was in the tool: `pal_artefact_scan.py` classified
+rows whose ledger status is `error` instead of skipping them, which turned an unusable measurement into a
+plausible-looking `unexplained` row at the top of a target list.
+
+Fix: the scan must exclude (or explicitly mark) any row whose ledger `status` is not `ok`, and Total Recall
+(Europe) must be removed from the unexplained list - leaving nine, and removing the largest and most
+misleading entry from it.
+
+Worth stating plainly for the campaign record: of the ten `unexplained` rows, one is now known to be an oracle
+error, and three (Castelian, SMB+Duck Hunt, Snake Rattle n Roll) are the closed interrupt/phase class. The
+genuinely open list is smaller than it looked.
