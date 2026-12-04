@@ -3216,3 +3216,34 @@ behaviour from a trace.
 **Action:** the uncommitted parity change and its harness edit are discarded, not committed. This is the
 second lead this session retracted after context-checking (the first was the `$2002` write-log asymmetry), and
 both were caught before landing.
+## Normalised comparator landed; the NTSC band screens clean or phase (2026-12-04)
+
+`tools/ares-nes-accuracy/normalised_cycle_diff.py` (`76cde98b`, 9 tests, 187 tool tests total) detects the
+offset rather than assuming it, masks every 520-cycle `$4014` window, classifies dummy reads separately, and
+reports only the first *real* divergence.
+
+**It passes the acceptance tests that matter:**
+
+| case | result |
+|---|---|
+| America Daitouryou (the retracted `$C6E8` lead) | does **not** report `$C6E8`; first real divergence is `$2002` at cycle 89,344 (ares `00`, unko `1E`) - **phase** |
+| NES Open Tournament Golf, 15 frames | `real 0`, clean; at 60 frames the interrupt sequence at 657,381 |
+| Famicom Jump II, 15 frames | `real 0`, clean |
+| Thexder (Japan) | agrees: `$2002` at 64,329, ares `00` / unko `20` - phase |
+
+**Screening of the unscreened NTSC 95-99 band:**
+
+| title | score | first real divergence | class |
+|---|---:|---|---|
+| Famicom Jump II | 96.808 | none in 15 frames | clean |
+| America Daitouryou Senkyo | 95.833 | 89,344 `$2002` 00/1E | phase |
+| Yoshi (USA) | 95.808 | 29,779 `$2002` 00/10 | phase |
+| Flying Hero (Japan) | 98.757 | 176,299 `$2002` 80/00 | phase |
+| BB Car (Asia) | 98.063 | 87,499 control-flow, 2-cycle address shift | **other** (may be a longer dummy sequence) |
+
+**Correction to the parity retraction's reasoning.** The tool finds offset **+0** on every fresh per-cycle
+capture, not +7; a synthetic 7-shift is detected correctly, so detection works. The 7-cycle offset the parity
+investigation relied on therefore belongs to a different trace mode (per-instruction `--cycle-trace`) or a
+different build - it does not apply to the per-cycle captures used here. The retraction itself still stands on
+the decisive evidence: the parity change produced a **byte-identical** trace. But the *explanation* recorded
+for it was probably wrong, and that is now corrected in the record rather than left as a tidy story.
