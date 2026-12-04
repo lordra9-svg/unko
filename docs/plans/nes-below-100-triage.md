@@ -2685,3 +2685,25 @@ story here, consistent with the earlier measurement that only 54.9% of its diffe
 Next step for this row: compare frame-state WRAM at frame 50 (the method that settled Silent Service). If
 WRAM matches, the DMA source is the same and a +8 OAM X must come from the DMA or the OAM write path; if
 WRAM differs, it is the game's sprite table and therefore game logic.
+## Jetsons: the +8 OAM X is one frame of sprite motion, not a defect (2026-12-03)
+
+Followed the OAM difference to its source. Every input to OAM matches:
+
+    WRAM            identical except `$0302` (a counter, unko +1) at frames 49/50, offset ares[f-1] <-> unko[f]
+    $4014 writes    52 in unko, 54 in ares, **page `$02` in both**, same cadence
+    $2004 pokes     0 in unko; ares' 13,824 `$2004` accesses are exactly 54 DMAs x 256 bytes
+    CHR / CIRAM     identical (beb53f75 / bcd4eaee)
+
+With the same source page, the same RAM and no post-DMA pokes, the copied OAM must be the same. And the
+observed difference is exactly **8 pixels on five sprites' X** - one frame of the game's sprite motion -
+which is what a one-frame difference in *when OAM is sampled* produces, with the sprite table itself matching
+at the frame boundary.
+
+So the most likely explanation for Jetsons is the same class as Gremlins' earlier confusion: the two PPU
+dumps sample OAM at points one frame apart, and the game moves its sprites 8 px per frame. Combined with the
+measured 54.9% PAL +2 match, the row is best read as **PAL artefact plus a dump-sampling offset**, not a
+rendering defect.
+
+This does not prove unko's OAM handling is perfect - it removes Jetsons as evidence of a defect. To settle it
+properly the dumps would have to be taken at a matched intra-frame point (after the line-246 DMA completion on
+both engines), which the current `UNKO_PPU_DUMP`/`ARES_PPU_DUMP` hooks do not guarantee.
