@@ -2876,3 +2876,29 @@ they agree with the interrupt-acceptance diagnosis for Castelian and SMB + Duck 
 `dma_done` point cannot sample it; the tool records `oam_fallback: unko frame-boundary OAM` and its residual
 is therefore a background difference. It reached 100 under the dot-4 phase build, which corroborates the
 phase diagnosis from an independent direction.
+## Super Spy Hunter (Europe): OAM differs at a matched point, with VRAM identical (2026-12-04)
+
+Corrected score 99.525 with a full-screen residual of 24,894 px (rows 1-239, cols 2-253), top colour pair
+`15`/`0F` - unko draws colour 21 where ares draws the backdrop. Unlike the phase rows this is not a band and
+not a shift.
+
+Dumps at the matched `dma_done` point (unko frame 60, ares frame 59):
+
+    CHR      identical (19e64fbc)
+    CIRAM    identical (8f065694)
+    CGRAM    identical apart from the $3F10/$3F14/$3F18/$3F1C mirror convention
+    OAM      **173 bytes differ**
+
+So the tiles, nametables and palette all agree; the sprite state does not. That is consistent with the colour
+pair - 0F is the backdrop and 15 is a drawn colour, and with sprites as the only differing memory it is sprite
+pixels that are missing or misplaced in one engine.
+
+**Caveat that must accompany this:** the earlier Gremlins and Jetsons OAM differences turned out to be
+one-frame sampling artefacts, and this comparison uses the same matched-point method. 173 differing bytes is
+far larger than those (11 and 23) and the points are matched, so a real difference is the more likely reading,
+but it is not yet proven - the check that settled the earlier two was seeing zero at a matched point, and the
+equivalent check here is a second matched frame pair plus the per-line sprite list from the `spriteline` probe.
+
+Next: run the same comparison on two more matched frame pairs and compare the per-line sprite selection
+(spriteline) for a frame in the residual; if the selection differs, it is a real sprite-evaluation difference
+and the first non-phase, non-oracle defect isolated this session.
