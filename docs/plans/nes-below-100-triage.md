@@ -3160,3 +3160,30 @@ is selected' and points at something more basic: the read is landing where the c
 registers (control/PRG bank) at cycle 86,974, and check whether `$C000-$FFFF` maps to bank 7 or to nothing. If
 the control register says mode 2/3 and bank 7, `prg_read` is at fault; if it says something else, the game and
 ares disagree about the mode write and the fix is upstream.
+## Correction: America Daitouryou's `$C6E8` read is an OAM-DMA logging artefact (2026-12-04)
+
+The previous entry reported that unko returns `00` where ares returns `E6` at `$C6E8`, and treated it as a
+mapper-side candidate. The instruction context shows that is wrong.
+
+    cycle 86,973   ares: 4014 W 07   unko: 4014 W 07      <- both start an OAM DMA from page $07
+    cycle 86,974   ares: C6E8 R E6   unko: C6E8 R 00
+    cycle 86,976   ares: 0700 R 00   unko: C6E8 R 00      <- ares logs DMA source reads
+    ...            ares: 0701, 0702, 0703 ...               unko logs C6E8 repeatedly, data 00
+
+So `E6` is the opcode byte ares reads at the PC during the DMA's dummy cycles, and unko's `00` is its stall
+logging: unko repeats the halted PC address and reports `00` data, ares reports the actual bus traffic
+including the DMA source page. This is the **known logging-convention difference during `$4014`**, not an
+emulator divergence - the same class as the dummy-read conventions already documented.
+
+**No bank maps `0x00` at `$C6E8`, which should have been the clue:** the byte simply is not being fetched by a
+normal instruction; it is a halted-cycle read. My screen's 'first same-address data divergence' is fooled by
+DMA windows, and I should have checked the neighbouring cycles before writing the previous entry.
+
+**Method fix:** the screen must ignore comparisons inside an OAM-DMA stall window (a `$4014` write followed by
+513/514 cycles). The real first divergence for this title is the later one at cycle 87,492, after the DMA
+completes - which is presumably the interrupt/phase signature again, and needs re-screening with the DMA
+window excluded.
+
+This is the second time a screen result was an artefact rather than a defect (the first was the write-log
+count asymmetry), and both were caught by checking the surrounding context rather than trusting the first
+differing row.
