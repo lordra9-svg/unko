@@ -586,6 +586,27 @@ The manifest is a regression guard, not a pass/fail oracle: compare two runs of
 the same build inputs to detect changes, then use ares for the actual parity
 comparison.
 
+## NES oracles: what this machine can run (survey, 2026-12-04)
+
+Four further emulators were checked against the existing headless capture
+interface (`<rom> <frames> <outdir>` -> `frame.raw.idxseq` + `trace.txt`).
+No emulator source was read: each interface below was found by installing the
+shipped build and running it, its `--help`, its own config files and its
+shipped manuals.
+
+| Emulator | Install on this host | Headless capture path | Verdict |
+|---|---|---|---|
+| FCEUX 2.8.0 | `brew install fceux` (bottle, Qt6 + SDL2) | `--loadlua`; the Lua sandbox has `io` and `gui.gdscreenshot()` returns the raw 256x240 framebuffer | **built** |
+| Mednafen 1.32.1 | `brew install mednafen` (bottle, SDL2) | `-qtrecord` with `qtrecord.vcodec png` records every rendered frame losslessly; `ffmpeg` extracts it | **built** (bonus, not in the original list) |
+| Nestopia UE 1.53.2 | `brew install nestopia-ue` (bottle, FLTK) | none: no scripting and no frame dump on the command line; screenshots exist only in the GUI, and under `cage` (Xwayland, no window manager) FLTK ignored `xdotool` key and mouse events, so the menu/hotkey path cannot be driven | not built |
+| puNES 0.111 | `flatpak install flathub io.github.punesemu.puNES` | Qt GUI, no CLI output (`--help` prints nothing), no window appeared under `cage`, screenshots are GUI-only | not built |
+| NintendulatorNRS | Windows only; no host binary and no host Wine (a Fedora container has wine 11.0 in its repos) | GUI-only; would need Wine plus input injection | not built |
+
+Effort ranking (lowest first): FCEUX (Lua writes the framebuffer, no palette
+guesswork once palette RAM is reconstructed), Mednafen (CLI-only recording;
+palette and overscan measured from its own output), puNES (GUI input), Nestopia
+UE (GUI input), NintendulatorNRS (Wine + GUI input).
+
 ## NES: Mesen headless capture (PAL sprite placement)
 
 `mesen-capture.sh` mirrors `ares-capture.sh` for the local Mesen 2 build and
@@ -640,6 +661,36 @@ frame is pixel-identical across all three engines, so the harness is sound. On
 both PAL titles Mesen matches unko exactly and the entire ares difference is
 the 2 px-late PAL sprite artefact, i.e. **Mesen places PAL sprites at the
 hardware columns, not two pixels late**.
+
+
+### Three more oracles (2026-12-04)
+
+FCEUX (index space) and Mednafen (RGB space, see above) were run on the same
+NTSC control and PAL titles.  `ares`/`unko` sequences are 120 frames captured
+with `unko trace ... --indices-seq` and `ares-capture.sh`; the oracle captures
+are `fceux-capture.sh` / `mednafen-capture.sh` at 120 frames.
+
+| Title | Oracle | ares vs oracle | unko vs oracle | oracle 2 px late? |
+|---|---|---|---|---|
+| Super Mario Bros. (World), NTSC control | FCEUX | **100.000000%** (shift +2, 89/89 exact) | **100.000000%** (shift +1, 90/90) | n/a (0 differing pixels) |
+| Super Mario Bros. (World), NTSC control | Mednafen | **100.000000%** (shift 0, 90/90 exact) | **100.000000%** (shift -1, 90/90) | n/a (0 differing pixels) |
+| DuckTales (Europe), PAL | FCEUX | 99.104526% (14/89 exact) | **100.000000%** (90/90) | 47,925 / 48,000 = **99.844%** |
+| DuckTales (Europe), PAL | Mednafen | 99.102669% (14/90 exact) | **100.000000%** (90/90) | 48,564 / 48,640 = **99.844%** |
+| Silent Service (Europe), PAL | FCEUX | 99.091785% (0/90 exact) | **100.000000%** (90/90) | 49,230 / 49,230 = **100.000%** |
+| Silent Service (Europe), PAL | Mednafen | 99.091785% (0/90 exact) | **100.000000%** (90/90) | 49,230 / 49,230 = **100.000%** |
+
+The NTSC control is the gate for each harness: both new oracles reproduce every
+scored frame of both engines exactly, so the harness is right and the PAL
+difference is emulation.  On both PAL titles the new oracles agree with unko on
+every scored pixel and match Mesen to the frame, and the entire ares difference
+is the 2 px-late sprite artefact.  Silent Service's best shift ties across the
+whole range because the screen is static (one unique frame in 30..119); the
+offset fraction is the meaningful number there.
+
+FCEUX and Mednafen differ in one place: FCEUX is captured as palette indices and
+compares exactly; Mednafen is RGB because its index is unobservable, so a pixel
+that one engine draws as `$0F` black and the other as `$0D` black counts as
+equal (all ten blacks are `#000000` in its palette).  Both conclusions agree.
 
 NES ares captures use the same `ares-capture.sh` with `ARES_SYSTEM=Famicom`;
 see `tools/ares-nes-accuracy/README.md` for the ledger and scoring tooling.

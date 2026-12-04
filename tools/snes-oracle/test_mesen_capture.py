@@ -106,5 +106,82 @@ class ComparatorTests(unittest.TestCase):
             self.assertIn('+2 diff=0', text)
 
 
+def test_palette():
+    """64 distinct RGB triples, enough to catch index/RGB mix-ups."""
+    return {value: bytes(((value * 4) & 0xFF, (value * 7 + 3) & 0xFF,
+                          (value * 11 + 5) & 0xFF)) for value in range(64)}
+
+
+def rgb_frame(values, top, height):
+    """reference RGB frame for screen rows top..top+height-1."""
+    table = test_palette()
+    out = bytearray()
+    for y in range(top, top + height):
+        for x in range(WIDTH):
+            out += table[values[y * WIDTH + x]]
+    return bytes(out)
+
+
+def write_rgb_capture(tmp, frames, top, height):
+    directory = os.path.join(tmp, 'rgb')
+    os.mkdir(directory)
+    with open(os.path.join(directory, 'frame.raw.rgbseq'), 'wb') as handle:
+        for number in frames:
+            values = [((x + y) % 64) for y in range(HEIGHT) for x in range(WIDTH)]
+            handle.write(rgb_frame(values, top, height))
+    with open(os.path.join(directory, 'trace.txt'), 'w', encoding='ascii') as handle:
+        handle.write('# unko trace v1\ncore mednafen\nframes %d\n' % len(frames))
+        for index, number in enumerate(frames):
+            handle.write('frame %d %016x\n' % (number, index))
+    with open(os.path.join(directory, 'info.txt'), 'w', encoding='ascii') as handle:
+        handle.write('screen_top=%d\n' % top)
+    palette = os.path.join(tmp, 'palette.txt')
+    with open(palette, 'w', encoding='ascii') as handle:
+        table = test_palette()
+        for value in range(64):
+            r, g, b = table[value]
+            handle.write('%02X %02X %02X %02X\n' % (value, r, g, b))
+    return directory, palette
+
+
+class RgbReferenceTests(unittest.TestCase):
+    def test_cropped_rgb_reference_aligns_and_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory, palette = write_rgb_capture(tmp, [5, 6], top=8, height=224)
+            engine = os.path.join(tmp, 'engine.idxseq')
+            write_seq(engine, [bytes([((x + y) % 64) for y in range(HEIGHT)
+                                      for x in range(WIDTH)])])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = mesen_compare.main([
+                    '--mesen', directory, '--index', 'engine=' + engine,
+                    '--start', '0', '--end', '1', '--reference-format', 'rgb',
+                    '--engine-palette', palette,
+                ])
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn('best_shift=+5', text)
+            self.assertIn('mean=100.000000%', text)
+
+    def test_two_pixel_late_engine_is_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory, palette = write_rgb_capture(tmp, [0], top=8, height=224)
+            engine = os.path.join(tmp, 'engine.idxseq')
+            # engine column x holds what the oracle draws at x-2.
+            frame = bytes([(((x - 2) + y) % 64) if x >= 2 else 0
+                           for y in range(HEIGHT) for x in range(WIDTH)])
+            write_seq(engine, [frame])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                mesen_compare.main([
+                    '--mesen', directory, '--index', 'engine=' + engine,
+                    '--start', '0', '--end', '1', '--reference-format', 'rgb',
+                    '--engine-palette', palette,
+                ])
+            text = out.getvalue()
+            self.assertIn('late(engine[x]==oracle[x-2])', text)
+            self.assertIn('(100.000%)', text)
+
+
 if __name__ == '__main__':
     unittest.main()
