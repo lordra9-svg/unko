@@ -10,6 +10,16 @@ Usage:
     rerun_index.py A            # every A entry in docs/nes-accuracy-not-100.csv
     rerun_index.py A --all      # every A entry in the ares ledger
     rerun_index.py --titles "Akuma-kun" "Bayou Billy"
+    rerun_index.py A --pal-sprite-aware   # PAL rows use the corrected score
+    rerun_index.py --titles-file=rows.txt --pal-sprite-aware
+
+The --pal-sprite-aware mode is opt-in and affects PAL rows only.  Their
+video_pct becomes the per-pixel correct percentage from
+pal_sprite_aware_diff (a differing sprite pixel is re-checked two columns
+right; a background pixel is compared in place).  uncorrected_video_pct
+keeps the plain shifted-index score and sprite_aware marks the row, so the
+provenance of every headline number is visible.  NTSC and DENDY rows take the
+unchanged plain path.
 
 The primary score is the mean per-pixel index agreement over frames 30..119,
 using the best +/-3 frame alignment. In the leading warm-up run, uniform frames
@@ -404,7 +414,93 @@ def build_record(base, metrics):
     if record.get('status') != 'ok':
         for key in SCORE_FIELDS:
             record[key] = None
+        # The sprite-aware fields are opt-in provenance, not scores.  Null the
+        # PAL-only corrected score when it is present, and drop the markers so
+        # a failed run cannot claim a correction it did not measure.  Don't add
+        # either key to rows that never had them: NTSC/DENDY shapes stay put.
+        if 'uncorrected_video_pct' in record:
+            record['uncorrected_video_pct'] = None
+        record.pop('sprite_aware', None)
+        record.pop('sprite_aware_oam', None)
     return record
+
+
+def merge_sprite_aware(metrics, region, aggregate, oam_fallback=None):
+    """Replace a PAL row's video_pct with the sprite-aware corrected score.
+
+    metrics is the dict from index_metrics, region the row's video standard,
+    and aggregate the frame aggregation from
+    pal_sprite_aware_diff.measure_frame_pairs.  Only a PAL row is touched;
+    NTSC and DENDY rows are returned unchanged and gain no keys, so re-running
+    them with the mode on cannot alter their ledger line.
+
+    The plain score is preserved as uncorrected_video_pct and sprite_aware
+    records that the headline number is corrected.  When no OAM could be
+    obtained for any steady frame the corrected score falls back to the
+    uncorrected one and sprite_aware_oam says so: a title whose $4014
+    transfer cannot be sampled still scores instead of erroring.
+    """
+    if region != 'PAL':
+        return metrics
+    total = aggregate.get('total') or 0
+    if not total:
+        return metrics
+    corrected = round(aggregate['corrected_matches'] / total * 100, 4)
+    metrics['uncorrected_video_pct'] = metrics['video_pct']
+    metrics['video_pct'] = corrected
+    metrics['sprite_aware'] = True
+    if oam_fallback:
+        metrics['sprite_aware_oam'] = oam_fallback
+    if aggregate.get('oam_unavailable_frames') == aggregate.get('frames'):
+        metrics['sprite_aware_oam'] = 'unavailable'
+    return metrics
+
+
+def sprite_aware_aggregate(title, rom, region, ours, ref, metrics, tmp):
+    """Capture OAM and aggregate the sprite-aware comparison for one title.
+
+    The comparator is imported lazily: it imports pal_artefact_scan, which
+    imports this module, so a top-level import would be circular.  Returns
+    (aggregate, oam_fallback); oam_fallback is the caveat string when the
+    frame-boundary fallback was used, otherwise None.
+    """
+    import pal_sprite_aware_diff as aware
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(
+        tmp=tmp,
+        cache=os.environ.get('UNKO_PAL_SCAN_CACHE', aware.DEFAULT_CACHE),
+        capture_timeout=float(os.environ.get('UNKO_PAL_CAPTURE_TIMEOUT', '240')),
+        oam_jobs=int(os.environ.get('UNKO_PAL_OAM_JOBS', '2')),
+        frames=FRAMES,
+        steady_start=aware.STEADY_START,
+        sprite_height=0,
+        top_pairs=6,
+    )
+    ref_frames = len(ref) // PIXELS
+    frame_shift = metrics['index_shift']
+    frames = aware.needed_frames(
+        aware.STEADY_START, FRAMES, frame_shift, ref_frames)
+    if not frames:
+        return None, None
+    root = aware.cache_root(args.cache, title)
+    os.makedirs(root, exist_ok=True)
+    modes = aware.ensure_frame_states(root, rom, region, FRAMES, args)
+    oam_by_frame, _ = aware.ensure_oam(root, rom, region, frames, args)
+    fallback = None
+    if all(ares is None and unko is None
+           for ares, unko in oam_by_frame.values()):
+        resolved, _ = aware.ensure_frame_fallback(
+            root, rom, region, frames, args)
+        if any(value is not None
+               for pair in resolved.values() for value in pair):
+            oam_by_frame = resolved
+            fallback = ('unko frame-boundary OAM; the title issues no $4014 '
+                        'DMA, so the dma_done point is not available')
+    aggregate = aware.measure_frame_pairs(
+        ours, ref, frame_shift, ref_frames, PAL_MASK,
+        aware.STEADY_START, FRAMES, modes, oam_by_frame)
+    return aggregate, fallback
 
 
 def oracle_env(region):
@@ -423,7 +519,7 @@ def oracle_env(region):
     }
 
 
-def process(title, rom, sha, region, tmp):
+def process(title, rom, sha, region, tmp, sprite_aware=False):
     ours_seq = os.path.join(tmp, 'ours.idxseq')
     ours_trace = os.path.join(tmp, 'ours.trace')
     trace_cmd = [UNKO, 'trace', rom, '--frames', str(FRAMES), '--out', ours_trace,
@@ -448,6 +544,11 @@ def process(title, rom, sha, region, tmp):
             f'index sequences are incomplete ({len(ours)} / {len(ref)} of {expected})'
         )
     metrics = index_metrics(ours, ref, PAL_MASK if region == 'PAL' else None)
+    if sprite_aware and region == 'PAL':
+        aggregate, fallback = sprite_aware_aggregate(
+            title, rom, region, ours, ref, metrics, tmp)
+        if aggregate is not None:
+            merge_sprite_aware(metrics, region, aggregate, fallback)
     # Diagnostic only: computed after (and never folded into) video_pct.
     metrics.update(phase_metrics(
         ours, ref, metrics['index_shift'], PAL_MASK if region == 'PAL' else None))
@@ -473,6 +574,16 @@ def process(title, rom, sha, region, tmp):
 
 def target_titles(letter, all_games, explicit, mappers=None, zero=False):
     ledger = [json.loads(line) for line in open(LEDGER)]
+    # An explicit file matches whole titles exactly, unlike --titles, whose
+    # substring match is convenient for a single search but would pull in
+    # similarly named rows when it carries a whole backlog.
+    titles_file = next((arg.split('=', 1)[1] for arg in sys.argv[1:]
+                        if arg.startswith('--titles-file=')), None)
+    if titles_file:
+        by_title = {entry['title']: entry for entry in ledger}
+        with open(titles_file) as handle:
+            wanted = [line.strip() for line in handle if line.strip()]
+        return [title for title in wanted if title in by_title]
     if '--index' in sys.argv[1:]:
         return [entry['title'] for entry in ledger
                 if entry.get('metric') == 'nes-index' and not BAD.search(entry['title'])]
@@ -543,6 +654,7 @@ def main():
         mappers = {int(value, 0) for value in mapper_flag.split('=', 1)[1].split(',') if value}
     titles = target_titles(letter, '--all' in flags, explicit, mappers, '--zero' in flags)
 
+    sprite_aware = '--pal-sprite-aware' in flags
     rows = [json.loads(line) for line in open(LEDGER)]
     by_sha = {row.get('sha256'): row for row in rows}
     tmp = tempfile.mkdtemp(prefix='rerun-', dir=os.environ.get('UNKO_ACC_TMP', '/tmp/opencode'))
@@ -564,7 +676,8 @@ def main():
             region = detect_region(data)
             if record and record.get('region') in ('PAL', 'DENDY'):
                 region = record['region']
-            metrics = process(title, rom, sha, region, tmp)
+            metrics = process(title, rom, sha, region, tmp,
+                               sprite_aware=sprite_aware)
             targets = [row for row in rows if row.get('sha256') == sha]
             if not targets:
                 record = {'system': 'nes', 'format': 'Headered', 'title': title,
@@ -600,4 +713,8 @@ def main():
 
 
 if __name__ == '__main__':
+    # Run as a script, register this module under its importable name so the
+    # lazily imported comparator (and pal_artefact_scan) share one copy of the
+    # constants instead of re-executing this file as a second module.
+    sys.modules.setdefault('rerun_index', sys.modules[__name__])
     main()

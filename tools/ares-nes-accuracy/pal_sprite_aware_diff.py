@@ -553,6 +553,89 @@ def ensure_frame_fallback(root, rom, region, frames, args):
     return resolved, stats
 
 
+def measure_frame_pairs(ours, ref, frame_shift, ref_frames, mask,
+                        steady_start, end, modes, oam_by_frame,
+                        override=None):
+    """Aggregate the per-pixel sprite-aware comparison over steady frames.
+
+    Pure: no captures and no subprocesses.  ``ours`` and ``ref`` are flat u16
+    index sequences, ``modes`` is the per-frame PPUCTRL/MASK list (or None),
+    and ``oam_by_frame`` maps an ares frame index to ``(ares_oam, unko_oam)``.
+
+    A frame with no OAM from either engine is compared with an empty sprite
+    mask, so it still contributes its background (uncorrected) agreement
+    instead of being dropped; ``oam_unavailable_frames`` counts those frames
+    so the caller can decide whether that is acceptable.  Raises only when
+    there is no steady frame to compare at all.
+    """
+    aggregate = {
+        'frames': 0,
+        'total': 0,
+        'uncorrected_matches': 0,
+        'corrected_matches': 0,
+        'residual': 0,
+        'sprite_pixels': 0,
+        'sprite16_frames': 0,
+        'oam_unavailable_frames': 0,
+        'pairs': collections.Counter(),
+        'rows': None,
+        'cols': None,
+    }
+    in_prefix = True
+    excluded = 0
+    for index in range(steady_start, end):
+        other = index + frame_shift
+        if not 0 <= other < ref_frames:
+            continue
+        ours_frame = ours[index * PIXELS:(index + 1) * PIXELS]
+        ref_frame = ref[other * PIXELS:(other + 1) * PIXELS]
+        if in_prefix:
+            if is_uniform(ours_frame, mask) and is_uniform(ref_frame, mask):
+                anchor = mask[0] if mask is not None else 0
+                if ours_frame[anchor] != ref_frame[anchor]:
+                    excluded += 1
+                    continue
+            else:
+                in_prefix = False
+        ares_oam, unko_oam = oam_by_frame.get(other, (None, None))
+        if ares_oam is None and unko_oam is None:
+            aggregate['oam_unavailable_frames'] += 1
+        ares_height, ares_enabled = frame_mode(
+            modes.get('ares') if modes else None, other, override)
+        unko_height, unko_enabled = frame_mode(
+            modes.get('unko') if modes else None, other + 1, override)
+        sources = []
+        if ares_oam is not None:
+            sources.append((ares_oam, ares_height, ares_enabled, 2))
+        if unko_oam is not None:
+            sources.append((unko_oam, unko_height, unko_enabled, 0))
+        sprite_rows = build_sprite_rows(sources)
+        result = compare_frame(ours_frame, ref_frame, sprite_rows, mask)
+        aggregate['frames'] += 1
+        aggregate['total'] += result['total']
+        aggregate['uncorrected_matches'] += result['uncorrected_matches']
+        aggregate['corrected_matches'] += result['corrected_matches']
+        aggregate['residual'] += result['residual']
+        aggregate['sprite_pixels'] += masked_pixel_count(sprite_rows)
+        if ares_height == SPRITE_16 or unko_height == SPRITE_16:
+            aggregate['sprite16_frames'] += 1
+        aggregate['pairs'].update(result['pairs'])
+        for key, value in (('rows', result['residual_rows']),
+                           ('cols', result['residual_cols'])):
+            if value is None:
+                continue
+            current = aggregate[key]
+            if current is None:
+                aggregate[key] = list(value)
+            else:
+                current[0] = min(current[0], value[0])
+                current[1] = max(current[1], value[1])
+    if not aggregate['frames']:
+        raise RuntimeError('no steady frames to compare')
+    aggregate['excluded_frames'] = excluded
+    return aggregate
+
+
 def read_titles_file(path):
     with open(path) as handle:
         return [line.strip() for line in handle if line.strip()]
@@ -636,77 +719,16 @@ def scan_title(title, args, by_title, by_sha):
             row['oam_fallback'] = oam_fallback
         override = args.sprite_height if args.sprite_height in (8, 16) else None
         mask = PAL_MASK if region == 'PAL' else None
-        aggregate = {
-            'frames': 0,
-            'total': 0,
-            'uncorrected_matches': 0,
-            'corrected_matches': 0,
-            'residual': 0,
-            'sprite_pixels': 0,
-            'sprite16_frames': 0,
-            'oam_unavailable_frames': 0,
-            'pairs': collections.Counter(),
-            'rows': None,
-            'cols': None,
-        }
-        in_prefix = True
-        excluded = 0
-        for index in range(args.steady_start, args.frames):
-            other = index + frame_shift
-            if not 0 <= other < ref_frames:
-                continue
-            ours_frame = ours[index * PIXELS:(index + 1) * PIXELS]
-            ref_frame = ref[other * PIXELS:(other + 1) * PIXELS]
-            if in_prefix:
-                if is_uniform(ours_frame, mask) and is_uniform(ref_frame, mask):
-                    anchor = mask[0] if mask is not None else 0
-                    if ours_frame[anchor] != ref_frame[anchor]:
-                        excluded += 1
-                        continue
-                else:
-                    in_prefix = False
-            ares_oam, unko_oam = oam_by_frame.get(other, (None, None))
-            if ares_oam is None and unko_oam is None:
-                aggregate['oam_unavailable_frames'] += 1
-            ares_height, ares_enabled = frame_mode(
-                modes.get('ares'), other, override)
-            unko_height, unko_enabled = frame_mode(
-                modes.get('unko'), other + 1, override)
-            sources = []
-            if ares_oam is not None:
-                sources.append((ares_oam, ares_height, ares_enabled, 2))
-            if unko_oam is not None:
-                sources.append((unko_oam, unko_height, unko_enabled, 0))
-            sprite_rows = build_sprite_rows(sources)
-            result = compare_frame(ours_frame, ref_frame, sprite_rows, mask)
-            aggregate['frames'] += 1
-            aggregate['total'] += result['total']
-            aggregate['uncorrected_matches'] += result['uncorrected_matches']
-            aggregate['corrected_matches'] += result['corrected_matches']
-            aggregate['residual'] += result['residual']
-            aggregate['sprite_pixels'] += masked_pixel_count(sprite_rows)
-            if ares_height == SPRITE_16 or unko_height == SPRITE_16:
-                aggregate['sprite16_frames'] += 1
-            aggregate['pairs'].update(result['pairs'])
-            for key, value in (('rows', result['residual_rows']),
-                               ('cols', result['residual_cols'])):
-                if value is None:
-                    continue
-                current = aggregate[key]
-                if current is None:
-                    aggregate[key] = list(value)
-                else:
-                    current[0] = min(current[0], value[0])
-                    current[1] = max(current[1], value[1])
-        if not aggregate['frames']:
-            raise RuntimeError('no steady frames to compare')
+        aggregate = measure_frame_pairs(
+            ours, ref, frame_shift, ref_frames, mask,
+            args.steady_start, args.frames, modes, oam_by_frame, override)
         if aggregate['oam_unavailable_frames'] == aggregate['frames']:
             raise RuntimeError(
                 'OAM could not be obtained at the dma_done point for any '
                 'steady frame (no $4014 transfer?)')
         row.update({
             'scored_frames': aggregate['frames'],
-            'excluded_frames': excluded,
+            'excluded_frames': aggregate['excluded_frames'],
             'compared_pixels': aggregate['total'],
             'uncorrected_pct': _pct(aggregate['uncorrected_matches'],
                                     aggregate['total']),

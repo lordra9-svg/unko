@@ -218,6 +218,58 @@ class CompareTests(unittest.TestCase):
         self.assertIn((5, 9), result['pairs'])
 
 
+class MeasureFramePairsTests(unittest.TestCase):
+    def _pair(self, ours, ref, shift=0, frames=1):
+        seq_ours = array('H')
+        seq_ref = array('H')
+        for _ in range(frames):
+            seq_ours.extend(ours)
+            seq_ref.extend(ref)
+        return seq_ours, seq_ref
+
+    def test_no_oam_still_scores_as_uncorrected(self):
+        ours = blank()
+        ref = blank()
+        fill(ours, 0, 60, 0, 40, 1)
+        fill(ref, 0, 60, 0, 40, 1)
+        seq_ours, seq_ref = self._pair(ours, ref)
+        result = aware.measure_frame_pairs(
+            seq_ours, seq_ref, 0, 1, REGION, 0, 1, None,
+            {0: (None, None)})
+        self.assertEqual(result['frames'], 1)
+        self.assertEqual(result['oam_unavailable_frames'], 1)
+        self.assertEqual(result['corrected_matches'],
+                         result['uncorrected_matches'])
+
+    def test_sprite_pixels_are_corrected_with_both_oam_sources(self):
+        ours = blank()
+        ref = blank()
+        fill(ours, 0, 60, 0, 40, 1)
+        fill(ref, 0, 60, 0, 40, 1)
+        fill(ours, 10, 18, 10, 18, 5)
+        fill(ref, 12, 20, 10, 18, 5)
+        oam = oam_with((10, 9, 0x00, 0x00))
+        seq_ours, seq_ref = self._pair(ours, ref)
+        result = aware.measure_frame_pairs(
+            seq_ours, seq_ref, 0, 1, REGION, 0, 1, None,
+            {0: (oam, oam)})
+        self.assertEqual(result['corrected_matches'], result['total'])
+        self.assertEqual(result['oam_unavailable_frames'], 0)
+        self.assertLess(result['uncorrected_matches'], result['total'])
+
+    def test_missing_oam_frame_is_counted_but_not_dropped(self):
+        ours = blank()
+        ref = blank()
+        fill(ours, 0, 60, 0, 40, 1)
+        fill(ref, 0, 60, 0, 40, 1)
+        seq_ours, seq_ref = self._pair(ours, ref, frames=2)
+        result = aware.measure_frame_pairs(
+            seq_ours, seq_ref, 0, 2, REGION, 0, 2, None,
+            {0: (None, None)})
+        self.assertEqual(result['frames'], 2)
+        self.assertEqual(result['oam_unavailable_frames'], 2)
+
+
 class MiscTests(unittest.TestCase):
     def test_empty_sprite_mask_compares_every_region_pixel(self):
         rows = aware.build_sprite_rows([])

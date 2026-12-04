@@ -4,7 +4,11 @@ No ROMs, ares, or subprocesses: every case exercises the pure record-building
 logic directly.
 """
 
+import json
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 import rerun_index
 
@@ -123,6 +127,115 @@ class OracleEnvTests(unittest.TestCase):
         for region in ('DENDY', 'PAL', 'NTSC', None, ''):
             with self.subTest(region=region):
                 self.assertNotIn('ARES_REGION', rerun_index.oracle_env(region))
+
+
+def aggregate(corrected_matches, total, frames=90, unavailable=0):
+    return {
+        'frames': frames,
+        'total': total,
+        'uncorrected_matches': total,
+        'corrected_matches': corrected_matches,
+        'oam_unavailable_frames': unavailable,
+    }
+
+
+class MergeSpriteAwareTests(unittest.TestCase):
+    def test_pal_row_uses_the_corrected_score(self):
+        metrics = {'video_pct': 99.0918, 'index_shift': 0}
+        result = rerun_index.merge_sprite_aware(
+            metrics, 'PAL', aggregate(1000, 1000))
+        self.assertEqual(result['video_pct'], 100.0)
+        self.assertEqual(result['uncorrected_video_pct'], 99.0918)
+        self.assertIs(result['sprite_aware'], True)
+
+    def test_ntsc_row_is_untouched_and_gains_no_keys(self):
+        metrics = {'video_pct': 100.0, 'index_shift': -2}
+        before = dict(metrics)
+        result = rerun_index.merge_sprite_aware(
+            metrics, 'NTSC', aggregate(1000, 1000))
+        self.assertIs(result, metrics)
+        self.assertEqual(result, before)
+        self.assertNotIn('uncorrected_video_pct', result)
+        self.assertNotIn('sprite_aware', result)
+
+    def test_dendy_row_is_untouched(self):
+        metrics = {'video_pct': 98.5, 'index_shift': 1}
+        result = rerun_index.merge_sprite_aware(
+            metrics, 'DENDY', aggregate(1000, 1000))
+        self.assertEqual(result, {'video_pct': 98.5, 'index_shift': 1})
+
+    def test_pal_row_records_the_uncorrected_provenance(self):
+        metrics = {'video_pct': 99.1145}
+        result = rerun_index.merge_sprite_aware(
+            metrics, 'PAL', aggregate(9998, 10000))
+        self.assertEqual(result['uncorrected_video_pct'], 99.1145)
+        self.assertEqual(result['video_pct'], 99.98)
+        self.assertTrue(result['sprite_aware'])
+
+    def test_pal_row_with_no_oam_still_scores(self):
+        # The score falls back to the uncorrected one and says why, instead
+        # of raising for a title whose $4014 transfer cannot be sampled.
+        metrics = {'video_pct': 99.5}
+        result = rerun_index.merge_sprite_aware(
+            metrics, 'PAL', aggregate(9950, 10000, unavailable=90))
+        self.assertEqual(result['video_pct'], 99.5)
+        self.assertEqual(result['uncorrected_video_pct'], 99.5)
+        self.assertEqual(result['sprite_aware_oam'], 'unavailable')
+        self.assertTrue(result['sprite_aware'])
+
+    def test_frame_boundary_fallback_is_recorded(self):
+        metrics = {'video_pct': 99.0}
+        result = rerun_index.merge_sprite_aware(
+            metrics, 'PAL', aggregate(9990, 10000),
+            oam_fallback='frame-boundary OAM')
+        self.assertEqual(result['sprite_aware_oam'], 'frame-boundary OAM')
+
+    def test_empty_aggregate_leaves_the_plain_score(self):
+        metrics = {'video_pct': 99.0}
+        result = rerun_index.merge_sprite_aware(
+            metrics, 'PAL', {'total': 0, 'frames': 0})
+        self.assertEqual(result, {'video_pct': 99.0})
+
+
+class SpriteFieldsOnFailureTests(unittest.TestCase):
+    def test_failed_ntsc_record_gains_no_sprite_fields(self):
+        record = rerun_index.build_record(
+            base_record(), {'status': 'error', 'error': 'x'})
+        self.assertNotIn('uncorrected_video_pct', record)
+        self.assertNotIn('sprite_aware', record)
+        self.assertNotIn('sprite_aware_oam', record)
+
+    def test_failed_pal_record_nulls_the_corrected_score(self):
+        base = base_record()
+        base.update({'video_pct': 99.0, 'uncorrected_video_pct': 99.0,
+                     'sprite_aware': True, 'sprite_aware_oam': 'unavailable'})
+        record = rerun_index.build_record(
+            base, {'status': 'error', 'error': 'x'})
+        self.assertIsNone(record['uncorrected_video_pct'])
+        self.assertNotIn('sprite_aware', record)
+        self.assertNotIn('sprite_aware_oam', record)
+
+
+class TargetTitlesTests(unittest.TestCase):
+    def test_titles_file_matches_whole_titles_only(self):
+        rows = [
+            {'title': 'Foo (Europe)'},
+            {'title': 'Foo (Europe) (Virtual Console)'},
+            {'title': 'Bar'},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = os.path.join(directory, 'ledger.jsonl')
+            with open(ledger, 'w') as handle:
+                for row in rows:
+                    handle.write(json.dumps(row) + '\n')
+            titles = os.path.join(directory, 'titles.txt')
+            with open(titles, 'w') as handle:
+                handle.write('Foo (Europe)\nMissing (Europe)\n')
+            argv = ['rerun_index.py', '--titles-file=' + titles]
+            with mock.patch.object(rerun_index, 'LEDGER', ledger), \
+                    mock.patch.object(rerun_index.sys, 'argv', argv):
+                result = rerun_index.target_titles('', False, None)
+        self.assertEqual(result, ['Foo (Europe)'])
 
 
 if __name__ == '__main__':
