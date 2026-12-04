@@ -7,18 +7,18 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - NES archives: **7101**
 - Measured: **7047**
 - Measured with the palette-index metric: **2984**
-- Below 100% by the relevant ares metric: **291**
+- Below 100% by the relevant ares metric: **256**
 - Ignored tagged dumps below 100%: **1811**
 - No measurement / oracle error: **35**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **326**
+- Total needing attention: **291**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 1 |
 | 50-90% | 2 |
-| 90-99% | 57 |
-| 99-100% | 231 |
+| 90-99% | 23 |
+| 99-100% | 230 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -31,7 +31,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 87.27% | index | Ice Hockey (Europe) (Virtual Console) |
 | 92.59% | index | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) |
 | 92.73% | index | Super Mario Bros. + Duck Hunt (USA) |
-| 93.11% | index | Elite (Europe) (En,Fr,De) |
+| 93.12% | index | Elite (Europe) (En,Fr,De) |
 | 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.17% | index | Dynamite Bowl (Japan) (Rev 1) |
 | 93.65% | index | Thexder (Japan) |
@@ -46,36 +46,36 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 95.81% | index | Yoshi (USA) |
 | 95.83% | index | America Daitouryou Senkyo (Japan) |
 | 96.81% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
-| 96.86% | index | NES Open Tournament Golf (Europe) |
-| 97.35% | index | Bubble Bobble (Europe) |
-| 97.35% | index | Bubble Bobble (Europe) (Virtual Console) |
 | 97.41% | index | Tenka no Goikenban - Mito Koumon (Japan) |
-| 97.59% | index | Legend of Zelda, The (Europe) |
-| 97.59% | index | Legend of Zelda, The (Europe) (Rev 1) |
-| 97.59% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
 | 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
-| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 2) (Virtual Console) |
-| 97.66% | index | Zelda II - The Adventure of Link (Europe) |
-| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 1) |
-| 97.66% | index | Zelda II - The Adventure of Link (Europe) (Rev 2) |
-| 97.73% | index | Isolated Warrior (Europe) |
-| 97.84% | index | Wrath of the Black Manta (Europe) |
-| 97.86% | index | Kick Off (Europe) |
-| 97.86% | index | Kick Off (Europe) (En,Fr,De,It,Nl) |
-| 97.93% | index | Spy vs Spy (Europe) |
-| 97.98% | index | Dragon Ball - Le Secret du Dragon (France) |
-| 97.98% | index | Dragon Ball - Le Secret du Dragon (France) (Rev 1) |
-| 98.22% | index | Anticipation (Europe) |
-| 98.23% | index | Castlevania (Europe) |
-| 98.33% | index | Eric Cantona Football Challenge - Goal! 2 (Europe) |
-| 98.55% | index | Racket Attack (Europe) |
-| 98.58% | index | Castlevania III - Dracula's Curse (Europe) |
-| 98.58% | index | Castlevania III - Dracula's Curse (Europe) (Wii Virtual Console) |
+| 97.83% | index | NES Open Tournament Golf (Europe) |
 | 98.60% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) |
-| 98.62% | index | Banana Prince (Germany) |
-| 98.65% | index | Goal! (Europe) |
-| 98.65% | index | Double Dribble (Europe) |
-| 98.67% | index | Alfred Chicken (Europe) |
+| 98.76% | index | Flying Hero (Japan) |
+| 98.76% | index | Flying Hero (Japan) (En) |
+| 99.16% | index | Ninja JaJaMaru's Big Adventure (USA) (Retro-Bit Generations) |
+| 99.19% | index | Digital Devil Story - Megami Tensei (Japan) |
+| 99.19% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) |
+| 99.19% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) (Namcot Collection) |
+| 99.28% | index | Robin Hood - Prince of Thieves (USA) |
+| 99.28% | index | Robin Hood - Prince of Thieves (USA) (Rev 1) |
+| 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) |
+| 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) (Namcot Collection) |
+| 99.46% | index | Hyper Olympic (Japan) (En) (Genteiban!) |
+| 99.46% | index | Hyper Olympic (Japan) (Genteiban!) |
+| 99.46% | index | Super Spy Hunter (USA) |
+| 99.51% | index | Battle Formula (Japan) |
+| 99.51% | index | Battle Formula (Japan) (En) |
+| 99.52% | index | Super Spy Hunter (Europe) |
+| 99.54% | index | Burai Fighter (Europe) |
+| 99.57% | index | Castlevania III - Dracula's Curse (Europe) |
+| 99.57% | index | Castlevania III - Dracula's Curse (Europe) (Wii Virtual Console) |
+| 99.66% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
+| 99.67% | index | Air Fortress (Europe) |
+| 99.67% | index | Lemmings (Europe) |
+| 99.69% | index | Legend of Zelda, The (Europe) |
+| 99.69% | index | Legend of Zelda, The (Europe) (Rev 1) |
+| 99.71% | index | NES Open Tournament Golf (Europe) (Virtual Console) |
+| 99.71% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
 
 ## No measurement / oracle errors
 
