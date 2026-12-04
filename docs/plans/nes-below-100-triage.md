@@ -2657,3 +2657,31 @@ to the pixel after DuckTales, Silent Service and Bubble Bobble.
 narrower than a sprite cluster, so there is a second cause on this row that has not been identified. It is the
 first sampled 99-100 row where the PAL artefact does not account for the whole difference, and therefore the
 most promising remaining NTSC-and-PAL candidate for a real defect.
+## Jetsons (Europe): OAM X differs by +8 on five sprites, with CHR and CIRAM identical (2026-12-03)
+
+Frame-50 dumps, PAL:
+
+    CHR      identical (beb53f75)
+    CIRAM    identical (bcd4eaee)
+    OAM      11 bytes differ, and every one is an **X** byte (index % 4 == 3)
+
+    sprite 0    X  unko 88  ares 80   (+8)
+    sprite 1    X  unko 96  ares 88   (+8)
+    sprite 2    X  unko 104 ares 96   (+8)
+    sprite 3    X  unko 112 ares 104  (+8)
+    sprite 4    X  unko 120 ares 112  (+8)
+
+So the Y, tile and attribute bytes all agree; five sprites sit **one tile (8 px) further right** in unko.
+
+Rendered, 718 masked pixels differ at frame 50; 321 (44.7%) fall inside a sprite rectangle computed from
+unko's OAM and 397 outside (rows 34-176, cols 86-141). That split is not yet meaningful, because with the
+sprite X values displaced by 8 the rectangles themselves are displaced - the same pixels would be
+'outside' one set and 'inside' the other.
+
+**Why this matters:** unlike Silent Service, DuckTales, Bubble Bobble and Athletic World, Jetsons' PPU memory
+does **not** all match - OAM genuinely differs - so the PAL sprite-countdown artefact cannot be the whole
+story here, consistent with the earlier measurement that only 54.9% of its differing pixels matched at +2.
+
+Next step for this row: compare frame-state WRAM at frame 50 (the method that settled Silent Service). If
+WRAM matches, the DMA source is the same and a +8 OAM X must come from the DMA or the OAM write path; if
+WRAM differs, it is the game's sprite table and therefore game logic.
