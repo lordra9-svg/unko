@@ -2773,3 +2773,34 @@ a threshold artefact is plausible, so it should be read as 'not explained' rathe
 Next: work the unexplained list top-down. Castelian's 1.1M px is the largest single difference in the
 campaign and it is not the oracle; Total Recall's 0% at every offset suggests a rendering failure rather
 than a shift.
+## Interrupt acceptance: diagnosed, and the last variant is gate-incompatible (2026-12-04)
+
+**Diagnosis (Castelian, aligned from `vblank_set`, offset verified):**
+
+    unko   trace 125417  (241,1) vblank_set + nmi_assert   -> NMI accepted 125419, after STA $2007
+    ares   trace 125419  (241,0) vblank_set, (241,2) nmi_assert -> accepted 125421, after INY
+
+- The CPU acceptance rules are **equivalent**: unko latches a 0->1 edge in `sample_cycle` and services it after
+  `execute()`; ares sets `io.nmiPending` on the same edge and takes it at the next instruction boundary. Both
+  have a 2-cycle edge->accept latency, so the CPU contributes **0** cycles of the delta.
+- The 2-cycle delta is entirely the **PPU NMI-line phase**: unko raises the flag and the line on the same dot;
+  ares raises the flag at (241,0) and the line at (241,2). unko's PPU also runs 1-2 CPU cycles ahead, so the
+  edge crosses an instruction boundary - a different accepted instruction, not a lost or spurious interrupt.
+- 11 `nmi_assert` <-> 11 sequences on unko, 12 <-> 12 on ares: no missed or extra edge.
+
+**The last untested variant is now measured and rejected.** Every previous lever moved the flag too, so the
+line-only lag (flag left at dot 1, line moved to dot 3) was the one arrangement not yet tried - it is ares' own
+shape. It fails the gate at both candidate values:
+
+    nmi_line_dot = 3   vbl_nmi_disable F8 03   (2 dots after the flag)
+    nmi_line_dot = 7   vbl_nmi_disable F8 03   (6 dots, i.e. the literal 2 CPU cycles)
+    baseline dot 1     F8 01, all ROMs pass
+
+`vbl_nmi_disable` rejects any positive line lag, so no further dot value is worth gating. The reason is
+structural: unko's flag sits at dot 1 rather than ares' dot 0, so a 2-dot line lag crosses into the next CPU
+cycle and becomes CPU-visible, whereas ares' 2-dot lag stays inside one.
+
+**Conclusion:** the interrupt class is closed for the same reason as the phase class - the departure is the
+PPU/CPU phase, and every lever that moves it (flag dot, line dot, interleave, hold model) breaks the
+authoritative ROMs. Combined with the PAL scan (95 of 154 PAL rows oracle-capped), the remaining
+`unexplained` list is dominated by rows whose cause is this phase.
