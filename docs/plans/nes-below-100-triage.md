@@ -3187,3 +3187,32 @@ window excluded.
 This is the second time a screen result was an artefact rather than a defect (the first was the write-log
 count asymmetry), and both were caught by checking the surrounding context rather than trusting the first
 differing row.
+## Retraction: the OAM-DMA parity 'defect' was a trace-offset artefact (2026-12-04)
+
+I reported that unko's `$4014` stall was one CPU cycle short (513 vs ares' 514 on an odd write cycle) and
+started a fix. That conclusion does not hold.
+
+**The flaw in the measurement.** `CpuCycleTrace::begin_cycle` stores `cycle_count - base_cycle`, where
+`base_cycle` is captured at the first instruction, while `step_dma` uses the **absolute** `self.cycle_count`.
+The trace is therefore shifted by a constant, and the builder measured that shift at **7 cycles**. Seven is
+odd, so **parity in trace numbers is the inverse of parity in absolute cycles**. Every odd/even inference I
+drew from trace line numbers - including 'odd writes stall 513, even stall 514' - was inverted.
+
+**And the fix changed nothing.** The OAM branch now keys off `cycle_count & 1` instead of the `phase` latch,
+and the post-fix `America Daitouryou` cycle trace is **byte-identical** to the pre-fix trace. A change that
+should alter DMA length produced an identical run, which is the signature of a non-defect rather than a fix.
+
+**What is actually true:** unko's DMA length already follows the hardware rule (513 on even, 514 on odd in
+absolute cycles - the trace offset is what made it look inverted). There is no one-cycle DMA defect to fix,
+and the 'one cycle apart' divergence I saw at cycles 87,487/87,488 is a trace-numbering artefact of the same
+kind.
+
+**Method finding that outlives the retraction:** any cycle-number comparison between engines must account for
+the trace's `base_cycle` offset. It was already known that ares logs post-instruction PCs and omits dummy
+reads; this adds that unko's cycle numbers are base-relative and that the offset (7) is odd, which silently
+inverts parity arguments. That belongs in the tooling notes before anyone else reasons about odd/even cycle
+behaviour from a trace.
+
+**Action:** the uncommitted parity change and its harness edit are discarded, not committed. This is the
+second lead this session retracted after context-checking (the first was the `$2002` write-log asymmetry), and
+both were caught before landing.
