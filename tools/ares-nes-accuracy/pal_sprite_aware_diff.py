@@ -11,13 +11,9 @@ below 100 (95 of 154 rows are >=95% explained by +2 - see
 ``pal_artefact_scan.py``).
 
 This tool measures the difference that remains after correcting each pixel by
-the rule the artefact actually follows:
-
-* a pixel inside a visible sprite rectangle is compared against ares two
-  columns to the right;
-* every other pixel is compared at the same column.
-
-Only a pixel that *differs* at offset 0 is re-checked at +2.  A pixel that
+the rule the artefact actually follows: a pixel that differs at offset 0 and
+falls inside a visible sprite rectangle is re-checked against ares two columns
+to the right; every other pixel is compared at the same column.  A pixel that
 already agrees is left alone: sprite rectangles also cover transparent and
 occluded pixels, and rewriting an agreeing background pixel as if it were a
 sprite would invent a difference that the artefact does not cause.
@@ -287,17 +283,18 @@ def cache_root(cache_dir, title):
     return os.path.join(cache_dir, scan.slug(title))
 
 
-def oam_path(root, engine, frame):
-    return os.path.join(root, 'oam', engine, f'{frame:03d}.oam')
+def oam_path(root, engine, frame, point='dma_done'):
+    suffix = '' if point == 'dma_done' else f'.{point}'
+    return os.path.join(root, 'oam', engine, f'{frame:03d}{suffix}.oam')
 
 
 def frame_state_path(root, engine):
     return os.path.join(root, f'frame-state-{engine}.bin')
 
 
-def read_cached_oam(root, engine, frame):
+def read_cached_oam(root, engine, frame, point='dma_done'):
     """Return cached OAM bytes, None for a cached no-DMA frame, or NOT_CACHED."""
-    path = oam_path(root, engine, frame)
+    path = oam_path(root, engine, frame, point)
     if os.path.isfile(path):
         try:
             with open(path, 'rb') as handle:
@@ -310,8 +307,8 @@ def read_cached_oam(root, engine, frame):
     return NOT_CACHED
 
 
-def write_cached_oam(root, engine, frame, oam):
-    path = oam_path(root, engine, frame)
+def write_cached_oam(root, engine, frame, oam, point='dma_done'):
+    path = oam_path(root, engine, frame, point)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if oam is None:
         open(path + '.missing', 'wb').close()
@@ -341,18 +338,23 @@ def capture_ares_oam(rom, region, frame, workdir, timeout):
     return read_oam(dump)
 
 
-def capture_unko_oam(rom, region, frame, workdir, timeout):
+def capture_unko_oam(rom, region, frame, workdir, timeout,
+                     point='dma_done'):
     """Capture unko's OAM for the transfer at ares frame *frame*.
 
     The unko completed-frame counter is one ahead at the same intra-frame
     transfer, so ares frame *frame* is unko dump label *frame+1*.  Reaching
     that label needs one more completed frame than the label itself.
+
+    ``point='frame'`` is the fallback for a title that never issues ``$4014``:
+    it samples the completed-frame boundary instead of a DMA completion.  That
+    is not a matched intra-frame point, so its row is marked as a fallback.
     """
     dump = os.path.join(workdir, 'unko.bin')
     trace = os.path.join(workdir, 'unko.trace')
     env = os.environ.copy()
     env['UNKO_PPU_DUMP'] = dump
-    env['UNKO_PPU_DUMP_POINT'] = 'dma_done'
+    env['UNKO_PPU_DUMP_POINT'] = point
     env['UNKO_PPU_DUMP_FRAME'] = str(frame + 1)
     command = [os.environ.get('UNKO_BIN') or UNKO, 'trace', rom,
                '--frames', str(frame + 2), '--out', trace, '--no-state']
@@ -363,14 +365,15 @@ def capture_unko_oam(rom, region, frame, workdir, timeout):
     return read_oam(dump)
 
 
-def capture_engine_oam(engine, rom, region, frame, args):
+def capture_engine_oam(engine, rom, region, frame, args,
+                       point='dma_done'):
     workdir = tempfile.mkdtemp(prefix=f'pal-oam-{engine}-', dir=args.tmp)
     try:
         if engine == 'ares':
             return capture_ares_oam(rom, region, frame, workdir,
                                     args.capture_timeout)
         return capture_unko_oam(rom, region, frame, workdir,
-                                args.capture_timeout)
+                                args.capture_timeout, point)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -501,6 +504,55 @@ def ensure_oam(root, rom, region, frames, args):
     return resolved, stats
 
 
+def ensure_frame_fallback(root, rom, region, frames, args):
+    """Fallback OAM for a title that never issues ``$4014``.
+
+    The matched ``dma_done`` point cannot sample OAM when the game writes
+    ``$2004`` directly.  This captures unko's completed-frame boundary state
+    and returns it for both mask sources; the caller records the caveat.  It
+    is deliberately a per-title fallback, not the normal path.
+    """
+    stats = {'captured': 0, 'cached': 0, 'missing': 0, 'failed': 0,
+             'point': 'frame'}
+    pending = []
+    for frame in frames:
+        cached = read_cached_oam(root, 'unko', frame, point='frame')
+        if cached is NOT_CACHED:
+            pending.append(frame)
+        else:
+            stats['cached'] += 1
+    if pending:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=args.oam_jobs) as pool:
+            futures = {
+                pool.submit(capture_engine_oam, 'unko', rom, region, frame,
+                            args, 'frame'): frame
+                for frame in pending
+            }
+            for future in concurrent.futures.as_completed(futures):
+                frame = futures[future]
+                try:
+                    oam = future.result()
+                except (OSError, subprocess.SubprocessError):
+                    stats['failed'] += 1
+                    continue
+                write_cached_oam(root, 'unko', frame, oam, point='frame')
+                if oam is None:
+                    stats['missing'] += 1
+                else:
+                    stats['captured'] += 1
+    resolved = {}
+    last = None
+    for frame in frames:
+        value = read_cached_oam(root, 'unko', frame, point='frame')
+        if value is NOT_CACHED or value is None:
+            value = last
+        if value is not None:
+            last = value
+        resolved[frame] = (value, value)
+    return resolved, stats
+
+
 def read_titles_file(path):
     with open(path) as handle:
         return [line.strip() for line in handle if line.strip()]
@@ -563,11 +615,25 @@ def scan_title(title, args, by_title, by_sha):
         root = cache_root(args.cache, title)
         modes = ensure_frame_states(root, rom, region, args.frames, args)
         oam_by_frame, oam_stats = ensure_oam(root, rom, region, frames, args)
+        oam_fallback = None
+        if all(ares is None and unko is None
+               for ares, unko in oam_by_frame.values()):
+            fallback, fallback_stats = ensure_frame_fallback(
+                root, rom, region, frames, args)
+            if any(value is not None
+                   for pair in fallback.values() for value in pair):
+                oam_by_frame = fallback
+                oam_fallback = ('unko frame-boundary OAM; the title issues '
+                                'no $4014 DMA, so the dma_done point is not '
+                                'available')
+                oam_stats = fallback_stats
         row['frame_state'] = {
             engine: ('ok' if value is not None else 'unavailable')
             for engine, value in modes.items()
         }
         row['oam_capture'] = oam_stats
+        if oam_fallback:
+            row['oam_fallback'] = oam_fallback
         override = args.sprite_height if args.sprite_height in (8, 16) else None
         mask = PAL_MASK if region == 'PAL' else None
         aggregate = {
