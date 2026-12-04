@@ -17,7 +17,7 @@ line.
 
 Each variable below is enumerated from the patch itself, not from memory.
 
-Note on the set: the patch actually contains 22 unique `getenv()` names.
+Note on the set: the patch actually contains 23 unique `getenv()` names.
 Two variables expected by the original brief, `ARES_WINREAD_LOG` and
 `ARES_IO_LOG`, are **not** present in this patch; the CHR/CIRAM/PPU dump and
 frame variables are present but were not in the expected list. Note also that the
@@ -117,20 +117,35 @@ handle: everything goes to the `ARES_WRITE_LOG` path when both are set.
 - Question: what is the full nametable RAM contents at a chosen frame?
 
 ### `ARES_PPU_DUMP`
-- `ares/fc/ppu/ppu.cpp` `PPU::frame` (frame selected by `ARES_PPU_DUMP_FRAME`, default 30):
+- `ares/fc/ppu/ppu.cpp` `PPU::frame` (frame selected by `ARES_PPU_DUMP_FRAME`, default 30),
+  or `PPU::oamDmaEvent` when `ARES_PPU_DUMP_POINT=dma_done`:
   binary file, 10,496 bytes in this order:
   - 8192 bytes of CHR (all eight pattern-table pages, via `cartridge.readCHR`);
   - 2048 bytes of CIRAM (the physical nametable RAM page);
   - 256 bytes of primary OAM.
-- Question: what is the full PPU memory state at a frame boundary, byte for
+- `ARES_PPU_DUMP_POINT` selects where the dump samples. Unset or `frame` is
+  the original completed-frame boundary in `PPU::frame`. `dma_done` writes it
+  from `PPU::oamDmaEvent` on the cycle the selected frame's 256-byte `$4014`
+  copy lands its last byte, so OAM is the page the game just transferred rather
+  than a later boundary state.
+- Question: what is the full PPU memory state at a chosen point, byte for
   byte, so a render mismatch can be localised to memory state versus rendering?
 - Companion `UNKO_PPU_DUMP` / `UNKO_PPU_DUMP_FRAME`: unko writes the same layout
-  from `System::run_frame` after the selected completed frame. Both dumps are
-  off unless their path variable is set. ares records frame index
-  `aresDbgFrame - 1`, the same index `ARES_FRAME_STATE` uses, so pick the pair
-  with the same frame alignment as the frame-state records and confirm it on a
-  frame whose CHR upload has settled (the two hooks sit at slightly different
-  points inside the boundary, so the matching index can differ by one or two).
+  from `System::run_frame` after the selected completed frame (point `frame`),
+  or from the `$4014` completion hook (point `dma_done`). Both dumps are off
+  unless their path variable is set. For the `frame` point ares records frame
+  index `aresDbgFrame - 1`, the same index `ARES_FRAME_STATE` uses, so pick the
+  pair with the same frame alignment as the frame-state records and confirm it
+  on a frame whose CHR upload has settled (the two hooks sit at slightly
+  different points inside the boundary, so the matching index can differ by one
+  or two).
+- Frame label at `dma_done`: ares compares `aresDbgFrame` directly, which
+  during intra-frame work is still the frame being rendered (`n`). The unko
+  completed-frame counter is one ahead at the same transfer, so a matched
+  intra-frame dump pairs `ares FRAME=n` with `unko FRAME=n+1` --- e.g.
+  `ares f=48` and `unko f=49` are the same DMA transfer. This is why the
+  Gremlins/Jetsons OAM comparison shows zero differing bytes only when the
+  labels are offset by one.
 
 ### `ARES_PPU_WRITE_LOG` / `UNKO_PPU_WRITE_LOG`
 PPU-register write tracing, positioned at the PPU rather than on the CPU bus.

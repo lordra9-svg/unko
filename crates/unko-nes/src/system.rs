@@ -1910,17 +1910,59 @@ impl System {
         steps
     }
 
+    /// Which intra-frame point `UNKO_PPU_DUMP` samples.
+    ///
+    /// `frame` is the original completed-frame boundary. `dma_done` writes
+    /// the dump when the 256-byte `$4014` copy for the selected frame
+    /// completes, so the OAM bytes are the page the game just transferred
+    /// rather than whatever a boundary hook of a different engine happens to
+    /// see. Unknown or unset values keep the default.
+    ///
+    /// The counters are aligned differently at the two points. A matched ares
+    /// `dma_done` dump uses `ARES_PPU_DUMP_FRAME == UNKO_PPU_DUMP_FRAME - 1`
+    /// because the unko completed-frame counter is one ahead during the same
+    /// intra-frame transfer (unko `FRAME=49` is ares `FRAME=48`).
+    #[cfg(feature = "debug")]
+    fn ppu_dump_point_is_dma_done() -> bool {
+        matches!(
+            std::env::var("UNKO_PPU_DUMP_POINT").as_deref(),
+            Ok("dma_done")
+        )
+    }
+
     /// Writes a byte-for-byte PPU memory dump when `UNKO_PPU_DUMP` is set.
     ///
     /// Diagnostic only, and off unless the variable names a path. The named
     /// frame (`UNKO_PPU_DUMP_FRAME`, default 30) is selected by the completed
     /// frame counter, the same counter `--frame-state` records, so the dump
     /// lands on the same frame boundary as the ares `ARES_PPU_DUMP` probe.
-    /// Layout: 8192 bytes CHR, then the 2048-byte physical CIRAM page, then
-    /// 256 bytes OAM. CIRAM is `vram[0..0x800]`, the two physical pages a
-    /// horizontal/vertical mirroring board maps into `$2000-$2FFF`.
+    /// `UNKO_PPU_DUMP_POINT` selects that boundary (`frame`, the default) or
+    /// the completion of the selected frame's `$4014` OAM transfer
+    /// (`dma_done`). Layout: 8192 bytes CHR, then the 2048-byte physical
+    /// CIRAM page, then 256 bytes OAM. CIRAM is `vram[0..0x800]`, the two
+    /// physical pages a horizontal/vertical mirroring board maps into
+    /// `$2000-$2FFF`.
     #[cfg(feature = "debug")]
     fn maybe_dump_ppu_state(&self) {
+        if Self::ppu_dump_point_is_dma_done() {
+            return;
+        }
+        self.dump_ppu_state_if_selected();
+    }
+
+    /// Dump hook for the `dma_done` point, called from `step_dma` on the
+    /// cycle the selected frame's OAM transfer lands its 256th byte.
+    #[cfg(feature = "debug")]
+    fn maybe_dump_ppu_state_after_oam_dma(&self) {
+        if !Self::ppu_dump_point_is_dma_done() {
+            return;
+        }
+        self.dump_ppu_state_if_selected();
+    }
+
+    /// Writes the dump when the selected frame is the current one.
+    #[cfg(feature = "debug")]
+    fn dump_ppu_state_if_selected(&self) {
         let Some(path) = std::env::var_os("UNKO_PPU_DUMP") else {
             return;
         };
@@ -2837,6 +2879,8 @@ impl System {
                             ended = true;
                             self.ppu
                                 .oam_dma_event("done", (dma.page >> 8) as u8, dma.oam_start);
+                            #[cfg(feature = "debug")]
+                            self.maybe_dump_ppu_state_after_oam_dma();
                         }
                     } else if let Some(address) = dma.cpu_address {
                         let value = self.dma_read(address);

@@ -585,13 +585,14 @@ index f4d8b4a..facaef4 100644
 +  }
  }
 diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
-index 741f88b..8141acf 100644
+index 741f88b..6a034fa 100644
 --- a/ares/fc/ppu/ppu.cpp
 +++ b/ares/fc/ppu/ppu.cpp
-@@ -1,8 +1,71 @@
+@@ -1,8 +1,97 @@
 +#include <cstdarg>
 +#include <cstdio>
 +#include <cstdlib>
++#include <cstring>
  #include <fc/fc.hpp>
  
  namespace ares::Famicom {
@@ -625,13 +626,38 @@ index 741f88b..8141acf 100644
 +  std::fflush(f);
 +}
 +
++// Writes the diagnostic PPU image: 8 KiB CHR, 2 KiB CIRAM, 256 B OAM.
++// Shared by the frame-boundary and DMA-completion dump points so both keep
++// exactly the same layout.
++auto PPU::dumpPpuState() -> void {
++  if(auto fp = std::fopen(getenv("ARES_PPU_DUMP"), "wb")) {
++    for(u32 a = 0; a < 0x2000; a++) std::fputc(cartridge.readCHR(a), fp);
++    for(u32 a = 0; a < 0x800; a++) std::fputc(ciram[a], fp);
++    for(u32 a = 0; a < 0x100; a++) std::fputc(oam[a], fp);
++    std::fclose(fp);
++  }
++}
++
 +// Probe-only: the two `$4014` OAM-DMA events, the ares counterpart of unko's
 +// `ev=oamdma`. `page` is the source page and `oamAddr` the OAM address the
 +// transfer began at (it wraps back there after 256 writes, so the completion
 +// reports the same base).
++//
++// With ARES_PPU_DUMP_POINT=dma_done the dump is written here, on the cycle
++// the 256th byte lands, instead of at the frame boundary in PPU::frame(). The
++// selected frame is ARES_PPU_DUMP_FRAME; during frame index k aresDbgFrame
++// still equals k, so compare it directly (the frame-boundary hook runs after
++// the increment and therefore compares aresDbgFrame-1).
 +auto PPU::oamDmaEvent(const char* phase, n8 page, n8 oamAddr) -> void {
 +  aresPpuEventLog("ev=oamdma phase=%s page=%02X oam_addr=%02X",
 +    phase, (unsigned)page, (unsigned)oamAddr);
++  const char* point = getenv("ARES_PPU_DUMP_POINT");
++  if(!std::strcmp(phase, "done") && point && !std::strcmp(point, "dma_done")
++  && getenv("ARES_PPU_DUMP")) {
++    static int target = -1;
++    if(target < 0) { auto t = getenv("ARES_PPU_DUMP_FRAME"); target = t ? atoi(t) : 30; }
++    if((int)aresDbgFrame == target) dumpPpuState();
++  }
 +}
 +
 +// Env-gated NMI-line edge log: one line per transition of the level the PPU
@@ -660,7 +686,7 @@ index 741f88b..8141acf 100644
  #include "model.cpp"
  #include "memory.cpp"
  #include "render.cpp"
-@@ -55,6 +118,17 @@ auto PPU::step(u32 clocks) -> void {
+@@ -55,6 +144,17 @@ auto PPU::step(u32 clocks) -> void {
      if (var.blockingRead) --var.blockingRead;
      scrollTransferDelay();
  
@@ -678,7 +704,7 @@ index 741f88b..8141acf 100644
      if (enable() && io.ly == L - 1)
        cyclePrepareSpriteEvaluation();
  
-@@ -67,14 +141,20 @@ auto PPU::step(u32 clocks) -> void {
+@@ -67,14 +167,20 @@ auto PPU::step(u32 clocks) -> void {
      u32 vbs = vblankScanline();
      if(io.ly == vbs - 1 && io.lx ==   1) io.busAddress = var.address, cartridge.ppuAddressBus(io.busAddress);
      if(io.ly == vbs - 1 && io.lx == 340) io.nmiHold = 1;
@@ -703,7 +729,7 @@ index 741f88b..8141acf 100644
  
      Thread::step(rate());
      Thread::synchronize(cpu);
-@@ -95,6 +175,40 @@ auto PPU::scanline() -> void {
+@@ -95,6 +201,35 @@ auto PPU::scanline() -> void {
  
  auto PPU::frame() -> void {
    io.field++;
@@ -732,19 +758,14 @@ index 741f88b..8141acf 100644
 +  if(getenv("ARES_PPU_DUMP")) {
 +    static int target = -1;
 +    if(target < 0) { auto t = getenv("ARES_PPU_DUMP_FRAME"); target = t ? atoi(t) : 30; }
-+    if((int)(aresDbgFrame-1) == target) {
-+      if(auto fp = std::fopen(getenv("ARES_PPU_DUMP"), "wb")) {
-+        for(u32 a = 0; a < 0x2000; a++) std::fputc(cartridge.readCHR(a), fp);
-+        for(u32 a = 0; a < 0x800; a++) std::fputc(ciram[a], fp);
-+        for(u32 a = 0; a < 0x100; a++) std::fputc(oam[a], fp);
-+        std::fclose(fp);
-+      }
-+    }
++    const char* point = getenv("ARES_PPU_DUMP_POINT");
++    bool dmaDone = point && !std::strcmp(point, "dma_done");
++    if(!dmaDone && (int)(aresDbgFrame-1) == target) dumpPpuState();
 +  }
  
    if(screen->overscan()) {
      screen->setSize(283, displayHeight());
-@@ -106,6 +220,47 @@ auto PPU::frame() -> void {
+@@ -106,6 +241,47 @@ auto PPU::frame() -> void {
    }
  
    screen->frame();
@@ -793,23 +814,72 @@ index 741f88b..8141acf 100644
  }
  
 diff --git a/ares/fc/ppu/ppu.hpp b/ares/fc/ppu/ppu.hpp
-index cce60cb..c913ada 100644
+index cce60cb..1e15070 100644
 --- a/ares/fc/ppu/ppu.hpp
 +++ b/ares/fc/ppu/ppu.hpp
-@@ -33,6 +33,8 @@ struct PPU : Thread {
+@@ -33,6 +33,9 @@ struct PPU : Thread {
    auto main() -> void;
    auto step(u32 clocks) -> void;
  
 +  auto oamDmaEvent(const char* phase, n8 page, n8 oamAddr) -> void;
++  auto dumpPpuState() -> void;
 +
    auto scanline() -> void;
    auto frame() -> void;
  
+@@ -202,6 +205,11 @@ struct PPU : Thread {
+     BitRange<5,0,1> oamTempCounterTiming{&oamTempCounter};
+     // temp counter have 8 sprites
+     BitRange<5,2,4> oamTempCounterIndex{&oamTempCounter};
++
++    // Diagnostic only: primary-OAM index each secondary-OAM slot was copied
++    // from, 0xff for an empty slot. Filled by cycleSpriteEvaluation and read
++    // by the ARES_PPU_EVENT_LOG spriteline probe; rendering never reads it.
++    n8 soamIndex[8];
+   } sprite;
+ 
+   u32* output;
 diff --git a/ares/fc/ppu/render.cpp b/ares/fc/ppu/render.cpp
-index af50740..984f24f 100644
+index af50740..1ed29c0 100644
 --- a/ares/fc/ppu/render.cpp
 +++ b/ares/fc/ppu/render.cpp
-@@ -212,6 +212,10 @@ auto PPU::renderScanline() -> void {
+@@ -102,6 +102,7 @@ auto PPU::renderScanline() -> void {
+ 
+   //force clear sprite counter at start of each scanline
+   for(auto& id : latch.oamId) id = 64;
++  for(auto& index : sprite.soamIndex) index = 0xff;
+ 
+   //  1-256
+   for(u32 tile : range(32)) {
+@@ -150,6 +151,27 @@ auto PPU::renderScanline() -> void {
+     latch.oam[n].x    = soam[4 * n + 3];
+   }
+ 
++  // Secondary OAM is complete for the next line: log the window the same way
++  // unko's ev=spriteline does. Diagnostic only; the getenv guard keeps the
++  // formatting off the hot path when the probe is unset.
++  if(enable() && io.ly < 240 && getenv("ARES_PPU_EVENT_LOG")) {
++    char sel[128];
++    u32 length = 0;
++    u32 count = 0;
++    u32 zero = 0;
++    sel[0] = 0;
++    for(u32 n : range(8)) {
++      if(latch.oam[n].id == 64) continue;
++      if(sprite.soamIndex[n] == 0) zero = 1;
++      length += snprintf(sel + length, sizeof(sel) - length, "%s%02X:%02X:%02X:%02X",
++        count ? ";" : "", (unsigned)sprite.soamIndex[n],
++        (unsigned)latch.oam[n].tile, (unsigned)latch.oam[n].attr, (unsigned)latch.oam[n].x);
++      count++;
++    }
++    aresPpuEventLog("ev=spriteline y=%u n=%u sel=%s s0=%u",
++      (unsigned)io.ly, (unsigned)count, sel, (unsigned)zero);
++  }
++
+   //257-320
+   for(u32 sprite : range(8)) {
+     u32 nametable = loadCHR(0x2000 | (n12)var.address);
+@@ -212,6 +234,10 @@ auto PPU::renderScanline() -> void {
    //337-338
    loadCHR(0x2000 | (n12)var.address);
    bool skip = model->raster.oddFrameCycleSkip && enable() && io.field == 1 && io.ly == vlines() - 1;
@@ -820,7 +890,7 @@ index af50740..984f24f 100644
    step(2);
  
    //339
-@@ -223,6 +227,7 @@ auto PPU::renderScanline() -> void {
+@@ -223,6 +249,7 @@ auto PPU::renderScanline() -> void {
  
    //340
    if(!skip) step(1);
@@ -828,3 +898,17 @@ index af50740..984f24f 100644
  
    return scanline();
  }
+diff --git a/ares/fc/ppu/sprite.cpp b/ares/fc/ppu/sprite.cpp
+index 0593b0b..ef9efba 100644
+--- a/ares/fc/ppu/sprite.cpp
++++ b/ares/fc/ppu/sprite.cpp
+@@ -50,6 +50,9 @@ auto PPU::cycleSpriteEvaluation() -> void {
+ 
+         // first sprite evaluated should be treated as sprite zero
+         latch.oamId[sprite.oamTempCounterIndex] = (io.lx == 66) ? 0 : 1;
++        // oamMainCounter still points at the Y byte that was compared, so its
++        // sprite index is the primary-OAM source of this slot.
++        sprite.soamIndex[sprite.oamTempCounterIndex] = sprite.oamMainCounterIndex;
+       }
+       ++sprite.oamTempCounter;
+       if (++sprite.oamMainCounter == 0) sprite.oamMainCounterOverflow = true;
