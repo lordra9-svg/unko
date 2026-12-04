@@ -3014,3 +3014,29 @@ also the first with a genuinely open correctness question rather than a closed c
 
 NES Open Tournament Golf remains clean at boot - 465,460 cycles identical - so its difference starts later and
 needs a longer trace before it can be classified.
+## PRG-RAM fix: gate-clean, control-set clean, and flat (2026-12-04)
+
+`fix/no-prg-ram` (`03904bb4`) makes MMC1 boards with no declared PRG RAM return `0x00` at `$6000-$7FFF`, as
+ares does. Board evidence: Guerrilla War (Europe) is mapper 1, NES 2.0 byte 10 = 0x0, and ares' database says
+HVC-SXROM (MMC1B2) with Program and Character ROM only. The `$6000` read at cycle 60,226 now returns `00`
+instead of the byte the game wrote, matching ares, and the fail-before test fails on the base commit
+(`left: 96, right: 0`).
+
+**Control set (measured, against the fix binary):**
+
+    Zelda (USA) 100.000, Zelda Japan 100.000, Zelda II (USA) 99.9991, Zelda II Europe 97.6639
+    Metroid (USA) 100.000, Kid Icarus 100.000, Castlevania 100.000, Dragon Warrior 100.000
+    Final Fantasy 100.000, Contra 100.000, Kirby 100.000, Mega Man 2 100.000
+    Super Mario Bros. 100.000, Super Mario Bros. 3 99.9961, plus every ledger variant of each
+
+**Not a single row changed** - no gain, no drop, `Guerrilla War (Europe)` still 99.9675.
+
+Verdict: **flat**. The fix is correct and safe (the gate and the save-RAM-sensitive control set both pass),
+but it moves nothing, so it stays unmerged with the other correct-but-inert work: `fix/ciram-fill`,
+`fix/oam-chr-fill`, `feat/v-transfer`, `feat/io-bus-decay`.
+
+**That is the fourth inert-but-correct fix in this class.** unko departs from ares in many small, real,
+fixable ways - power-on fills, cart-RAM mapping, the I/O latch, the scroll transfer delay - and none of them
+is what the score measures. The score is dominated by the PAL oracle artefact (95 of 154 PAL rows) and the
+PPU/CPU phase (the interrupt rows), and both of those are blocked: the first by the oracle, the second by the
+31-ROM gate.
