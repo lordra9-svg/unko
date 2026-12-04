@@ -3138,3 +3138,25 @@ policy trade.
 
 Famicom Jump II is clean for all 15 frames - like NES Open Tournament Golf it needs a longer trace before it
 can be classified, and its 96.808 may be a late-state difference rather than a boot one.
+## America Daitouryou: `$C6E8` should be `E6`; unko returns `00`, which matches no bank (2026-12-04)
+
+Header: **mapper 1 (MMC1), NES 2.0, PRG 128 KiB (8 banks), CHR 128 KiB**.
+
+The byte at `$C6E8` in each 16 KiB PRG bank:
+
+    bank 0  0x60    bank 1  0x45    bank 2  0x09    bank 3  0x09
+    bank 4  0x0F    bank 5  0xE6    bank 6  0x46    bank 7  0xE6
+
+`$C6E8` is in the region `$C000-$FFFF`, which MMC1 maps to the **last bank** (bank 7) in modes 2/3 - and
+bank 7 holds `0xE6`, which is exactly what ares returns. Even in the 32 KiB mode the upper half would be an
+odd bank (1, 3, 5 or 7): `0x45`, `0x09`, `0xE6`, `0xE6`. **No bank holds `0x00` at that offset.**
+
+So unko is not returning a PRG byte from any bank - it is returning zero. That rules out 'the wrong MMC1 bank
+is selected' and points at something more basic: the read is landing where the cart does not drive, or unko's
+`prg_read` is falling through to its `unwrap_or(0)` path. Both engines are on the same instruction at cycle
+86,974, so this is not a downstream effect of the later PC divergence at 87,492.
+
+**This is the first genuinely new mapper-side candidate of the session**, and it is testable: dump unko's MMC1
+registers (control/PRG bank) at cycle 86,974, and check whether `$C000-$FFFF` maps to bank 7 or to nothing. If
+the control register says mode 2/3 and bank 7, `prg_read` is at fault; if it says something else, the game and
+ares disagree about the mode write and the fix is upstream.
