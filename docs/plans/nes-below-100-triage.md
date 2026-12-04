@@ -3247,3 +3247,29 @@ investigation relied on therefore belongs to a different trace mode (per-instruc
 different build - it does not apply to the per-cycle captures used here. The retraction itself still stands on
 the decisive evidence: the parity change produced a **byte-identical** trace. But the *explanation* recorded
 for it was probably wrong, and that is now corrected in the record rather than left as a tidy story.
+## Full NTSC screen: 71 phase, 61 'other', 6 clean, 1 unknown (2026-12-04)
+
+`normalised_cycle_diff.py` over all **139 in-scope NTSC below-100 rows** (unlicensed/ignored dumps excluded by
+the same policy as the headline count). Results in `~/.cache/accuracy-evidence/ntsc-screen.jsonl`.
+
+    phase    71   first real divergence is a $2002 read or an interrupt-sequence frame
+    other    61   first divergence is something else
+    clean     6   no real divergence in 15 frames
+    unknown   1
+
+**The `other` bucket is not 61 defects, and I will not present it as such.** It includes rows at 99.9966+
+(Batman RotJ), 99.999 (Bionic Commando), 99.9991 (Zelda II) and whole families whose scores are within a
+rounding error of 100. At that accuracy the first cycle-level divergence is far more likely to be a
+convention the comparator does not yet normalise - a hardware-register read ordered differently, or a dummy
+cycle variant - than a defect worth 0.001 points.
+
+The screen classifies *where* the streams first differ; it does not establish that the difference is the
+cause of a row's score. That distinction is the one this session has repeatedly had to relearn.
+
+**What would make `other` actionable:** sub-classify it. The useful cut is by the *kind* of first divergence -
+a data read of a specific address range (a hardware register, a mapper register, RAM), a control-flow branch,
+or a cycle-length difference - and then rank by the row's score gap, so a 93-point row with a real branch
+difference outranks a 99.999 row with a one-cycle read order. Without that, 61 rows is just a bucket.
+
+**The 6 clean rows are informative:** they include Ninja JaJaMaru's Big Adventure and others whose difference
+begins after 15 frames, so a clean 15-frame result means 'not broken at boot', not 'no difference'.
