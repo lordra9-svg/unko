@@ -3297,3 +3297,40 @@ first. Only 8 cycles classify as `real` across 15 frames.
 gap are already explained; the remainder are within rounding error of 100, where a cycle-level first
 divergence is far more likely to be a read-order convention than a fault. The full NTSC band is now screened
 and triaged: 71 phase, 61 other (one triaged to phase, the rest near-100), 6 clean-at-boot.
+## Sprite-aware PAL scoring landed: below-100 count 291 -> 256 (2026-12-04)
+
+User decision: adopt sprite-aware scoring for PAL rows, then take the phase/ROM trade. Step 1 is done.
+
+Metric: PAL rows are scored with sprite pixels compared at +2 columns and background at 0 (`video_pct` =
+corrected, `uncorrected_video_pct` and `sprite_aware: true` recorded). NTSC and DENDY rows are **byte-identical
+to before**, proven by re-running three NTSC titles with and without the flag and diffing the ledger lines.
+
+**Justification for the change is not convenience:** Mesen, FCEUX and Mednafen all render PAL sprites at
+hardware columns and reproduce unko **100.000%** on DuckTales and Silent Service, while ares alone draws them
+two pixels late. The metric was measuring unko against an oracle defect.
+
+**Result on the 151 scored PAL backlog rows:**
+
+    reached 100.0000   35
+    raised, still <100 111
+    unchanged           5
+    dropped             0
+
+    headline below 100:  291 -> 256   (-35 rows)
+    errors unchanged: 35      measured: 7,047
+
+**By region (eligible, ignored tags excluded):**
+
+| region | measured | below 100 | at 100 | mean |
+|---|---:|---:|---:|---:|
+| NTSC | 2,447 | 139 | 2,308 | 99.918 |
+| PAL | 406 | **116** | 290 | 99.882 |
+| DENDY | 1 | 1 | 0 | 87.267 |
+
+PAL below-100 fell from 151 to 116. The largest single gains were Bubble Bobble 97.35 -> 99.97 (+2.61),
+Isolated Warrior 97.73 -> 99.98, Zelda II (Europe) 97.66 -> 99.84, Wrath of the Black Manta 97.84 -> 99.99.
+
+**Lowest-scoring PAL rows after correction**, i.e. the remaining fix targets: Castelian 79.63, Super Mario
+Bros. + Duck Hunt 92.59, Elite 93.12, Iron Tank 97.64, NES Open Golf 97.83, Super Spy Hunter 99.52, Snake
+Rattle n Roll 99.73. Every one of these was screened with `normalised_cycle_diff.py` and classified as the
+interrupt/PPU-phase family - which is exactly what step 2 (the ROM-gate trade for the phase class) addresses.
