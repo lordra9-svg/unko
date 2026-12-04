@@ -3118,3 +3118,23 @@ latch value itself.
 
 Thexder (Japan/En) and Iron Tank (USA) therefore join the phase class: their scores are the phase's
 consequence, and the phase class is closed as gate-incompatible.
+## NTSC 95-99 screen: two phase, one latch, one clean at boot, one ROM-read (2026-12-04)
+
+| title | score | first data divergence | verdict |
+|---|---:|---|---|
+| Back to the Future II & III (USA) | 95.274 | cycle 86,955 `$2002`: ares `80`, unko `00` | **phase** (unko misses the flag where ares sees it) |
+| Bakushou!! Jinsei Gekijou 2 | 95.103 | cycle 178,685 `$2002`: ares `00`, unko `08` | **latch / phase** (low bits; PC diverges at 206,075 inside an interrupt) |
+| America Daitouryou Senkyo (Japan) | 95.833 | cycle 86,974 read of **`$C6E8`**: ares `E6`, unko `00` | **not phase** - a PRG read returning 0 in unko |
+| Famicom Jump II (Japan) | 96.808 | none in 15 frames | clean at boot |
+
+**America Daitouryou is the one to pursue.** Its first divergence is a *program-ROM read* where unko returns
+`00` and ares returns the byte `E6` - not a `$2002` poll, not an interrupt frame. `$C6E8` is in the fixed PRG
+bank on most boards, so a `00` there suggests the mapper has a different bank mapped at `$C000-$FFFF`, or the
+read is landing on a region the cart does not drive. The PC diverges 518 cycles later at 87,492.
+
+That is the first screen result since Guerrilla War that points at something other than the PPU/CPU phase,
+and unlike the phase class a mapper/bank mapping difference is testable against the 31-ROM gate without any
+policy trade.
+
+Famicom Jump II is clean for all 15 frames - like NES Open Tournament Golf it needs a longer trace before it
+can be classified, and its 96.808 may be a late-state difference rather than a boot one.
