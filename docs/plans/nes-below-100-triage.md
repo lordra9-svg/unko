@@ -3093,3 +3093,28 @@ frame boundary) is implemented, gate-clean and measured flat on the only two tit
 
 Next: measure `feat/io-bus-decay` against these two rows specifically (Thexder, Iron Tank USA). If the latch is
 their cause, that branch should move them - and unlike the phase class it passes the 31-ROM gate.
+## The I/O-latch branch does not move Thexder or Iron Tank (2026-12-04)
+
+Rebased `feat/io-bus-decay` onto current `main` (not measured on its 40-commit-old binary) and rebuilt: `add2d3b4`, binary md5 `756d1347`.
+
+| title | ledger | with the latch fix |
+|---|---:|---:|
+| Thexder (Japan) | 93.651 | **93.651** |
+| Thexder (Japan) (En) | 93.651 | 93.651 |
+| Iron Tank (USA) | 93.9564 | **93.956** |
+| Contra (USA) | 100.000 | 100.000 |
+| Super Mario Bros. (World) | 100.000 | 100.000 |
+| Super Mario Bros. 3 (USA) | 99.9961 | 99.996 |
+
+**No change on either target row, no control dropped.** So the `$2002` latch is not the cause of their scores either, even
+though it is the quantity they first differ on. The branch stays in the inert set (`fix/ciram-fill`,
+`fix/oam-chr-fill`, `feat/v-transfer`, `fix/no-prg-ram`).
+
+**This is the fifth correct, gate-clean fix measured flat**, and it is the strongest evidence yet for the
+session's central conclusion: unko's remaining departures from ares are real and individually fixable, and none
+of them is what the score measures. The rows first-diverge on the latch, the latch is fixed exactly, and the
+score does not move - because the divergence that matters is downstream, in the PPU/CPU phase, not in the
+latch value itself.
+
+Thexder (Japan/En) and Iron Tank (USA) therefore join the phase class: their scores are the phase's
+consequence, and the phase class is closed as gate-incompatible.
