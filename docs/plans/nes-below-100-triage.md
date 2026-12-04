@@ -2934,3 +2934,29 @@ test that resolved its predecessors ambiguously rather than definitively: compar
 if the sprite table matches, the difference is in evaluation or the DMA/write path; if it differs, it is game
 state. Then the per-line `spriteline` selection for one residual frame, which distinguishes selection from
 fetch.
+## Super Spy Hunter: game-state divergence, and it starts at the same $2002 bit (2026-12-04)
+
+Follow-up to the real 173-byte OAM difference. Two further measurements classify it.
+
+**WRAM differs**, and by a lot: 187 bytes at ares[58]/unko[59], 187 at [59]/[60], 186 at [60]/[61] - the
+same addresses each time (`$10`-`$1c` region, values like 0x82 vs 0x64). So this is not a PPU or OAM fault at
+all: the game's state diverges, and the OAM difference follows from it.
+
+**The divergence starts at the known signature:**
+
+    cycle 58,923  BIT $2002 (opcode 2C, pc E9CE):  ares 00, unko 80
+    cycle 58,926  PC diverges (ares $E9D1, unko $E9D3)
+
+which is the vblank-bit visibility difference that Mito, Elite, NTF2 and Castelian all showed first. So Super
+Spy Hunter belongs to the **phase class**, not to a new sprite-evaluation defect - the earlier OAM difference
+was real but downstream of a game-state divergence caused by the phase.
+
+That closes the last apparent exception in the nine-row residual list: of the nine `unexplained` PAL rows, six
+are now attributed to the phase/interrupt class (Castelian, SMB + Duck Hunt, Snake Rattle n Roll, Super Spy
+Hunter, Iron Tank via the dot-4 result) or to the oracle, leaving Elite, NES Open Tournament Golf and Guerrilla
+War - and Batman RotJ, whose 185-pixel difference is small enough to be a threshold artefact.
+
+**Method note worth keeping:** every time an OAM or WRAM difference looked like a sprite bug this session, the
+first-divergence trace landed on `$2002` at a poll. The `$2002`-first check is now the cheapest discriminator
+for this codebase - it costs one 15-frame trace pair and it separates 'real sprite defect' from 'phase
+consequence' before anyone spends time on dumps.
