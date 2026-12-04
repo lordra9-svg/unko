@@ -2836,3 +2836,43 @@ misleading entry from it.
 Worth stating plainly for the campaign record: of the ten `unexplained` rows, one is now known to be an oracle
 error, and three (Castelian, SMB+Duck Hunt, Snake Rattle n Roll) are the closed interrupt/phase class. The
 genuinely open list is smaller than it looked.
+## Sprite-aware PAL comparator: validated, and the real PAL backlog measured (2026-12-04)
+
+`tools/ares-nes-accuracy/pal_sprite_aware_diff.py` scores unko against ares with a **per-pixel** correction
+for the PAL sprite artefact: sprite pixels are compared at +2 columns, background at 0, using OAM sampled at a
+matched `dma_done` point (ares frame n, unko frame n+1). 16 unit tests.
+
+**Validation on rows whose cause was already known by hand:**
+
+| title | uncorrected | corrected | residual px |
+|---|---:|---:|---:|
+| Silent Service (Europe) | 99.0918 | **100.0000** | 0 |
+| Athletic World (Europe) | 99.1661 | **99.9893** | 578 |
+| DuckTales (Europe) | 99.1145 | **99.9834** | 900 |
+| Jetsons (Europe) | 99.1326 | 99.7244 | 14,940 |
+| Super Mario Bros. (World) NTSC | 100.0000 | **100.0000** | 0 |
+
+Silent Service reaching exactly 100.000 is the proof the correction is right - its entire difference was the
+oracle artefact - and the NTSC control confirms no shift is applied where none is due.
+
+**The nine `unexplained` PAL rows, corrected - this is the real backlog:**
+
+| title | uncorrected | corrected | residual px |
+|---|---:|---:|---:|
+| Castelian (Europe) | 79.6291 | **79.6291** | 1,104,210 |
+| Super Mario Bros. + Duck Hunt (Europe, Asia) | 92.5869 | **92.5869** | 401,830 |
+| Elite (Europe) (En,Fr,De) | 93.1133 | 93.1193 | 360,540 |
+| NES Open Tournament Golf (Europe) | 96.8586 | 97.8252 | 117,886 |
+| Iron Tank (Europe) | 97.6415 | 97.6415 | 127,842 |
+| Super Spy Hunter (Europe) | 99.4684 | 99.5249 | 24,894 |
+| Snake Rattle n Roll (Europe) | 99.6039 | 99.7297 | 14,654 |
+| Guerrilla War (Europe) | 99.9675 | 99.9675 | 1,702 |
+| Batman - Return of the Joker (Europe) | 99.9966 | 99.9966 | 185 |
+
+Most barely move, which is the point: the correction is not hiding them. These are emulator differences, and
+they agree with the interrupt-acceptance diagnosis for Castelian and SMB + Duck Hunt.
+
+**Iron Tank caveat, reported not hidden:** it issues **0 `$4014` DMAs in 120 frames**, so the matched
+`dma_done` point cannot sample it; the tool records `oam_fallback: unko frame-boundary OAM` and its residual
+is therefore a background difference. It reached 100 under the dot-4 phase build, which corroborates the
+phase diagnosis from an independent direction.
