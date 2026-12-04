@@ -2960,3 +2960,30 @@ War - and Batman RotJ, whose 185-pixel difference is small enough to be a thresh
 first-divergence trace landed on `$2002` at a poll. The `$2002`-first check is now the cheapest discriminator
 for this codebase - it costs one 15-frame trace pair and it separates 'real sprite defect' from 'phase
 consequence' before anyone spends time on dumps.
+## The $2002-first screen applied to the three open rows (2026-12-04)
+
+One 15-frame trace pair each, first same-address data divergence and first PC divergence:
+
+| title | first data divergence | verdict |
+|---|---|---|
+| Elite (Europe) | cycle 191,913 `$2002` read (pc C05F): ares 00, unko 80 | **phase class** (same as before) |
+| NES Open Tournament Golf (Europe) | **none in 15 frames** | diverges later - needs a longer trace |
+| Guerrilla War (Europe) | cycle 60,226 read of **`$6000`**: ares 00, unko 60 | **different signature** |
+
+**Guerrilla War is the interesting one.** Its first divergence is not a `$2002` poll but a read of `$6000` -
+cartridge PRG RAM - where ares returns `00` and unko returns `60`. The first PC divergence comes much later
+(cycle 125,422, an interrupt sequence at `9CCF`), so the `$6000` value is a plausible root rather than a
+downstream effect.
+
+`$6000` is work/save RAM. The session already matched ares' power-on fill for **CIRAM, OAM and CHR RAM** (all
+three byte-identical, all three inert on pixel output), but the **cartridge PRG-RAM at `$6000`** was never
+brought into that set. A `00` versus `60` difference on the first read after reset is exactly the shape of a
+power-on fill mismatch - ares zeroes it, unko appears to hold something else.
+
+That makes Guerrilla War the first row in the backlog with a candidate mechanism that is **not** the phase
+class, **not** an oracle artefact and **not** a sampling artefact. The next step is narrow: read where each
+engine initialises `$6000`-`$7FFF` for mapper 67 (Sunsoft-3) and check whether the fill differs, with a
+fail-before test that asserts the first read after reset.
+
+Elite stays on the phase list; NES Open Tournament Golf needs a longer trace before anything can be said -
+its first 465,460 cycles are identical, which itself is useful: the row is not broken at boot.
