@@ -2902,3 +2902,35 @@ equivalent check here is a second matched frame pair plus the per-line sprite li
 Next: run the same comparison on two more matched frame pairs and compare the per-line sprite selection
 (spriteline) for a frame in the residual; if the selection differs, it is a real sprite-evaluation difference
 and the first non-phase, non-oracle defect isolated this session.
+## Super Spy Hunter: the OAM difference is real, not an alignment artefact (2026-12-04)
+
+Follow-up to the 173-byte finding. Two matched pairs reproduced it (173 at unko60/ares59, 172 at
+unko80/ares79), so the obvious alternative - a one-frame sampling offset, which is what dissolved Gremlins and
+Jetsons - was tested directly by comparing **every** alignment around the DMA point:
+
+    unko 59 vs ares 58-label:   173 OAM bytes differ
+    unko 60 vs ares 58-label:   174
+    unko 60 vs ares 59-label:   173
+    unko 61 vs ares 59-label:   174
+
+No pairing reduces it, so this is not a label or sampling offset. The sprite state genuinely differs.
+
+**What differs** (unko60 vs ares59, CHR and CIRAM identical):
+
+    Y lanes      63 bytes
+    X lanes      64 bytes
+    attribute    46 bytes
+    active sprites   unko 61, ares 58
+
+and the deltas are small and varied (attr +/-1 and +/-2, Y and X a few units), not one uniform shift. A
+different active-sprite count plus scattered per-sprite differences is the shape of a **sprite-evaluation**
+difference - different sprites selected or ordered - rather than a single misplaced object.
+
+`15` vs `0F` across the whole field then follows: 0F is the backdrop, 15 a drawn sprite colour, so where
+unko draws a sprite ares draws background.
+
+**This is the first reproducible, non-artefact OAM difference of the session.** The next step is the same
+test that resolved its predecessors ambiguously rather than definitively: compare WRAM at the matched pair -
+if the sprite table matches, the difference is in evaluation or the DMA/write path; if it differs, it is game
+state. Then the per-line `spriteline` selection for one residual frame, which distinguishes selection from
+fetch.
