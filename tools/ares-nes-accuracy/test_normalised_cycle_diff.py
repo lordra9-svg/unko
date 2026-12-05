@@ -76,26 +76,83 @@ class OffsetTests(Harness):
         right = self.parse(unko)
         alignment = diff.determine_offset(left, right)
         self.assertEqual(alignment.offset, 7)
-        # The shared window trims 16 cycles from each end so every candidate
-        # offset is scored over the same ares cycles.
-        self.assertEqual(alignment.matches, 200 - 2 * diff.OFFSET_LIMIT)
+        # The scored prefix starts at the beginning of the traces, so a
+        # trace shorter than the window contributes all of its cycles.
+        self.assertEqual(alignment.matches, 200)
+        self.assertEqual(alignment.prefix, 200)
         code, out, err = self.run_tool(ares, unko)
         self.assertEqual(code, 0, err)
         self.assertIn("offset: +7 (ares_cycle = unko_cycle +7)", out)
         self.assertIn("no real divergence", out)
 
     def test_rejects_ambiguous_offset(self):
-        # A seven-cycle repeating pattern gives offsets 0 and +7 the same
-        # score and the same prefix, so the tool must stop rather than guess.
+        # A seven-cycle repeating pattern gives every multiple of seven the
+        # same score and the same prefix, so the tool must stop rather than
+        # guess.  The trace must be long enough for each candidate to fill the
+        # whole scored window; a short trace would favour the offset with the
+        # longest overlap.
+        length = diff.ALIGN_WINDOW + 2 * diff.OFFSET_LIMIT + 100
         ares = [
             line(cycle, addr=0x8000 + (cycle - 1) % 7, data=(cycle - 1) % 7 + 1)
-            for cycle in range(1, 800)
+            for cycle in range(1, length + 1)
         ]
         unko = list(ares)
         # The two streams are identical, but a period-7 trace cannot tell
         # offset 0 from +7 (or -7) from the bus data alone.
         with self.assertRaises(diff.AlignmentError):
             diff.determine_offset(self.parse(ares), self.parse(unko))
+
+    def test_detects_offset_outside_the_old_window(self):
+        # The true relationship is ares_cycle = unko_cycle + 40.  The old
+        # -16..+16 search could not express it, so it was forced onto a wrong
+        # shift and reported a divergence.  The wider window must recover +40
+        # and leave the stream clean.
+        count = diff.ALIGN_WINDOW + 4000
+        ares = []
+        unko = []
+        for index in range(count):
+            addr, data, opcode, pc = payload(index)
+            unko.append(line(1 + index, addr=addr, data=data,
+                             opcode=opcode, pc=pc))
+            ares.append(line(41 + index, addr=addr, data=data,
+                             opcode=opcode, pc=pc))
+        alignment = diff.determine_offset(self.parse(ares), self.parse(unko))
+        self.assertEqual(alignment.offset, 40)
+        self.assertEqual(alignment.matches, diff.ALIGN_WINDOW)
+        code, out, err = self.run_tool(ares, unko)
+        self.assertEqual(code, 0, err)
+        self.assertIn("offset: +40 (ares_cycle = unko_cycle +40)", out)
+        self.assertIn("no real divergence", out)
+
+    def test_short_matching_run_is_unaligned_not_divergent(self):
+        # The streams agree for only 500 cycles and are unrelated afterwards.
+        # No constant offset explains the pair, so the first mismatch must be
+        # reported as unaligned (exit 3), not as a real divergence.
+        count = diff.ALIGN_WINDOW + 4000
+        ares = []
+        unko = []
+        state_a = 1
+        state_b = 7
+        for index in range(count):
+            if index < 500:
+                addr, data, opcode, pc = payload(index)
+                record = line(1 + index, addr=addr, data=data,
+                              opcode=opcode, pc=pc)
+                ares.append(record)
+                unko.append(record)
+                continue
+            state_a = (state_a * 1103515245 + 12345) & 0x7FFFFFFF
+            state_b = (state_b * 1664525 + 1013904223) & 0x7FFFFFFF
+            addr = 0x8000 + state_a % 0x4000
+            ares.append(line(1 + index, addr=addr, data=(state_a >> 8) & 0xFF,
+                             opcode=(state_a >> 16) & 0xFF, pc=addr))
+            addr = 0x8000 + state_b % 0x4000
+            unko.append(line(1 + index, addr=addr, data=(state_b >> 8) & 0xFF,
+                             opcode=(state_b >> 16) & 0xFF, pc=addr))
+        code, out, err = self.run_tool(ares, unko)
+        self.assertEqual(code, 3, err)
+        self.assertIn("unaligned", out)
+        self.assertNotIn("first real divergence", out)
 
 
 class DmaTests(Harness):

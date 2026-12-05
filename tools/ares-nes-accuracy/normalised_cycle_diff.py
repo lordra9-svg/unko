@@ -11,10 +11,14 @@ known to differ between ares and unko:
 1. Cycle origin.  unko's CpuCycleTrace::begin_cycle stores
    cycle_count - base_cycle, so its cycle numbers are base-relative.  The
    offset against ares is not assumed here: determine_offset() searches a
-   window of -16..+16 cycles and picks the constant offset that maximises
-   exact agreement of (addr, rw, data) over the first 65536 shared cycles.
-   The chosen offset is reported.  An odd offset flips parity, which is why no
-   odd/even argument is made from raw cycle numbers anywhere in this tool.
+   window of -64..+64 cycles and picks the constant offset that maximises
+   exact agreement of (addr, rw, data) over the first 20000 aligned cycle
+   pairs, starting at the beginning of the traces.  Scoring only the head of
+   the stream stops a structural difference later in the run (a different
+   trace length, a heavier dummy-read stream) from outvoting the cycles where
+   the offset is actually observable.  The chosen offset is reported.  An odd
+   offset flips parity, which is why no odd/even argument is made from raw
+   cycle numbers anywhere in this tool.
 2. $4014 DMA windows.  After a write to $4014 unko logs 513/514 stalled
    cycles at the halted PC with data 00 while ares logs the DMA source reads
    ($0700, $0701 ...).  Same-address data comparisons in that window are
@@ -44,7 +48,14 @@ Usage::
     normalised_cycle_diff.py [options] ARES UNKO
 
 Exit status: 0 when no real divergence was found, 1 when one was, 2 for
-malformed input or an alignment offset that cannot be determined unambiguously.
+malformed input or an alignment offset that cannot be determined unambiguously,
+3 when the best offset is not supported by a long enough aligned prefix (the
+traces are reported unaligned rather than tagged with a spurious divergence).
+
+A divergence is reported only when the chosen offset agrees on at least
+MIN_ALIGNED_PREFIX cycles of the scored prefix (when that many were available).
+A pair that shares fewer cycles cannot support a constant offset, and calling
+its first mismatch a real divergence would turn a misalignment into a defect.
 """
 
 import argparse
@@ -55,8 +66,9 @@ import cpu_cycle_diff
 
 DMA_ADDR = 0x4014
 DMA_WINDOW = 520
-OFFSET_LIMIT = 16
-ALIGN_WINDOW = 65536
+OFFSET_LIMIT = 64
+ALIGN_WINDOW = 20000
+MIN_ALIGNED_PREFIX = 1000
 CONTEXT = 8
 SHIFT_LIMIT = 2
 SHIFT_RUN = 2
@@ -124,27 +136,24 @@ def determine_offset(left, right, window=ALIGN_WINDOW):
     """Find the constant offset with ares_cycle = unko_cycle + offset.
 
     The score is the number of exact (addr, rw, data) matches over the first
-    window shared cycles.  Ties are broken by the longest initial run of
-    matches (a periodic boot loop can make a shifted offset look almost as
-    good).  A remaining tie is reported as ambiguous rather than guessed.
+    'window' aligned cycle pairs, starting at the beginning of the traces.
+    Comparing only the head of the stream keeps a late structural difference
+    (a different trace length, a heavier dummy-read stream) from deciding the
+    offset: a shift that only wins by aligning the tail is not an alignment of
+    the cycles that can actually be observed.  Ties are broken by the longest
+    initial run of matches (a periodic boot loop can make a shifted offset look
+    almost as good).  A remaining tie is reported as ambiguous rather than
+    guessed.
     """
     if not left or not right:
         raise AlignmentError("cannot align an empty trace")
-    # Score every candidate over the same ares-cycle window, so a candidate
-    # cannot win merely by comparing fewer edge cycles.
-    low = max(min(left), min(right) + OFFSET_LIMIT)
-    high = min(max(left), max(right) - OFFSET_LIMIT, low + window - 1)
-    if high < low:
-        raise AlignmentError(
-            "the traces are too short to test every offset in "
-            "-%d..+%d" % (OFFSET_LIMIT, OFFSET_LIMIT))
     candidates = []
     for offset in range(-OFFSET_LIMIT, OFFSET_LIMIT + 1):
         matches = 0
         compared = 0
         prefix = 0
         broken = False
-        for cycle in range(low, high + 1):
+        for cycle in range(min(left), max(left) + 1):
             ares = left.get(cycle)
             unko = right.get(cycle - offset)
             if ares is None or unko is None:
@@ -156,6 +165,8 @@ def determine_offset(left, right, window=ALIGN_WINDOW):
                     prefix += 1
             elif not broken:
                 broken = True
+            if compared >= window:
+                break
         if compared:
             candidates.append(Alignment(offset, matches, compared, prefix))
     if not candidates:
@@ -282,6 +293,7 @@ def analyse(left, right, offset=None, window=ALIGN_WINDOW):
             if cycle in right and cycle + offset not in masked]
 
     same = 0
+    same_before = 0
     dummy = 0
     real = 0
     first = None
@@ -294,6 +306,8 @@ def analyse(left, right, offset=None, window=ALIGN_WINDOW):
         unko_cycle, unko_record = unko[j]
         if exact(ares_record, unko_record):
             same += 1
+            if first is None:
+                same_before += 1
             entry = (ares_cycle, unko_cycle, ares_record, unko_record)
             if first is not None:
                 after.append(entry)
@@ -334,6 +348,16 @@ def analyse(left, right, offset=None, window=ALIGN_WINDOW):
         j += 1
         if first is not None and len(after) >= CONTEXT:
             break
+    # An offset found over a long prefix is not evidence of an alignment when
+    # the prefix itself barely agrees, or when masking and the dummy-read
+    # conventions leave no observed exact match before the first mismatch: the
+    # mismatch is then more likely a misalignment than a defect.  Only enforce
+    # this when the search actually scored a full prefix; short synthetic
+    # traces cannot support it.
+    checked_prefix = alignment.compared >= MIN_ALIGNED_PREFIX
+    weak_offset = checked_prefix and alignment.matches < MIN_ALIGNED_PREFIX
+    no_observed_prefix = checked_prefix and same_before == 0
+    unaligned = first is not None and (weak_offset or no_observed_prefix)
     return {
         "alignment": alignment,
         "offset": offset,
@@ -341,11 +365,13 @@ def analyse(left, right, offset=None, window=ALIGN_WINDOW):
         "high": high,
         "masked": masked_count,
         "same": same,
+        "same_before": same_before,
         "dummy": dummy,
         "real": real,
         "first": first,
         "before": before,
         "after": after,
+        "unaligned": unaligned,
     }
 
 
@@ -376,6 +402,14 @@ def describe(first):
 
 def format_result(result, context=CONTEXT):
     lines = []
+    unaligned = result.get("unaligned", False)
+    if unaligned:
+        alignment = result["alignment"]
+        lines.append(
+            "unaligned: best candidate offset %+d agrees on only %d of %d "
+            "scored cycles (need %d); no divergence is reported"
+            % (alignment.offset, alignment.matches, alignment.compared,
+               MIN_ALIGNED_PREFIX))
     lines.append("offset: %+d (ares_cycle = unko_cycle %+d)"
                  % (result["offset"], result["offset"]))
     lines.append("compared cycles: %d..%d" % (result["low"], result["high"]))
@@ -388,7 +422,8 @@ def format_result(result, context=CONTEXT):
     if first is None:
         lines.append("no real divergence")
         return lines
-    lines.append("first real divergence at cpu_cycle %d" % first.cycle)
+    label = "first unmatched pair" if unaligned else "first real divergence"
+    lines.append("%s at cpu_cycle %d" % (label, first.cycle))
     lines.append("  ares: %s" % format_record(first.ares))
     lines.append("  unko: %s" % format_record(first.unko))
     lines.append("  differing: %s" % describe(first))
@@ -409,12 +444,19 @@ def format_result(result, context=CONTEXT):
 
 def format_summary(result):
     first = result["first"]
+    prefix = ""
+    if result.get("unaligned"):
+        alignment = result["alignment"]
+        prefix = ("unaligned; best candidate offset %+d agrees on %d of %d "
+                  "scored cycles (need %d); "
+                  % (alignment.offset, alignment.matches, alignment.compared,
+                     MIN_ALIGNED_PREFIX))
     if first is None:
-        return ("offset %+d; masked %d; dummy-read %d; same %d; real 0; "
-                "first real none; class clean"
+        return (prefix + "offset %+d; masked %d; dummy-read %d; same %d; "
+                "real 0; first real none; class clean"
                 % (result["offset"], result["masked"], result["dummy"],
                    result["same"]))
-    return ("offset %+d; masked %d; dummy-read %d; same %d; real %d; "
+    return (prefix + "offset %+d; masked %d; dummy-read %d; same %d; real %d; "
             "first real %d; class %s"
             % (result["offset"], result["masked"], result["dummy"],
                result["same"], result["real"], first.cycle, first.kind))
@@ -430,7 +472,8 @@ def main(argv=None):
     parser.add_argument("--summary", action="store_true",
                         help="print only the classification and first divergence")
     parser.add_argument("--window", type=int, default=ALIGN_WINDOW,
-                        help="cycles scored when choosing the alignment offset")
+                        help="leading aligned cycle pairs scored when choosing "
+                             "the alignment offset")
     parser.add_argument("--context", type=int, default=CONTEXT,
                         help="context cycles printed around the divergence")
     args = parser.parse_args(argv)
@@ -463,6 +506,8 @@ def main(argv=None):
     else:
         for line in format_result(result, args.context):
             print(line)
+    if result.get("unaligned"):
+        return 3
     return 1 if result["first"] is not None else 0
 
 
