@@ -4586,6 +4586,7 @@ measurement. The verdict was propagated to the byte-identical `Kick Off (Europe)
 The full four-oracle evidence is in `/var/home/Lordra/.cache/accuracy-evidence/pal-remaining-20261205.jsonl`.
 
 
+
 ## Four worst-12 oracle/alignment rows settled (2026-12-05)
 
 Fresh four-oracle sweep of the four alignment/oracle rows in the worst 12: NTF2 Test Cartridge, Iron Tank Europe,
@@ -4637,3 +4638,115 @@ the same game state and is not used. Ares alone measures the row at 96.8084; no 
 stays below 100.
 
 Evidence: `/var/home/Lordra/.cache/accuracy-evidence/top12-oracle-20261205.jsonl`.
+
+## BTTF II & III and Yoshi (USA): the 2-2 split is the capture, not the renderer (2026-12-05)
+
+The last two Mednafen-confirmed candidates were re-measured from fresh captures of all four engines at 120
+frames, with the frame counter taken from each capture's own `trace.txt` (absolute frame), not from its array
+position. Neither split is a rendering defect: the Mesen/FCEUX pair's agreement is one shared capture convention,
+and the ares row is a shift cap. Both resolve into frame alignment plus two capture limits.
+
+### The four-engine table, reproduced
+
+| Title | ares | Mesen | FCEUX | Mednafen | recorded |
+|---|---:|---:|---:|---:|---|
+| Back to the Future Part II & III (USA) | 95.2743 | 93.2471 | 93.2471 | 100.0000 | 95.27 / 93.25 / 93.25 / 100.00 |
+| Yoshi (USA) | 95.8079 | 99.1197 | 99.1197 | 100.0000 | 95.81 / 99.12 / 99.12 / 100.00 |
+
+Every recorded value reproduces exactly with the campaign method (unko vs ares at the `-3..3` shift search;
+Mesen/FCEUX by array position; Mednafen with `mednafen_compare.py` per-frame `+/-8`, which chose `-8` on 84/90
+frames for BTTF and 72/90 for Yoshi and `-1..-7` on the transition frames, every frame at 100.0000).
+Mesen-vs-FCEUX is also 100.0000, byte-identical, on both titles.
+
+### Alignment by content
+
+Each engine's `frame.raw.idxseq` is indexed by the absolute frame number in its `trace.txt` (ares 0..119,
+Mesen 3..142, FCEUX 1..140, Mednafen 0..139). At the correct constant offset:
+
+| Title | engine | offset | strict score | what differs |
+|---|---|---:|---:|---|
+| BTTF | ares | -4 | 98.7709 | frames 30 (61440 px) and 31 (6526 px) only; 88/90 frames byte-identical |
+| BTTF | Mesen | -3 | 92.4120 | frame 30 (fade step), frame 41 (1-frame emphasis phase), frames 42-46 (0xFF emphasis) |
+| BTTF | FCEUX | -3 | 92.4120 | identical to Mesen |
+| BTTF | Mednafen | -8 | 100.0000 | nothing |
+| Yoshi | ares | +5 | 100.0000 | nothing (85 frames; 115..119 have no aligned ares frame) |
+| Yoshi | Mesen | 0 | 99.1197 | 566 px on every frame 34..119 |
+| Yoshi | FCEUX | +1 | 99.1197 | identical to Mesen |
+| Yoshi | Mednafen | -8 | 100.0000 | nothing |
+
+Best frame within `+/-8` per unko frame (the metric's own kind of alignment): BTTF ares 99.9999 (only frame 30,
+5 px), BTTF Mesen/FCEUX and Yoshi all four engines 100.0000. No frame is clearly below 100 under content
+alignment; the "clearly below" lists only exist at a *global* offset, and there they are the transition frames:
+
+    BTTF ares @ -3   30:5 40:50944 41:10496 42:6810 44:61440 45:61440 46:61440 47:5625 48:3110
+    BTTF Mesen @ -3  30:61440 41:50944 42..46:61440 each (0xFF, see below)
+    Yoshi ares @ +3  30:746 31:746 32:54863 33:54863 34:56369 35:56369 95:63 96:63
+    Yoshi Mesen @ 0  34..119:566 each
+    Yoshi FCEUX @ +1 34..119:566 each
+
+The offsets are integers, not sub-frame drift: every non-transition frame matches byte-for-byte at one constant
+integer offset, so there is no non-integer startup drift to find.
+
+**The offsets come from boot/title holds, and they differ per engine.** Yoshi holds the CGRAM boot backdrop
+`0x09` for 18 frames in unko and 24 in ares, so all later content is 5-6 frames apart; BTTF holds the blank
+`0x0F` band for 10 frames in unko and 9 in ares, and one `0x00` boot frame fewer, so its offset changes from
+-3 to -4 across the transition. This is the title-hold effect the campaign has seen before, and no single front
+offset can align it. The campaign's `--shift` cap of `+/-3` is smaller than the boot-hold difference for both
+titles, which is why the recorded ares scores sit at the edge (`index_shift` -3 and +3).
+
+### Where the pixels differ
+
+**Yoshi: 566 px/frame, all one palette alias.** At frames 34..119 the differing pixels are exactly
+`x 84..118, y 36..74` (the sprite block, 566 px every frame) and every one is unko `0x30` against Mesen/FCEUX
+`0x20`. `0x20` and `0x30` are the NES palette's two whites: `#FFFEFF` in Mesen's table, `#FFFFFF` in
+FCEUX's. unko's frame-40 palette RAM has `0x30` at `$3F17` (sprite palette 1, entry 3); ares' palette RAM
+has the same `0x30` and ares emits `0x30`, pixel-identical to unko at +5. The Mesen and FCEUX capture scripts
+invert RGB back to an index and keep the *first* slot with a given RGB, so white becomes `0x20`; the value in
+palette RAM is lost. Treating equal RGB as equal, Yoshi is 100.0000% on both captures, every frame.
+
+**BTTF: emphasis frames are unobservable in the Mesen/FCEUX capture.** Those two captures write one byte per
+pixel (0..0x3F) and write `0xFF` when the framebuffer RGB is not one of the 32 live palette entries. With PPU
+emphasis on, the RGB is a shaded variant, so the pixel becomes `0xFF`. At the -3 alignment the 0xFF count is
+88680 (all of frame 30, plus the 6810-px bands of frames 43-46); unko and ares carry emphasis in the 9-bit
+index and agree with each other. This is the same limitation already recorded for `Kick Off` and `Felix the Cat`; the
+comparison of a 9-bit index against a 6-bit capture is not a like-for-like measurement and 93.25 is that
+artefact plus a 1-frame fade phase.
+
+The one genuine pixel difference under content alignment is BTTF frame 30 (5 px, row 25, x 126..130): unko
+`0x1CF` (colour `0x0F` with all three emphasis bits) vs ares `0x0F`. It is the tail of the same mid-line
+`$2001` write, 5 dots apart.
+
+### Per-scanline state at the differing frames
+
+With `UNKO_PPU_SCANLINE_LOG` and a rebuilt `ARES_PPU_SCANLINE_LOG` oracle (ares commit `5c989a5` plus
+`tools/ares-nes-accuracy/ares-probes/ares-scanline-log.patch`, built outside the shared tree):
+
+    Yoshi f=40 (unko) vs ares f=45:  v 0, t 0, x 0, ctrl 0, mask 0, oam 0 differing samples
+    BTTF  f=41 (unko) vs ares f=37:  v 0, t 0, x 0, ctrl 0, mask 1, oam 25  (rendered frames identical)
+    BTTF  f=30 (unko) vs ares f=27:  v 51, t 0, x 0, ctrl 0, mask 0, oam 431
+
+Yoshi's differing pixels sit on lines where `v`, `t`, `x`, `ctrl` and `mask` are identical: the state is the
+same and the only difference is the capture's index inversion. For BTTF frame 30 the dot-0 and dot-256 samples
+agree on `mask` (`F8` then `00` at y=25 in both) while five pixels between them differ, so the `$2001` write
+that turns emphasis off lands 5 dots earlier in unko. That is the write-position class already measured on SMB3
+(unko's split runs 5 dots early), visible here because the write is mid-line, not at a frame boundary.
+
+### Verdict: (c) alignment artefact
+
+There is no unko rendering defect to fix:
+
+- unko's picture is byte-identical to ares on every non-transition frame of both titles at one integer offset,
+  and identical to Mednafen under the RGB comparator on all 90 scored frames of both (100.0000);
+- the Yoshi difference is one white palette alias (0x20/0x30) that the Mesen/FCEUX capture cannot represent;
+- the BTTF difference is the same capture's inability to record emphasis, plus a one-frame fade phase and one
+  mid-line write 5 dots apart;
+- Mesen and FCEUX agreeing with each other at 100.000 is not two independent confirmations: their captures are
+  byte-identical because both invert RGB through the base palette with the same canonical choice.
+
+The rows stay below 100 and no ledger value changes. What would move them is a comparator/capture change, not
+emulator code: giving the Mesen/FCEUX captures the `$2001` emphasis bits (or comparing them in RGB with their
+own palette), treating palette entries with equal RGB as equal, and allowing an alignment wide enough for a
+boot-hold difference. That is a campaign-method decision, so it is recorded here and not applied.
+
+Evidence: fresh captures and analyser output under `/tmp/opencode/genuine-work` (per-engine `frame.raw.idxseq`,
+`trace.txt`, `unko.scan`/`ares.scan`).
