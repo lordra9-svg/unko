@@ -3459,3 +3459,32 @@ late structural drift choose the shift.
 **Two more rows are therefore phase/latch**, which is now the sixth and seventh in the 'other' bucket to
 resolve that way. The remaining unclassified samples (Hyper Olympic, Super Spy Hunter USA) diverge far later
 (45k and 117k cycles) and are consistent with the same family.
+
+## NTSC 'other' bucket completed: 54 rows classified, largest non-phase gap is 0.537 points (2026-12-04)
+
+Ran the corrected comparator (prefix-anchored alignment, `unaligned` exit path) over the remaining 54 'other'
+rows at 60 frames:
+
+    phase      25
+    other      27
+    unknown     2   (Super Pitfall Japan/USA - the capture or trace path, not the comparator)
+
+**Every non-phase row is within 0.537 points of 100.** Ranked by gap:
+
+| gap | first divergence | title |
+|---:|---|---|
+| 0.537 | 45,969 | Hyper Olympic (Japan) (Genteiban!) |
+| 0.488 | - | Battle Formula (Japan) x2 |
+| 0.290 | - | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
+| 0.217 | - | Bakushou!! Jinsei Gekijou (Japan) |
+| 0.181 | - | KickMaster (USA) |
+| 0.141 | - | Conquest of the Crystal Palace (USA) |
+| 0.030 | - | Dragon Quest III (Japan) |
+
+So the bucket is exhausted as a source of high-value fixes: there is no row in it whose recovery is worth more
+than half a point, and 25 of the 54 resolve to the phase family outright. The earlier impression that ~50
+unclassified rows might hide defects was wrong in magnitude - they are almost all near-100 residue.
+
+**State of the whole NES backlog after this sweep:** below-100 255, comprising PAL rows scored against a
+corrected oracle, the closed phase/latch class, and a long tail of sub-1-point late divergences. No row with a
+gap above 0.54 points remains unclassified outside the phase class.
