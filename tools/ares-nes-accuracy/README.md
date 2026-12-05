@@ -150,4 +150,26 @@ gives the same record count. Power-on work RAM is undefined on real hardware
 and the two engines seed it differently, so frame 0 RAM usually differs; look
 at `summary` for the first frame each field diverges in.
 
+## PPU dot phase (`UNKO_PPU_EVENT_LOG` / `ARES_PPU_EVENT_LOG`)
 
+Both engines write the same dot-level event line:
+
+    c=<cpu-cycle> f=<frame> y=<scanline> x=<dot> ev=<event> [key=value ...]
+
+`dot_phase_diff.py` pairs the two streams per event class and reports the
+histogram of the PPU dot offset, the phase offset inside the CPU cycle
+(`dot_offset - 3 * cycle_delta`), whether each is constant, and the first
+divergence:
+
+    UNKO_PPU_EVENT_LOG=unko.events unko trace ROM --frames 60 --no-state
+    ARES_SYSTEM=Famicom ARES_PPU_EVENT_LOG=ares.events \
+      tools/snes-oracle/ares-capture.sh ROM 60 ares-out
+    python3 tools/ares-nes-accuracy/dot_phase_diff.py \
+      --classes vblank_set,nmi_assert,read2002 unko.events ares.events
+
+The phase column is the one a phase-locked CPU/PPU stepper has to reproduce.
+A `read2002` phase of +2 dots means unko performs the bus access two PPU dots
+after the ares cycle-start dot (the current 2/1 split), independent of a whole
+CPU cycle of counter skew. Exit status is 0 when every class has a constant
+offset and no event was skipped, 1 when not, and 2 for malformed input. The
+events are diagnostic only: unset variables record nothing and cost no work.
