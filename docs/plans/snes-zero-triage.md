@@ -117,3 +117,16 @@ so **unko@N == ares@N** and the `+2` compares frames two apart. With the correct
 frames apart. Static screens (titles, menus, pause) still matched exactly, which is why the ledger has many
 100.000 rows; moving scenes were under-scored, and the 95 rows at 0.000 are the extreme case. The rest of the
 ledger must be re-measured before the SNES below-100 count means anything.
+## 3x3 Eyes is a genuine rendering difference, not the frame offset (2026-12-04)
+
+Under the corrected same-frame pairing the row still scores 0.000 while audio scores 100, so the CPU/APU run
+correctly and the PPU output differs. Frames at 120:
+
+    unko  229,376 bytes (256x224x4)  2 colours: EF0000 x 56,644; EFEFEF x 700
+    ares  545,952 bytes (564x242x4)  2 colours: FFFFFF x 114,672; 000000 x 21,816
+
+Both are full-screen fields of a single colour with a small accent, so the geometry and the shape agree while
+the colour output does not: unko renders the field red, ares white (2 x 57,336 visible pixels, consistent with
+the same image at sx=2). This is a PPU colour / mode issue in one title, not a comparison artefact, and it is
+the only row of the 95 that the frame-offset fix does not recover. It is recorded as a single-title defect to
+reproduce separately; no change is made on one row's evidence.
