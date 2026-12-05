@@ -1,7 +1,7 @@
 title,status,accuracy_pct,metric,steady_geometry_pct,video_pct,final_video_pct,frame_seq_pct,palette_pct,best_geometry_pct,same_index_geometry_pct,frames,error,sha256
 Ice Hockey (Europe) (Virtual Console),ok,92.1377,index,,92.1377,92.2005,0.0,,,,120,,8adbdd972a2662d8253b32a0384934c71781641f347fda2022514993e42261c1
 Dynamite Bowl (Japan) (En) (Rev 1),ok,93.1655,index,,93.1655,0.0,31.1111,,,,120,,2dc804b9b89a9ec35748eae109205fdccd485319ff73d7ecf7d62c9423f26f0d
-Thexder (Japan),ok,93.6513,index,,93.6513,0.0,36.6667,,,,120,,d047d6bd011eb1868190660955451f5f6cec7a14271024a2123b14a8504abcf9
+Thexder (Japan) (En),ok,93.6513,index,,93.6513,0.0,36.6667,,,,120,ares: ares: frame dump missing (<tmp>,d047d6bd011eb1868190660955451f5f6cec7a14271024a2123b14a8504abcf9
 Iron Tank - The Invasion of Normandy (USA),ok,93.9564,index,,93.9564,0.0,87.7778,,,,120,,e219538626a929b5b6c570b9b2d9843afba171d3032de0bd3122f38077a71184
 Nintendo NTF2 Test Cartridge (USA) (Test Program),ok,94.1546,index,,94.1546,75.0,67.7778,,,,120,,e50f12a062613bc288a648c451ea80e5af0ff0c547cdf856ba705a82e711fd9b
 Dynamite Bowl (Japan),ok,94.5078,index,,94.5078,0.0,31.1111,,,,120,,4d62414bdac00f86b6ca4809ae3ef896f3a4003c1f39342217a9ce503b67341e
@@ -27,9 +27,6 @@ Hyper Olympic (Japan) (En) (Genteiban!),ok,99.4633,index,,99.4633,99.4124,0.0,,,
 Super Spy Hunter (USA),ok,99.4634,index,,99.4634,0.0,0.0,,,,120,,f01d6e59d07b5426965d79eb6dc356c3b2ce3f0d6ec7319a1431dd219f99e265
 Battle Formula (Japan),ok,99.5118,index,,99.5118,99.5085,0.0,,,,120,,b9f5b970af30622821b0c1c108e7b5043581d06ae2cd32d833467cd5b3818390
 Super Spy Hunter (Europe),ok,99.5248,index,,99.5248,0.0,,,,,120,,c22095c2f1e8f6516587882deaa06f5c266eb64602093ab7bc66bd70fb53639a
-"Legend of Zelda, The (Europe) (Rev 1) (Virtual Console)",ok,99.6603,index,,99.6603,97.4098,,,,,120,,ee80c7e90d51c9127011b69dfa015da3cd55c5ff925877182ccac4a40ed78ca0
-"Legend of Zelda, The (Europe)",ok,99.6862,index,,99.6862,97.4098,,,,,120,,9aef6eb9b2c807ef1cdde4a83f89b62bb649e721393059b22f4c8b5d9192302d
-"Legend of Zelda, The (Europe) (Rev 1)",ok,99.6862,index,,99.6862,97.4098,,,,,120,,84cca1f7a23d86f4bdcbaa78f717e8523fa11f81c09dff0e351bd8364f27705d
 Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1),ok,99.7101,index,,99.7101,99.987,0.0,,,,120,,55fee2fb27bb5e2fc7d549b9c65acb0b6bb68876eb91622b5f4e2a42d7186dae
 Eliminator Boat Duel (USA),ok,99.7201,index,,99.7201,100.0,95.5556,,,,120,,64eb235324a3ea404eee3260f4f8bc7e8e7ba48cd3e1e0d88befc5c2cbf6edc5
 "Jetsons, The - Cogswell's Caper (Europe)",ok,99.7244,index,,99.7244,99.4454,,,,,120,,4f760248ff200f3d0f1cf49bb9b291171098af7da3400efb822d05919c86bbfb
@@ -46,7 +43,6 @@ Kaiketsu Yanchamaru 2 - Karakuri Land (Japan),ok,99.8448,index,,99.8448,0.0,0.0,
 Conquest of the Crystal Palace (USA),ok,99.8594,index,,99.8594,99.8438,10.0,,,,120,,4b6d7e012e0e404c6220bd0afc28aeff08733b4a61be0c3498811d151779622e
 Side Pocket (Europe),ok,99.8744,index,,99.8744,98.0375,,,,,120,,06e17801d41f6f452001d97c61c519fbfbf533f080b7bdef3f4e7d40800b90e2
 "Adventures of Bayou Billy, The (Europe)",ok,99.8769,index,,99.8769,99.7011,0.0,,,,120,,a3dadb1422e2a8fa242b977678287ac043fff7cd9c51eaab11725bec4f3db74a
-Robo Warrior (Europe),ok,99.8854,index,,99.8854,99.1947,,,,,120,,5e08e103b7e4f7a14a9b59e16aa07fd8738ce3de8430f0eb79c2dd94f553f87a
 City Connection (Europe),ok,99.8904,index,,99.8904,99.0204,,,,,120,,954cd7566e5b67918f7a8412d82fc187cfbe1708b05f0ca78ac3f26202c65d76
 Hissatsu Shigoto Nin (Japan),ok,99.9048,index,,99.9048,100.0,88.8889,,,,120,,fbd69b8946627dd414b3924b6ce506155e57761992ca9be081ff99fb9083eab7
 Battletoads-Double Dragon (USA),ok,99.912,index,,99.912,0.0,0.0,,,,120,,f45ca41c4636c982fa6d4b937efd4169024d8cb3f58d5740b0d13d865ad4a10c

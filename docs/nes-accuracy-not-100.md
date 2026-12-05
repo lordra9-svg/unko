@@ -14,18 +14,18 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Duplicate re-releases collapsed: **209**
 - Reclassified by PAL three-oracle arbitration: **88**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **144**
+- Below 100% by the relevant ares metric (unique contents): **140**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **180**
+- Total needing attention: **176**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
 | 90-99% | 16 |
-| 99-100% | 128 |
+| 99-100% | 124 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -35,7 +35,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 |---:|---|---|
 | 92.14% | index | Ice Hockey (Europe) (Virtual Console) |
 | 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
-| 93.65% | index | Thexder (Japan) |
+| 93.65% | index | Thexder (Japan) (En) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
 | 94.15% | index | Nintendo NTF2 Test Cartridge (USA) (Test Program) |
 | 94.51% | index | Dynamite Bowl (Japan) |
@@ -61,9 +61,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.46% | index | Super Spy Hunter (USA) |
 | 99.51% | index | Battle Formula (Japan) |
 | 99.52% | index | Super Spy Hunter (Europe) |
-| 99.66% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
-| 99.69% | index | Legend of Zelda, The (Europe) |
-| 99.69% | index | Legend of Zelda, The (Europe) (Rev 1) |
 | 99.71% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
 | 99.72% | index | Eliminator Boat Duel (USA) |
 | 99.72% | index | Jetsons, The - Cogswell's Caper (Europe) |
@@ -80,9 +77,12 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.86% | index | Conquest of the Crystal Palace (USA) |
 | 99.87% | index | Side Pocket (Europe) |
 | 99.88% | index | Adventures of Bayou Billy, The (Europe) |
-| 99.89% | index | Robo Warrior (Europe) |
 | 99.89% | index | City Connection (Europe) |
 | 99.90% | index | Hissatsu Shigoto Nin (Japan) |
+| 99.91% | index | Battletoads-Double Dragon (USA) |
+| 99.92% | index | Eliminator Boat Duel (World) (Evercade) |
+| 99.93% | index | Just Breed (Japan) |
+| 99.94% | index | Days of Thunder (USA) |
 
 ## No measurement / oracle errors
 
