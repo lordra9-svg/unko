@@ -11,9 +11,17 @@ import unittest
 import build_shortfall
 
 
-def row(title, sha, video=90.0):
-    return {'title': title, 'status': 'ok', 'metric': 'nes-index',
-            'video_pct': video, 'sha256': sha}
+def row(title, sha, video=90.0, arbitration=None):
+    record = {'title': title, 'status': 'ok', 'metric': 'nes-index',
+              'video_pct': video, 'sha256': sha}
+    if arbitration is not None:
+        record['arbitration'] = arbitration
+    return record
+
+
+def below_100(rows):
+    contents, _, _ = build_shortfall.dedupe_by_content(rows)
+    return [record for record in contents if build_shortfall.score(record) < 100]
 
 
 class DedupeByContentTests(unittest.TestCase):
@@ -59,6 +67,41 @@ class DedupeByContentTests(unittest.TestCase):
         self.assertEqual(len(contents), 1)
         self.assertEqual(collapsed, 1)
         self.assertEqual(contents[0]['title'], 'Game (USA)')
+
+
+class PalArbitrationTests(unittest.TestCase):
+    def test_ares_outlier_is_excluded_from_below_100(self):
+        record = row('Game (Europe)', 'aa', 78.06, {
+            'date': '2026-12-05', 'ares': 78.06, 'mesen': 100.0,
+            'fceux': 100.0, 'verdict': 'ares-outlier'})
+        self.assertEqual(build_shortfall.score(record), 100.0)
+        self.assertEqual(build_shortfall.score_source(record),
+                         'arbitration:ares-outlier')
+        self.assertEqual(below_100([record]), [])
+        # video_pct is not rewritten by the arbitration.
+        self.assertEqual(record['video_pct'], 78.06)
+
+    def test_unresolved_row_stays_below_100(self):
+        record = row('Game (Europe)', 'bb', 91.76, {
+            'date': '2026-12-05', 'ares': 91.76, 'mesen': 97.0,
+            'fceux': 96.0, 'verdict': 'unresolved'})
+        self.assertEqual(build_shortfall.score(record), 91.76)
+        self.assertEqual(build_shortfall.score_source(record), 'ares')
+        self.assertEqual(below_100([record]), [record])
+
+    def test_oracle_failure_row_stays_below_100(self):
+        record = row('Game (Europe)', 'cc', 99.26, {
+            'date': '2026-12-05', 'ares': 99.26, 'mesen': 0.0,
+            'fceux': 0.0, 'verdict': 'oracle-failure'})
+        self.assertEqual(build_shortfall.score(record), 99.26)
+        self.assertEqual(build_shortfall.score_source(record), 'ares')
+        self.assertEqual(below_100([record]), [record])
+
+    def test_row_without_arbitration_is_unaffected(self):
+        record = row('Game (Europe)', 'dd', 92.5)
+        self.assertEqual(build_shortfall.score(record), 92.5)
+        self.assertEqual(build_shortfall.score_source(record), 'ares')
+        self.assertEqual(below_100([record]), [record])
 
 
 if __name__ == '__main__':

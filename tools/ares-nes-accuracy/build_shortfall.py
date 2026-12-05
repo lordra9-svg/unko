@@ -16,7 +16,28 @@ OUT_CSV = os.path.join(ROOT, 'docs/nes-accuracy-not-100.csv')
 IGNORED = re.compile(r'(\((?:Unl|Pirate|Beta|Bios|Aftermarket|Proto|Demo)[^)]*\)|\[(?:BIOS|Bios)\])', re.I)
 
 
+def arbitration_verdict(record):
+    """Return the recorded PAL three-oracle verdict, if any."""
+    arbitration = record.get('arbitration')
+    if isinstance(arbitration, dict):
+        return arbitration.get('verdict')
+    return None
+
+
+def score_source(record):
+    """Say where the effective score came from, for the report header."""
+    if arbitration_verdict(record) == 'ares-outlier':
+        return 'arbitration:ares-outlier'
+    return 'ares'
+
+
 def score(record):
+    # A PAL row double-confirmed by Mesen and FCEUX at >= 99.9 has ares as the
+    # lone outlier. Give it an explicit effective 100.0 rather than its ares
+    # value; video_pct itself is left untouched. Rows marked oracle-failure or
+    # unresolved, and rows without arbitration, keep the ares score.
+    if arbitration_verdict(record) == 'ares-outlier':
+        return 100.0
     if record.get('metric') == 'nes-index':
         return record.get('video_pct')
     if record.get('steady_geometry_pct') is not None:
@@ -94,6 +115,13 @@ def main():
     below = [row for row in contents if score(row) < 100]
     below.sort(key=lambda row: (score(row), row['title']))
     errors.sort(key=lambda row: row['title'])
+    # How many measured rows now carry the PAL arbitration marker. This is the
+    # population the report must call out; the dedup above may collapse a
+    # marked row into an unmarked re-release of the same SHA-256.
+    reclassified = [
+        row for row in measured
+        if arbitration_verdict(row) == 'ares-outlier'
+    ]
 
     with open(OUT_CSV, 'w', newline='') as handle:
         writer = csv.writer(handle)
@@ -126,6 +154,9 @@ def main():
         '',
         '**Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.',
         '',
+        '**PAL arbitration (2026-12-05):** a PAL row is reclassified only when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. '
+        f'This reclassified **{len(reclassified)}** measured rows. Ares remains the primary oracle for every row that is not double-confirmed.',
+        '',
         '**Counting:** each distinct ROM content (identified by its SHA-256) is counted once. '
         'Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, '
         'so a failure can never be hidden. Today '
@@ -136,6 +167,7 @@ def main():
         f'- Measured rows (policy-eligible): **{len(measured_eligible)}**',
         f'- Unique measured contents (SHA-256): **{len(contents)}**',
         f'- Duplicate re-releases collapsed: **{collapsed}**',
+        f'- Reclassified by PAL three-oracle arbitration: **{len(reclassified)}**',
         f'- Measured contents with the palette-index metric: **{len(index_measured)}**',
         f'- Below 100% by the relevant ares metric (unique contents): **{len(below)}**',
         f'- Ignored tagged dump rows below 100%: **{len(ignored)}**',

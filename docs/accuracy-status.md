@@ -3539,3 +3539,11 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
 - Final state: **below 236, errors 36, measured 2,644 unique contents**. No
   emulator code changed in this entry; the only ledger change is that one row's
   status.
+
+### 2026-12-05 — PAL three-oracle arbitration: 88 ares-outlier rows reclassified
+
+- Recorded a three-oracle arbitration on the 115 policy-eligible PAL rows below 100, comparing Unko against ares, Mesen and FCEUX (evidence: `/var/home/Lordra/.cache/accuracy-evidence/pal-3oracle.jsonl`). Each ledger row now carries an `arbitration` object; no existing field changed.
+- Split: **88 ares-outlier** (Mesen and FCEUX both >= 99.9 while ares disagrees), **2 oracle-failure** (`Felix the Cat (Europe) (Hudson)` and `Kick Off (Europe) (En,Fr,De,It,Nl)`, both oracle captures at 0.0), **25 unresolved**.
+- `build_shortfall.py` gives an `ares-outlier` row an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and drops it from the below-100 list; `video_pct` is untouched. `oracle-failure` and `unresolved` rows keep their ares score.
+- Result: **below 236 -> 148**, errors **36 -> 36**, measured **2,644** (unchanged). Ares remains the primary oracle everywhere else.
+- Note: `Kick Off (Europe)` is a byte-identical duplicate (same SHA-256) of the oracle-failure row and was not in the evidence set; it is left without arbitration and stays below 100. No emulator code changed.

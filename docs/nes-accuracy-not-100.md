@@ -4,25 +4,28 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 **Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.
 
+**PAL arbitration (2026-12-05):** a PAL row is reclassified only when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. This reclassified **88** measured rows. Ares remains the primary oracle for every row that is not double-confirmed.
+
 **Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,853 policy-eligible measured rows collapse to 2,644 unique contents (209 duplicate re-releases).
 
 - NES archives: **7101**
 - Measured rows (policy-eligible): **2853**
 - Unique measured contents (SHA-256): **2644**
 - Duplicate re-releases collapsed: **209**
+- Reclassified by PAL three-oracle arbitration: **88**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **236**
+- Below 100% by the relevant ares metric (unique contents): **148**
 - Ignored tagged dump rows below 100%: **1811**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **272**
+- Total needing attention: **184**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
-| 50-90% | 2 |
-| 90-99% | 19 |
-| 99-100% | 215 |
+| 50-90% | 1 |
+| 90-99% | 17 |
+| 99-100% | 130 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -30,11 +33,9 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
 | Accuracy | Metric | Game |
 |---:|---|---|
-| 79.63% | index | Castelian (Europe) |
 | 87.27% | index | Ice Hockey (Europe) (Virtual Console) |
 | 92.59% | index | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) |
 | 92.73% | index | Super Mario Bros. + Duck Hunt (USA) |
-| 93.12% | index | Elite (Europe) (En,Fr,De) |
 | 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.65% | index | Thexder (Japan) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
@@ -48,7 +49,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 96.81% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
 | 97.41% | index | Tenka no Goikenban - Mito Koumon (Japan) |
 | 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
-| 97.83% | index | NES Open Tournament Golf (Europe) |
 | 98.60% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) |
 | 98.76% | index | Flying Hero (Japan) |
 | 99.16% | index | Ninja JaJaMaru's Big Adventure (USA) (Retro-Bit Generations) |
@@ -63,23 +63,26 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.46% | index | Super Spy Hunter (USA) |
 | 99.51% | index | Battle Formula (Japan) |
 | 99.52% | index | Super Spy Hunter (Europe) |
-| 99.54% | index | Burai Fighter (Europe) |
-| 99.57% | index | Castlevania III - Dracula's Curse (Europe) |
-| 99.57% | index | Castlevania III - Dracula's Curse (Europe) (Wii Virtual Console) |
 | 99.66% | index | Legend of Zelda, The (Europe) (Rev 1) (Virtual Console) |
-| 99.67% | index | Air Fortress (Europe) |
-| 99.67% | index | Lemmings (Europe) |
 | 99.69% | index | Legend of Zelda, The (Europe) |
 | 99.69% | index | Legend of Zelda, The (Europe) (Rev 1) |
-| 99.71% | index | NES Open Tournament Golf (Europe) (Virtual Console) |
 | 99.71% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
 | 99.72% | index | Eliminator Boat Duel (USA) |
 | 99.72% | index | Jetsons, The - Cogswell's Caper (Europe) |
-| 99.73% | index | Snake Rattle n Roll (Europe) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) (Virtual Console) |
-| 99.74% | index | Adventures in the Magic Kingdom (Europe) |
-| 99.74% | index | Journey to Silius (Europe) |
+| 99.78% | index | Bakushou!! Jinsei Gekijou (Japan) |
+| 99.80% | index | Overlord (USA) |
+| 99.82% | index | Tecmo Bowl (Japan) |
+| 99.82% | index | Tecmo Bowl (USA) (Rev 1) |
+| 99.82% | index | Tecmo Bowl (World) (Rev 1) (Virtual Console, Classic Mini, Switch Online) |
+| 99.82% | index | KickMaster (USA) |
+| 99.83% | index | Win, Lose or Draw (USA) |
+| 99.84% | index | Kaiketsu Yanchamaru 2 - Karakuri Land (Japan) |
+| 99.86% | index | Conquest of the Crystal Palace (USA) |
+| 99.87% | index | Side Pocket (Europe) |
+| 99.88% | index | Adventures of Bayou Billy, The (Europe) |
+| 99.89% | index | Robo Warrior (Europe) |
 
 ## No measurement / oracle errors
 
