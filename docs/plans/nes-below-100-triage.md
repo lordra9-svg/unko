@@ -4396,3 +4396,29 @@ implemented and reverted because it broke `vbl_nmi_disable`, `vbl_nmi_control` a
 If this is pursued further, the next candidate is the **A12 observation dot** in `Ppu::latch_sprite` (dot 261)
 against ares' sprite-fetch bus timing and its `irqDelay` model - not the 260 threshold. No code change was kept;
 the experimental edit was reverted and the branch dropped.
+## The A12 observation-dot hypothesis is also refuted; the offset is instruction-granular phase (2026-12-05)
+
+Following the refuted clock-dot threshold, the next candidate was the A12 **observation** point. The code settles it:
+
+- unko latches each sprite slot at `k == 4` in the 257-320 window (`ppu.rs:1095-1126`), i.e. dot **261** for slot
+  0, and the CHR reads inside `latch_sprite` call `observe_mmc3_a12`. That is the canonical fetch point.
+- ares observes the same point, through `PPU::ppuAddressBus` on its own sprite fetch.
+- Both filters use the same holdoff: unko requires the A12 low to last >= 18 dots (`Mmc3A12::observe`), ares sets
+  `irqDelay = 6` in CPU cycles - the same 6 cycles.
+
+So there is no observation-dot difference to move.
+
+**And the offset is not uniform.** Frame 68 of SMB3:
+
+    IRQ-driven   E001  unko y=193 x=140   ares x=145   (+5 early)
+                 E000  unko y=194 x=36    ares x=41    (+5 early)
+    vblank       C000  unko y=248 x=291   ares x=287   (-4 late)
+
+A single shifted observation dot cannot produce both. What can is the known **+2-dot CPU/PPU phase**
+(`docs/plans/ppu-cpu-stepping.md`): a two-dot shift in where the CPU sits inside the PPU cycle moves a handler's
+first store to the next instruction boundary, which lands ~5 dots away at this point in the code and the other way
+at another. The offset changes sign because it is quantised by instructions, not continuous.
+
+That closes the A12 line: two refutations (clock dot, observation dot) and a positive explanation that points back
+to the stepping phase, whose only lever is the model that `vbl_nmi_disable` / `vbl_nmi_control` / `spr_hit` reject.
+No code change is kept; the branch is dropped and the tree is clean.
