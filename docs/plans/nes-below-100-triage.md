@@ -3963,3 +3963,21 @@ Consequence for the 10 PAL split rows: an arbiter needs per-frame alignment and 
 being compared. Mednafen does not provide that beyond the first ~30 frames on the control, so it cannot supply the
 >=99.9 double confirmation the rule requires. The 10 rows stay `split`; the next honest route is a hardware
 capture, or making the Mednafen capture start at a state aligned with the others.
+## NTF2: first differing screen identified - a transient screen and a colour-cycle phase (2026-12-05)
+
+Following the earlier "31/36 screens shared, LCS 79/90" result, the first divergence is at screen index 12:
+
+    unko  90:043ad1de  91:c40621c0  92:a6b9c59c  93:f7450500  94:23158e04
+    ares  88:043ad1de  89:c40621c0  91:f7450500  92:23158e04  93:2da7f7e6
+
+unko displays an **extra transient screen** (`a6b9c59c`, frame 92) that ares never shows. The neighbouring
+screens match exactly by hash (unko 91 == ares 89 == `c40621c0`), so the cartridge is stepping through the same
+tests with a one-frame difference in how long a screen is held.
+
+Comparing unko frame 92 against ares 89 at the best shift (-2) gives 87.5%, and the 7,680 differing pixels form a
+consistent **palette-index rotation chain**: `2->22`, `22->20`, `20->42`, `42->34`, `34->56`, 960 pixels per pair.
+That is the same pattern at a different colour-cycle phase, not different tiles or geometry.
+
+**Classification: state/animation timing**, not rendering - the same family as the Iron Tank change-point drift and
+the Dynamite Bowl timer. The row stays at 94.15; ledger note updated with the first diverging screen and the
+transient hash.
