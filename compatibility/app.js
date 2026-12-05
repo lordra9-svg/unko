@@ -2,6 +2,7 @@ const REPO = "https://github.com/lordra9-svg/unko";
 const CATALOG_URL = "games.json";
 const ACCURACY_URLS = ["accuracy.jsonl", "accuracy-ares.jsonl", "accuracy-snes.jsonl"];
 const PAGE_SIZE = 200;
+const accuracyPolicy = globalThis.UnkoAccuracyPolicy;
 
 const state = {
   query: "",
@@ -213,6 +214,21 @@ function showGameDetail(system, game) {
       } else {
         const metrics = document.createElement("dl");
         metrics.className = "report-metrics";
+        if (arbitrationObject(record)) {
+          const effective = accuracyPolicy?.arbitrated(record) ?? null;
+          const raw = rawAccuracy(record);
+          addMetaRow(
+            metrics,
+            "Effective score",
+            effective
+              ? `${effective.score.toFixed(2)}% (${effective.source})`
+              : raw != null
+                ? `${raw.toFixed(2)}% (ares)`
+                : "—",
+          );
+          const summary = arbitrationSummary(record);
+          if (summary) addMetaRow(metrics, "Arbitration", summary);
+        }
         for (const [label, value] of accuracyMetrics(record)) {
           addMetaRow(metrics, label, value);
         }
@@ -261,11 +277,43 @@ function showGameDetail(system, game) {
   el.dialog.showModal();
 }
 
+// The raw value the page has always shown for an ok record.
+function rawAccuracy(record) {
+  return record?.best_geometry_pct ?? record?.geometry_pct ?? record?.video_pct;
+}
+
+function arbitrationObject(record) {
+  const arbitration = record?.arbitration;
+  if (!arbitration || typeof arbitration !== "object" || Array.isArray(arbitration)) {
+    return null;
+  }
+  return arbitration;
+}
+
+// Verdict followed by every numeric engine value, e.g.
+// "unko-wins · ares 98.82% · fceux 100.00% · mednafen 100.00%".
+function arbitrationSummary(record) {
+  const arbitration = arbitrationObject(record);
+  if (!arbitration) return "";
+  const parts = [];
+  const verdict = accuracyPolicy?.verdict(record);
+  if (verdict) parts.push(verdict);
+  for (const engine of accuracyPolicy?.ARBITRATION_ENGINES ?? []) {
+    const value = arbitration[engine];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      parts.push(`${engine} ${value.toFixed(2)}%`);
+    }
+  }
+  return parts.join(" · ");
+}
+
 function accuracyScore(game) {
   if (!game.accuracy) return -1;
   const record = game.accuracy.ares ?? game.accuracy.rustynes ?? Object.values(game.accuracy)[0];
   if (!record || record.status !== "ok") return -1;
-  return record.best_geometry_pct ?? record.geometry_pct ?? record.video_pct ?? -1;
+  const raw = rawAccuracy(record);
+  if (raw == null) return -1;
+  return accuracyPolicy?.effectiveScore(record, raw) ?? raw;
 }
 
 function accuracyEntries(game) {
@@ -442,7 +490,17 @@ function renderTable(system, games) {
         const line = document.createElement("div");
         const value = document.createElement("strong");
         const detail = document.createElement("small");
-        if (record.geometry_pct != null) {
+        const arbitration = accuracyPolicy?.arbitrated(record) ?? null;
+        const raw = rawAccuracy(record);
+        if (arbitration) {
+          value.textContent = `${labels[oracle] ?? oracle} ${arbitration.score.toFixed(2)}%`;
+          const mark = document.createElement("span");
+          mark.className = "arbitration-mark";
+          mark.textContent = "*";
+          value.append(mark);
+          value.title = `${arbitrationSummary(record)} · effective ${arbitration.score.toFixed(2)}%`;
+          detail.textContent = raw == null ? "arbitrated" : `arbitrated · ares ${raw.toFixed(2)}`;
+        } else if (record.geometry_pct != null) {
           const match = record.best_geometry_pct ?? record.geometry_pct;
           value.textContent = `${labels[oracle] ?? oracle} ${match.toFixed(2)}%`;
           value.title = `${oracle}: palette-independent geometry ${match.toFixed(2)}% (shift ${record.best_shift ?? 0})`;

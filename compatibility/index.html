@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Unko compatibility</title>
   <meta name="description" content="Per-game compatibility tracker for the Unko NES, SNES and N64 cores.">
-  <link rel="stylesheet" href="styles.css?v=20261127a">
+  <link rel="stylesheet" href="styles.css?v=20261205a">
 </head>
 <body>
   <header class="hero">
@@ -52,7 +52,10 @@
         (secondary). NES NTSC uses steady-state geometry from frame 30; NES PAL
         uses calibrated final-frame pixels. SNES rows compare the final frame
         and raw S-DSP PCM. Audio is not scored for NES because the oracle streams
-        are differently filtered.
+        are differently filtered. <strong>*</strong> marks a row where ares is
+        the lone outlier, or where unko is backed by two independent renderers
+        (Mesen, FCEUX or Mednafen) at 99.9% or higher. The raw ares value stays
+        visible and the engine values are shown in the row's details.
       </p>
     </section>
   </main>
@@ -78,6 +81,7 @@
     </p>
   </footer>
 
-  <script src="app.js?v=20261127a"></script>
+  <script src="accuracy-policy.js?v=20261205a"></script>
+  <script src="app.js?v=20261205a"></script>
 </body>
 </html>
