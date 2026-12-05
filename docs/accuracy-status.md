@@ -3570,3 +3570,30 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   `Super Mario Bros. + Duck Hunt (USA)` **92.733 -> 100.000**.
 - Final state: **below 100 148 -> 146, errors 36, measured 2,644 unique
   contents**.
+
+### 2026-12-05 — Dendy vblank/NMI scanline: Ice Hockey (VC) 87.27 -> 92.14
+
+- Cause: unko hardcoded the vblank flag and NMI at scanline 241 for every
+  region. The Dendy UA6538 has 312 lines and raises vblank at **291**
+  (`vblankScanline=291` in ares, `_nmiScanline=291` in Mesen, 21 vblank lines
+  like NTSC's 241-261), so NMI-driven raster routines ran 50 lines early. Ice
+  Hockey's mid-frame `$2005`/`$2000` splits landed at unko y=46/82 instead of
+  ares y=96/132 — the +50-line band.
+- Fix `cf65b105`: `Timing::vblank_scanline()` (241 NTSC/PAL, 291 Dendy) used
+  in all five PPU vblank checks. Two new unit tests fail with 241 forced and
+  pass with the fix. Gate: ppu table 3 passed (only the documented
+  `spr_overflow_emulator` divergence), 553 lib, 54 workspace suites, both
+  clippy configurations, `cargo fmt --all --check`,
+  `cargo check -p unko-nes --no-default-features`; controls unchanged.
+- `Ice Hockey (Europe) (Virtual Console)` 87.2669 -> **92.1377**. Its phase
+  diagnostic is 99.53 at `dx +2`, so the entire remaining gap is the ares
+  Dendy two-column capture artefact (`viewportX 16` vs `outputOffset 18`), not
+  unko rendering. Correcting that is a harness decision, not an emulator
+  change.
+- Three `Zelda II` re-releases moved 99.9991 -> 100.000 on re-measurement. The
+  NTSC/PAL path is byte-identical under this change (`vblank_scanline()` still
+  returns 241 there) and the value reproduces twice, so those were stale rows,
+  not an effect of the fix.
+- Final state: **below 100 146 -> 144, errors 36, measured 2,644 unique
+  contents**; 0 of the two gains is attributable to the Dendy fix (Ice Hockey
+  stays below 100, the two are the re-measured Zelda II contents).
