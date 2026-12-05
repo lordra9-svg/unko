@@ -4,21 +4,25 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 **Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.
 
+**Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,854 policy-eligible measured rows collapse to 2,645 unique contents (209 duplicate re-releases).
+
 - NES archives: **7101**
-- Measured: **7047**
-- Measured with the palette-index metric: **2984**
-- Below 100% by the relevant ares metric: **255**
-- Ignored tagged dumps below 100%: **1811**
+- Measured rows (policy-eligible): **2854**
+- Unique measured contents (SHA-256): **2645**
+- Duplicate re-releases collapsed: **209**
+- Measured contents with the palette-index metric: **2645**
+- Below 100% by the relevant ares metric (unique contents): **237**
+- Ignored tagged dump rows below 100%: **1811**
 - No measurement / oracle error: **35**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **290**
+- Total needing attention: **272**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 1 |
 | 50-90% | 2 |
-| 90-99% | 23 |
-| 99-100% | 229 |
+| 90-99% | 19 |
+| 99-100% | 215 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -33,13 +37,10 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 92.73% | index | Super Mario Bros. + Duck Hunt (USA) |
 | 93.12% | index | Elite (Europe) (En,Fr,De) |
 | 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
-| 93.17% | index | Dynamite Bowl (Japan) (Rev 1) |
 | 93.65% | index | Thexder (Japan) |
-| 93.65% | index | Thexder (Japan) (En) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
 | 94.15% | index | Nintendo NTF2 Test Cartridge (USA) (Test Program) |
 | 94.51% | index | Dynamite Bowl (Japan) |
-| 94.51% | index | Dynamite Bowl (Japan) (En) |
 | 95.10% | index | Bakushou!! Jinsei Gekijou 2 (Japan) |
 | 95.27% | index | Back to the Future Part II & III (USA) |
 | 95.70% | index | Yoshi no Tamago (Japan) (En) |
@@ -51,7 +52,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 97.83% | index | NES Open Tournament Golf (Europe) |
 | 98.60% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) |
 | 98.76% | index | Flying Hero (Japan) |
-| 98.76% | index | Flying Hero (Japan) (En) |
 | 99.16% | index | Ninja JaJaMaru's Big Adventure (USA) (Retro-Bit Generations) |
 | 99.19% | index | Digital Devil Story - Megami Tensei (Japan) |
 | 99.19% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) |
@@ -61,10 +61,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) |
 | 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) (Namcot Collection) |
 | 99.46% | index | Hyper Olympic (Japan) (En) (Genteiban!) |
-| 99.46% | index | Hyper Olympic (Japan) (Genteiban!) |
 | 99.46% | index | Super Spy Hunter (USA) |
 | 99.51% | index | Battle Formula (Japan) |
-| 99.51% | index | Battle Formula (Japan) (En) |
 | 99.52% | index | Super Spy Hunter (Europe) |
 | 99.54% | index | Burai Fighter (Europe) |
 | 99.57% | index | Castlevania III - Dracula's Curse (Europe) |
@@ -76,6 +74,12 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.69% | index | Legend of Zelda, The (Europe) (Rev 1) |
 | 99.71% | index | NES Open Tournament Golf (Europe) (Virtual Console) |
 | 99.71% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
+| 99.72% | index | Eliminator Boat Duel (USA) |
+| 99.72% | index | Jetsons, The - Cogswell's Caper (Europe) |
+| 99.73% | index | Snake Rattle n Roll (Europe) |
+| 99.73% | index | Adventures of Bayou Billy, The (USA) |
+| 99.73% | index | Adventures of Bayou Billy, The (USA) (Virtual Console) |
+| 99.74% | index | Adventures in the Magic Kingdom (Europe) |
 
 ## No measurement / oracle errors
 
