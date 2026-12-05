@@ -5781,6 +5781,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cpu_cycle_ppu_dot_phase_split_is_two_before_the_bus_access_and_one_after() {
+        // CHARACTERISATION ONLY: this pins the current stepper, it is not a
+        // hardware claim. Every CPU cycle advances the PPU twice before the
+        // bus access (begin_cycle) and once after it (end_cycle). Stage B
+        // replaces this per-access split with a cumulative dot model; when it
+        // does, this test must fail and be rewritten with the new intended
+        // split, not quietly relaxed.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        let start_cycle = system.cycle_count;
+        for cycle in 1..=4u64 {
+            let dot_before = system.ppu.dot;
+            let scanline_before = system.ppu.scanline;
+
+            system.begin_cycle(None, None);
+
+            assert_eq!(
+                system.cycle_count,
+                start_cycle + cycle,
+                "begin_cycle must account for exactly one CPU cycle"
+            );
+            assert_eq!(
+                system.ppu.dot,
+                dot_before + 2,
+                "cycle {cycle}: the bus access must land two PPU dots into the CPU cycle"
+            );
+            assert_eq!(
+                system.ppu.scanline, scanline_before,
+                "cycle {cycle}: the first four cycles must not cross a scanline"
+            );
+
+            system.end_cycle();
+
+            assert_eq!(
+                system.ppu.dot,
+                dot_before + 3,
+                "cycle {cycle}: end_cycle must deliver the remaining PPU dot"
+            );
+            assert_eq!(
+                system.ppu.scanline, scanline_before,
+                "cycle {cycle}: the completed cycle must still be on the same line"
+            );
+        }
+    }
+
     /// A mapper-99 image whose PRG/RAM/stack area loops forever.
     fn synthetic_vs(prg_kib: usize) -> Vec<u8> {
         let prg_len = prg_kib * 1024;
