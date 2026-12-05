@@ -68,3 +68,23 @@ controls, and keep or revert on the numbers.
 
 High: this is the stepper every mapper, DMA path and APU interaction rides on. Default off in stage B, one commit
 per stage, revert by dropping the branch. No ledger or accuracy claim until stage C is measured.
+## Stage A result: the phase offset is constant per event class (2026-12-05)
+
+Measured on `Super Mario Bros. (World)`, 60 frames, both engines' dot-level event logs, aligned per event class
+by frame and resynced locally (`dot_phase_diff.py`):
+
+    class        pairs   dot offset   constant   phase offset
+    nmi_assert      54       -1          yes          +2
+    vblank_set      59       +1          yes          +1
+    read2002     14548       +5          no           +2
+    odd_sample      59       +2          yes      +2 / +5
+    vsample      15459        0          yes          +3
+
+`dot offset` is the raw PPU-dot difference; `phase offset` removes whole CPU cycles (`dot - 3 * cycle delta`) and
+is the quantity the stepper has to reproduce. The two structured events are **constant**: unko asserts the vblank
+flag one dot after ares and the NMI line one dot before it, with a stable 1-2 dot phase inside the 3-dot CPU
+cycle. `read2002` is not constant because it is a software-issued read whose CPU cycle varies with the program.
+
+That result is what justifies the rework over a constant tweak: the error is not a single dot value, it is the
+position of every event inside its CPU cycle, which the 2-before/rest-after split fixes at 2/1. Stage B changes
+the schedule, not the dot constants.
