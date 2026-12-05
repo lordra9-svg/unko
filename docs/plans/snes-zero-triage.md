@@ -130,3 +130,23 @@ the colour output does not: unko renders the field red, ares white (2 x 57,336 v
 the same image at sx=2). This is a PPU colour / mode issue in one title, not a comparison artefact, and it is
 the only row of the 95 that the frame-offset fix does not recover. It is recorded as a single-title defect to
 reproduce separately; no change is made on one row's evidence.
+## SNES frame-offset fix landed; 91 zero rows re-measured (2026-12-04)
+
+`7816fe6a` (merged as `6d3b424e`) changes `tools/snes-accuracy/run.py` to capture the **same frame index** from
+both engines (`FRAMES`, not `FRAMES+2`), with the measured pairing recorded in a comment. The same commit
+dedupes the ledger (210 exact duplicate lines, zero disagreements on video_pct) and re-measures the 91
+zero-video titles.
+
+Distribution over the 91 re-measured titles:
+
+    47  exactly 100.000
+     8  partial (57.7 - 98.7)
+    36  still 0.000
+     0  errors
+
+The 36 still-zero rows are genuine rendering differences (3x3 Eyes sampled: unko red field, ares white; audio
+100). The ledger is now 4,432 unique titles with no duplicate lines.
+
+**Not done, deliberately:** the remaining 4,341 rows were measured under the old two-frame offset and are still
+suspect. Re-measuring them is a ~9.6-hour run; it is prepared (`/tmp/opencode/snes-remaining-manifest.jsonl`,
+4,342 entries, no missing ROMs) but has **not** been launched.
