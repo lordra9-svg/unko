@@ -585,10 +585,10 @@ index f4d8b4a..facaef4 100644
 +  }
  }
 diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
-index 741f88b..6a034fa 100644
+index 741f88b..04add9c 100644
 --- a/ares/fc/ppu/ppu.cpp
 +++ b/ares/fc/ppu/ppu.cpp
-@@ -1,8 +1,97 @@
+@@ -1,8 +1,121 @@
 +#include <cstdarg>
 +#include <cstdio>
 +#include <cstdlib>
@@ -623,6 +623,30 @@ index 741f88b..6a034fa 100644
 +  std::fputc('\n', f);
 +  // The headless capture can end on a signal path that never runs the stdio
 +  // flush at exit, so flush each line.
++  std::fflush(f);
++}
++
++// Env-gated render-time OAM log, the ares counterpart of unko's
++// UNKO_OAM_RENDER_LOG. One fixed 260-byte record per frame, appended at the
++// start of visible rendering (ly 0, lx 0): a 4-byte little-endian frame
++// number followed by the 256-byte primary OAM. The file is opened once; with
++// ARES_OAM_RENDER_LOG unset nothing is written.
++auto aresOamRenderLog() -> void {
++  static std::FILE* f = nullptr;
++  static bool opened = false;
++  if(!opened) {
++    opened = true;
++    if(const char* path = getenv("ARES_OAM_RENDER_LOG")) f = std::fopen(path, "wb");
++  }
++  if(!f) return;
++  unsigned frame = (unsigned)aresDbgFrame;
++  std::fputc((frame >>  0) & 0xff, f);
++  std::fputc((frame >>  8) & 0xff, f);
++  std::fputc((frame >> 16) & 0xff, f);
++  std::fputc((frame >> 24) & 0xff, f);
++  for(u32 a = 0; a < 0x100; a++) std::fputc(ppu.oam[a], f);
++  // The headless capture can end on a signal path that never runs the stdio
++  // flush at exit, so flush each record (one per frame).
 +  std::fflush(f);
 +}
 +
@@ -686,7 +710,7 @@ index 741f88b..6a034fa 100644
  #include "model.cpp"
  #include "memory.cpp"
  #include "render.cpp"
-@@ -55,6 +144,17 @@ auto PPU::step(u32 clocks) -> void {
+@@ -55,6 +168,17 @@ auto PPU::step(u32 clocks) -> void {
      if (var.blockingRead) --var.blockingRead;
      scrollTransferDelay();
  
@@ -704,7 +728,7 @@ index 741f88b..6a034fa 100644
      if (enable() && io.ly == L - 1)
        cyclePrepareSpriteEvaluation();
  
-@@ -67,14 +167,20 @@ auto PPU::step(u32 clocks) -> void {
+@@ -67,14 +191,20 @@ auto PPU::step(u32 clocks) -> void {
      u32 vbs = vblankScanline();
      if(io.ly == vbs - 1 && io.lx ==   1) io.busAddress = var.address, cartridge.ppuAddressBus(io.busAddress);
      if(io.ly == vbs - 1 && io.lx == 340) io.nmiHold = 1;
@@ -729,7 +753,7 @@ index 741f88b..6a034fa 100644
  
      Thread::step(rate());
      Thread::synchronize(cpu);
-@@ -95,6 +201,35 @@ auto PPU::scanline() -> void {
+@@ -95,6 +225,35 @@ auto PPU::scanline() -> void {
  
  auto PPU::frame() -> void {
    io.field++;
@@ -765,7 +789,7 @@ index 741f88b..6a034fa 100644
  
    if(screen->overscan()) {
      screen->setSize(283, displayHeight());
-@@ -106,6 +241,47 @@ auto PPU::frame() -> void {
+@@ -106,6 +265,47 @@ auto PPU::frame() -> void {
    }
  
    screen->frame();
@@ -840,10 +864,21 @@ index cce60cb..1e15070 100644
  
    u32* output;
 diff --git a/ares/fc/ppu/render.cpp b/ares/fc/ppu/render.cpp
-index af50740..1ed29c0 100644
+index af50740..c2beae9 100644
 --- a/ares/fc/ppu/render.cpp
 +++ b/ares/fc/ppu/render.cpp
-@@ -102,6 +102,7 @@ auto PPU::renderScanline() -> void {
+@@ -88,6 +88,10 @@ auto PPU::renderPixel() -> void {
+ }
+ 
+ auto PPU::renderScanline() -> void {
++  // Render-time OAM sample: fixed once per frame at the start of the visible
++  // picture, the same point as unko's UNKO_OAM_RENDER_LOG.
++  if(io.ly == 0 && io.lx == 0) aresOamRenderLog();
++
+   if(io.ly < screen->canvasHeight()) {
+     output = screen->pixels().data() + io.ly * 283;
+     auto backdrop = model->raster.backdrop(io.emphasis << 6 | readCGRAM(0));
+@@ -102,6 +106,7 @@ auto PPU::renderScanline() -> void {
  
    //force clear sprite counter at start of each scanline
    for(auto& id : latch.oamId) id = 64;
@@ -851,7 +886,7 @@ index af50740..1ed29c0 100644
  
    //  1-256
    for(u32 tile : range(32)) {
-@@ -150,6 +151,27 @@ auto PPU::renderScanline() -> void {
+@@ -150,6 +155,27 @@ auto PPU::renderScanline() -> void {
      latch.oam[n].x    = soam[4 * n + 3];
    }
  
@@ -879,7 +914,7 @@ index af50740..1ed29c0 100644
    //257-320
    for(u32 sprite : range(8)) {
      u32 nametable = loadCHR(0x2000 | (n12)var.address);
-@@ -212,6 +234,10 @@ auto PPU::renderScanline() -> void {
+@@ -212,6 +238,10 @@ auto PPU::renderScanline() -> void {
    //337-338
    loadCHR(0x2000 | (n12)var.address);
    bool skip = model->raster.oddFrameCycleSkip && enable() && io.field == 1 && io.ly == vlines() - 1;
@@ -890,7 +925,7 @@ index af50740..1ed29c0 100644
    step(2);
  
    //339
-@@ -223,6 +249,7 @@ auto PPU::renderScanline() -> void {
+@@ -223,6 +253,7 @@ auto PPU::renderScanline() -> void {
  
    //340
    if(!skip) step(1);

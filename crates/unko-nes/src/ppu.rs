@@ -400,6 +400,59 @@ fn read_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     .as_ref()
 }
 
+/// Destination for the diagnostic render-time OAM log.
+///
+/// `UNKO_OAM_RENDER_LOG`, when set to a path, appends one fixed 260-byte
+/// record per frame at the start of visible rendering (scanline 0, dot 0,
+/// before that frame's fetches and sprite evaluation): a 4-byte little-endian
+/// frame number followed by the 256-byte primary OAM as it stood at that
+/// instant.
+///
+/// ```text
+/// record: u32 frame (LE) | OAM[0x00..0x100]
+/// ```
+///
+/// Unlike the frame-boundary `UNKO_PPU_DUMP` dump this samples the same
+/// point in every frame, so it does not depend on where the game's OAM update
+/// cycle falls relative to the two engines' frame boundaries. Diagnostic only;
+/// the file is opened on the first frame start and nothing is recorded when
+/// the variable is unset. The ares build has a matching `ARES_OAM_RENDER_LOG`
+/// probe with the same record layout.
+fn oam_render_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        std::env::var_os("UNKO_OAM_RENDER_LOG")
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            })
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
+/// Appends one render-time OAM record if `UNKO_OAM_RENDER_LOG` is set.
+fn oam_render_log_write(frame: u64, oam: &[u8; 256]) {
+    let Some(log) = oam_render_log() else {
+        return;
+    };
+    let Ok(mut file) = log.lock() else {
+        return;
+    };
+    use std::io::Write;
+    let mut record = [0u8; 260];
+    record[..4].copy_from_slice(&(frame as u32).to_le_bytes());
+    record[4..].copy_from_slice(oam);
+    let _ = file.write_all(&record);
+    // The headless hosts can end on a path that never runs the stdio flush at
+    // exit, so flush each record (one per frame).
+    let _ = file.flush();
+}
+
 /// Destination for the diagnostic PPU-event log.
 ///
 /// `UNKO_PPU_EVENT_LOG`, when set to a path, records the dot-level events that
@@ -951,6 +1004,12 @@ impl Ppu {
 
     /// Advances one PPU dot.
     pub fn step_dot(&mut self) {
+        // Render-time OAM sample: one record per frame at the fixed point
+        // where the visible picture begins, before any fetch, sprite
+        // evaluation or register-write side effect of this frame.
+        if self.scanline == 0 && self.dot == 0 {
+            oam_render_log_write(self.frames, &self.oam);
+        }
         // Start-of-line sample of the internal scroll registers, for comparing
         // the two engines' fetch state. Dot 0 runs before any background fetch
         // or address increment, so `v` is exactly the address the line begins
