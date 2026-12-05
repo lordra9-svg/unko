@@ -4312,3 +4312,29 @@ A one-oracle agreement at 100.000 is not evidence. The scaled sweep is useful fo
 reclassification: each of the 12 needs the Mesen+FCEUX pair before it can move, and the first two failed that test
 with Mednafen as the outlier. The 30 "both disagree" rows include both genuine differences and Mednafen state
 failures and need the same per-row care.
+## The 99.99+ group: mid-frame switch timing with identical boundary state (2026-12-05)
+
+Localised three rows from the sub-0.01% list against ares, then checked the PPU dumps at the differing frames:
+
+    Super Mario Bros. 3 (USA)   99.996   8-33 px on 3 frames; runs at y=194, x=0..7
+                                        unko 0x0F (backdrop) vs ares 0x30/0x20 (colour)
+    Bionic Commando (USA)       99.9993  2 frames, 6 and 33 px; runs at y=34/45
+                                        unko 0x0F vs ares 0x20/0x21/0x32
+    Batman - Return of the Joker 99.999  5 frames, 6-20 px; same shape
+
+The differing pixels are always **short horizontal runs at one scanline**, unko drawing the backdrop where ares
+draws a colour. They are not sprites: at SMB3 frame 69 line 194 there are zero sprites with either the 8-px or the
+16-px sprite-height model.
+
+At the frame boundary on the same frames the state is **identical**:
+
+    SMB3 frame 69      CHR 0 / CIRAM 0 / OAM 0 differing bytes
+    Bionic frame 52    CHR 0 / CIRAM 0 / OAM 0 differing bytes
+
+So the difference is not in the data at all: it is a **mid-frame switch** - SMB3's status-bar CHR bank switch,
+Bionic's scroll/attribute change - landing a fraction of a scanline differently in the two engines, so one or two
+tile rows are fetched from the other bank. That is the same timing family as the phase class, and it is why these
+rows sit at 99.99x rather than 100.
+
+The group is therefore classified as timing, not rendering. Fixing it means matching the reference's exact
+switch dot, which is the `vbl_nmi_disable`-bounded work and not available as a data correction.
