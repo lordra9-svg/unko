@@ -4127,3 +4127,28 @@ oracle that can dump CHR/CIRAM/OAM) or a hardware capture; neither is available 
 differs from unko by more than Mednafen does on this title, so it is a weak reference here.
 
 Recorded as `genuine-small`, not fixed, not reclassified. `video_pct` untouched.
+## The ares Dendy viewportX artefact is inert for the capture (2026-12-05)
+
+The UA6538 raster carries `viewportX 16` against `outputOffset 18` while RP2C02 is 16/16 and RP2C07 is 18/18 -
+the inconsistency recorded as a two-column ares Dendy capture shift. It was tested directly:
+
+1. patched `ua6538Raster()` `viewportX` 16 -> 18 in `ares/fc/ppu/model.cpp`;
+2. rebuilt the headless oracle (`ninja desktop-ui/ares`);
+3. re-measured `Ice Hockey (Europe) (Virtual Console)` on DENDY: **92.1377, phase 99.53, dx +2 - identical**
+   to before the patch, not even a one-pixel change.
+
+So `viewportX` does not affect the capture. The reason is in the harness: `Program::captureFinish` writes
+`captureLastRgba`/`captureAllIndices`, which come from `Program::video(node, data, width, height)` - the
+emulator's video surface - while `screen->setViewport(viewportX, ...)` only positions that surface for
+presentation. The two-column offset therefore lives in the render-to-surface path (`render.cpp:87`,
+`output[(x + outputOffset) % 283]` and the crop into the 256-wide surface), not in the viewport.
+
+The patch was reverted and the oracle rebuilt; the row measures exactly as before. Correcting the artefact now
+means tracing the 283-dot line buffer into the 256-wide surface, which is a separate piece of work.
+
+Note: rebuilding ares required repairing stale Homebrew Cellar paths left by package upgrades (pango 1.58.2 ->
+1.58.3, xz 5.8.4 -> 5.8.5, at-spi2-core 2.62.1 -> 2.62.2) in the build files and via symlinks. Those are local
+environment repairs, not changes to unko or to the oracle's behaviour.
+
+This is also the only remaining oracle artefact of consequence, and it is worth noting that even a perfect fix
+would not move the row: its phase is 99.53 at `dx +2`, so the Dendy row is a genuine sub-100 row regardless.
