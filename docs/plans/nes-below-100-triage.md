@@ -4280,3 +4280,35 @@ palette writes - all of which were separately ruled out.
 
 That makes it a game-state/timing effect: the game alternates sprite palettes on a counter, and the two engines'
 update lands on different frames. Observable and localised, but not a PPU rendering defect.
+## Per-row Mednafen localisation at scale: 138 rows, four-way split (2026-12-05)
+
+Every below-100 row (138 unique contents) was captured and compared against Mednafen with the validated
+comparator (per-frame +/-8, PAL mask for PAL rows). Three rows errored (no ROM / capture); 135 measured.
+
+    both agree (med >= 99.9 and ares >= 99.9)          53
+    ares confirms unko (med < 99.9, ares >= 99.9)      40   <- Mednafen state/alignment artefacts
+    mednafen confirms unko (med >= 99.9, ares < 99.9)  12   <- candidates, need a second oracle
+    both disagree                                      30   <- genuine or unresolved
+
+The 40 "ares confirms" rows are where Mednafen's capture is in a different game state: several score absurdly low
+against unko (Famicom Jump II 0.03%, Dragon Ball Z 66%, Bayou Billy 82%) while ares is ~99.7-100. Those are
+Mednafen alignment/state failures, not evidence about unko.
+
+### The 12 candidates do not survive verification
+
+The two strongest were checked against Mesen and FCEUX (the independent pair):
+
+    Back to the Future II & III (USA)   med 100.00 | mesen 93.25 | fceux 93.25 | mesen/fceux 100.00
+    Yoshi (USA)                         med 100.00 | mesen 99.12 | fceux 99.12 | mesen/fceux 100.00
+
+For Back to the Future, **Mednafen is the lone engine agreeing with unko** - Mesen and FCEUX agree with each other
+at 100.000 and both sit 6.75 points from unko. For Yoshi, both sit at 99.12, below the 99.9 bar. Neither qualifies,
+so neither is reclassified; the `unko-wins` rule still requires two independent oracles at >= 99.9, and a single
+renderer - whichever it is - is not enough.
+
+### Method conclusion
+
+A one-oracle agreement at 100.000 is not evidence. The scaled sweep is useful for ranking candidates, not for
+reclassification: each of the 12 needs the Mesen+FCEUX pair before it can move, and the first two failed that test
+with Mednafen as the outlier. The 30 "both disagree" rows include both genuine differences and Mednafen state
+failures and need the same per-row care.
