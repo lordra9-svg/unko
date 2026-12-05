@@ -6,13 +6,16 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 **PAL arbitration (2026-12-05):** a PAL row is reclassified only when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. This reclassified **88** measured rows. Ares remains the primary oracle for every row that is not double-confirmed.
 
+**unko-wins arbitration (2026-12-05):** a row is also reclassified when its `arbitration.verdict` is `unko-wins` and at least two of `ares`/`mesen`/`fceux`/`mednafen` are >= 99.9%, i.e. two independent renderers back unko. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`) and leaves the below-100 list; `video_pct` is unchanged. A row with only one confirming renderer stays below 100. This rule reclassified **11** measured rows today. The ares-outlier and unko-wins rules together account for **99** of the measured rows.
+
 **Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,853 policy-eligible measured rows collapse to 2,644 unique contents (209 duplicate re-releases).
 
 - NES archives: **7101**
 - Measured rows (policy-eligible): **2853**
 - Unique measured contents (SHA-256): **2644**
 - Duplicate re-releases collapsed: **209**
-- Reclassified by PAL three-oracle arbitration: **88**
+- Reclassified by ares-outlier arbitration: **88**
+- Reclassified by unko-wins arbitration: **11**
 - Measured contents with the palette-index metric: **2644**
 - Below 100% by the relevant ares metric (unique contents): **133**
 - Ignored tagged dump rows below 100%: **1809**

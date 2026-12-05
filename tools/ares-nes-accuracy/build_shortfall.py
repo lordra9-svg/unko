@@ -155,6 +155,13 @@ def main():
         row for row in measured
         if arbitration_verdict(row) == 'ares-outlier'
     ]
+    # Rows the unko-wins rule moves: two independent engines agree with unko
+    # at >= 99.9 even though ares does not. Counted separately so the header
+    # explains both arbitration outcomes rather than only ares-outlier.
+    unko_wins = [
+        row for row in measured
+        if unko_wins_reclassified(row)
+    ]
 
     with open(OUT_CSV, 'w', newline='') as handle:
         writer = csv.writer(handle)
@@ -190,6 +197,11 @@ def main():
         '**PAL arbitration (2026-12-05):** a PAL row is reclassified only when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. '
         f'This reclassified **{len(reclassified)}** measured rows. Ares remains the primary oracle for every row that is not double-confirmed.',
         '',
+        '**unko-wins arbitration (2026-12-05):** a row is also reclassified when its `arbitration.verdict` is `unko-wins` and at least two of `ares`/`mesen`/`fceux`/`mednafen` are >= 99.9%, i.e. two independent renderers back unko. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`) and leaves the below-100 list; `video_pct` is unchanged. A row with only one confirming renderer stays below 100. '
+        f'This rule reclassified **{len(unko_wins)}** measured rows today. '
+        'The ares-outlier and unko-wins rules together account for '
+        f'**{len(reclassified) + len(unko_wins)}** of the measured rows.',
+        '',
         '**Counting:** each distinct ROM content (identified by its SHA-256) is counted once. '
         'Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, '
         'so a failure can never be hidden. Today '
@@ -200,7 +212,8 @@ def main():
         f'- Measured rows (policy-eligible): **{len(measured_eligible)}**',
         f'- Unique measured contents (SHA-256): **{len(contents)}**',
         f'- Duplicate re-releases collapsed: **{collapsed}**',
-        f'- Reclassified by PAL three-oracle arbitration: **{len(reclassified)}**',
+        f'- Reclassified by ares-outlier arbitration: **{len(reclassified)}**',
+        f'- Reclassified by unko-wins arbitration: **{len(unko_wins)}**',
         f'- Measured contents with the palette-index metric: **{len(index_measured)}**',
         f'- Below 100% by the relevant ares metric (unique contents): **{len(below)}**',
         f'- Ignored tagged dump rows below 100%: **{len(ignored)}**',
