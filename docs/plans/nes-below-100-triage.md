@@ -3888,3 +3888,18 @@ left unchanged.
 
 Ledger row now carries `note`, `frame_order_pct: 100.0` and `change_point_delta_mean: 0.92`; `video_pct` is
 untouched. Next with the same method: NTF2 (94.15) and Dynamite Bowl (94.51).
+## NTF2 test cartridge: identical opening sequence, later state divergence (2026-12-05)
+
+Row score 94.15, diagnosed with the per-frame method rather than a constant shift:
+
+    distinct screens: unko 36, ares 36; common 31, unique to each 5
+    LCS over frames 30..119: 79 / 90
+    distinct-screen order: first 8 identical in both, diverges later
+    per-frame best-shift agreement: 100.000 at frames 30..100, 87.5 at frame 110
+
+So the two engines start on the same screens in the same order and diverge later, with 5 screens that appear on
+only one side. That is a state/timing divergence (the cartridge steps through its tests differently), not a
+rendering difference. The score is left unchanged; the next step for this row is to identify the first screen that
+differs and what the cartridge is doing at that point.
+
+Dynamite Bowl (94.51) still needs the same treatment.
