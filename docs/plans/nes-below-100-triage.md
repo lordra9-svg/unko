@@ -4455,7 +4455,9 @@ the dot-260 crossing **is** their scanline IRQ clock, so the constant matters ev
 
 No bug is claimed: the blargg MMC3 suites are green for mapper 4 (the A12 path), and there is no failing title for
 the variants. The finding is that the constant is load-bearing for them, so if a `Mmc3_176`/`Mmc3_115`-class title
-ever shows split symptoms, dot 260 is the first thing to look at. Recorded as checked, not as a defect.## Per-scanline PPU state probe (2026-12-05)
+ever shows split symptoms, dot 260 is the first thing to look at. Recorded as checked, not as a defect.
+
+## Per-scanline PPU state probe (2026-12-05)
 
 New diagnostic pair for the three remaining genuine-small PAL rows (Side Pocket, Bayou Billy, Super Spy
 Hunter): `UNKO_PPU_SCANLINE_LOG` and `ARES_PPU_SCANLINE_LOG`. Both write one line per sample at dot 0 and
@@ -4546,3 +4548,39 @@ That is the OAM-evaluation counter (which depends on the game's OAM contents), n
 determines the rendered picture, and it cannot be attributed to a state defect. So the 0.5% scattered pixel
 difference is a rendering-path difference, and the frame pairing is not stable enough to localise the OAM
 contents on this title.
+
+## Seven more PAL rows confirmed by four oracles (2026-12-05)
+
+The remaining PAL split rows were re-measured against ares, Mesen, FCEUX and Mednafen in one sweep (global ±8
+frame alignment over frames 30..119, PAL mask x 2..253 / y 1..239; Mednafen with the RGB comparator). Seven rows
+reach the two-engine bar and are reclassified `unko-wins`; `video_pct` is unchanged in every case. Below 100:
+**133 -> 126**.
+
+| Title | ares | Mesen | FCEUX | Mednafen | confirming engines |
+|---|---:|---:|---:|---:|---|
+| Dragon Ball - Le Secret du Dragon (France) | 97.98 | 100.00 | 98.13 | 100.00 | Mesen + Mednafen |
+| Dragon Ball - Le Secret du Dragon (France) (Rev 1) | 97.98 | 100.00 | 98.13 | 100.00 | Mesen + Mednafen |
+| Spy vs Spy (Europe) | 97.93 | 100.00 | 99.89 | 100.00 | Mesen + Mednafen |
+| Knight Rider (Europe) | 99.12 | 99.96 | 99.28 | 100.00 | Mesen + Mednafen |
+| Super Spike V'Ball (Europe) | 99.95 | 100.00 | 99.88 | 99.88 | **ares + Mesen** |
+| Tiger-Heli (Europe) | 99.91 | 99.94 | 99.75 | 99.98 | Mesen + Mednafen (ares also >= 99.9) |
+| Tiger-Heli (Europe) (Rev 1) | 99.91 | 99.94 | 99.75 | 99.98 | Mesen + Mednafen (ares also >= 99.9) |
+
+**Super Spike is the one row where ares is one of the two confirming engines.** The implemented rule counts any
+two of `ares`/`mesen`/`fceux`/`mednafen`, so ares + Mesen qualifies: ares 99.9499 and Mesen 100.0000, while FCEUX
+and Mednafen sit at 99.88. The alternative per-frame alignment would score ares 99.5975 and leave only Mesen above
+the bar; that deficit is the tail of the 120-frame window (the true +2 shift has no forward reference for the last
+frames), and a 128-frame re-capture scores 99.9494 per frame, matching the global value. The global ±8 alignment
+is the campaign method (`rerun_index`/`mesen_compare`), so the global value is the primary record and the
+per-frame cross-check is in the note.
+
+Seven rows remain `unresolved` because only Mednafen reaches 99.9: Racket Attack, Star Trek - 25th Anniversary,
+Adventure Island Classic, Goal!, Athletic World, Wrath of the Black Manta, Ice Hockey. `City Connection` and
+`Jetsons` stay under-confirmed with Mednafen alone, so both remain below 100.
+
+`Kick Off` and `Felix the Cat` keep an `oracle-failure` verdict, now with the reason recorded: both titles set PPU
+emphasis on 100% of sampled pixels, Mesen/FCEUX emit `0xFF` for those pixels (92.9-94.7% and 56.1-58.4% unmatched)
+and Mednafen's emphasis-shaded RGB collapses under base-palette nearest-mapping, so unko-vs-ares is the only valid
+measurement. The verdict was propagated to the byte-identical `Kick Off (Europe)` duplicate.
+
+The full four-oracle evidence is in `/var/home/Lordra/.cache/accuracy-evidence/pal-remaining-20261205.jsonl`.
