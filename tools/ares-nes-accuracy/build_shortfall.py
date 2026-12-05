@@ -5,6 +5,7 @@ import csv
 import json
 import os
 import re
+import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LEDGER = os.path.join(ROOT, 'compatibility/accuracy-ares.jsonl')
@@ -25,6 +26,44 @@ def score(record):
     return record.get('best_geometry_pct')
 
 
+def dedupe_by_content(rows):
+    """Count each distinct ROM content (sha256) once.
+
+    Re-release SKUs that share a SHA-256 are byte-identical here, so counting
+    each row overstates both the backlog and the measured total. Collapse a
+    group to one representative: prefer a policy-eligible (non-ignored) row,
+    and among those keep the lowest score so a failure can never be hidden.
+
+    Rows without a sha256 are kept individually rather than dropped. Returns
+    (representatives, collapsed, warnings); warnings holds the groups whose
+    scores disagreed, which are still collapsed to the lowest.
+    """
+    by_sha = {}
+    contents = []
+    warnings = []
+    for row in rows:
+        sha = row.get('sha256')
+        if not sha:
+            contents.append(row)
+            continue
+        by_sha.setdefault(sha, []).append(row)
+    collapsed = 0
+    for sha, group in by_sha.items():
+        collapsed += len(group) - 1
+        group_scores = sorted({score(row) for row in group})
+        eligible = [row for row in group if not IGNORED.search(row['title'])]
+        candidates = eligible or group
+        representative = min(candidates, key=score)
+        if len(group_scores) > 1:
+            warnings.append((sha, group))
+            titles = ', '.join(row['title'] for row in group)
+            print(f"warning: sha256 {sha} has disagreeing scores {group_scores} "
+                  f"for {titles}; using {score(representative):.2f} "
+                  f"({representative['title']})", file=sys.stderr)
+        contents.append(representative)
+    return contents, collapsed, warnings
+
+
 def main():
     rows = [json.loads(line) for line in open(LEDGER)]
     measured = [row for row in rows if row.get('status') == 'ok']
@@ -40,11 +79,19 @@ def main():
             unscored.append(record)
     errors = [row for row in rows if row.get('status') != 'ok'] + unscored
     below_all = [row for row in measured if score(row) is not None and score(row) < 100]
-    below = [row for row in below_all if not IGNORED.search(row['title'])]
     ignored = [row for row in below_all if IGNORED.search(row['title'])]
     errors_all = [row for row in errors if not IGNORED.search(row['title'])]
     ignored_errors = [row for row in errors if IGNORED.search(row['title'])]
     errors = errors_all
+    # Count each distinct ROM content once. The dedup applies to the measured,
+    # scored, policy-eligible set so the below list and the measured total use
+    # the same population (and therefore the same metric).
+    measured_eligible = [
+        row for row in measured
+        if score(row) is not None and not IGNORED.search(row['title'])
+    ]
+    contents, collapsed, _ = dedupe_by_content(measured_eligible)
+    below = [row for row in contents if score(row) < 100]
     below.sort(key=lambda row: (score(row), row['title']))
     errors.sort(key=lambda row: row['title'])
 
@@ -71,7 +118,7 @@ def main():
             ])
 
     buckets = [('0-50%', 0, 50), ('50-90%', 50, 90), ('90-99%', 90, 99), ('99-100%', 99, 100)]
-    index_measured = [row for row in measured if row.get('metric') == 'nes-index']
+    index_measured = [row for row in contents if row.get('metric') == 'nes-index']
     lines = [
         '# NES games not at 100% accuracy (ares primary)',
         '',
@@ -79,11 +126,19 @@ def main():
         '',
         '**Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.',
         '',
+        '**Counting:** each distinct ROM content (identified by its SHA-256) is counted once. '
+        'Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, '
+        'so a failure can never be hidden. Today '
+        f'{len(measured_eligible):,} policy-eligible measured rows collapse to '
+        f'{len(contents):,} unique contents ({collapsed:,} duplicate re-releases).',
+        '',
         f'- NES archives: **{len(rows)}**',
-        f'- Measured: **{len(measured)}**',
-        f'- Measured with the palette-index metric: **{len(index_measured)}**',
-        f'- Below 100% by the relevant ares metric: **{len(below)}**',
-        f'- Ignored tagged dumps below 100%: **{len(ignored)}**',
+        f'- Measured rows (policy-eligible): **{len(measured_eligible)}**',
+        f'- Unique measured contents (SHA-256): **{len(contents)}**',
+        f'- Duplicate re-releases collapsed: **{collapsed}**',
+        f'- Measured contents with the palette-index metric: **{len(index_measured)}**',
+        f'- Below 100% by the relevant ares metric (unique contents): **{len(below)}**',
+        f'- Ignored tagged dump rows below 100%: **{len(ignored)}**',
         f'- No measurement / oracle error: **{len(errors)}**',
         f'- Ignored tagged dumps with errors: **{len(ignored_errors)}**',
         f'- Total needing attention: **{len(below) + len(errors)}**',
@@ -120,7 +175,7 @@ def main():
         lines.append(f'| ... | {len(errors) - 50} more in the CSV |')
     lines.append('')
     open(OUT_MD, 'w').write('\n'.join(lines) + '\n')
-    print(f'below {len(below)} errors {len(errors)} measured {len(measured)} index {len(index_measured)}')
+    print(f'below {len(below)} errors {len(errors)} measured {len(contents)} index {len(index_measured)}')
 
 
 if __name__ == '__main__':
