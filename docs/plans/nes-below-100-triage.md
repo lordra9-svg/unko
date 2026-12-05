@@ -3435,3 +3435,27 @@ engines diverge at cycle 8 or 15. Treat those two results as unresolved, not as 
 **So the bucket's late-divergence characterisation holds for the rows that can be aligned**, and two of the
 four need the alignment fixed (likely their traces differ structurally - length or dummy-read density - and
 the +-16 window search is not enough). That is a tooling limitation to record, not a defect class.
+
+## Comparator alignment fixed; Digital Devil Story and Dragon Spirit are phase (2026-12-04)
+
+`fix/comparator-alignment` (`b03befc7`): the offset search widened to -64..+64, scored over the **first 20,000
+aligned cycles** instead of the whole stream, with a **1,000-cycle aligned-prefix requirement**. When no
+candidate reaches it the tool reports `unaligned` and exits **3** - it can no longer manufacture a divergence
+from a bad shift.
+
+**Both previously unreadable rows now align at offset +0 and classify:**
+
+| title | offset | prefix agreement | first real divergence | class |
+|---|---:|---:|---:|---|
+| Digital Devil Story - Megami Tensei (Japan) | +0 | 17145/20000 | **29,777** | phase (`$2002` ares `00` / unko `10`) |
+| Dragon Spirit - Aratanaru Densetsu (Japan) | +0 | 17146/20000 | **27,387** | phase (`$2002` ares `00` / unko `80`) |
+| Hyper Olympic (Japan) (En) (Genteiban!) | +0 | 17144/20000 | 45,969 | other |
+| Super Spy Hunter (USA) | +0 | 17147/20000 | 117,293 | other |
+
+The old tool's `offset +7 / first real 8` and `offset +14 / same 0` were misalignments, exactly as suspected:
+the head of the trace (cycles 1-65 of boot code) identifies offset 0, and the whole-stream scoring was letting
+late structural drift choose the shift.
+
+**Two more rows are therefore phase/latch**, which is now the sixth and seventh in the 'other' bucket to
+resolve that way. The remaining unclassified samples (Hyper Olympic, Super Spy Hunter USA) diverge far later
+(45k and 117k cycles) and are consistent with the same family.
