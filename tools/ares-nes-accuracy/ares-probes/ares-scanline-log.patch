@@ -22,7 +22,7 @@ diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
 index 04add9c..f556bc8 100644
 --- a/ares/fc/ppu/ppu.cpp
 +++ b/ares/fc/ppu/ppu.cpp
-@@ -59,6 +59,37 @@ auto aresOamRenderLog() -> void {
+@@ -59,6 +59,36 @@ auto aresOamRenderLog() -> void {
    std::fflush(f);
  }
  
@@ -46,8 +46,7 @@ index 04add9c..f556bc8 100644
 +  }
 +  if(!f) return;
 +  std::fprintf(f,
-+    "f=%llu y=%u dot=%u v=%04X t=%04X x=%u ctrl=%02X mask=%02X oam=%02X line=%llu
-+",
++    "f=%llu y=%u dot=%u v=%04X t=%04X x=%u ctrl=%02X mask=%02X oam=%02X line=%llu\n",
 +    (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx,
 +    (unsigned)ppu.var.data, (unsigned)ppu.scroll.data, (unsigned)ppu.scroll.fineX,
 +    (unsigned)ppu.io.probeCtrl, (unsigned)ppu.io.probeMask, (unsigned)ppu.sprite.oamAddress,
