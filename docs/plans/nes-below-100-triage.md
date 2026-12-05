@@ -3615,3 +3615,41 @@ The 31-ROM table has no blargg `cpu_interrupts_v2` ROM and no interrupt-timing t
 reset-timing ROMs but no interrupt-poll suite). CPU interrupt-poll timing is therefore **not** hardware-validated
 by the current gate, which is why the stack-PC signature recurs without being either proven wrong or excluded.
 Closing that gap needs a ROM that is not in the repository, so it is recorded rather than attempted.
+
+## Interrupt poll point: matches ares in code, and now pinned by tests (2026-12-04)
+
+The open question from the convergence block was whether unko polls interrupts late, which would explain the
+stacked-PC rows without invoking PPU phase. The answer, from both implementations: **it does not poll late**.
+
+**unko** (`crates/unko-nes/src/cpu.rs`): `sample_cycle()` shifts `prev_latched = nmi_latched` on every bus cycle
+and then latches a rising edge; `step()` tests `prev_latched` after `execute()`. That is the latch as of the
+**penultimate cycle** - the documented 6502 poll point. IRQ uses the same `prev_irq` value, with a dedicated
+`branch_poll_irq` path for branches.
+
+**ares** (`ares/component/processor/mos6502/mos6502.cpp`): `#define L lastCycle();` expands
+`L MDR = read(MAR);` to `lastCycle(); MDR = read(MAR);` - the poll runs at the **start of the final cycle**,
+which is the same instant. The branch quirk matches too: ares calls `delayIrq()` when no IRQ was pending before
+the operand fetch (`algorithms.cpp`), and unko sets `branch_poll_irq = Some(irq_before && irq_after)`.
+
+**The divergence is on the PPU side, by one dot:**
+
+    unko  ppu.rs:598   vblank_set_dot: 1   flag and NMI line rise together at (241, 1)
+    ares  ppu.cpp:174  aresNmiLine(..., "vblank_set")  asserted at (241, dot 2)
+
+unko raises the line with the flag deliberately (`ppu.rs:1173`): the blargg `vbl_nmi_timing` `nmi_disable` and
+`nmi_timing` ROMs reject a line delayed past the flag (failure codes 3 and 6). That is the phase lever already
+measured and refused, so it is not re-opened here.
+
+**Tests landed** (`a9d820ca`, merged to main, test-only, 204 insertions, no production change):
+
+    nmi_pending_before_an_instruction_is_taken_at_the_next_boundary
+    nmi_during_the_final_cycle_is_not_taken_until_the_next_instruction
+    irq_during_a_taken_in_page_branch_waits_one_instruction
+    interrupt_vector_reads_happen_after_the_three_pushes
+
+All pass on unchanged emulator code: 21 cpu tests, 550 lib tests. They would fail if the poll moved to the last
+cycle or if the pushed PC became the current instruction rather than the next one.
+
+**Update to the coverage-gap note above:** CPU poll timing is now pinned at the unit level. It is still not
+covered by a ROM-level blargg `cpu_interrupts` suite, which is what would independently corroborate the
+branch/IRQ quirk against hardware.
