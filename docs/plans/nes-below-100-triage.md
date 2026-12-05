@@ -3870,3 +3870,21 @@ them**. The row is therefore **unresolved by this method**; deciding it needs pe
 a CPU-trace comparison, which is the next step rather than a verdict.
 
 Neither row yields an emulator fix on this evidence, and neither is reclassified.
+## Iron Tank (USA): a timing drift, not a rendering defect (2026-12-05)
+
+Row score 93.96. The constant-shift comparison could not align the engines (best cross-oracle 94.73 with shifts
+spanning -9..+7), so it was re-done per frame with a best-shift search over +/-40 frames:
+
+    per-frame best shift: 100.000% at every sampled frame 30..119
+    unko: 14 distinct frames, ares: 12 (13 change events each)
+    distinct frames in identical order: yes   (same 13 hashes, same sequence)
+    change-point deltas: 0, +1, 0, -2, -2, -2, -2, 0, 0, 0, -1, -1, -1
+    mean |delta| 0.92 frames, max 2
+
+So the pictures are **identical** - same frames, same order - and the only difference is that unko's screen
+updates land up to two frames early (mean 0.92). That is the same NMI/timing family as Dynamite Bowl, not wrong
+pixels, and it is a real (if sub-frame-scale) timing difference rather than a measurement error, so the score is
+left unchanged.
+
+Ledger row now carries `note`, `frame_order_pct: 100.0` and `change_point_delta_mean: 0.92`; `video_pct` is
+untouched. Next with the same method: NTF2 (94.15) and Dynamite Bowl (94.51).
