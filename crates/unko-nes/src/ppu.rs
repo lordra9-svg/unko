@@ -214,15 +214,15 @@ pub struct Ppu {
     pub nmi_suppressed: bool,
     /// VBL flag suppressed by a $2002 read one dot before it would be set.
     pub vblank_suppressed: bool,
-    /// Dot within scanline 241 where an NMI edge is suppressed.
+    /// Dot within the vblank scanline where an NMI edge is suppressed.
     pub nmi_suppress_dot: u16,
-    /// Dot within scanline 241 where the VBL flag is suppressed.
+    /// Dot within the vblank scanline where the VBL flag is suppressed.
     pub vblank_suppress_dot: u16,
-    /// Dot within scanline 241 where VBL is set.
+    /// Dot within the vblank scanline where VBL is set.
     pub vblank_set_dot: u16,
-    /// Dot within scanline 261 where VBL is cleared.
+    /// Dot within the pre-render line where VBL is cleared.
     pub vblank_clear_dot: u16,
-    /// Dot window within scanline 241 where disabling NMI cancels a pending edge.
+    /// Dot window within the vblank scanline where disabling NMI cancels a pending edge.
     pub disable_cancel_dot: u16,
     /// Rendering state sampled at dot 339 of the pre-render line.
     pub rendering_at_339: bool,
@@ -1169,20 +1169,27 @@ impl Ppu {
             }
         }
 
-        // Vblank starts at (241, 1) and ends at (261, 1). The status flag and
-        // the NMI line rise on the same dot: the blargg `vbl_nmi_timing`
+        // Vblank starts at dot 1 of the region's vblank scanline (241 NTSC
+        // and PAL, 291 Dendy) and ends at the pre-render line. The status flag
+        // and the NMI line rise on the same dot: the blargg `vbl_nmi_timing`
         // `nmi_disable` and `nmi_timing` ROMs measure the NMI edge against
         // `$2002` and reject a line delayed past the flag (failure codes 3 and
         // 6 respectively). The pending edge is latched separately, so a later
         // `$2002` read does not lose it.
-        if self.scanline == 241 && self.dot == self.vblank_set_dot && !self.um6578 {
+        if self.scanline == self.timing.vblank_scanline()
+            && self.dot == self.vblank_set_dot
+            && !self.um6578
+        {
             // The visible area of this frame is complete. Latch it before the
             // CPU instruction in flight can step into the next frame's first
             // scanline; a host reading `video()` after `run_frame` must not see
             // pixels composed for the following frame.
             self.latch_visible_frame();
         }
-        if self.scanline == 241 && self.dot == self.vblank_set_dot && !self.vblank_suppressed {
+        if self.scanline == self.timing.vblank_scanline()
+            && self.dot == self.vblank_set_dot
+            && !self.vblank_suppressed
+        {
             self.status |= STATUS_VBLANK;
             event_log_write(
                 self.cpu_cycle,
@@ -1306,10 +1313,14 @@ impl Ppu {
     pub fn read_register(&mut self, index: u16) -> u8 {
         match index & 7 {
             2 => {
-                if self.scanline == 241 && self.dot == self.vblank_suppress_dot {
+                if self.scanline == self.timing.vblank_scanline()
+                    && self.dot == self.vblank_suppress_dot
+                {
                     self.vblank_suppressed = true;
                 }
-                if self.scanline == 241 && self.dot == self.nmi_suppress_dot {
+                if self.scanline == self.timing.vblank_scanline()
+                    && self.dot == self.nmi_suppress_dot
+                {
                     self.nmi_suppressed = true;
                     self.nmi_pending = false;
                 }
@@ -1473,7 +1484,9 @@ impl Ppu {
                     }
                 } else if value & 0x80 == 0 {
                     self.set_nmi_line(false, "ctrl_disable");
-                    if self.scanline == 241 && self.dot <= self.disable_cancel_dot {
+                    if self.scanline == self.timing.vblank_scanline()
+                        && self.dot <= self.disable_cancel_dot
+                    {
                         self.nmi_pending = false;
                     }
                 }
@@ -3833,6 +3846,38 @@ mod tests {
         let value = ppu.read_register(2);
         assert_ne!(value & STATUS_VBLANK, 0);
         assert!(!ppu.nmi_line);
+    }
+
+    #[test]
+    fn dendy_vblank_and_nmi_start_at_scanline_291() {
+        let mut ppu = Ppu::new(Timing::DENDY, vec![0; 0x2000], true, false);
+        ppu.end_warmup();
+        ppu.ctrl = 0x80;
+
+        // Line 241 starts vblank on NTSC and PAL. The Dendy UA6538 has 51
+        // post-render lines and only raises vblank at 291, so 241 must still
+        // be blanking here.
+        ppu.scanline = 241;
+        ppu.dot = 0;
+        ppu.step_dot();
+        ppu.step_dot();
+        assert_eq!(
+            ppu.status & STATUS_VBLANK,
+            0,
+            "Dendy vblank must not set at scanline 241"
+        );
+        assert!(!ppu.nmi_line, "Dendy NMI must not assert at scanline 241");
+
+        ppu.scanline = ppu.timing.vblank_scanline();
+        ppu.dot = 0;
+        ppu.step_dot();
+        ppu.step_dot();
+        assert_ne!(
+            ppu.status & STATUS_VBLANK,
+            0,
+            "Dendy vblank sets at scanline 291"
+        );
+        assert!(ppu.nmi_line, "Dendy NMI asserts at scanline 291");
     }
 
     #[test]

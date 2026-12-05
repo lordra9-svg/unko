@@ -115,6 +115,21 @@ impl Timing {
         self.master_per_frame() / self.cpu_divider as u64
     }
 
+    /// Scanline where the vblank flag and NMI line rise.
+    ///
+    /// NTSC and PAL both start vblank at line 241. The Dendy's UA6538 adds 51
+    /// post-render lines and raises vblank 50 scanlines later, at 291, so the
+    /// vblank-to-rendering interval stays NTSC-sized (~2,273 CPU cycles) even
+    /// though the frame has PAL's 312 lines. Raising it at 241 instead makes
+    /// every NMI-driven raster routine run 50 lines early.
+    #[must_use]
+    pub const fn vblank_scanline(self) -> u16 {
+        match self.region {
+            Region::Ntsc | Region::Pal => 241,
+            Region::Dendy => 291,
+        }
+    }
+
     /// Frame rate in Hz.
     #[must_use]
     pub fn frame_rate(self) -> f64 {
@@ -140,6 +155,16 @@ mod tests {
         assert_eq!(Timing::PAL.ppu_hz(), Timing::DENDY.ppu_hz());
         assert_ne!(Timing::PAL.cpu_hz(), Timing::DENDY.cpu_hz());
         assert!(Timing::DENDY.cpu_hz() > Timing::PAL.cpu_hz());
+    }
+
+    #[test]
+    fn vblank_starts_at_region_specific_scanline() {
+        // NTSC and PAL raise vblank at 241; the Dendy UA6538 delays it by 50
+        // lines (51 post-render lines instead of 1) to keep the NMI handler
+        // interval NTSC-sized.
+        assert_eq!(Timing::NTSC.vblank_scanline(), 241);
+        assert_eq!(Timing::PAL.vblank_scanline(), 241);
+        assert_eq!(Timing::DENDY.vblank_scanline(), 291);
     }
 
     #[test]
