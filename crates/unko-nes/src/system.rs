@@ -115,19 +115,65 @@ impl CpuCycleTrace {
         }
     }
 
+    /// Emits the pending cycle with a read value supplied by the DMA engine.
+    ///
+    /// A DMC fetch replaces the CPU's own read with a halt read at the same
+    /// address, so the value never reaches `note_read` through the normal bus
+    /// path. Emitting here keeps the cycle in the trace with the byte the CPU
+    /// actually saw.
+    fn emit_pending_read(&mut self, value: u8) {
+        if !self.started {
+            return;
+        }
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        if !pending.write {
+            pending.data = value;
+            if self.expect_opcode && pending.address == self.instr_pc {
+                self.opcode = value;
+                self.expect_opcode = false;
+            }
+        }
+        self.write_record(&pending);
+    }
+
+    /// Emits one cycle stolen by a DMC fetch at absolute `cycle_count`.
+    ///
+    /// The halt cycle is covered by `emit_pending_read`; the alignment and
+    /// sample-read cycles have no CPU record of their own, so the trace writes
+    /// them directly. Without this the documented per-cycle stream loses the
+    /// cycles the CPU was halted for, and the comparator reports the following
+    /// cycles shifted by the stall length.
+    fn emit_dma_cycle(&mut self, cycle_count: u64, address: u16, value: u8) {
+        if !self.started {
+            return;
+        }
+        self.write_record(&CpuCycleRecord {
+            cpu_cycle: cycle_count.wrapping_sub(self.base_cycle),
+            address,
+            write: false,
+            data: value,
+        });
+    }
+
     /// Emits the pending cycle. Called from `end_cycle` after the bus access.
     fn end_cycle(&mut self) {
         let Some(pending) = self.pending.take() else {
             return;
         };
+        self.write_record(&pending);
+    }
+
+    fn write_record(&mut self, record: &CpuCycleRecord) {
         // A diagnostic writer; a broken trace file must not stop emulation.
         let _ = writeln!(
             self.writer,
             "{} {:04X} {} {:02X} {:02X} {:04X}",
-            pending.cpu_cycle,
-            pending.address,
-            if pending.write { 'W' } else { 'R' },
-            pending.data,
+            record.cpu_cycle,
+            record.address,
+            if record.write { 'W' } else { 'R' },
+            record.data,
             self.opcode,
             self.instr_pc,
         );
@@ -2705,6 +2751,11 @@ impl System {
 
         if write.is_none() && self.apu.dmc_needs_sample() {
             let short_fetch = self.apu.take_dmc_held();
+            let stall_start = self.cycle_count;
+            // The cycles an inline DMC fetch steals are real CPU cycles too.
+            // They are recorded on the diagnostic trace and added to
+            // `cycle_count` so that later cycles keep their true positions
+            // (and mappers reading `set_cpu_cycle` see the elapsed cycles).
             // Halt cycle: the CPU read is stolen and the current address is
             // used for the dummy read, exactly as the reference DMA routine.
             let skip = address.is_some_and(|a| matches!(a & 0x1F, 0x16 | 0x17));
@@ -2715,21 +2766,33 @@ impl System {
                 if addr != 0x4015 {
                     self.open_bus = value;
                 }
+                if let Some(trace) = &mut self.cpu_cycle_trace {
+                    trace.emit_pending_read(value);
+                }
+            } else if let Some(trace) = &mut self.cpu_cycle_trace {
+                trace.emit_pending_read(0);
             }
             let halt_dots = self.next_cpu_dots();
             self.advance_ppu_cycle(halt_dots);
             let mut dummy = false;
             let mut extra = 0u32;
             loop {
+                let cycle = stall_start.wrapping_add(1 + u64::from(extra));
                 if self.phase {
                     // put cycle: DMC alignment / dummy read
                     dummy = true;
+                    let mut value = 0u8;
                     if let Some(addr) = address {
                         if !skip {
-                            let value = self.dma_read(addr);
+                            value = self.dma_read(addr);
                             if addr != 0x4015 {
                                 self.open_bus = value;
                             }
+                        }
+                    }
+                    if !short_fetch {
+                        if let Some(trace) = &mut self.cpu_cycle_trace {
+                            trace.emit_dma_cycle(cycle, address.unwrap_or(0), value);
                         }
                     }
                 } else if dummy {
@@ -2740,17 +2803,28 @@ impl System {
                         self.open_bus = byte;
                     }
                     self.apu.dmc_sample(byte);
+                    if !short_fetch {
+                        if let Some(trace) = &mut self.cpu_cycle_trace {
+                            trace.emit_dma_cycle(cycle, addr, byte);
+                        }
+                    }
                     self.clock();
                     extra += 1;
                     break;
                 } else {
                     dummy = true;
+                    let mut value = 0u8;
                     if let Some(addr) = address {
                         if !skip {
-                            let value = self.dma_read(addr);
+                            value = self.dma_read(addr);
                             if addr != 0x4015 {
                                 self.open_bus = value;
                             }
+                        }
+                    }
+                    if !short_fetch {
+                        if let Some(trace) = &mut self.cpu_cycle_trace {
+                            trace.emit_dma_cycle(cycle, address.unwrap_or(0), value);
                         }
                     }
                 }
@@ -2764,6 +2838,11 @@ impl System {
             } else {
                 self.clock();
                 extra += 1;
+            }
+            self.cycle_count = stall_start.wrapping_add(u64::from(extra));
+            if let Some(trace) = &mut self.cpu_cycle_trace {
+                // The CPU's own bus access happens after the stolen cycles.
+                trace.begin_cycle(self.cycle_count, address, write);
             }
             self.dma_event = true;
             self.stall_cycles += extra;
@@ -3892,6 +3971,81 @@ mod tests {
         assert_eq!(repeat.read_ram(0x00), enabled.read_ram(0x00));
         assert_eq!(repeat.read_ram(0x01), enabled.read_ram(0x01));
         assert_eq!(repeat.read_ram(0x10), 1);
+    }
+
+    #[test]
+    fn dmc_fetch_cycles_appear_in_the_cpu_cycle_trace() {
+        // Synthetic NROM: point the DMC at a one-byte sample in PRG, enable
+        // the channel through $4015, then spin. Starting the channel steals
+        // three CPU cycles for the fetch. The diagnostic cycle trace must
+        // contain the halt, alignment and sample reads and must not lose the
+        // cycles: the comparator aligns by cpu_cycle, so an unrecorded stall
+        // shifts every later cycle and manufactures a divergence (this is how
+        // Hyper Olympic's 45,969 "missing stall" was reported).
+        let mut prg = vec![0xEAu8; 0x4000];
+        let code: [u8; 32] = [
+            0x78, // SEI
+            0xA2, 0xFF, // LDX #$FF
+            0x9A, // TXS
+            0xA9, 0x0F, // LDA #$0F
+            0x8D, 0x10, 0x40, // STA $4010: fastest rate, no IRQ, no loop
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x11, 0x40, // STA $4011
+            0xA9, 0x04, // LDA #$04
+            0x8D, 0x12, 0x40, // STA $4012: sample address $C100
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x13, 0x40, // STA $4013: length one byte
+            0xA9, 0x1F, // LDA #$1F
+            0x8D, 0x15, 0x40, // STA $4015: enable DMC, starting the fetch
+            0x4C, 0x00, 0x80, // JMP $8000
+        ];
+        prg[..code.len()].copy_from_slice(&code);
+        prg[0x100] = 0xAA; // the byte fetched from $C100
+        prg[0x3FFC] = 0x00;
+        prg[0x3FFD] = 0x80;
+        let mut rom = vec![0u8; 16 + prg.len() + 0x2000];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 1;
+        rom[5] = 1;
+        rom[16..16 + prg.len()].copy_from_slice(&prg);
+
+        let sink = SharedBuf::default();
+        let handle = sink.clone();
+        let mut system = System::from_ines(&rom).expect("load");
+        system.start_cpu_cycle_trace(Box::new(sink));
+        for _ in 0..200 {
+            system.step_instruction();
+            if system.apu.dmc.bytes_remaining == 0 && !system.apu.dmc.buffer_empty {
+                break;
+            }
+        }
+        assert!(
+            !system.apu.dmc.buffer_empty,
+            "the DMC never fetched its sample"
+        );
+        system.finish_cpu_cycle_trace().expect("flush");
+        let text = String::from_utf8(handle.0.lock().unwrap().clone()).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty(), "no cycle trace");
+        let mut sample_lines = 0;
+        for (index, line) in lines.iter().enumerate() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 6, "line {line:?}");
+            let cycle: u64 = fields[0].parse().expect("cycle");
+            assert_eq!(
+                cycle,
+                index as u64 + 1,
+                "the trace must not lose the cycles a DMC fetch steals: {line:?}"
+            );
+            if fields[1] == "C100" && fields[2] == "R" {
+                assert_eq!(fields[3], "AA", "DMC sample read value: {line:?}");
+                sample_lines += 1;
+            }
+        }
+        assert_eq!(
+            sample_lines, 1,
+            "the cycle trace must log the DMC sample read at $C100: {lines:?}"
+        );
     }
 
     #[test]
