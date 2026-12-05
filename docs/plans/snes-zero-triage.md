@@ -85,3 +85,35 @@ and pass matching crop arguments), not treated as 95 defects and not treated as 
 
 Recorded correction trail: uniform-frame artefact (wrong) -> stale rows (wrong) -> comparator geometry
 (supported by both engines rendering content at 120 frames while scoring 0.000).
+
+## SNES: the 0.000 tail is a two-frame capture offset, not geometry (2026-12-04)
+
+**My previous conclusion was wrong and is corrected here.** I said the comparator compared mismatched
+geometries because ares' `frame.raw` is 545,952 bytes and `256x224x4` is 229,376. But `diff-frame.py`'s
+default ares geometry is **564x242**, and `564 * 242 * 4 = 545,952` exactly. The defaults are correct; the
+geometry was never the problem.
+
+The real defect is in `tools/snes-accuracy/run.py`:
+
+    line 72   unko:  FRAMES            (examples/snes-info, FRAME_OUT=...)
+    line 84   ares:  FRAMES+2          (ares-capture.sh <rom> <FRAMES+2>)
+
+Measured pairing on `Aerobiz (USA)` against one ares capture at argument 122:
+
+    unko 118 -> 0.000%      unko 121 -> 0.000%
+    unko 119 -> 0.000%      unko 122 -> 100.000%
+    unko 120 -> 0.000%
+
+so **unko@N == ares@N** and the `+2` compares frames two apart. With the corrected pairing:
+
+    4-nin Shougi (Japan)                        0.000 -> 100.000
+    Aerobiz (USA)                               0.000 -> 100.000
+    96 Zenkoku Koukou Soccer Senshuken (Japan)  100.000 -> 100.000 (control)
+    101 Dalmatas (USA) (Pirate)                 100.000 -> 100.000 (control)
+
+`3x3 Eyes - Juuma Houkan (Japan)` stays 0.000 under same-frame pairing and is still under investigation.
+
+**Scope of the damage:** every SNES row was measured by this runner, so every animated frame was compared two
+frames apart. Static screens (titles, menus, pause) still matched exactly, which is why the ledger has many
+100.000 rows; moving scenes were under-scored, and the 95 rows at 0.000 are the extreme case. The rest of the
+ledger must be re-measured before the SNES below-100 count means anything.
