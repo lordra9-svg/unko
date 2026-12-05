@@ -3733,3 +3733,26 @@ unko refreshed the pattern window only once per frame.
 After `7f779464` (merged `371df0e6`) both rows measure **100.000 steady**, against ares and FCEUX, with no
 change to any other mapper-66 row. The "2 px offset" was an artefact of the wrong tiles being drawn, not a
 scroll difference.
+## Ice Hockey (Virtual Console) DENDY: unko is the outlier, not the ares shift (2026-12-05)
+
+The row is 87.27. The recorded explanation was the ares Dendy two-column capture shift (`ua6538Raster` viewportX 16
+vs outputOffset 18). That shift is real but it is **not** this row's cause:
+
+    unko vs Mesen   88.89   (shift -1, dx 0)
+    unko vs ares    89.33   (shift +2, dx +2)
+    ares vs Mesen   98.36   (shift 0, dx -2)
+
+Mesen runs the ROM in Dendy mode (`region=Dendy` in its info) and agrees with ares at 98.36 once the ares
+two-column offset is removed — while unko differs from **both** by ~11%. So the residual is a genuine unko
+difference, and the ares shift only accounts for the `dx -2` between the two oracles.
+
+Spatial extent at frame 60 (unko vs Mesen): rows 23-127 differ, 175 of 240 rows match exactly, rows 128-239
+match fully. Differing pixels: 5,713 / 5,826 / 6,397 at frames 40 / 60 / 100, with 4,480 and 4,775 pixels
+overlapping between consecutive samples - partly static (rink/background) and partly moving (players, puck).
+
+Top `(unko, Mesen)` index pairs at frame 60: `(0x0F,0x22)` 1358, `(0x0F,0x31)` 1041, `(0x30,0x0F)` 800,
+`(0x22,0x0F)` 535 - unko draws backdrop where Mesen draws tiles and vice versa, so content, not palette.
+
+A builder is comparing CHR / CIRAM / OAM dumps from both engines at the same Dendy frame to decide between
+mapper/CHR banking, nametable/mirroring or Dendy line-count timing, sprite evaluation, and the pattern-fetch
+path. The row is not reclassified: the two oracles agree against unko, which is the evidence that it is real.
