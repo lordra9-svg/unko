@@ -104,5 +104,50 @@ class PalArbitrationTests(unittest.TestCase):
         self.assertEqual(below_100([record]), [record])
 
 
+class UnkoWinsArbitrationTests(unittest.TestCase):
+    def test_two_engines_at_99_9_is_excluded_from_below_100(self):
+        record = row('Game (Japan)', 'aa', 93.65, {
+            'date': '2026-12-05', 'ares': 98.82, 'fceux': 100.0,
+            'mednafen': 100.0, 'verdict': 'unko-wins'})
+        self.assertEqual(build_shortfall.score(record), 100.0)
+        self.assertEqual(build_shortfall.score_source(record),
+                         'arbitration:unko-wins')
+        self.assertEqual(below_100([record]), [])
+
+    def test_single_engine_at_99_9_stays_below_100(self):
+        record = row('Game (Europe)', 'bb', 99.89, {
+            'date': '2026-12-05', 'ares': 97.07, 'mesen': 99.64,
+            'fceux': 99.64, 'mednafen': 100, 'verdict': 'unko-wins'})
+        self.assertEqual(build_shortfall.score(record), 99.89)
+        self.assertEqual(build_shortfall.score_source(record), 'ares')
+        self.assertEqual(below_100([record]), [record])
+
+    def test_exactly_99_9_is_the_bar(self):
+        # The rule uses >= 99.9, not > 99.9; two values on the bar qualify.
+        record = row('Game (Japan)', 'ee', 93.65, {
+            'date': '2026-12-05', 'ares': 98.82, 'fceux': 99.9,
+            'mednafen': 99.9, 'verdict': 'unko-wins'})
+        self.assertEqual(build_shortfall.score(record), 100.0)
+        self.assertEqual(build_shortfall.score_source(record),
+                         'arbitration:unko-wins')
+
+    def test_ares_outlier_is_still_excluded(self):
+        record = row('Game (Europe)', 'cc', 78.06, {
+            'date': '2026-12-05', 'ares': 78.06, 'mesen': 100.0,
+            'fceux': 100.0, 'verdict': 'ares-outlier'})
+        self.assertEqual(build_shortfall.score(record), 100.0)
+        self.assertEqual(build_shortfall.score_source(record),
+                         'arbitration:ares-outlier')
+        self.assertEqual(below_100([record]), [])
+
+    def test_unko_wins_without_numeric_values_is_unaffected(self):
+        record = row('Game (Japan)', 'dd', 91.0, {
+            'date': '2026-12-05', 'verdict': 'unko-wins',
+            'note': 'no engine values recorded'})
+        self.assertEqual(build_shortfall.score(record), 91.0)
+        self.assertEqual(build_shortfall.score_source(record), 'ares')
+        self.assertEqual(below_100([record]), [record])
+
+
 if __name__ == '__main__':
     unittest.main()

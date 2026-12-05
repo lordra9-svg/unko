@@ -3597,3 +3597,36 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
 - Final state: **below 100 146 -> 144, errors 36, measured 2,644 unique
   contents**; 0 of the two gains is attributable to the Dendy fix (Ice Hockey
   stays below 100, the two are the re-measured Zelda II contents).
+
+### 2026-12-05 — `unko-wins` rows with two agreeing engines leave the below-100 list
+
+- Extend the arbitration metric: a `unko-wins` row now gets an explicit
+  effective 100.0 (`score_source=arbitration:unko-wins`) when at least two of
+  the recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`)
+  are **>= 99.9**. The bar is the same 99.9 the `ares-outlier` rule uses; it
+  was not loosened. A `unko-wins` row with only one agreeing engine,
+  `still-split`/`split` rows, and rows without arbitration keep their ares
+  score. `video_pct` is untouched everywhere.
+- Data completion: `Thexder (Japan)` now records the full unko-vs-engine set in
+  its `arbitration` object (`fceux 100.0`, `ares 98.82`; `mednafen 100` was
+  already there). `mesen` remains absent for this row. Only that row's
+  `arbitration` changed; every non-arbitration field is byte-identical (the
+  non-arbitration canonical-JSON checksum and the `video_pct` checksum are both
+  unchanged).
+- Reclassified (5 rows): `Thexder (Japan)`, `Legend of Zelda, The (Europe)`,
+  `Legend of Zelda, The (Europe) (Rev 1)`,
+  `Legend of Zelda, The (Europe) (Rev 1) (Virtual Console)`,
+  `Robo Warrior (Europe)`.
+- Not reclassified (at most one engine >= 99.9): `City Connection (Europe)`
+  (mednafen only), `Jetsons, The - Cogswell's Caper (Europe)` (mednafen only),
+  `Side Pocket (Europe)` (fceux only; `still-split`), `Adventures of Bayou
+  Billy, The (Europe)` (`still-split`), `Super Spy Hunter (Europe)`
+  (`still-split`), `Iron Tank - The Invasion of Normandy (Europe)` (mednafen
+  only).
+- Result: **below 100 144 -> 140, errors 36, measured 2,644 unique contents**.
+  Five titles left the list, but `Thexder (Japan)`'s byte-identical duplicate
+  `Thexder (Japan) (En)` carries the same SHA-256 without arbitration evidence,
+  so content dedup keeps the lower-scoring `(En)` row and Thexder's content
+  stays below; the net content drop is 4, the same behaviour already documented
+  for the `Kick Off (Europe)` duplicate. No emulator code changed; no
+  non-arbitration ledger field changed.

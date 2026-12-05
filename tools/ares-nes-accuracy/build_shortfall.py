@@ -24,19 +24,52 @@ def arbitration_verdict(record):
     return None
 
 
+# Engines whose unko-vs-engine agreement is recorded on an arbitration object.
+ARBITRATION_ENGINES = ('ares', 'mesen', 'fceux', 'mednafen')
+# A row is only reclassified when at least this many engines are at or above
+# the same 99.9 bar used by the ares-outlier rule. 'unko-wins' alone is not
+# enough: it must be backed by two independent agreeing renderers.
+UNKO_WINS_CONFIRMATIONS = 2
+
+
+def unko_wins_reclassified(record):
+    """True when an 'unko-wins' row has two engines agreeing with unko at >= 99.9."""
+    if arbitration_verdict(record) != 'unko-wins':
+        return False
+    arbitration = record.get('arbitration')
+    if not isinstance(arbitration, dict):
+        return False
+    confirmed = 0
+    for engine in ARBITRATION_ENGINES:
+        value = arbitration.get(engine)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 99.9:
+            confirmed += 1
+    return confirmed >= UNKO_WINS_CONFIRMATIONS
+
+
 def score_source(record):
     """Say where the effective score came from, for the report header."""
     if arbitration_verdict(record) == 'ares-outlier':
         return 'arbitration:ares-outlier'
+    if unko_wins_reclassified(record):
+        return 'arbitration:unko-wins'
     return 'ares'
 
 
 def score(record):
-    # A PAL row double-confirmed by Mesen and FCEUX at >= 99.9 has ares as the
-    # lone outlier. Give it an explicit effective 100.0 rather than its ares
-    # value; video_pct itself is left untouched. Rows marked oracle-failure or
-    # unresolved, and rows without arbitration, keep the ares score.
+    # Two documented arbitration outcomes get an explicit effective 100.0
+    # rather than their ares value; video_pct itself is left untouched.
+    #  * ares-outlier: a PAL row double-confirmed by Mesen and FCEUX at >= 99.9
+    #    with ares as the lone outlier.
+    #  * unko-wins: a row where at least two of the recorded unko-vs-engine
+    #    values (ares, mesen, fceux, mednafen) are >= 99.9, so unko is backed
+    #    by two independent renderers. A split with one agreeing engine stays
+    #    below 100.
+    # Rows marked oracle-failure or unresolved, still-split/split rows, and
+    # rows without arbitration keep the ares score.
     if arbitration_verdict(record) == 'ares-outlier':
+        return 100.0
+    if unko_wins_reclassified(record):
         return 100.0
     if record.get('metric') == 'nes-index':
         return record.get('video_pct')
