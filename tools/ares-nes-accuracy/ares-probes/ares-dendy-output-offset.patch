@@ -1,0 +1,13 @@
+diff --git a/ares/fc/ppu/model.cpp b/ares/fc/ppu/model.cpp
+index ff567af..9c5a1e9 100644
+--- a/ares/fc/ppu/model.cpp
++++ b/ares/fc/ppu/model.cpp
+@@ -102,7 +102,7 @@ auto rp2c07Raster() -> PPU::Model::Raster {
+ auto ua6538Raster() -> PPU::Model::Raster {
+   return {
+     5, 312, 291, 242,
+-    16, 0, 256, 240, 18,
++    16, 0, 256, 240, 16,
+     1, 0,
+     0, 0, 255,
+     55.0, 43.0,
