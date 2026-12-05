@@ -14,18 +14,18 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Duplicate re-releases collapsed: **209**
 - Reclassified by PAL three-oracle arbitration: **88**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **138**
+- Below 100% by the relevant ares metric (unique contents): **133**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **174**
+- Total needing attention: **169**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 14 |
-| 99-100% | 124 |
+| 90-99% | 13 |
+| 99-100% | 120 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -39,7 +39,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 94.51% | index | Dynamite Bowl (Japan) |
 | 95.10% | index | Bakushou!! Jinsei Gekijou 2 (Japan) |
 | 95.27% | index | Back to the Future Part II & III (USA) |
-| 95.70% | index | Yoshi no Tamago (Japan) (En) |
 | 95.81% | index | Yoshi (USA) |
 | 95.83% | index | America Daitouryou Senkyo (Japan) |
 | 96.81% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
@@ -51,7 +50,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.19% | index | Digital Devil Story - Megami Tensei (Japan) |
 | 99.19% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) |
 | 99.19% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) (Namcot Collection) |
-| 99.28% | index | Robin Hood - Prince of Thieves (USA) |
 | 99.28% | index | Robin Hood - Prince of Thieves (USA) (Rev 1) |
 | 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) |
 | 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) (Namcot Collection) |
@@ -60,16 +58,13 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.51% | index | Battle Formula (Japan) |
 | 99.52% | index | Super Spy Hunter (Europe) |
 | 99.71% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
-| 99.72% | index | Eliminator Boat Duel (USA) |
 | 99.72% | index | Jetsons, The - Cogswell's Caper (Europe) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) (Virtual Console) |
-| 99.78% | index | Bakushou!! Jinsei Gekijou (Japan) |
 | 99.80% | index | Overlord (USA) |
 | 99.82% | index | Tecmo Bowl (Japan) |
 | 99.82% | index | Tecmo Bowl (USA) (Rev 1) |
 | 99.82% | index | Tecmo Bowl (World) (Rev 1) (Virtual Console, Classic Mini, Switch Online) |
-| 99.82% | index | KickMaster (USA) |
 | 99.83% | index | Win, Lose or Draw (USA) |
 | 99.84% | index | Kaiketsu Yanchamaru 2 - Karakuri Land (Japan) |
 | 99.86% | index | Conquest of the Crystal Palace (USA) |
@@ -83,6 +78,11 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.94% | index | Days of Thunder (USA) |
 | 99.94% | index | Dragon Ball - Le Secret du Dragon (France) |
 | 99.94% | index | Dragon Ball - Le Secret du Dragon (France) (Rev 1) |
+| 99.95% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
+| 99.96% | index | Super Pitfall (Japan) |
+| 99.96% | index | Super Pitfall (USA) |
+| 99.96% | index | Tecmo Bowl (USA) |
+| 99.96% | index | Heracles no Eikou II - Titan no Metsubou (Japan) |
 
 ## No measurement / oracle errors
 

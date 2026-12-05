@@ -4354,3 +4354,25 @@ statement that this is "`vbl_nmi_disable`-bounded" was wrong - it is MMC3 A12/IR
 The candidate lever is `System::advance_ppu_cycle`'s A12 crossing threshold (`system.rs:2876`,
 `dot < 260 && dot_after >= 260`). An experiment is testing 265 and its neighbours against the write-log offset,
 the SMB3 scores, the 31-ROM table, the blargg MMC3 suites and the 24 controls.
+## Five rows confirmed by three oracles and reclassified (2026-12-05)
+
+The Mednafen-confirmed candidates were verified against the Mesen+FCEUX pair. Five pass, with three independent
+renderers at or above 99.9:
+
+    Yoshi no Tamago (Japan) (En)        mesen 100.00  fceux 100.00  mednafen 100.00   ares 95.70
+    Robin Hood - Prince of Thieves (USA) mesen 100.00 fceux 100.00  mednafen 100.00   ares 99.28
+    Eliminator Boat Duel (USA)          mesen 100.00  fceux 100.00  mednafen 100.00   ares 99.72
+    Bakushou!! Jinsei Gekijou (Japan)   mesen 100.00  fceux 100.00  mednafen 100.00   ares 99.78
+    KickMaster (USA)                    mesen  99.98  fceux  99.98  mednafen  99.98   ares 99.82
+
+All five are recorded `unko-wins` and score an effective 100.0; all have distinct SHA-256 values, so no dedup
+applies. Below 100: **138 -> 133**.
+
+Two fail and stay counted:
+
+    Robin Hood - Prince of Thieves (USA) (Rev 1)   mesen 99.28  fceux 100.00
+    Overlord (USA)                                 mesen 99.80  fceux 100.00
+
+For both, only one of the independent pair reaches the bar - the same rule that kept Back to the Future and
+Yoshi (USA) from moving. The `unko-wins` standard is now demonstrated to be strict in both directions: it admits
+rows where three renderers agree and rejects rows where one of the pair lags.
