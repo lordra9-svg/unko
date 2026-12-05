@@ -14,17 +14,17 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Duplicate re-releases collapsed: **209**
 - Reclassified by PAL three-oracle arbitration: **88**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **139**
+- Below 100% by the relevant ares metric (unique contents): **138**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **175**
+- Total needing attention: **174**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 15 |
+| 90-99% | 14 |
 | 99-100% | 124 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -33,7 +33,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
 | Accuracy | Metric | Game |
 |---:|---|---|
-| 92.14% | index | Ice Hockey (Europe) (Virtual Console) |
 | 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
 | 94.15% | index | Nintendo NTF2 Test Cartridge (USA) (Test Program) |
@@ -83,6 +82,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.93% | index | Just Breed (Japan) |
 | 99.94% | index | Days of Thunder (USA) |
 | 99.94% | index | Dragon Ball - Le Secret du Dragon (France) |
+| 99.94% | index | Dragon Ball - Le Secret du Dragon (France) (Rev 1) |
 
 ## No measurement / oracle errors
 

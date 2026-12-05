@@ -4152,3 +4152,34 @@ environment repairs, not changes to unko or to the oracle's behaviour.
 
 This is also the only remaining oracle artefact of consequence, and it is worth noting that even a perfect fix
 would not move the row: its phase is 99.53 at `dx +2`, so the Dendy row is a genuine sub-100 row regardless.
+## The ares Dendy artefact fixed: `outputOffset` 18 -> 16 (2026-12-05)
+
+The two-column Dendy offset was traced to the end. The path is:
+
+    render.cpp:87   output[(x + model->raster.outputOffset) % 283] = colour;   // 283-dot line buffer
+    screen.cpp:481  platform->video(node, output + viewX + viewY*width, width*sizeof(u32), viewWidth, viewHeight)
+
+Controlled experiments on the oracle (rebuilt each time, UA6538 confirmed active by the event log showing
+`vblank_set y=291`):
+
+    viewportX 16 -> 18    captured frame md5 c7a12aff... -> c7a12aff...   IDENTICAL (inert)
+    viewportX 16 -> 100   captured frame md5 c7a12aff... -> c7a12aff...   IDENTICAL (inert)
+    outputOffset 18 -> 16 captured frame md5 c7a12aff... -> a06affd1...   CHANGED (the lever)
+
+So the capture path ignores `viewportX` entirely and the offset that matters is the per-dot `outputOffset` written
+into the 283-dot buffer. UA6538 had 18 there while RP2C02 uses 16; with 16 the Dendy picture aligns:
+
+    Ice Hockey (Europe) (Virtual Console)   92.1377, phase 99.53, dx +2   ->   100.0000, phase 100.00, dx 0
+    ares vs Mesen                           98.36 at dx -2                ->   98.50 at dx 0
+    unko vs ares                            89.33 at dx +2                ->   99.86 (60-frame) / 100.000 (120-frame)
+
+That also corrects the previous entry's conclusion that "even a perfect fix would not move the row": the phase
+99.53 at dx +2 *was* the artefact, and removing it takes the row to 100.000.
+
+The fix is in the oracle tree, not in unko:
+`/var/home/Lordra/ai/refs/ares/ares/fc/ppu/model.cpp`, `ua6538Raster()` `outputOffset` 18 -> 16. The rebuilt
+headless oracle is in place. Below 100: **139 -> 138**.
+
+Rebuilding ares also required repairing stale Homebrew Cellar paths left by package upgrades (pango 1.58.2 ->
+1.58.3, xz 5.8.4 -> 5.8.5, at-spi2-core 2.62.1 -> 2.62.2) in the build files and symlinks - local environment
+repairs, not part of unko.
