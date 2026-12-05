@@ -3488,3 +3488,29 @@ unclassified rows might hide defects was wrong in magnitude - they are almost al
 **State of the whole NES backlog after this sweep:** below-100 255, comprising PAL rows scored against a
 corrected oracle, the closed phase/latch class, and a long tail of sub-1-point late divergences. No row with a
 gap above 0.54 points remains unclassified outside the phase class.
+
+## Hyper Olympic (Genteiban!): the first non-phase mechanism found this session - a missing CPU stall (2026-12-04)
+
+60-frame trace, offset +0, first real divergence at cycle 45,969. The context is unambiguous:
+
+    cycle 45,963   both: $4015 W 1F        <- APU status/enable write (DMC + pulse/triangle/noise)
+    cycle 45,964   both: $8216 R A9
+    cycle 45,965   both: $8217 R C0
+    cycle 45,966   both: $8218 R 8D
+    cycle 45,967   ares: $8218 R 8D        unko: $8219 R 17
+    cycle 45,968   ares: $C000 R A5        unko: $821A R 40
+    cycle 45,969   ares: $8218 R 8D        unko: $4017 W C0   <- STA $4017 (frame counter)
+
+**ares is halted and re-reading $8218; unko is executing.** A repeated read at the same address is the classic
+CPU-stall signature, and it begins immediately after a `$4015` write that enables the DMC. The most likely
+mechanism is a **DMC DMA stall** that ares takes and unko does not (or takes at a different point).
+
+**Why this matters:** it is the first divergence in the entire NTSC 'other' bucket that is not `$2002`
+visibility, not interrupt acceptance, and not a trace-convention artefact. It is a CPU/APU interaction, it is
+testable with the 31-ROM gate (blargg apu suites cover DMC stalls), and it would explain why a handful of rows
+drift by a few cycles mid-frame long after boot.
+
+**Next step:** instrument the DMC DMA stall on both engines (or read unko's `apu.rs`/DMA path against ares'
+`fc/apu` behaviour), add a fail-before test that a `$4015`-enabled DMC fetch stalls the CPU for the documented
+cycle count, then run the 31-ROM gate plus the 24-title control set before measuring Hyper Olympic and the other
+late-divergence rows.
