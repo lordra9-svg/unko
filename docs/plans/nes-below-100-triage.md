@@ -4005,4 +4005,83 @@ alignment (+/-8 frames), the self-check on `Super Mario Bros. (World)` is:
 
 So Mednafen is a usable fourth renderer; the previous "drift" was the aliasing error. The tool
 `tools/ares-nes-accuracy/mednafen_compare.py` is being written with this rule and a `--self-check`, and will be
-used to arbitrate Thexder and the 10 PAL split rows.
+used to arbitrate Thexder and the 10 PAL split rows.## Mednafen comparator validated: Thexder and the 10 PAL splits arbitrated (2026-12-05)
+
+The earlier Mednafen attempts failed on the comparator, not on Mednafen. `tools/ares-nes-accuracy/mednafen_compare.py`
+implements the validated rule and nothing else:
+
+1. unko colour = `index & 0x3F`, because `Ppu::output_index` packs emphasis at bit 6. There is no palette-RAM lookup.
+2. Mednafen colour = the `mednafen-palette.txt` entry nearest to the captured RGB.
+3. Equality = `palette[unko] == palette[mednafen]`, so Mednafen's ten blacks and two whites alias correctly.
+4. Geometry: unko row y is Mednafen row y - `screen_top` (8 for NTSC 256x224, 0 for PAL 256x240).
+5. Alignment: every unko frame picks its own best shift over +/-8 frames.
+
+`test_mednafen_compare.py` covers emphasis bits, black/white aliasing, a genuine colour difference, per-frame shift,
+the NTSC row offset and the self-check gate. All 7 tests pass.
+
+Frozen control `Super Mario Bros. (World)` (120 frames NTSC, capture 256x224 screen_top=8):
+
+```
+capture: 120 frames, 256x224, screen_top=8, mask=full
+unko: 120 frames, scored [30, 60, 90, 110]
+frame  30: shift -3 (mednafen 27)  100.0000%  57344/57344
+frame  60: shift -8 (mednafen 52)  100.0000%  57344/57344
+frame  90: shift -3 (mednafen 87)  100.0000%  57344/57344
+frame 110: shift -8 (mednafen 102)  100.0000%  57344/57344
+mean over 4 frames: 100.0000%
+self-check: PASS (every sampled frame >= 99.900%)
+```
+
+Every sampled frame is 100.0000%, so the mapping rule is validated and the arbitration below was allowed to run.
+
+**PAL capture.** Mednafen 1.32.1's NES module ignores the NES 2.0 timing byte (header byte 12), so the No-Intro PAL
+dumps otherwise run as NTSC (256x224, 60 Hz). The PAL runs below were captured with `mednafen-capture.sh` through a
+`MEDNAFEN` wrapper that adds `-nes.pal 1`; Mednafen then renders 256x240 at 50 Hz with `screen_top=0`. The PAL
+palette was derived independently from the first-party palette ROM under `-nes.pal 1` and is byte-identical to
+`mednafen-palette.txt`: 0 differing entries out of 64, so the same table is used.
+
+**Thexder (Japan)** - 120 NTSC frames, frames 30..119, per-frame +/-8. The index engines' 256x240
+`frame.raw.idxseq` is decoded to Mednafen RGB the same way (6-bit colour through the palette, equality by RGB):
+
+    engine    vs Mednafen
+    unko      100.0000
+    FCEUX     100.0000
+    ares       98.8199   (81/90 frames exact; 9 frames at 83.25-95.6)
+
+Verdict: **unko-wins**. Mednafen and FCEUX agree with unko; ares is the lone divergent renderer. The earlier 2-2
+split (unko=FCEUX, ares=Mesen) was a tie between two pairs; the fourth renderer breaks it for unko. `video_pct` is
+unchanged.
+
+**The 10 PAL rows** - unko vs Mednafen over frames 30..119 (90 frames) with per-frame +/-8. `Med/ares` and
+`Med/FCEUX` decode those engines' index sequences to Mednafen RGB with the same rule. "Steady" additionally drops
+the leading uniform warm-up frames under the documented uniform-frame rule.
+
+    title                              unko/Med   steady    Med/ares  Med/FCEUX  verdict
+    Adventures of Bayou Billy (Europe)  99.7760   99.7805    99.5382   99.5092   still-split
+    City Connection (Europe)           100.0000  100.0000         -         -   unko-wins
+    Iron Tank (Europe)                 100.0000  100.0000         -         -   unko-wins
+    Jetsons (Europe)                   100.0000  100.0000         -         -   unko-wins
+    Zelda (Europe) (Rev 1) (VC)         94.4444  100.0000    91.7505  100.0000   unko-wins
+    Zelda (Europe) (Rev 1)               94.4444  100.0000    91.7505  100.0000   unko-wins
+    Zelda (Europe)                       94.4444  100.0000    91.7505  100.0000   unko-wins
+    Robo Warrior (Europe)              100.0000  100.0000         -         -   unko-wins
+    Side Pocket (Europe)                99.8865   99.8798    98.8574   99.8865   still-split
+    Super Spy Hunter (Europe)           99.5039   99.5013    99.5004   99.4920   still-split
+
+Summary: **7 unko-wins, 3 still-split, 0 mednafen-sides-ares**. The bar was not loosened: a row below 99.9 is not
+called a win. The direction from the earlier three-oracle sweep survives - ares is the lowest renderer in 9 of 10
+(Bayou Billy is now a four-way 99.5-99.8 cluster) - and Mednafen never sides ares against unko at >=99.9.
+
+The three Zelda rows are the only ones whose raw 30..119 mean is below 99.9. Frames 30-34 are uniform on both sides
+and differ only in backdrop (unko 0x09 vs Mednafen 0x00); frames 35..119 are 100.0000. Those five are exactly the
+warm-up frames the repository's uniform-frame rule excludes, so the effective score is 100.0000 (raw mean 94.4444).
+Mednafen vs FCEUX is also 100.0000, while Mednafen vs ares is 91.7505.
+
+Still-split detail: Bayou Billy is 99.7760 (unko/Mednafen) with ares 99.5382 and FCEUX 99.5092 - all four engines
+cluster below the bar. Side Pocket has 8 periodic frames at 98.2-99.4 in the bottom status area; unko, Mednafen and
+FCEUX all agree at 99.8865, ares at 98.8574. Super Spy Hunter differs by about 270 scattered pixels per frame
+(0x15/0x0D/0x20 swaps) in every engine, 99.49-99.50 throughout. None reaches the >=99.9 double confirmation.
+
+The ledger's existing `arbitration` objects now carry `mednafen` (and `mednafen_ares` / `mednafen_fceux` where
+measured) plus the new verdict; the Zelda rows also carry `mednafen_raw` and `mednafen_excluded_frames`. No
+`video_pct`, metric, default or `build_shortfall` behaviour changed.
