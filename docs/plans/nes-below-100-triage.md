@@ -4496,7 +4496,7 @@ the two engines, so a single offset is only valid after startup.
 
     title                        best offset   pixel agreement   state agreement, frames 39..120
     Side Pocket (Europe)              -3            98.73%         39524/39524 samples, all fields
-    Adventures of Bayou Billy (Eur)   -1            99.81%         39437/39524 (57631/57840 whole run)
+    Adventures of Bayou Billy (Eur)   -1            99.81%         39437/39524 (57632/57841 whole run)
     Super Spy Hunter (Europe)      not stable       99.46% at every offset   v/t/x/ctrl/mask 39524/39524
 
 (`offset` is `ares frame = unko frame + offset`.) For Super Spy Hunter the picture and `v`/`t` are constant
@@ -4526,7 +4526,7 @@ earlier finding that the game's own OAM carries different sprite attribute bytes
 probe logs the OAM *address*, not OAM *contents*, so it cannot see that difference directly.
 
 **Bayou Billy - split-line phase, not a scroll-state defect.** At offset -1 there are 209 differing samples out
-of 57840 (0.36%): `v` 190, `t` 15, `x` 16, `ctrl` 2, `mask` 0, `oam` 0. The first is unko f=4 y=45 dot=256
+of 57841 (0.36%): `v` 190, `t` 15, `x` 16, `ctrl` 2, `mask` 0, `oam` 0. The first is unko f=4 y=45 dot=256
 `v=2009` vs ares 2008. Every differing sample sits on a mid-frame split scanline (y = 27, 32, 43, 48, 52, 64,
 72/73, 89, 119, 131, 140) where the game rewrites `$2005`/`$2000`; the same v values appear in both engines at
 adjacent samples. The PPU write logs show the same writes with unko's dot exactly one ahead of ares' (e.g. unko
