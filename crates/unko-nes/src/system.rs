@@ -2824,8 +2824,18 @@ impl System {
             } else if let Some(trace) = &mut self.cpu_cycle_trace {
                 trace.emit_pending_read(0);
             }
-            let halt_dots = self.next_cpu_dots();
-            self.advance_ppu_cycle(halt_dots);
+            // The halt cycle is a real CPU cycle: under the cumulative
+            // schedule advance it through the phase counter so it keeps the
+            // same (cycles, dots) relation as the cycles around it. ares does
+            // the same by stepping the scheduler for the halt read
+            // (ares/fc/cpu/timing.cpp:70-72); the default split keeps its
+            // per-access dot accounting.
+            if self.phase_locked {
+                self.advance_scheduled_cycle();
+            } else {
+                let halt_dots = self.next_cpu_dots();
+                self.advance_ppu_cycle(halt_dots);
+            }
             let mut dummy = false;
             let mut extra = 0u32;
             loop {
@@ -5866,7 +5876,13 @@ mod tests {
         // split, not quietly relaxed.
         let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let start_cycle = system.cycle_count;
+        // In phase-locked mode the bus access is at the cycle-start dot and the
+        // whole cycle lands after it, so the 2/1 split pin does not apply; the
+        // 0/3 pin at the end of this test covers that mode instead.
         for cycle in 1..=4u64 {
+            if system.phase_locked {
+                break;
+            }
             let dot_before = system.ppu.dot;
             let scanline_before = system.ppu.scanline;
 

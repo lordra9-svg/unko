@@ -1329,7 +1329,8 @@ impl Ppu {
         // `$2002` read does not lose it.
         //
         // Phase-locked mode splits the two events to ares' dots: the flag
-        // rises at dot 0 and the NMI line at dot 2 (ares/fc/ppu/ppu.cpp:169-174).
+        // rises at dot 0 and the NMI line at dot 2 (ares/fc/ppu/ppu.cpp:195-198
+        // sets the flag from the hold at lx==0 and evaluates the line at lx==2).
         // The latch and suppression still run at the configured dots.
         let vblank_flag_dot = if self.phase_locked {
             0
@@ -1363,9 +1364,14 @@ impl Ppu {
                 self.nmi_pending = true;
             }
         }
+        // ares asserts the line at lx==2, two dots after the flag, from
+        // "nmiEnable && nmiFlag" (ares/fc/ppu/ppu.cpp:198). A $2002 read at
+        // dot 0 clears the hold before the flag is sampled, and one at dot 1
+        // clears the flag before this dot, so either window suppresses it.
         if self.phase_locked
             && self.scanline == self.timing.vblank_scanline()
             && self.dot == 2
+            && self.status & STATUS_VBLANK != 0
             && !self.vblank_suppressed
             && self.ctrl & 0x80 != 0
             && !self.nmi_suppressed
@@ -1373,7 +1379,15 @@ impl Ppu {
             self.set_nmi_line(true, "vblank_set");
             self.nmi_pending = true;
         }
-        if self.scanline == self.pre_render_line() && self.dot == self.vblank_clear_dot {
+        let vblank_clear_dot = if self.phase_locked {
+            // ares clears the flag from the cleared hold at lx==0 of the
+            // pre-render line (ares/fc/ppu/ppu.cpp:202-205), then releases the
+            // NMI line at lx==2 (ppu.cpp:207).
+            0
+        } else {
+            self.vblank_clear_dot
+        };
+        if self.scanline == self.pre_render_line() && self.dot == vblank_clear_dot {
             self.status &= !(STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW);
             event_log_write(
                 self.cpu_cycle,
@@ -1382,6 +1396,13 @@ impl Ppu {
                 self.dot,
                 "ev=vblank_clear reason=pre_render",
             );
+            if !self.phase_locked {
+                self.set_nmi_line(false, "pre_render");
+                self.nmi_suppressed = false;
+                self.vblank_suppressed = false;
+            }
+        }
+        if self.phase_locked && self.scanline == self.pre_render_line() && self.dot == 2 {
             self.set_nmi_line(false, "pre_render");
             self.nmi_suppressed = false;
             self.vblank_suppressed = false;
@@ -1418,9 +1439,15 @@ impl Ppu {
 
         self.dot += 1;
         // The pre-render line is one dot shorter on odd frames when rendering
-        // is enabled. The decision is sampled at dot 339, the dot before the
-        // skipped one.
-        if self.scanline == self.pre_render_line() && self.dot == 339 {
+        // is enabled. ares evaluates the skip at the 337-338 fetch, before its
+        // step(2), i.e. as the line enters dot 337 (render.cpp:240-245), and
+        // applies it at dot 340 (render.cpp:255). unko applies `$2001` two dots
+        // after the bus write, so under the phase-locked cycle-start access the
+        // matching sample is dot 338 (dot 337 fires "skipped too soon" and the
+        // default dot 339 "too late" against blargg even_odd_timing). The default
+        // split keeps dot 339, calibrated to its two-dot bus offset.
+        let odd_sample_dot = if self.phase_locked { 338 } else { 339 };
+        if self.scanline == self.pre_render_line() && self.dot == odd_sample_dot {
             self.rendering_at_339 = self.mask & 0x18 != 0;
             event_log_write(
                 self.cpu_cycle,
@@ -1483,14 +1510,22 @@ impl Ppu {
     pub fn read_register(&mut self, index: u16) -> u8 {
         match index & 7 {
             2 => {
-                if self.scanline == self.timing.vblank_scanline()
-                    && self.dot == self.vblank_suppress_dot
+                // With the bus access at the cycle-start dot a read at ppu.dot
+                // D is observed before dot D is processed. ares sets the flag
+                // at dot 0 and clears the hold on the read, so a read at dot 0
+                // suppresses the flag; a read at dot 1 clears the flag before
+                // the line is evaluated at dot 2 (ares/fc/ppu/ppu.cpp:195-198,
+                // memory.cpp:29-39). Default mode keeps the same-dot values.
+                let (vblank_suppress_dot, nmi_suppress_dot) = if self.phase_locked {
+                    (0, 1)
+                } else {
+                    (self.vblank_suppress_dot, self.nmi_suppress_dot)
+                };
+                if self.scanline == self.timing.vblank_scanline() && self.dot == vblank_suppress_dot
                 {
                     self.vblank_suppressed = true;
                 }
-                if self.scanline == self.timing.vblank_scanline()
-                    && self.dot == self.nmi_suppress_dot
-                {
+                if self.scanline == self.timing.vblank_scanline() && self.dot == nmi_suppress_dot {
                     self.nmi_suppressed = true;
                     self.nmi_pending = false;
                 }
@@ -1499,7 +1534,12 @@ impl Ppu {
                 // the read cycle. If this read ends on the pre-render clear
                 // dot they must already read as zero.
                 let mut sampled = self.status;
-                if self.scanline == self.pre_render_line() && self.dot == self.vblank_clear_dot {
+                let clear_dot = if self.phase_locked {
+                    0
+                } else {
+                    self.vblank_clear_dot
+                };
+                if self.scanline == self.pre_render_line() && self.dot == clear_dot {
                     sampled &= !(STATUS_SPRITE0 | STATUS_OVERFLOW);
                 }
                 let value = if let Some((identifier, mask)) = self.ppu_model.status_identifier() {
@@ -1645,18 +1685,31 @@ impl Ppu {
                 let was_enabled = self.ctrl & 0x80 != 0;
                 self.ctrl = value;
                 self.t = (self.t & !0x0C00) | (u16::from(value & 0x03) << 10);
+                let clear_dot = if self.phase_locked {
+                    0
+                } else {
+                    self.vblank_clear_dot
+                };
+                // ares evaluates the line from "nmiEnable && nmiFlag" at this
+                // write (ares/fc/ppu/memory.cpp:106-107); the flag is cleared at
+                // pre-render dot 0, so enabling after that cannot assert. The
+                // line itself is evaluated at vblank dot 2, so a disable at dot
+                // 0..2 beats it and at dot 3 is too late.
+                let cancel_dot = if self.phase_locked {
+                    2
+                } else {
+                    self.disable_cancel_dot
+                };
                 if value & 0x80 != 0 && !was_enabled && self.status & STATUS_VBLANK != 0 {
-                    let on_clear_dot = self.scanline == self.pre_render_line()
-                        && self.dot == self.vblank_clear_dot;
+                    let on_clear_dot =
+                        self.scanline == self.pre_render_line() && self.dot == clear_dot;
                     if !self.nmi_suppressed && !on_clear_dot {
                         self.set_nmi_line(true, "ctrl_enable");
                         self.nmi_pending = true;
                     }
                 } else if value & 0x80 == 0 {
                     self.set_nmi_line(false, "ctrl_disable");
-                    if self.scanline == self.timing.vblank_scanline()
-                        && self.dot <= self.disable_cancel_dot
-                    {
+                    if self.scanline == self.timing.vblank_scanline() && self.dot <= cancel_dot {
                         self.nmi_pending = false;
                     }
                 }
