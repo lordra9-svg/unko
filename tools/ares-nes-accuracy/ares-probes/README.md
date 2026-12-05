@@ -215,6 +215,39 @@ the 256th byte is written; `oam_addr` is the OAM address the transfer began at
   at the same CPU cycle, so compare event *cycles* and relative order, not
   absolute `x`.
 
+### `ARES_PPU_SCANLINE_LOG` / `UNKO_PPU_SCANLINE_LOG`
+Per-scanline PPU state sampling for comparing the two engines at the same
+point in the frame. One line per sample at **dot 0 and dot 256** of every
+rendered line (0..=239) and of the pre-render line (261 NTSC / 311 PAL), in
+both engines with identical columns:
+
+```text
+f=<frame> y=<scanline> dot=<0|256> v=<hex4> t=<hex4> x=<fine-x> ctrl=<hex2> mask=<hex2> oam=<hex2> line=<n>
+```
+
+- `v` is loopy-v, `t` loopy-t, `x` fine X, `ctrl`/`mask` the last bytes
+  written to `$2000`/`$2001` (ares keeps them as `io.probeCtrl`/
+  `io.probeMask`; its decomposed fields cannot reproduce the register byte
+  once a `$2005`/`$2006` write has changed t's nametable bits), `oam` the
+  shared `$2003`/OAM counter, and `line` a monotonic sample counter.
+- The sample is taken at the start of the dot, before the deferred `$2006`
+  transfer, the fetches or sprite evaluation, so it is the state the line
+  (dot 0) or the second half of the line (dot 256) begins with. Both hooks sit
+  at that same point (unko at the top of `step_dot`, ares at the top of
+  `PPU::step`'s loop before `scrollTransferDelay()`).
+- ares: `ares/fc/ppu/ppu.cpp` `aresPpuScanlineLog()` called from
+  `PPU::step`. unko: `crates/unko-nes/src/ppu.rs`, `line = 482 per frame`
+  on PAL.
+- The frame counters are not aligned between the two engines and the offset is
+  not necessarily constant across a run (a title screen can hold for a
+  different number of frames). Pair frames by pixel agreement first, then
+  compare; `tools/ares-nes-accuracy/scanline_diff.py --frame-offset N`
+  compares A frame `f` with B frame `f + N` and reports the first
+  difference per field and per-field counts.
+- Files are opened once and each line is flushed, so the probe survives the
+  headless capture's hard exit. Nothing is written when the variables are
+  unset.
+
 ### `ARES_MMC3_IRQ_LOG` / `UNKO_MMC3_IRQ_LOG`
 MMC3 (`$C000`/`$C001`/`$E000`/`$E001`) counter-register writes and IRQ
 assertions, with the PPU position.
@@ -261,11 +294,22 @@ themselves. `UNKO_PPU_DUMP_FRAME` does the same for the unko side.
 ## How to apply
 
 In a clean ares clone checked out at commit
-`5c989a5aded0672f67270c8e37199f93d616b7b5`:
+`5c989a5aded0672f67270c8e37199f93d616b7b5`, in this order:
 
 ```sh
-git apply ares-nes-probes.patch
+git apply ares-nes-probes.patch            # instrumentation (ares/fc only)
+git apply ares-dendy-output-offset.patch   # behavioural Dendy viewport fix
+git apply ares-scanline-log.patch          # per-scanline state probe
 ```
+
+`ares-scanline-log.patch` is a separate file (like
+`ares-dendy-output-offset.patch`) and applies **on top of** the main probe
+patch: it adds the `io.probeCtrl`/`io.probeMask` shadows and the
+`aresPpuScanlineLog()` hook to files the main patch already edits, so it does
+not apply to a bare checkout. Verified with `git apply --check`,
+`git apply` and `git apply --reverse --check` on a clone at the pinned commit
+with `ares-nes-probes.patch` and `ares-dendy-output-offset.patch` already
+applied.
 
 ## How to verify
 

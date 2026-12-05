@@ -4455,4 +4455,34 @@ the dot-260 crossing **is** their scanline IRQ clock, so the constant matters ev
 
 No bug is claimed: the blargg MMC3 suites are green for mapper 4 (the A12 path), and there is no failing title for
 the variants. The finding is that the constant is load-bearing for them, so if a `Mmc3_176`/`Mmc3_115`-class title
-ever shows split symptoms, dot 260 is the first thing to look at. Recorded as checked, not as a defect.
+ever shows split symptoms, dot 260 is the first thing to look at. Recorded as checked, not as a defect.## Per-scanline PPU state probe (2026-12-05)
+
+New diagnostic pair for the three remaining genuine-small PAL rows (Side Pocket, Bayou Billy, Super Spy
+Hunter): `UNKO_PPU_SCANLINE_LOG` and `ARES_PPU_SCANLINE_LOG`. Both write one line per sample at dot 0 and
+dot 256 of every rendered line (0..=239) and of the pre-render line (261 NTSC / 311 PAL), with identical
+columns:
+
+```text
+f=<frame> y=<scanline> dot=<0|256> v=<hex4> t=<hex4> x=<fine-x> ctrl=<hex2> mask=<hex2> oam=<hex2> line=<n>
+```
+
+`v`/`t` are loopy-v/loopy-t, `x` fine X, `ctrl`/`mask` the raw `$2000`/`$2001` bytes, `oam` the shared
+`$2003`/OAM counter, `line` a monotonic sample counter. The sample is taken at the start of the dot, before
+the deferred `$2006` transfer and before any fetch or sprite-evaluation work, so it is the state the line
+(dot 0) or the second half of the line (dot 256) begins with.
+
+- unko: `crates/unko-nes/src/ppu.rs`, env-gated, off unless the variable names a path. Use
+  `unko trace ROM --frames N --region pal --no-state` (PAL rows need the explicit region; the No-Intro
+  headers do not carry the PAL flag).
+- ares: `tools/ares-nes-accuracy/ares-probes/ares-scanline-log.patch` adds `aresPpuScanlineLog()` to
+  `ares/fc/ppu/ppu.cpp` plus raw `$2000`/`$2001` shadows (`io.probeCtrl`/`io.probeMask`) in
+  `ppu.hpp`/`memory.cpp`. It is a **separate** patch on top of `ares-nes-probes.patch`; the probes README
+  records the apply order and the `git apply --check` evidence.
+- `tools/ares-nes-accuracy/scanline_diff.py` parses both logs, pairs A frame `f` with B frame
+  `f + --frame-offset` (default 0), matches on `(y, dot)`, and reports the first differing sample per field
+  plus per-field counts (`v`, `t`, `x`, `ctrl`, `mask`, `oam`); `--by-frame` adds the count per A
+  frame. Unit tests are synthetic and need no ROM or emulator:
+  `python3 -m unittest test_scanline_diff` from `tools/ares-nes-accuracy`.
+
+The frame counters are independent between the engines, and the offset is not constant across a run (a title
+screen can hold for a different number of frames), so pair frames by pixel agreement before comparing state.

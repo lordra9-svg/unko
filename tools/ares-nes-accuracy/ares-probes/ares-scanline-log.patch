@@ -1,0 +1,93 @@
+diff --git a/ares/fc/ppu/memory.cpp b/ares/fc/ppu/memory.cpp
+index facaef4..ef165bb 100644
+--- a/ares/fc/ppu/memory.cpp
++++ b/ares/fc/ppu/memory.cpp
+@@ -94,6 +94,7 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+ 
+   //PPUCTRL
+   case 0:
++    io.probeCtrl = data;
+     scroll.nametable = data.bit(0,1);
+     if (io.lx == 257 && rendering())
+       var.nametableX = cpu.io.openBus.bit(0);
+@@ -109,6 +110,7 @@ auto PPU::writeIO(n16 address, n8 data) -> void {
+ 
+   //PPUMASK
+   case 1:
++    io.probeMask        = data;
+     io.grayscale        = data.bit(0);
+     io.bgEdgeEnable     = data.bit(1);
+     io.spriteEdgeEnable = data.bit(2);
+diff --git a/ares/fc/ppu/ppu.cpp b/ares/fc/ppu/ppu.cpp
+index 04add9c..f556bc8 100644
+--- a/ares/fc/ppu/ppu.cpp
++++ b/ares/fc/ppu/ppu.cpp
+@@ -59,6 +59,37 @@ auto aresOamRenderLog() -> void {
+   std::fflush(f);
+ }
+ 
++// Env-gated per-scanline PPU state log, the ares counterpart of unko's
++// UNKO_PPU_SCANLINE_LOG. One line per sample at dot 0 and dot 256 of every
++// rendered line (0..=239) and the pre-render line:
++//   f=<frame> y=<scanline> dot=<0|256> v=<hex4> t=<hex4> x=<fine-x> ctrl=<hex2> mask=<hex2> oam=<hex2> line=<n>
++// The sample is taken at the start of the dot, before the deferred $2006
++// transfer, the fetches or sprite evaluation, so it is the state the line
++// (dot 0) or the second half of the line (dot 256) begins with. ctrl/mask are
++// the raw $2000/$2001 bytes (io.probeCtrl/io.probeMask); oam is the shared
++// $2003/OAM counter. The file is opened once; with ARES_PPU_SCANLINE_LOG
++// unset nothing is written.
++static auto aresPpuScanlineLog() -> void {
++  static std::FILE* f = nullptr;
++  static bool opened = false;
++  static unsigned long long line = 0;
++  if(!opened) {
++    opened = true;
++    if(const char* path = getenv("ARES_PPU_SCANLINE_LOG")) f = std::fopen(path, "w");
++  }
++  if(!f) return;
++  std::fprintf(f,
++    "f=%llu y=%u dot=%u v=%04X t=%04X x=%u ctrl=%02X mask=%02X oam=%02X line=%llu
++",
++    (unsigned long long)aresDbgFrame, (unsigned)ppu.io.ly, (unsigned)ppu.io.lx,
++    (unsigned)ppu.var.data, (unsigned)ppu.scroll.data, (unsigned)ppu.scroll.fineX,
++    (unsigned)ppu.io.probeCtrl, (unsigned)ppu.io.probeMask, (unsigned)ppu.sprite.oamAddress,
++    line++);
++  // The headless capture can end on a signal path that never runs the stdio
++  // flush at exit, so flush each line (two per rendered line).
++  std::fflush(f);
++}
++
+ // Writes the diagnostic PPU image: 8 KiB CHR, 2 KiB CIRAM, 256 B OAM.
+ // Shared by the frame-boundary and DMA-completion dump points so both keep
+ // exactly the same layout.
+@@ -165,6 +196,13 @@ auto PPU::step(u32 clocks) -> void {
+   u32 L = vlines();
+ 
+   while(clocks--) {
++    // Per-scanline state sample, the ares counterpart of unko's
++    // UNKO_PPU_SCANLINE_LOG. Taken before this dot's deferred scroll transfer
++    // and fetches, which is the same point unko samples at the top of its
++    // step_dot. Only rendered lines are sampled.
++    if((io.ly < 240 || io.ly == L - 1) && (io.lx == 0 || io.lx == 256)) {
++      aresPpuScanlineLog();
++    }
+     if (var.blockingRead) --var.blockingRead;
+     scrollTransferDelay();
+ 
+diff --git a/ares/fc/ppu/ppu.hpp b/ares/fc/ppu/ppu.hpp
+index 1e15070..7bfbe5b 100644
+--- a/ares/fc/ppu/ppu.hpp
++++ b/ares/fc/ppu/ppu.hpp
+@@ -152,6 +152,12 @@ struct PPU : Thread {
+ 
+     //$2002
+     n1  spriteZeroHit;
++
++    //probe: last bytes written to $2000/$2001, for ARES_PPU_SCANLINE_LOG.
++    //The decomposed fields above cannot reproduce the register value once a
++    //$2005/$2006 write has changed t's nametable bits.
++    n8  probeCtrl;
++    n8  probeMask;
+   } io;
+ 
+   struct OAM {
