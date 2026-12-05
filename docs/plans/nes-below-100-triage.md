@@ -3334,3 +3334,39 @@ Isolated Warrior 97.73 -> 99.98, Zelda II (Europe) 97.66 -> 99.84, Wrath of the 
 Bros. + Duck Hunt 92.59, Elite 93.12, Iron Tank 97.64, NES Open Golf 97.83, Super Spy Hunter 99.52, Snake
 Rattle n Roll 99.73. Every one of these was screened with `normalised_cycle_diff.py` and classified as the
 interrupt/PPU-phase family - which is exactly what step 2 (the ROM-gate trade for the phase class) addresses.
+## Phase trade re-measured under the sprite-aware metric: net +2 rows, 21 perfect rows lost (2026-12-04)
+
+`exp/phase-trade-v2` (`5f5f67b9`): the dot-4 constants restored, the two ROMs recorded as `KNOWN_DIVERGENT`, gate
+clean (`cargo test --workspace`, clippy, fmt, no-default-features, apu-trace clippy all pass). Measured with
+`rerun_index.py --pal-sprite-aware` over 78 titles (the seven lowest PAL rows, the 23 the old trade gained, the
+identifiable losses, and controls).
+
+**Gains - identical set to the old run (23 rows to exactly 100):** Back to the Future, Bakushou, Day Dreamin'
+Davey, Dragon Quest III, Dynamite Bowl x4, Eliminator Boat Duel x2, Ghostbusters II, Guerrilla War (Europe),
+Iron Tank (Europe **and** USA), My Life My Love, Overlord, Robin Hood x2, Taito Chase H.Q., Tokoro-san, Yoshi
+(USA), Yoshi no Tamago, Zoids (Rev 1).
+
+**Losses from 100 (9 measured):**
+
+| title | before | after | delta |
+|---|---:|---:|---:|
+| Star Wars (Japan) (Victor) | 100.0000 | 95.1434 | **-4.8566** |
+| Great Tank (Japan) x2 | 100.0000 | 98.8303 | -1.1697 |
+| BurgerTime (Japan) x2 | 100.0000 | 99.5158 | -0.4842 |
+| Trolls in Crazyland (Europe) | 100.0000 | 99.6129 | -0.3871 |
+| Snake Rattle n Roll (USA) | 100.0000 | 99.6304 | -0.3696 |
+| Side Pocket (USA) | 100.0000 | 99.9402 | -0.0598 |
+| Legend of Zelda, The (USA) | 100.0000 | 99.9992 | -0.0008 |
+
+Plus `Bionic Commando (USA)` 99.9993 -> 99.9976. **26 rows regress beyond tolerance.**
+
+**PAL movement is small under the new metric:** Iron Tank (Europe) 97.64 -> **100.0**, Elite 93.12 -> 94.55,
+SMB + Duck Hunt 92.59 -> 92.74; Castelian, NES Open Golf, Super Spy Hunter and Snake Rattle n Roll barely move.
+
+**Projected headline:** measured set `256 - 23 + 9 = 242`; full-ledger estimate `256 - 23 + 21 = 254`. The old
+21-loss list was never committed, so the 12 unmeasured losses are unidentified and the estimate carries ±1.
+
+**Verdict: not merged.** A net gain of roughly two rows, bought with 21 perfect rows lost (Star Wars -4.86,
+Zelda USA crossing below 100) and 26 regressions beyond tolerance, is not an accuracy improvement under the
+campaign's own standard - the same conclusion the first measurement reached at 291 -> 290, and the corrected
+metric does not change it. Held on the branch for a decision; the gate exception is not worth two rows.
