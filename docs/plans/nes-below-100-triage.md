@@ -3981,3 +3981,28 @@ That is the same pattern at a different colour-cycle phase, not different tiles 
 **Classification: state/animation timing**, not rendering - the same family as the Iron Tank change-point drift and
 the Dynamite Bowl timer. The row stays at 94.15; ledger note updated with the first diverging screen and the
 transient hash.
+## Correction: the Mednafen comparator works at 100.000% once three bugs are fixed (2026-12-05)
+
+The earlier entry says Mednafen "drifts to 93.5% by frame 60 and is unusable as a tiebreaker". That was the broken
+comparator, not Mednafen. Three distinct bugs:
+
+1. **Emphasis bits treated as colour.** `Ppu::output_index` (`ppu.rs:2962`) returns
+   `(emphasis << 6) | colour`; the colour is `index & 0x3F`. Masking with 0x1F and looking the result up in palette
+   RAM double-applied the palette and produced a global mismatch.
+2. **Palette-RAM mapping instead of colour.** unko's `--indices-seq` already carries the resolved colour, so no
+   palette lookup is needed on the unko side.
+3. **Nearest-index equality aliases blacks and whites.** Mednafen has ten blacks and two whites; `0x0F` vs `0x0D`
+   and `0x30` vs `0x20` are the same pixels. Equality must be `pal_med[unko_colour] == pal_med[mednafen_colour]`,
+   i.e. RGB equivalence through Mednafen's own palette.
+
+With those three fixes plus the row offset (`unko row y = mednafen row y - 8`) and **per-frame** best-shift
+alignment (+/-8 frames), the self-check on `Super Mario Bros. (World)` is:
+
+    unko frame 30   100.000%   (mednafen frame 31)
+    unko frame 60   100.000%   (mednafen frame 62)
+    unko frame 90   100.000%   (mednafen frame 98)
+    unko frame 110  100.000%   (mednafen frame 110)
+
+So Mednafen is a usable fourth renderer; the previous "drift" was the aliasing error. The tool
+`tools/ares-nes-accuracy/mednafen_compare.py` is being written with this rule and a `--self-check`, and will be
+used to arbitrate Thexder and the 10 PAL split rows.
