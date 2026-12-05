@@ -3802,3 +3802,29 @@ phase), which rules out input, mapper and code-path differences.
 
 The fix is being developed against the blargg `vbl_nmi_timing` suite, which is the authority here; the refused
 phase trade is explicitly not being re-opened.
+## Correction (2026-12-05): Dynamite Bowl is the one-dot NMI phase race, not a flag desync
+
+The entry above says unko takes the NMI while its vblank flag reads clear. **That is wrong.** Dot-level logs
+from a deterministic run (PPU event log + CPU cycle trace + a temporary per-cycle probe) show:
+
+    unko   vblank_set and nmi_assert both at (241, dot 1)
+           the $2002 reads returning 0x10 are at scanline 240, before vblank
+    ares   vblank_set at (241, dot 0), nmi_assert at (241, dot 2)
+           the game's poll at (241, dot 12) returns 0x90 and clears the flag,
+           so the handler's $2000 re-enable finds the flag clear and does not re-assert
+
+So both engines set the flag and assert the line legitimately; the difference is the **one-dot NMI-line phase**
+(unko dot 1 vs ares dot 2) crossing a CPU-cycle boundary. ares' rise lands after the game's penultimate-cycle
+poll, so the poll wins and clears the flag; unko's lands on the poll, so the NMI is serviced first, the flag
+stays set, and the handler's re-enable creates a fresh edge every vblank - ~17 extra NMIs per frame, the timer
+running ~6% fast, and the 14-frame lead.
+
+This is the phase class already on record. Every lever that moves the flag or line dot was measured and refused
+because the authoritative ROMs reject it (`vbl_nmi_disable`, `vbl_nmi_control`, `vbl_nmi_even_odd_timing`). The
+`$2000` write logic is already the correct `flag && enable` product; suppressing the edge when the flag is
+already set would diverge from ares and hardware and breaks the control/suppression ROMs.
+
+**Decision:** the row stays below 100 as **phase-class, blocked by the authoritative ROMs** - not by lack of
+understanding. The only route named by this document is phase-locked / fractional PPU:CPU stepping that keeps
+line-start phase fixed while preserving dot-level ordering; that is an architectural change, out of scope here
+and high risk. The builder's temporary debug edits were reverted; no production code changed.
