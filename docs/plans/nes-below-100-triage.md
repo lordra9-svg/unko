@@ -3828,3 +3828,24 @@ already set would diverge from ares and hardware and breaks the control/suppress
 understanding. The only route named by this document is phase-locked / fractional PPU:CPU stepping that keeps
 line-start phase fixed while preserving dot-level ordering; that is an architectural change, out of scope here
 and high risk. The builder's temporary debug edits were reverted; no production code changed.
+## Thexder (Japan): 2-2 oracle split over a mirrored palette index (2026-12-05)
+
+Row score 93.65. Three-oracle check at matching frames:
+
+    unko vs FCEUX   100.000 at shift 0, at every sampled frame 30..110
+    ares vs Mesen    99.31 at shift -7 (one bad frame at 70)
+    unko vs ares     ~95, unko vs Mesen ~95
+
+The entire unko-vs-ares/Mesen difference is a single index pair: `(unko 0x32, oracle 0x22)` on 2,602 pixels
+(frame 60). Those are palette **mirror addresses**, not palette entries: `$3F32` mirrors `$3F12` and `$3F22`
+mirrors `$3F02`. unko's palette RAM at that frame holds `$3F02 = 0x32` and `$3F12 = 0x34`, so the two
+representations are not interchangeable here, but which engine records the mirrored address is a capture/index
+convention rather than a rendering decision that can be arbitrated from the pair alone.
+
+Two independent emulators (unko, FCEUX) produce identical indices; two others (ares, Mesen) agree with each other
+and differ from that pair. That is a **2-2 split**, not evidence against unko, and it is not the phase class
+either: the CPUs and the tile data agree, and the difference is confined to palette-index representation.
+
+**Decision:** the row is recorded as **unresolved (oracle split)** and stays below 100. No emulator change is
+made on a 2-2 split. Resolving it needs a further independent renderer (Mednafen produces RGB sequences and is
+the natural next arbiter) or a hardware capture.
