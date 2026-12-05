@@ -1523,6 +1523,75 @@ mod tests {
         }
     }
 
+    /// A bus that records reads and writes in one ordered log and can assert an
+    /// interrupt line after a chosen read, so the interrupt poll point and the
+    /// interrupt sequence can both be pinned exactly.
+    struct AccessLog {
+        inner: RamBus,
+        accesses: Vec<Access>,
+        reads: usize,
+        /// Assert NMI after this many reads (1-based), if set.
+        raise_nmi_after: Option<usize>,
+        /// Assert IRQ after this many reads (1-based), if set.
+        raise_irq_after: Option<usize>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Access {
+        Read(u16),
+        Write(u16, u8),
+    }
+
+    impl AccessLog {
+        fn new() -> Self {
+            Self {
+                inner: RamBus::new(),
+                accesses: Vec::new(),
+                reads: 0,
+                raise_nmi_after: None,
+                raise_irq_after: None,
+            }
+        }
+
+        fn saw_read(&self, address: u16) -> bool {
+            self.accesses
+                .iter()
+                .any(|access| matches!(access, Access::Read(addr) if *addr == address))
+        }
+    }
+
+    impl CpuBus for AccessLog {
+        fn read(&mut self, address: u16) -> u8 {
+            self.accesses.push(Access::Read(address));
+            let value = self.inner.read(address);
+            self.reads += 1;
+            if self.raise_nmi_after == Some(self.reads) {
+                self.inner.nmi = true;
+            }
+            if self.raise_irq_after == Some(self.reads) {
+                self.inner.irq = true;
+            }
+            value
+        }
+
+        fn write(&mut self, address: u16, value: u8) {
+            self.accesses.push(Access::Write(address, value));
+            self.inner.write(address, value);
+        }
+
+        fn tick(&mut self) {
+            self.inner.tick();
+        }
+
+        fn nmi_line(&self) -> bool {
+            self.inner.nmi
+        }
+
+        fn irq_line(&self) -> bool {
+            self.inner.irq
+        }
+    }
+
     #[test]
     fn disassembler_matches_reference_listing() {
         assert_eq!(disassemble(0x8000, 0xA9, 0x10, 0).text, "LDA #$10");
@@ -1642,5 +1711,140 @@ mod tests {
         bus.memory[0x8001] = 0x02;
         assert_eq!(cpu.step(&mut bus), 3);
         assert_eq!(cpu.registers.pc, 0x8004);
+    }
+
+    #[test]
+    fn nmi_pending_before_an_instruction_is_taken_at_the_next_boundary() {
+        let mut bus = AccessLog::new();
+        bus.inner.memory[0x8000] = 0xA9; // LDA #$10
+        bus.inner.memory[0x8001] = 0x10;
+        bus.inner.memory[0xFFFA] = 0x00;
+        bus.inner.memory[0xFFFB] = 0x90;
+        bus.inner.nmi = true;
+        let mut cpu = Cpu::new();
+        cpu.registers.pc = 0x8000;
+
+        // The edge was already latched before the LDA started, so the LDA's
+        // penultimate-cycle poll sees it and the NMI is taken at the boundary.
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(cpu.registers.a, 0x10);
+        assert_eq!(cpu.registers.pc, 0x8002, "LDA completed before the NMI");
+        assert!(
+            !bus.saw_read(0xFFFA),
+            "the NMI sequence must not start inside the LDA"
+        );
+
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!(cpu.registers.pc, 0x9000, "NMI vector taken");
+        assert_eq!(
+            bus.inner.memory[0x01FD], 0x80,
+            "pushed PCH of the next instruction ($8002)"
+        );
+        assert_eq!(
+            bus.inner.memory[0x01FC], 0x02,
+            "pushed PCL of the next instruction ($8002)"
+        );
+        let pushed_p = bus.inner.memory[0x01FB];
+        assert_eq!(pushed_p & Status::BREAK, 0, "interrupt pushes B clear");
+        assert_ne!(pushed_p & Status::UNUSED, 0, "unused bit reads as one");
+    }
+
+    #[test]
+    fn nmi_during_the_final_cycle_is_not_taken_until_the_next_instruction() {
+        let mut bus = AccessLog::new();
+        bus.raise_nmi_after = Some(2); // read #2 is the LDA's final cycle
+        bus.inner.memory[0x8000] = 0xA9; // LDA #$10
+        bus.inner.memory[0x8001] = 0x10;
+        bus.inner.memory[0x8002] = 0xEA; // NOP
+        bus.inner.memory[0xFFFA] = 0x00;
+        bus.inner.memory[0xFFFB] = 0x90;
+        let mut cpu = Cpu::new();
+        cpu.registers.pc = 0x8000;
+
+        // The 6502 polls on the penultimate cycle. The LDA's poll happened on
+        // its opcode fetch, before this edge existed, so the edge is too late
+        // for that instruction's boundary.
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(cpu.registers.pc, 0x8002);
+        assert!(
+            !bus.saw_read(0xFFFA),
+            "an edge on the final cycle misses the LDA's poll"
+        );
+
+        // The following instruction's penultimate cycle (its opcode fetch)
+        // sees the latch, so the NMI is taken at the boundary after it.
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(cpu.registers.pc, 0x8003, "NOP ran instead of the interrupt");
+        assert!(!bus.saw_read(0xFFFA));
+
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!(cpu.registers.pc, 0x9000);
+        assert!(bus.saw_read(0xFFFA));
+    }
+
+    #[test]
+    fn irq_during_a_taken_in_page_branch_waits_one_instruction() {
+        let mut bus = AccessLog::new();
+        bus.raise_irq_after = Some(2); // read #2 is the branch's operand fetch
+        bus.inner.memory[0x8000] = 0xF0; // BEQ +$02
+        bus.inner.memory[0x8001] = 0x02;
+        bus.inner.memory[0x8004] = 0xEA; // NOP, the instruction after the branch
+        bus.inner.memory[0xFFFE] = 0x00;
+        bus.inner.memory[0xFFFF] = 0x90;
+        let mut cpu = Cpu::new();
+        cpu.registers.pc = 0x8000;
+        cpu.registers.p.set(Status::INTERRUPT, false);
+        cpu.registers.p.set(Status::ZERO, true);
+
+        // The IRQ asserted on the operand fetch was not asserted before it, so
+        // the taken in-page branch's poll override keeps the IRQ out of this
+        // boundary even though the line is high by its final idle cycle.
+        assert_eq!(cpu.step(&mut bus), 3);
+        assert_eq!(cpu.registers.pc, 0x8004, "branch reached its target");
+        assert!(
+            !bus.saw_read(0xFFFE),
+            "IRQ must wait past the branch boundary"
+        );
+
+        // One instruction later the (still asserted, level-triggered) line is
+        // polled again and the IRQ is taken at that boundary.
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(cpu.registers.pc, 0x8005);
+        assert!(!bus.saw_read(0xFFFE));
+
+        assert_eq!(cpu.step(&mut bus), 7);
+        assert_eq!(cpu.registers.pc, 0x9000);
+        assert!(bus.saw_read(0xFFFE));
+    }
+
+    #[test]
+    fn interrupt_vector_reads_happen_after_the_three_pushes() {
+        let mut bus = AccessLog::new();
+        bus.inner.memory[0x8000] = 0xA9; // LDA #$10
+        bus.inner.memory[0x8001] = 0x10;
+        bus.inner.memory[0xFFFA] = 0x00;
+        bus.inner.memory[0xFFFB] = 0x90;
+        bus.inner.nmi = true;
+        let mut cpu = Cpu::new();
+        cpu.registers.pc = 0x8000;
+
+        assert_eq!(cpu.step(&mut bus), 2);
+        let before = bus.accesses.len();
+        assert_eq!(cpu.step(&mut bus), 7);
+
+        // PCH, PCL, P then the vector. The status byte has B clear and the
+        // unused bit set; A is non-zero so Z and N are clear.
+        let pushed_p = Status::from_bits(Status::INTERRUPT).bits();
+        assert_eq!(
+            bus.accesses[before..].to_vec(),
+            vec![
+                Access::Write(0x01FD, 0x80), // PCH of $8002
+                Access::Write(0x01FC, 0x02), // PCL of $8002
+                Access::Write(0x01FB, pushed_p),
+                Access::Read(0xFFFA),
+                Access::Read(0xFFFB),
+            ],
+            "interrupt sequence must push PCH, PCL, P before reading the vector"
+        );
     }
 }
