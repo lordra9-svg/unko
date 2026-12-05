@@ -3517,3 +3517,25 @@ matches the reference harness's smoke contract. No regression was found.
 
 Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
 22:1, 28:2, 34:2, 66:1, 69:2, 78:1, 118:1, 180:2. 606 workspace tests.
+
+### 2026-12-04 — unique-content counting; Kid Dracula reclassified as a board mismatch
+
+- `build_shortfall.py` now counts each distinct ROM content (SHA-256) once: a
+  group of byte-identical rows collapses to the lowest-scoring policy-eligible
+  representative, so a failure cannot be hidden. 2,854 policy-eligible measured
+  rows collapsed to **2,645 unique contents** (209 byte-identical re-releases).
+  All duplicate groups had identical scores (max spread 0.0000) and no group
+  mixed a below-100 row with a perfect one. Below 100: **255 -> 237**. The
+  ledger is untouched by this metric change.
+- `Kid Dracula (World) (Castlevania Anniversary Collection)` is reclassified
+  from measured to error. Its header declares mapper 23 submapper 2 (VRC4e) but
+  the re-release does not run on that board: unko renders a flat backdrop with
+  rendering enabled and the palette loaded, while ares shows the title screen.
+  The original `Akumajou Special - Boku Dracula-kun` with the same
+  mapper/submapper scores **100.0** in unko; patching only the submapper byte to
+  3 (VRC2b) makes unko render content. ares runs the re-release via its game
+  database, which unko does not ship. Below 100: **237 -> 236**, errors
+  **35 -> 36**.
+- Final state: **below 236, errors 36, measured 2,644 unique contents**. No
+  emulator code changed in this entry; the only ledger change is that one row's
+  status.
