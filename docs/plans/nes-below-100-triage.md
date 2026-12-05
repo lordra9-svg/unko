@@ -4183,3 +4183,15 @@ headless oracle is in place. Below 100: **139 -> 138**.
 Rebuilding ares also required repairing stale Homebrew Cellar paths left by package upgrades (pango 1.58.2 ->
 1.58.3, xz 5.8.4 -> 5.8.5, at-spi2-core 2.62.1 -> 2.62.2) in the build files and symlinks - local environment
 repairs, not part of unko.
+## Side Pocket and Bayou Billy localised (2026-12-05)
+
+**Side Pocket (Europe)** - 82 of 90 scored frames are pixel-identical to Mednafen; the 99.8842 mean comes from
+eight frames only (72, 73, 88, 89, 104, 105 and neighbours, 533-943 differing pixels each). The difference is
+*localised*: y rows 160-239, x columns 128-223 (the lower-right play area), not the whole screen. That is a
+moving object or the table display at a different phase in those frames, not a steady rendering difference.
+
+**Bayou Billy (Europe)** - all 90 frames differ, 330-462 pixels each, with the scattered uniform signature
+already recorded for Super Spy Hunter (no band, no block, no spatial offset). Genuine, small.
+
+Neither is reclassified and neither score changes; both are recorded in their ledger `arbitration` notes as
+genuine-small with the localisation.
