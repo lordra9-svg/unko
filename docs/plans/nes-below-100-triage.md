@@ -4338,3 +4338,19 @@ rows sit at 99.99x rather than 100.
 
 The group is therefore classified as timing, not rendering. Fixing it means matching the reference's exact
 switch dot, which is the `vbl_nmi_disable`-bounded work and not available as a data correction.
+## The 99.99+ switch offset, measured: unko's split runs 5 dots early (2026-12-05)
+
+The mid-frame switch hypothesis is now a measurement, not an inference. With the register write logs on the same
+frames of `Super Mario Bros. 3 (USA)`:
+
+    frame 68   unko   $2006 y=193 x=263, x=275   $2000 x=317   $2005 y=194 x=6,  x=24
+               ares   $2006 y=193 x=268, x=280   $2000 x=322   $2005 y=194 x=11, x=29
+
+Every split write lands **exactly 5 dots earlier** in unko, while CHR, CIRAM and OAM are byte-identical at the
+frame boundary. So the one-or-two-tile-row difference in this group is a 5-dot scheduling offset, and the earlier
+statement that this is "`vbl_nmi_disable`-bounded" was wrong - it is MMC3 A12/IRQ timing, governed by the blargg
+`mmc3_irq_tests`, not by the vblank suites.
+
+The candidate lever is `System::advance_ppu_cycle`'s A12 crossing threshold (`system.rs:2876`,
+`dot < 260 && dot_after >= 260`). An experiment is testing 265 and its neighbours against the write-log offset,
+the SMB3 scores, the 31-ROM table, the blargg MMC3 suites and the 24 controls.
