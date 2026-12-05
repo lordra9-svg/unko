@@ -59,3 +59,29 @@ tail predates fixes that landed since - the same situation as the NES Ice Hockey
 tools/snes-accuracy/run.py over them - the ledger is the resume key, so deleting the rows is how re-measurement
 is forced. Anything returning 100 is a stale row and a free gain in the SNES headline; anything staying at 0
 is a real defect worth fixing.
+## SNES zero tail, second correction: both engines render content at 120 frames, yet the comparator says 0.000 (2026-12-04)
+
+The stale-row sweep is done: all 95 zero rows were removed from the ledger and re-measured by `run.py`
+(120 frames each). **94 came back at `video_pct` 0.0 again**; one errored. So my previous conclusion - that the
+recorded 0.000 was stale - is **wrong**, and I am correcting it here.
+
+**Why the 60-frame sample misled me:** at 60 frames `Aerobiz` is black in both engines, so the comparator
+legitimately returned 100.000%. At 120 frames the picture has changed:
+
+    unko, 120 frames    ppu: brightness=8 nmi=true nmi_count=27 line=240 vblank=true
+                        frame_ready=false nonzero_pixels=57344 rgb_sum=10,063,975
+                        framebuffer: 229,376 B, **9 distinct colours**, 57,344 non-black px
+    ares, 122 frames    frame.raw: 545,952 B, **10 distinct colours**, 114,688 non-black px
+
+So **both engines are rendering content**, and the runner still scores the pair 0.000. That is not a
+rendering failure - it is a **geometry/crop mismatch in the comparator**: `diff-frame.py` is invoked with no
+crop arguments for the `256x224x4` branch, while ares' `frame.raw` is 545,952 bytes (136,488 px), which is not
+`256x224`. The PAL branch passes explicit `--ares-h 288 --x0 22 --y0 29`; the NTSC branch assumes a geometry
+the file does not have.
+
+**Consequence:** the SNES `video_pct` for this class is currently meaningless. The 95-row tail must be
+re-classified after the comparator geometry is fixed (measure ares' `frame.raw` dimensions from the capture
+and pass matching crop arguments), not treated as 95 defects and not treated as stale rows.
+
+Recorded correction trail: uniform-frame artefact (wrong) -> stale rows (wrong) -> comparator geometry
+(supported by both engines rendering content at 120 frames while scoring 0.000).
