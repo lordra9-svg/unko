@@ -3723,3 +3723,13 @@ supplies the board; unko ships no database, so it honours the header and renders
 not be counted as a 0% emulation result. The row should be reclassified as an error with this reason (or given a
 documented board override) rather than left in the below-100 population. No mapper change is warranted: the
 mapper is proven correct by the original title.
+## Correction (2026-12-05): the two SMB + Duck Hunt rows are not CONTENT / 2 px offsets
+
+Lines 77-78 classify `Super Mario Bros. + Duck Hunt` (Europe and USA) as `CONTENT` with a "~2 px horizontal
+offset". That was wrong: the difference was a mid-frame **CHR bank switch** on GxROM (mapper 66). The cartridge
+switches to CHR bank 1 at scanline 119 for the lower title-screen logo and back to bank 0 at scanline 247, and
+unko refreshed the pattern window only once per frame.
+
+After `7f779464` (merged `371df0e6`) both rows measure **100.000 steady**, against ares and FCEUX, with no
+change to any other mapper-66 row. The "2 px offset" was an artefact of the wrong tiles being drawn, not a
+scroll difference.

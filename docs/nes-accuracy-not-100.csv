@@ -1,7 +1,5 @@
 title,status,accuracy_pct,metric,steady_geometry_pct,video_pct,final_video_pct,frame_seq_pct,palette_pct,best_geometry_pct,same_index_geometry_pct,frames,error,sha256
 Ice Hockey (Europe) (Virtual Console),ok,87.2669,index,,87.2669,86.888,0.0,,,,120,,8adbdd972a2662d8253b32a0384934c71781641f347fda2022514993e42261c1
-"Super Mario Bros. + Duck Hunt (Europe, Asia) (En)",ok,92.5869,index,,92.5869,85.872,,,,,120,,f9c263815ea90e629242f93746f26cbe13e42a553d03c9cc204e492a8a91b619
-Super Mario Bros. + Duck Hunt (USA),ok,92.7331,index,,92.7331,86.1507,0.0,,,,120,,ded208cee37d9a0b48fd7bf41930c6d115e13bead5b07aa1a0a2ec02f7d430ca
 Dynamite Bowl (Japan) (En) (Rev 1),ok,93.1655,index,,93.1655,0.0,31.1111,,,,120,,2dc804b9b89a9ec35748eae109205fdccd485319ff73d7ecf7d62c9423f26f0d
 Thexder (Japan),ok,93.6513,index,,93.6513,0.0,36.6667,,,,120,,d047d6bd011eb1868190660955451f5f6cec7a14271024a2123b14a8504abcf9
 Iron Tank - The Invasion of Normandy (USA),ok,93.9564,index,,93.9564,0.0,87.7778,,,,120,,e219538626a929b5b6c570b9b2d9843afba171d3032de0bd3122f38077a71184

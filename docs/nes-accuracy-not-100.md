@@ -14,17 +14,17 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Duplicate re-releases collapsed: **209**
 - Reclassified by PAL three-oracle arbitration: **88**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **148**
-- Ignored tagged dump rows below 100%: **1811**
+- Below 100% by the relevant ares metric (unique contents): **146**
+- Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **184**
+- Total needing attention: **182**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 1 |
-| 90-99% | 17 |
+| 90-99% | 15 |
 | 99-100% | 130 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -34,8 +34,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Accuracy | Metric | Game |
 |---:|---|---|
 | 87.27% | index | Ice Hockey (Europe) (Virtual Console) |
-| 92.59% | index | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) |
-| 92.73% | index | Super Mario Bros. + Duck Hunt (USA) |
 | 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.65% | index | Thexder (Japan) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
@@ -83,6 +81,8 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.87% | index | Side Pocket (Europe) |
 | 99.88% | index | Adventures of Bayou Billy, The (Europe) |
 | 99.89% | index | Robo Warrior (Europe) |
+| 99.89% | index | City Connection (Europe) |
+| 99.90% | index | Hissatsu Shigoto Nin (Japan) |
 
 ## No measurement / oracle errors
 

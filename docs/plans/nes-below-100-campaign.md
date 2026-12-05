@@ -1277,3 +1277,23 @@ If it is, fix the metric/normalisation once; do not chase 131 one-pixel diffs in
   `cargo fmt --all --check`; workspace gate before any merge.
 - Stop and report on: divergence traced to a harness phase artifact (policy decision),
   a mapper/scheduler redesign, missing `test-roms/`, or a failing baseline.
+
+## Correction (2026-12-05): the GxROM CHR hook does fix SMB + Duck Hunt
+
+The note above that the GxROM `chr_mapping_write` hook produced "no change" is superseded. On GxROM the
+multi-game carts switch CHR banks **mid-frame** for the title-screen split:
+
+    GNROM f=60 y=119 x=2   a=BF03 v=11   -> CHR bank 1
+    GNROM f=60 y=247 x=136 a=BF02 v=10   -> CHR bank 0
+
+unko copied the 8 KiB pattern window once per frame, so it never saw the scanline-119 switch and drew the lower
+third of the title screen with bank 0 tiles. The earlier test measured the frame-boundary dumps, which match
+byte-for-byte precisely because the game writes bank 0 back during vblank - the wrong boundary to look at.
+
+With the hook implemented (`7f779464`, merged `371df0e6`, fail-before test
+`gxrom_chr_bank_write_refreshes_the_pattern_window_mid_frame`), both rows measure **100.000** steady:
+
+    Super Mario Bros. + Duck Hunt (Europe, Asia) (En)   92.587 -> 100.000
+    Super Mario Bros. + Duck Hunt (USA)                 92.733 -> 100.000
+
+All 26 mapper-66 ledger rows were re-measured; no row dropped.
