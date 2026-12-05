@@ -3576,3 +3576,42 @@ The first version of this sweep reported all 27 rows as 'identical'. The heredoc
 ((\d+) arrived as (d+)), so the parser failed every match and fell through to an 'identical' default. The tool
 itself was never wrong: re-run by hand on a fresh capture it still reports real: 9, first divergence 117293.
 The corrected sweep parses by line prefix with no regex and records tool-error/parse-fail explicitly.
+
+## Convergence verified for the 12 unexamined candidate rows (2026-12-04)
+
+Method: instruction fetches only (records where `addr == pc`), take ares' fetches in `(flagged, flagged+800]`
+(20-30 instructions) and count those with an identical unko fetch at `cycle + offset` (same PC, same opcode
+byte), searching offsets -40..+40.
+
+| title | best match | offset (cycles) |
+|---|---:|---:|
+| Batman - Return of the Joker (USA) | 100.0% (240/240) | 0 |
+| Dynamite Batman (Japan) | 100.0% (240/240) | 0 |
+| Dynamite Batman (Japan) (En) | 100.0% (240/240) | 0 |
+| Conquest of the Crystal Palace (USA) | 100.0% (243/243) | 3 |
+| De-Block (Japan) | 100.0% (241/241) | 5 |
+| Ganbare Goemon Gaiden (Japan) | 100.0% (248/248) | 3 |
+| Spartan X 2 (Japan) | 100.0% (235/235) | 3 |
+| Tiger-Heli (USA) | 100.0% (261/261) | 3 |
+| Tiger-Heli (USA) (Rev 1) | 100.0% (261/261) | 3 |
+| Zoids (Japan) | 100.0% (273/273) | 3 |
+| Zoids (Japan) (Rev 1) | 100.0% (273/273) | 3 |
+| Bionic Commando (USA) | 73.0% (170/233) whole window | 9 |
+
+**Bionic Commando** is not a divergence: split into 200-cycle chunks the match is 100% at one offset for
+0-200, then 100% at a larger offset for 400-600 and 600-800, with the transition inside 200-400. The offset
+step is located at cycle 206924, an RTI: ares pops $01FC..$01FF with $01FE=25, unko pops $01FD..$01FF with
+$01FE=23 - a pushed PC two bytes apart - and the instruction stream is identical on both sides. Same
+interrupt/stack signature as Bakushou, with a trace-cycle offset attached; no distinct mechanism.
+
+Sign convention note: one of my two analysis scripts printed the offset with the opposite sign; the raw
+records are unambiguous (ares fetches $C073 at 206682, unko at 206679, so unko runs 3 cycles earlier).
+Only the magnitude matters here - a constant 0-9 cycle offset.
+
+### Coverage gap recorded
+
+The 31-ROM table has no blargg `cpu_interrupts_v2` ROM and no interrupt-timing test in `crates/unko-nes/tests`
+(`grep -i interrupt` over the test sources returns nothing; `test-roms/` contains length-counter, IRQ-flag and
+reset-timing ROMs but no interrupt-poll suite). CPU interrupt-poll timing is therefore **not** hardware-validated
+by the current gate, which is why the stack-PC signature recurs without being either proven wrong or excluded.
+Closing that gap needs a ROM that is not in the repository, so it is recorded rather than attempted.
