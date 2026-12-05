@@ -4219,3 +4219,20 @@ attribute change whose timing differs, and it affects 8 of 90 frames.
 
 Recorded as a timing/phase effect, not a rendering defect; the row stays at 99.8842. Exhausting it further needs
 per-scanline palette capture on both engines, which neither currently provides.
+## Correction: NTF2's transient screen is an ares artefact, not unko's (2026-12-05)
+
+The earlier entry said "unko displays an extra transient screen (`a6b9c59c`, frame 92) that ares never shows".
+Mednafen settles it the other way: comparing unko against the Mednafen capture with the validated comparator,
+
+    unko frame 92  ->  Mednafen frame 85    100.0000%  (61440/61440)
+    unko frames 88..95                       100.0000% at shift -7
+
+so the screen **is** present in Mednafen and unko; ares is the outlier that drops it. The first-divergence
+classification ("unko extra screen") was an ares artefact.
+
+The remaining Mednafen disagreement is frames 108 and 113-119 at exactly 87.5% (53,760/61,440 = 7,680 px = 30 full
+rows) with the shift pinned at the -8 search bound: by the end of the run the two timelines have drifted further
+than the window, so that is an alignment limit, not content.
+
+Net: NTF2 is a screen-sequence/alignment row against ares, not a unko rendering defect. The row stays at 94.155;
+`video_pct` untouched; ledger note updated.
