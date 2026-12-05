@@ -4,22 +4,22 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 **Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.
 
-**Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,854 policy-eligible measured rows collapse to 2,645 unique contents (209 duplicate re-releases).
+**Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,853 policy-eligible measured rows collapse to 2,644 unique contents (209 duplicate re-releases).
 
 - NES archives: **7101**
-- Measured rows (policy-eligible): **2854**
-- Unique measured contents (SHA-256): **2645**
+- Measured rows (policy-eligible): **2853**
+- Unique measured contents (SHA-256): **2644**
 - Duplicate re-releases collapsed: **209**
-- Measured contents with the palette-index metric: **2645**
-- Below 100% by the relevant ares metric (unique contents): **237**
+- Measured contents with the palette-index metric: **2644**
+- Below 100% by the relevant ares metric (unique contents): **236**
 - Ignored tagged dump rows below 100%: **1811**
-- No measurement / oracle error: **35**
+- No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
 - Total needing attention: **272**
 
 | Band | Games |
 |---|---:|
-| 0-50% | 1 |
+| 0-50% | 0 |
 | 50-90% | 2 |
 | 90-99% | 19 |
 | 99-100% | 215 |
@@ -30,7 +30,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
 | Accuracy | Metric | Game |
 |---:|---|---|
-| 0.00% | index | Kid Dracula (World) (Castlevania Anniversary Collection) |
 | 79.63% | index | Castelian (Europe) |
 | 87.27% | index | Ice Hockey (Europe) (Virtual Console) |
 | 92.59% | index | Super Mario Bros. + Duck Hunt (Europe, Asia) (En) |
@@ -80,6 +79,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.73% | index | Adventures of Bayou Billy, The (USA) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) (Virtual Console) |
 | 99.74% | index | Adventures in the Magic Kingdom (Europe) |
+| 99.74% | index | Journey to Silius (Europe) |
 
 ## No measurement / oracle errors
 
@@ -100,6 +100,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | Galaxian (World) (Namcot Collection, Namco Museum Archives Vol 1) | ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400 |
 | Galaxian (World) (Rev 1) (Evercade) | ours: unko: invalid ROM: image truncated: expected 40976 bytes, got 16400 |
 | Idemitsu - Space College - Kikenbutsu no Yasashii Butsuri to Kagaku (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
+| Kid Dracula (World) (Castlevania Anniversary Collection) | header declares mapper 23 submapper 2 (VRC4e) but the re-release does not run on that board; the original Akumajou Special with the same mapper/submapper scores 100.0; ares runs it |
 | Kyuukyoku Harikiri Koushien (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Kyuukyoku Harikiri Stadium - Heisei Gannen Ban (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
 | Kyuukyoku Harikiri Stadium III (Japan) | ares capture is a uniform blank frame (board unsupported by the oracle) |
