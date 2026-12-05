@@ -4106,3 +4106,24 @@ artefact: Mednafen agrees with unko only to 99.50-99.88, and so do Mesen/FCEUX. 
 stay counted; identifying their exact cause is pixel-level work, not arbitration.
 
 None reaches two oracles at >=99.9, so no row is reclassified and the count stays **139**.
+## Super Spy Hunter (Europe): a genuine sub-0.5% difference that survives every geometric test (2026-12-05)
+
+Row at 99.5019 against Mednafen, 99.48 Mesen, 98.70 FCEUX, 97.51 ares. Localising the 0.5% with the fixed
+comparator:
+
+    diff pixels per frame   289 / 287 / 291 / 287  (frames 40 / 60 / 80 / 100)
+    spread                  x 0..255, y 8..231 - uniform; block histograms flat
+    8x8 blocks touched      105, none with >= 32 differing pixels (no solid tile or sprite)
+    frame-to-frame overlap  7/287 then 2/295 - the pattern turns over completely
+    spatial offsets         best is (dx,dy) = (0,0) over +-3; dx alone never helps
+    per-frame parity        best (dx,dy) = (0,0) on every frame 55..65 - no odd-frame alternation
+
+So it is not a band, not a crop/geometry offset, not a sprite or tile block, not a misaligned scroll, and not the
+NTSC odd-frame skip. It is a fine difference scattered over the whole screen that changes every frame.
+
+All four engines see it (0.5-2.5%), so it is unko's rendering rather than an oracle artefact - but with no
+localised feature to point at. Identifying it needs a PPU-state comparison at the same frame (ares is the only
+oracle that can dump CHR/CIRAM/OAM) or a hardware capture; neither is available for Mednafen, and ares itself
+differs from unko by more than Mednafen does on this title, so it is a weak reference here.
+
+Recorded as `genuine-small`, not fixed, not reclassified. `video_pct` untouched.
