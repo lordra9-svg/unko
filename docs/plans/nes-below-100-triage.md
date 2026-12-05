@@ -4255,3 +4255,28 @@ difference must be in sprite data or sprite rendering at those frames (the OAM d
 usable - it differs by 198 bytes on a frame that renders pixel-identically). Resolving it needs OAM sampled at
 render time, not at the frame boundary, or a hardware capture. The ledger note for the row is corrected
 accordingly; `video_pct` unchanged at 99.8842.
+## Render-time OAM sampling explains Side Pocket's eight frames (2026-12-05)
+
+New probes: `UNKO_OAM_RENDER_LOG` and `ARES_OAM_RENDER_LOG` write the 256-byte primary OAM once per frame at the
+start of visible rendering (scanline 0, dot 0), 260 bytes per record (u32 LE frame + OAM). Default off, unit
+tested, and the ares probe is in `tools/ares-nes-accuracy/ares-probes/ares-nes-probes.patch`.
+
+Frame counter: **unko label = ares label + 3** at the same game state (unko 71 is byte-for-byte identical to
+ares 68; 99/117 common frames exact at shift -3). Mednafen's alignment differs by one more frame.
+
+Results on PAL Side Pocket:
+
+    frame 71 (renders identically)   unko 71 vs ares 68:  0 bytes differ
+    frame 72 (renders differently)   unko 72 vs ares 69: 51 bytes differ
+
+And all 51 are the **sprite attribute byte**, slots 13-63; y, tile and x are identical. 31 of those sprites are on
+visible scanlines. The transitions are palette bits: `0x23 -> 0x20` on slots 31-53 (palette 3 -> 0) and
+`0x02 -> 0x03` on slots 54-63 (palette 2 -> 3).
+
+The same attribute-only difference recurs at unko frames 56/72/88/104, which are exactly the frames where
+unko-vs-Mednafen drops below 100 (99.64 / 99.07 / 98.53 / 98.36). So the eight-frame deficit is a **sprite palette
+attribute difference in the game's own OAM**, not sprite position, tile data, CHR, CIRAM, CGRAM or mid-frame
+palette writes - all of which were separately ruled out.
+
+That makes it a game-state/timing effect: the game alternates sprite palettes on a counter, and the two engines'
+update lands on different frames. Observable and localised, but not a PPU rendering defect.
