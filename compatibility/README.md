@@ -46,6 +46,7 @@ marked **Unsupported** until that load path exists. See
 | `index.html` | Page shell, filters and status legend. |
 | `styles.css` | Dark responsive theme. |
 | `app.js` | Renders `games.json` into per-system sections. |
+| `accuracy-policy.js` | Arbitration rules shared with `build_shortfall.py`. |
 | `games.json` | Source of truth: systems, status definitions and game rows. |
 
 `games.json` is deliberately plain JSON so it can be regenerated from a scan
@@ -94,6 +95,16 @@ RustyNES expose differently filtered host streams. Ares NES completed with
 7,069 measured / 32 errors; 4,370 measured ROMs (61.8%) reach 100% by the
 relevant metric (NTSC steady geometry; calibrated PAL final-frame pixel). See
 [`docs/accuracy-campaign.md`](../docs/accuracy-campaign.md).
+
+## Arbitration display
+
+The page applies the same two arbitration rules as
+[`tools/ares-nes-accuracy/build_shortfall.py`](../tools/ares-nes-accuracy/build_shortfall.py):
+`ares-outlier` rows get an effective 100%, and `unko-wins` rows get 100% only
+when at least two of ares/Mesen/FCEUX/Mednafen are at 99.9% or higher. A `*`
+next to the accuracy marks such a row; the raw ares value stays visible on the
+row, and the verdict with every engine value is in the row's detail panel.
+As of 2026-12-05 this covers 99 measured rows (98 unique ROM contents).
 
 ## How to test a game
 
