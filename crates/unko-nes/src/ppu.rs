@@ -224,6 +224,14 @@ pub struct Ppu {
     pub vblank_clear_dot: u16,
     /// Dot window within the vblank scanline where disabling NMI cancels a pending edge.
     pub disable_cancel_dot: u16,
+    /// Opt-in phase-locked event dots (UNKO_PPU_STEPPING=phase-locked).
+    ///
+    /// When set, the VBL status flag rises at dot 0 of the vblank scanline and
+    /// the NMI line at dot 2, matching ares' two-event split instead of the
+    /// default same-dot edge at vblank_set_dot. Runtime configuration, so it is
+    /// skipped by save states.
+    #[serde(skip)]
+    pub phase_locked: bool,
     /// Rendering state sampled at dot 339 of the pre-render line.
     pub rendering_at_339: bool,
     /// Whether rendering was enabled at the previous dot.
@@ -716,6 +724,7 @@ impl Ppu {
             vblank_set_dot: 1,
             vblank_clear_dot: 1,
             disable_cancel_dot: 3,
+            phase_locked: false,
             timing,
             palette_variant: PaletteVariant::Canonical,
             ppu_model: PpuModel::Ppu2C02,
@@ -1311,13 +1320,22 @@ impl Ppu {
             }
         }
 
-        // Vblank starts at dot 1 of the region's vblank scanline (241 NTSC
-        // and PAL, 291 Dendy) and ends at the pre-render line. The status flag
+        // Vblank starts on the region's vblank scanline (241 NTSC and PAL, 291
+        // Dendy) and ends at the pre-render line. By default the status flag
         // and the NMI line rise on the same dot: the blargg `vbl_nmi_timing`
         // `nmi_disable` and `nmi_timing` ROMs measure the NMI edge against
         // `$2002` and reject a line delayed past the flag (failure codes 3 and
         // 6 respectively). The pending edge is latched separately, so a later
         // `$2002` read does not lose it.
+        //
+        // Phase-locked mode splits the two events to ares' dots: the flag
+        // rises at dot 0 and the NMI line at dot 2 (ares/fc/ppu/ppu.cpp:169-174).
+        // The latch and suppression still run at the configured dots.
+        let vblank_flag_dot = if self.phase_locked {
+            0
+        } else {
+            self.vblank_set_dot
+        };
         if self.scanline == self.timing.vblank_scanline()
             && self.dot == self.vblank_set_dot
             && !self.um6578
@@ -1329,7 +1347,7 @@ impl Ppu {
             self.latch_visible_frame();
         }
         if self.scanline == self.timing.vblank_scanline()
-            && self.dot == self.vblank_set_dot
+            && self.dot == vblank_flag_dot
             && !self.vblank_suppressed
         {
             self.status |= STATUS_VBLANK;
@@ -1340,10 +1358,20 @@ impl Ppu {
                 self.dot,
                 "ev=vblank_set reason=set_dot",
             );
-            if self.ctrl & 0x80 != 0 && !self.nmi_suppressed {
+            if !self.phase_locked && self.ctrl & 0x80 != 0 && !self.nmi_suppressed {
                 self.set_nmi_line(true, "vblank_set");
                 self.nmi_pending = true;
             }
+        }
+        if self.phase_locked
+            && self.scanline == self.timing.vblank_scanline()
+            && self.dot == 2
+            && !self.vblank_suppressed
+            && self.ctrl & 0x80 != 0
+            && !self.nmi_suppressed
+        {
+            self.set_nmi_line(true, "vblank_set");
+            self.nmi_pending = true;
         }
         if self.scanline == self.pre_render_line() && self.dot == self.vblank_clear_dot {
             self.status &= !(STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW);

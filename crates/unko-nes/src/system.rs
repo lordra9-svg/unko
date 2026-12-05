@@ -326,6 +326,18 @@ pub struct System {
     timing: Timing,
     /// Master-clock credit for fractional PPU dots per CPU cycle.
     ppu_credit: u32,
+    /// Opt-in phase-locked CPU/PPU stepping (UNKO_PPU_STEPPING=phase-locked).
+    ///
+    /// Off by default, which keeps the historical two-before/rest-after split
+    /// byte-identical. When on, the PPU advances from a cumulative dot schedule
+    /// and the CPU bus access lands on the cycle-start dot, matching ares.
+    phase_locked: bool,
+    /// CPU cycles the phase-locked scheduler has accounted for.
+    phase_cycles: u64,
+    /// PPU dots the phase-locked scheduler has advanced.
+    phase_dots: u64,
+    /// A normal CPU cycle whose scheduled PPU dots are delivered in end_cycle.
+    phase_cycle_pending: bool,
     /// Global CPU cycle phase (get/put).
     phase: bool,
     shift: [u8; 2],
@@ -1104,6 +1116,8 @@ impl System {
     }
 
     fn build_traced(cart: Cartridge, timing: Timing, bus_trace: Option<Box<dyn Write>>) -> Self {
+        let phase_locked = std::env::var_os("UNKO_PPU_STEPPING")
+            .is_some_and(|value| value.to_str() == Some("phase-locked"));
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
         let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
@@ -1112,6 +1126,7 @@ impl System {
         ppu.scanline = timing.scanlines - 1;
         ppu.dot = 340;
         ppu.mirroring = cart.mirroring();
+        ppu.phase_locked = phase_locked;
         for address in 0..0x2000u16 {
             ppu.chr[usize::from(address)] = cart.ppu_read(address);
         }
@@ -1201,6 +1216,10 @@ impl System {
             vs_coin_frames: 0,
             timing,
             ppu_credit: 0,
+            phase_locked,
+            phase_cycles: 0,
+            phase_dots: 0,
+            phase_cycle_pending: false,
             phase: false,
             shift: [0; 2],
             peripherals: Peripherals::default(),
@@ -1678,6 +1697,35 @@ impl System {
     #[must_use]
     pub const fn timing(&self) -> Timing {
         self.timing
+    }
+
+    /// Diagnostic phase counter for the phase-locked stepper:
+    /// `(CPU cycles, PPU dots)` delivered on the cumulative schedule.
+    #[must_use]
+    pub const fn phase_schedule(&self) -> (u64, u64) {
+        (self.phase_cycles, self.phase_dots)
+    }
+
+    /// Advances exactly one CPU cycle on the phase-locked cumulative schedule.
+    ///
+    /// The dot count elapsed by the end of cycle `n` is
+    /// `floor(n * cpu_divider / ppu_divider)`; the difference from the dots
+    /// already delivered is this cycle's share. The ratio is exact for NTSC
+    /// and Dendy (three dots) and repeats 3,3,3,3,4 on PAL.
+    fn advance_scheduled_cycle(&mut self) {
+        self.phase_cycles += 1;
+        let target = self.phase_cycles * u64::from(self.timing.cpu_divider)
+            / u64::from(self.timing.ppu_divider);
+        let dots = target.saturating_sub(self.phase_dots) as u32;
+        // The model's own arithmetic: once the fractional clocks are paid
+        // off, no CPU cycle can contain more than four PPU dots (PAL's
+        // 3,3,3,3,4 pattern) and the delivered total must equal the target.
+        debug_assert!(dots <= 4, "phase-locked cycle delivered {dots} PPU dots");
+        self.advance_ppu_cycle(dots);
+        debug_assert_eq!(
+            self.phase_dots, target,
+            "phase-locked schedule drifted from floor(c * cpu / ppu)"
+        );
     }
 
     /// PPU dots for the current CPU cycle, spreading the fractional remainder.
@@ -2586,8 +2634,12 @@ impl System {
 
     fn clock(&mut self) {
         self.end_dots = 0;
-        let dots = self.next_cpu_dots();
-        self.advance_ppu_cycle(dots);
+        if self.phase_locked {
+            self.advance_scheduled_cycle();
+        } else {
+            let dots = self.next_cpu_dots();
+            self.advance_ppu_cycle(dots);
+        }
         self.sample_zapper();
         if self.cart.needs_cpu_clock() {
             self.cart.clock_cpu();
@@ -2849,12 +2901,20 @@ impl System {
             return;
         }
 
-        // Normal CPU cycle: two PPU dots before the bus access, the remainder
-        // after it (one NTSC, one or two PAL/Dendy).
-        let dots = self.next_cpu_dots();
-        let before = dots.min(2);
-        self.advance_ppu_cycle(before);
-        self.end_dots = (dots - before) as u8;
+        if self.phase_locked {
+            // ares performs the bus access on the cycle-start dot and lets the
+            // PPU consume the whole cycle afterwards. Deliver the scheduled
+            // dots in end_cycle so the access sees that boundary.
+            self.end_dots = 0;
+            self.phase_cycle_pending = true;
+        } else {
+            // Normal CPU cycle: two PPU dots before the bus access, the
+            // remainder after it (one NTSC, one or two PAL/Dendy).
+            let dots = self.next_cpu_dots();
+            let before = dots.min(2);
+            self.advance_ppu_cycle(before);
+            self.end_dots = (dots - before) as u8;
+        }
     }
 
     /// Advances the PPU by `dots` and clocks scanline-based mappers.
@@ -2867,6 +2927,9 @@ impl System {
     fn advance_ppu_cycle(&mut self, dots: u32) {
         // Only the diagnostic event log reads this; the emulation does not.
         self.ppu.cpu_cycle = self.cycle_count;
+        if self.phase_locked {
+            self.phase_dots += u64::from(dots);
+        }
         let line = self.ppu.scanline;
         let dot = self.ppu.dot;
         self.ppu.step_dots(dots);
@@ -3099,8 +3162,15 @@ impl CpuBus for System {
         // Advance the final PPU dot before sampling it and suppress the usual
         // post-access step so the cycle length is unchanged.
         if (0x2000..=0x3FFF).contains(&address) && address & 7 == 4 {
-            self.ppu.step_dots(1);
-            self.end_dots = 0;
+            if self.phase_locked {
+                if self.phase_cycle_pending {
+                    self.phase_cycle_pending = false;
+                    self.advance_scheduled_cycle();
+                }
+            } else {
+                self.ppu.step_dots(1);
+                self.end_dots = 0;
+            }
         }
         // Internal RAM is the most common CPU target; keep it out of the
         // general bus match.
@@ -3360,6 +3430,11 @@ impl CpuBus for System {
     fn end_cycle(&mut self) {
         if let Some(trace) = &mut self.cpu_cycle_trace {
             trace.end_cycle();
+        }
+        if self.phase_cycle_pending {
+            self.phase_cycle_pending = false;
+            self.advance_scheduled_cycle();
+            return;
         }
         if self.end_dots == 0 {
             return;
@@ -5822,6 +5897,50 @@ mod tests {
             assert_eq!(
                 system.ppu.scanline, scanline_before,
                 "cycle {cycle}: the completed cycle must still be on the same line"
+            );
+        }
+
+        // The same pin for the opt-in phase-locked schedule: the bus access
+        // sees the cycle-start dot (zero dots before it) and the whole cycle's
+        // three dots are delivered afterwards. The cumulative model is pinned
+        // separately by the schedule arithmetic in advance_scheduled_cycle.
+        let mut locked = System::from_ines(&synthetic_nrom(0)).expect("load");
+        locked.ppu.end_warmup();
+        locked.ppu.scanline = 100;
+        locked.ppu.dot = 100;
+        locked.phase_locked = true;
+        locked.phase_cycles = locked.cycle_count;
+        locked.phase_dots = locked.cycle_count * 3;
+        locked.end_dots = 0;
+        locked.phase_cycle_pending = false;
+        let mut previous_dot = locked.ppu.dot;
+        for cycle in 1..=4u64 {
+            let start = previous_dot;
+            let scanline_before = locked.ppu.scanline;
+            locked.begin_cycle(None, None);
+            assert_eq!(
+                locked.ppu.dot, start,
+                "cycle {cycle}: phase-locked bus access must see the cycle-start dot"
+            );
+            assert_eq!(
+                locked.end_dots, 0,
+                "cycle {cycle}: no dots before the access"
+            );
+            assert!(locked.phase_cycle_pending);
+            locked.end_cycle();
+            previous_dot += 3;
+            assert_eq!(
+                locked.ppu.dot, previous_dot,
+                "cycle {cycle}: the whole cycle is delivered after the access"
+            );
+            assert_eq!(
+                locked.ppu.scanline, scanline_before,
+                "cycle {cycle}: the completed cycle must still be on the same line"
+            );
+            assert_eq!(
+                locked.phase_schedule(),
+                (locked.cycle_count, locked.cycle_count * 3),
+                "cycle {cycle}: cumulative dot schedule"
             );
         }
     }

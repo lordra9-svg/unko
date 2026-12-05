@@ -42,9 +42,13 @@ impl SystemBus {
                 let mut ppu = Ppu::new(Timing::NTSC, chr, true, chr_ram);
                 ppu.scanline = Timing::NTSC.scanlines - 1;
                 ppu.dot = 340;
+                ppu.phase_locked = phase_locked();
                 ppu
             },
-            before_dots: 2,
+            // UNKO_PPU_STEPPING=phase-locked moves the production bus access
+            // to the cycle-start dot; mirror that here so this gate exercises
+            // the same schedule it is protecting.
+            before_dots: if phase_locked() { 0 } else { 2 },
             stall: 0,
         }
     }
@@ -151,6 +155,11 @@ fn result_text(bus: &SystemBus) -> String {
 /// system: the reset sequence, then the one extra CPU cycle `from_ines`
 /// clocks before the first instruction so its frame boundary matches the
 /// reference. On NTSC that cycle is three PPU dots.
+fn phase_locked() -> bool {
+    std::env::var_os("UNKO_PPU_STEPPING")
+        .is_some_and(|value| value.to_str() == Some("phase-locked"))
+}
+
 fn reset_cpu(bus: &mut SystemBus) -> Cpu {
     let mut cpu = Cpu::new();
     cpu.reset(bus);
