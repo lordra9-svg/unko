@@ -3698,3 +3698,28 @@ unko rejects the file; ares pads it and executes garbage or a blank. That is a p
 input, and unko's rejection is defensible. The 16K file with a 32K+8K header cannot be mapped faithfully, and
 there is no reference behaviour to match because ares' iNES loader lives in its frontend (`pak`/mia), not in
 the source tree.
+
+## Kid Dracula (Anniversary Collection): header/board mismatch, not a mapper bug (2026-12-04)
+
+`Kid Dracula (World) (Castlevania Anniversary Collection)` is the only row at 0.0 in the deep-gap list. Evidence:
+
+    header          mapper 23, submapper 2 (VRC4e), 128K PRG + 128K CHR, NES 2.0
+    unko            flat backdrop 0x004E00 at 120 and 300 frames; rendering IS enabled
+                    (frame 119: mask=6, ctrl=0xA0, RAM live), palette loaded
+    ares            title screen, 7 colours
+
+The mapper is not at fault: the original `Akumajou Special - Boku Dracula-kun (Japan)` has the *same* mapper 23
+submapper 2, the same sizes, and scores **100.0** in unko. Patching only the re-release's submapper byte:
+
+    sub 0 (default) -> 1 colour (flat)
+    sub 1 (VRC4f)   -> 1 colour (flat)
+    sub 2 (VRC4e)   -> 1 colour (flat)      <- header says this
+    sub 3 (VRC2b)   -> 6 colours, renders content (not identical to ares)
+
+So the re-release's header does not describe the board it actually uses. ares runs it because its game database
+supplies the board; unko ships no database, so it honours the header and renders nothing.
+
+**Disposition:** this is a compatibility gap on a mislabelled re-release, not an accuracy failure, and it must
+not be counted as a 0% emulation result. The row should be reclassified as an error with this reason (or given a
+documented board override) rather than left in the below-100 population. No mapper change is warranted: the
+mapper is proven correct by the original title.
