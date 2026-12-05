@@ -14,18 +14,18 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Duplicate re-releases collapsed: **209**
 - Reclassified by PAL three-oracle arbitration: **88**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **146**
+- Below 100% by the relevant ares metric (unique contents): **144**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **182**
+- Total needing attention: **180**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
-| 50-90% | 1 |
-| 90-99% | 15 |
-| 99-100% | 130 |
+| 50-90% | 0 |
+| 90-99% | 16 |
+| 99-100% | 128 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -33,7 +33,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
 | Accuracy | Metric | Game |
 |---:|---|---|
-| 87.27% | index | Ice Hockey (Europe) (Virtual Console) |
+| 92.14% | index | Ice Hockey (Europe) (Virtual Console) |
 | 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.65% | index | Thexder (Japan) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |

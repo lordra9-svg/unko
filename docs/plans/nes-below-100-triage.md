@@ -3756,3 +3756,25 @@ Top `(unko, Mesen)` index pairs at frame 60: `(0x0F,0x22)` 1358, `(0x0F,0x31)` 1
 A builder is comparing CHR / CIRAM / OAM dumps from both engines at the same Dendy frame to decide between
 mapper/CHR banking, nametable/mirroring or Dendy line-count timing, sprite evaluation, and the pattern-fetch
 path. The row is not reclassified: the two oracles agree against unko, which is the evidence that it is real.
+## Correction (2026-12-05): Ice Hockey DENDY was unko's vblank scanline, now fixed
+
+The entry above ("unko is the outlier, not the ares shift") describes the state before the cause was found. It
+was right that the row was a genuine unko difference, but the mechanism is now identified and fixed.
+
+unko hardcoded vblank/NMI at scanline 241 for every region. The Dendy UA6538 has 312 lines and raises vblank at
+**291** (21 vblank lines, like NTSC's 241-261), which ares (`vblankScanline=291`), Mesen (`_nmiScanline=291`) and
+the hardware all do. With vblank at 241, every NMI-driven raster routine ran 50 lines early, so the game's
+mid-frame `$2005`/`$2000` scroll splits applied at unko y=46/82 instead of y=96/132 - exactly the +50-line band.
+
+- Fix `cf65b105`: `Timing::vblank_scanline()` (241 NTSC/PAL, 291 Dendy) used in all five PPU vblank checks.
+  Two new unit tests fail with 241 forced and pass with the fix. Gate: ppu table 3 passed (only the documented
+  `spr_overflow_emulator` divergence), 553 lib, 54 workspace suites, both clippy configs, fmt,
+  `no-default-features`; 24 controls unchanged.
+- Row: 87.2669 -> **92.1377**. Its phase diagnostic is 99.53 at `dx +2`, i.e. the entire remaining gap is the
+  ares Dendy two-column capture artefact (`viewportX 16` vs `outputOffset 18`), not unko rendering. Correcting
+  that is a harness decision, not an emulator change, and is not done here.
+- Three `Zelda II` re-releases moved 99.9991 -> 100.000 on re-measurement. The NTSC/PAL path is byte-identical
+  under this change (`vblank_scanline()` returns 241 there), and the value reproduces twice, so those were stale
+  rows from an older binary, **not** an effect of the Dendy fix.
+- Below 100: 146 -> **144**, of which **0** is attributable to the Dendy fix (Ice Hockey remains below 100);
+  the two are the re-measured Zelda II contents.
