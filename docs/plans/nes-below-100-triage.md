@@ -4185,8 +4185,9 @@ Rebuilding ares also required repairing stale Homebrew Cellar paths left by pack
 repairs, not part of unko.
 ## Side Pocket and Bayou Billy localised (2026-12-05)
 
-**Side Pocket (Europe)** - 82 of 90 scored frames are pixel-identical to Mednafen; the 99.8842 mean comes from
-eight frames only (72, 73, 88, 89, 104, 105 and neighbours, 533-943 differing pixels each). The difference is
+**Side Pocket (Europe)** - 80 of 90 scored frames are pixel-identical to Mednafen; the 99.8842 mean comes from
+ten frames only (40, 41, 56, 57, 72, 73, 88, 89, 104, 105 - five recurring two-frame pairs; 32-1092 differing
+pixels each, eight of them below the 99.9 bar). The difference is
 *localised*: y rows 160-239, x columns 128-223 (the lower-right play area), not the whole screen. That is a
 moving object or the table display at a different phase in those frames, not a steady rendering difference.
 
@@ -4195,9 +4196,9 @@ already recorded for Super Spy Hunter (no band, no block, no spatial offset). Ge
 
 Neither is reclassified and neither score changes; both are recorded in their ledger `arbitration` notes as
 genuine-small with the localisation.
-## Side Pocket's eight frames: state-level explanation exhausted (2026-12-05)
+## Side Pocket's recurring frames: state-level explanation exhausted (2026-12-05)
 
-Follow-up on the eight differing frames (72/73/88/89/104/105 and neighbours), lower-right region
+Follow-up on the ten differing frames (40/41/56/57/72/73/88/89/104/105), lower-right region
 x 128-223 / y 160-239:
 
 - **Not a frame phase**: no neighbouring Mednafen frame matches better (best region diff 727/900/1062 px at
@@ -4212,10 +4213,10 @@ x 128-223 / y 160-239:
   pixel-identically - it differs by 198 bytes. The frame-boundary OAM dump samples the game's OAM update cycle at
   different points in the two engines, so it does not reflect what was rendered.
 
-What remains is a mid-frame effect that frame-boundary dumps cannot see: in those 8 frames the region's colour
+What remains is a mid-frame effect that frame-boundary dumps cannot see: in those frames the region's colour
 histogram has identical shape to Mednafen's (309/309, 116/116 px) but different palette entries, i.e. the same
 picture drawn with different colours for part of the frame. That is the signature of a mid-frame palette or
-attribute change whose timing differs, and it affects 8 of 90 frames.
+attribute change whose timing differs, and it affects 10 of 90 frames (eight below the 99.9 bar).
 
 Recorded as a timing/phase effect, not a rendering defect; the row stays at 99.8842. Exhausting it further needs
 per-scanline palette capture on both engines, which neither currently provides.
@@ -4244,9 +4245,9 @@ with the scanline/dot and the resolved `loopy-v`, in both engines with identical
 
     unko  palette writes ($2007 with v=3Fxx): 32 total, 0 mid-frame (y < 240), 32 in vblank
     ares  palette writes:                      4 total, 0 mid-frame,              4 in vblank
-    frames 60-80 (the eight differing frames): 0 palette writes in either engine
+    frames 60-80 (which include the 72/73 pair):  0 palette writes in either engine
 
-The palette is written once around frames 14-17 and never changes afterwards. So Side Pocket's eight differing
+The palette is written once around frames 14-17 and never changes afterwards. So Side Pocket's differing
 frames are **not** mid-frame palette timing - that hypothesis is refuted by direct measurement, and a
 per-scanline palette capture cannot explain them because nothing changes per scanline.
 
@@ -4255,7 +4256,7 @@ difference must be in sprite data or sprite rendering at those frames (the OAM d
 usable - it differs by 198 bytes on a frame that renders pixel-identically). Resolving it needs OAM sampled at
 render time, not at the frame boundary, or a hardware capture. The ledger note for the row is corrected
 accordingly; `video_pct` unchanged at 99.8842.
-## Render-time OAM sampling explains Side Pocket's eight frames (2026-12-05)
+## Render-time OAM sampling explains Side Pocket's recurring frames (2026-12-05)
 
 New probes: `UNKO_OAM_RENDER_LOG` and `ARES_OAM_RENDER_LOG` write the 256-byte primary OAM once per frame at the
 start of visible rendering (scanline 0, dot 0), 260 bytes per record (u32 LE frame + OAM). Default off, unit
@@ -4280,6 +4281,26 @@ palette writes - all of which were separately ruled out.
 
 That makes it a game-state/timing effect: the game alternates sprite palettes on a counter, and the two engines'
 update lands on different frames. Observable and localised, but not a PPU rendering defect.
+## Side Pocket frame count re-derived with the fixed comparator (2026-12-05)
+
+Re-ran `Side Pocket (Europe)` at 120 frames against a fresh Mednafen capture (the capture script now passes
+`-nes.pal 1` from the header) and scored it with `mednafen_compare.py --mask pal`, the fixed comparator. 90
+scored frames, 30..119, mean 99.8842%:
+
+    10 frames below 100.0%                     40, 41, 56, 57, 72, 73, 88, 89, 104, 105
+      of which below the 99.9 bar               56, 57, 72, 73, 88, 89, 104, 105
+    differing pixels per frame                 32, 58, 358, 384, 727, 754, 900, 908, 1062, 1092
+    region                                     x 128-223, y 160-239 (all ten)
+
+The difference is **five recurring two-frame pairs, 16 frames apart** (40/41, 56/57, 72/73, 88/89, 104/105),
+not eight isolated frames. The earlier "8 of 90" is the count below the 99.9 bar, i.e. the four pairs
+56/57..104/105; it missed the first pair (40/41 at 99.9469/99.9037%, 32/58 px), which is the same difference
+before it widens past the bar. A "4" is therefore the number of recurring pairs below the bar, not four frames.
+The pixel count grows monotonically across the five pairs (32 -> 1092) as the play area fills, which is
+consistent with one sprite-attribute difference rather than five separate causes.
+
+This correction changes no score: `video_pct` stays 99.8744 and the Mednafen mean stays 99.8842; the row
+remains `genuine-small` and below 100.
 ## Per-row Mednafen localisation at scale: 138 rows, four-way split (2026-12-05)
 
 Every below-100 row (138 unique contents) was captured and compared against Mednafen with the validated

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Turn a mednafen-capture.sh recording into an oracle capture directory.
 
-Usage: mednafen_capture.py <outdir> <frames> [--rom ROM.nes]
+Usage: mednafen_capture.py <outdir> <frames> [--rom ROM.nes] [--region PAL|NTSC]
 
-Reads <outdir>/frames.raw (ffmpeg's raw rgb24 output: 256x224, three bytes per
-pixel) and writes:
+Reads <outdir>/frames.raw (ffmpeg's raw rgb24 output: 256x224 NTSC or 256x240
+PAL, three bytes per pixel) and writes:
 
   frame.raw.rgbseq  the first <frames> frames, 256x224x3 each
   trace.txt         "frame <n> <fnv1a>" per frame, hashing the RGB bytes
@@ -83,7 +83,18 @@ def convert(raw_path, wanted, outdir, region='', height=HEIGHT):
 
 def main(argv):
     region = ''
+    explicit_region = ''
     height = HEIGHT
+    if '--region' in argv:
+        index = argv.index('--region')
+        if index + 1 >= len(argv):
+            print('mednafen: --region needs PAL or NTSC', file=sys.stderr)
+            return 2
+        explicit_region = argv[index + 1]
+        if explicit_region not in ('PAL', 'NTSC', 'DENDY'):
+            print('mednafen: --region must be PAL, NTSC or DENDY', file=sys.stderr)
+            return 2
+        argv = argv[:index] + argv[index + 2:]
     if '--geometry' in argv:
         index = argv.index('--geometry')
         if index + 1 >= len(argv):
@@ -103,6 +114,8 @@ def main(argv):
         with open(argv[index + 1], 'rb') as handle:
             region = detect_region(handle.read())
         argv = argv[:index] + argv[index + 2:]
+    if explicit_region:
+        region = explicit_region
     if len(argv) != 3:
         print('usage: mednafen_capture.py <outdir> <frames> [--rom ROM.nes]',
               file=sys.stderr)

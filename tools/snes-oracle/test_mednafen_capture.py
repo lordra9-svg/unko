@@ -38,6 +38,29 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(mednafen_capture.detect_region(bytes(data)), 'PAL')
 
 
+class RegionOverrideTests(unittest.TestCase):
+    def test_region_option_overrides_the_rom_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rom = os.path.join(tmp, 'game.nes')
+            with open(rom, 'wb') as handle:
+                header = bytearray(16)
+                header[:4] = b'NES\x1a'
+                handle.write(header)          # no timing bit: NTSC
+            write_raw(os.path.join(tmp, 'frames.raw'), 2, 224)
+            code = quiet(mednafen_capture.main,
+                         ['mednafen_capture.py', tmp, '2', '--rom', rom,
+                          '--region', 'PAL', '--geometry', '256x224'])
+            self.assertEqual(code, 0)
+            with open(os.path.join(tmp, 'info.txt'), encoding='ascii') as handle:
+                self.assertIn('region=PAL', handle.read())
+
+    def test_region_option_rejects_an_unknown_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = quiet(mednafen_capture.main,
+                         ['mednafen_capture.py', tmp, '2', '--region', 'SECAM'])
+            self.assertEqual(code, 2)
+
+
 class ConvertTests(unittest.TestCase):
     def test_ntsc_geometry_is_cropped_224_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
