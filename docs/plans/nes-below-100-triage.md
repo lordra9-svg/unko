@@ -3778,3 +3778,27 @@ mid-frame `$2005`/`$2000` scroll splits applied at unko y=46/82 instead of y=96/
   rows from an older binary, **not** an effect of the Dendy fix.
 - Below 100: 146 -> **144**, of which **0** is attributable to the Dendy fix (Ice Hockey remains below 100);
   the two are the re-measured Zelda II contents.
+## Dynamite Bowl (Rev 1): NMI asserted while the vblank flag is clear (2026-12-05)
+
+The row is 93.17 and both oracles agree against unko. The mechanism is now isolated, and it is a genuine
+timing defect rather than rendering:
+
+    unko and ares pictures identical through frame 60
+    unko frame 61 == ares frame 75 at 100.000%  -> unko is 14 frames ahead in game time
+    ares and Mesen both change screen at frame 75; unko at 61
+    NMI vector fetches over 120 frames: unko 789, ares 727
+
+The boot traces show why:
+
+    unko  27385  $2002 read = 0x10  (vblank flag CLEAR)  27394  NMI taken
+          27414  $2000=0x10, 27523 $2000=0x90 -> NMI at 27533, repeating every ~139 cycles
+    ares  27392  $2002 read = 0x90  (vblank flag SET)    27398  NMI taken
+          27418  $2000=0x10, 27527 $2000=0x90, $2001 writes, then $2002 polling, no re-entry
+
+unko takes the NMI while its own flag reads clear; the handler's `$2000` enable then re-asserts the line and
+re-enters, so the game's NMI-driven timer runs ~6.5% fast. `$4016` reads, `$2000`/`$2001` write values and the
+CPU instruction stream are otherwise identical between the engines (normalised comparator: real 9 cycles, class
+phase), which rules out input, mapper and code-path differences.
+
+The fix is being developed against the blargg `vbl_nmi_timing` suite, which is the authority here; the refused
+phase trade is explicitly not being re-opened.
