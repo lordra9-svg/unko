@@ -4236,3 +4236,22 @@ than the window, so that is an alignment limit, not content.
 
 Net: NTF2 is a screen-sequence/alignment row against ares, not a unko rendering defect. The row stays at 94.155;
 `video_pct` untouched; ledger note updated.
+## Per-scanline palette capture: exists, run, and it refutes the palette hypothesis (2026-12-05)
+
+The capture was already available: `UNKO_PPU_WRITE_LOG` / `ARES_PPU_WRITE_LOG` record every `$2000-$2007` write
+with the scanline/dot and the resolved `loopy-v`, in both engines with identical columns. Run on Side Pocket
+(PAL, 80 frames):
+
+    unko  palette writes ($2007 with v=3Fxx): 32 total, 0 mid-frame (y < 240), 32 in vblank
+    ares  palette writes:                      4 total, 0 mid-frame,              4 in vblank
+    frames 60-80 (the eight differing frames): 0 palette writes in either engine
+
+The palette is written once around frames 14-17 and never changes afterwards. So Side Pocket's eight differing
+frames are **not** mid-frame palette timing - that hypothesis is refuted by direct measurement, and a
+per-scanline palette capture cannot explain them because nothing changes per scanline.
+
+What that leaves, given CHR and CIRAM were byte-identical at frames 71 and 72 and CGRAM agrees after boot: the
+difference must be in sprite data or sprite rendering at those frames (the OAM dump at the frame boundary is not
+usable - it differs by 198 bytes on a frame that renders pixel-identically). Resolving it needs OAM sampled at
+render time, not at the frame boundary, or a hardware capture. The ledger note for the row is corrected
+accordingly; `video_pct` unchanged at 99.8842.
