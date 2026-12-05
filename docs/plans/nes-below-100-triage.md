@@ -4422,3 +4422,16 @@ at another. The offset changes sign because it is quantised by instructions, not
 That closes the A12 line: two refutations (clock dot, observation dot) and a positive explanation that points back
 to the stepping phase, whose only lever is the model that `vbl_nmi_disable` / `vbl_nmi_control` / `spr_hit` reject.
 No code change is kept; the branch is dropped and the tree is clean.
+## E: the `Mmc3::clock_scanline` no-op is deliberate, and dot 260 is load-bearing for the variants (2026-12-05)
+
+Checked the mapper surface. The core `Mmc3` implements `clock_scanline` as a no-op **with a comment saying so**:
+its IRQ runs on filtered PPU A12 edges through `sync_a12`, which is exactly what the SMB3 investigation found.
+
+But "no-op for the core" is not "no-op for MMC3-family boards". Twenty-plus mappers implement `clock_scanline`
+with real IRQ counters, including `Mmc3_176`, `Mmc3_115`, `Mmc3_121`, `Mmc3_114`, `Mmc3_215`, `Coolboy`,
+`Mmc3_32k`, `Taito48`, `Nitra250`, `OneBus256`, `Srrx413`, `Batmap399`, `Sachen9602` and `Mmc5`. For all of those
+the dot-260 crossing **is** their scanline IRQ clock, so the constant matters even though it cannot move SMB3.
+
+No bug is claimed: the blargg MMC3 suites are green for mapper 4 (the A12 path), and there is no failing title for
+the variants. The finding is that the constant is load-bearing for them, so if a `Mmc3_176`/`Mmc3_115`-class title
+ever shows split symptoms, dot 260 is the first thing to look at. Recorded as checked, not as a defect.
