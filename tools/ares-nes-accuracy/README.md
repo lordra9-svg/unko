@@ -34,7 +34,10 @@ It upserts records in `compatibility/accuracy-ares.jsonl`, runs 120 frames, and
 records:
 
 - `video_pct` - mean per-pixel index agreement, frames 30+, best `-3..3`
-  alignment (the primary score)
+  alignment (the primary score). `--max-shift N` widens that search to
+  `-N..N`; the default stays 3, so a run without the option records exactly
+  what it did before. The 2026-12-05 `--max-shift 8` audit wrote its per-row
+  evidence to `/var/home/Lordra/.cache/accuracy-evidence/shift-cap-audit-20261205.jsonl`
 - `final_video_pct` - last-frame agreement
 - `frame_seq_pct` - fraction of frames whose index hashes are byte-identical
 - `excluded_frames` - frames removed from the score because both engines
