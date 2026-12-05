@@ -7,18 +7,18 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - NES archives: **7101**
 - Measured: **7047**
 - Measured with the palette-index metric: **2984**
-- Below 100% by the relevant ares metric: **256**
+- Below 100% by the relevant ares metric: **255**
 - Ignored tagged dumps below 100%: **1811**
 - No measurement / oracle error: **35**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **291**
+- Total needing attention: **290**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 1 |
 | 50-90% | 2 |
 | 90-99% | 23 |
-| 99-100% | 230 |
+| 99-100% | 229 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
