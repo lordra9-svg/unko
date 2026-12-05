@@ -3942,3 +3942,24 @@ recorded as `split` / unresolved, with the current three-oracle numbers in the l
 Resolving them needs a validated fourth renderer (Mednafen's RGB comparison still fails its self-check) or a
 hardware capture. The systematic direction - ares lowest, unko with Mesen/FCEUX - is evidence that ares' PAL
 output remains the weak oracle, but it is not the >=99.9 double confirmation the rule requires.
+## Mednafen arbiter validated on a control, unusable as a tiebreaker (2026-12-05)
+
+The earlier 0.0-5.4% self-check was not a palette-mapping bug. Checking from first principles:
+
+- Mednafen's derived palette matches its own capture **exactly**: 100.0% of sampled pixels are an exact
+  `mednafen-palette.txt` entry at frames 40/50/60/70.
+- Control ROM `Super Mario Bros. (World)`: unko vs Mednafen, palette-value mapping, screen row = mednafen row + 8 -
+  **100.000% at frame 30**, 93.5 at frames 60 and 90.
+
+So the harness runs the NES core, the palette is right and the geometry mapping is right. What fails is alignment
+over time: Mednafen drifts off the other engines after ~30 frames, which is the frame-timing class already
+recorded for other rows.
+
+For `Thexder (Japan)` specifically, no Mednafen frame matches either side: best over all 120 frames is 0.2% against
+unko and 18.7% against FCEUX. Mednafen is therefore a *third divergent state* for that title, not a tiebreaker,
+and the 2-2 split stands.
+
+Consequence for the 10 PAL split rows: an arbiter needs per-frame alignment and a state that agrees at the frames
+being compared. Mednafen does not provide that beyond the first ~30 frames on the control, so it cannot supply the
+>=99.9 double confirmation the rule requires. The 10 rows stay `split`; the next honest route is a hardware
+capture, or making the Mednafen capture start at a state aligned with the others.
