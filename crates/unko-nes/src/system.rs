@@ -4292,6 +4292,15 @@ mod tests {
         for i in 0..32u16 {
             system.ppu.debug_write_vram(0x2400 + i, 0x01);
         }
+        // CIRAM powers on as 0xFF for ares parity, so clear the attribute
+        // tables these lines read; unwritten attributes would select
+        // palette 3 instead of palette 0.
+        for address in 0x23C0..0x2400u16 {
+            system.ppu.debug_write_vram(address, 0x00);
+        }
+        for address in 0x27C0..0x2800u16 {
+            system.ppu.debug_write_vram(address, 0x00);
+        }
         assert_eq!(system.ppu.debug_read_vram(0x2000), 0x00);
         assert_eq!(system.ppu.debug_read_vram(0x2400), 0x01);
 
