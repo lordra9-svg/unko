@@ -3370,3 +3370,18 @@ SMB + Duck Hunt 92.59 -> 92.74; Castelian, NES Open Golf, Super Spy Hunter and S
 Zelda USA crossing below 100) and 26 regressions beyond tolerance, is not an accuracy improvement under the
 campaign's own standard - the same conclusion the first measurement reached at 291 -> 290, and the corrected
 metric does not change it. Held on the branch for a decision; the gate exception is not worth two rows.
+
+## DECISION: the phase trade is refused (2026-12-04)
+
+User decision: **refuse**. `exp/phase-trade-v2` (`5f5f67b9`) is not merged and the branch is deleted; the
+measurement is preserved here so the decision is reviewable.
+
+**What was offered:** the dot-4 vblank phase (five constants), gate-clean with the two divergent ROMs recorded.
+**What it measured:** 23 rows reach exactly 100.0000, 21 perfect rows are lost (Star Wars (Japan) (Victor)
+-4.86, Great Tank x2 -1.17, BurgerTime x2 -0.48, Zelda (USA) below 100), and 26 rows regress beyond tolerance.
+Net effect on the headline: roughly +2 rows (256 -> ~254), under the sprite-aware metric.
+
+**Why refused:** two rows are not worth 21 perfect rows lost, a permanent gate exception, and 26 regressions -
+and the same trade had already been landed once and reverted on those numbers. The phase class therefore stays
+closed as gate-incompatible, and no further lever in it will be attempted without new evidence (Visual6502 or
+a hardware capture, as the NES accuracy stub note records).
