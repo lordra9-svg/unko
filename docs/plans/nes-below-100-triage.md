@@ -4491,7 +4491,7 @@ screen can hold for a different number of frames), so pair frames by pixel agree
 ### Measurement (120 frames, PAL)
 
 Both engines were run for 121 frames (unko `--frames 121 --region pal`, ares `ARES_SYSTEM=Famicom`
-`ARES_REGION=PAL`, 121 frames) and the captures in `/tmp/opencode/scanline-work` compared. Frame labels are
+`ARES_REGION=PAL`, 121 frames) and the captures archived at `~/.cache/accuracy-evidence/scanline-2026-12-05/` compared. Frame labels are
 not aligned, so each unko frame was paired by PAL-masked pixel agreement (the campaign `rerun_index.agreement`
 helper, PAL mask, ares frame `g` in `[f-8, f+8]`). The title screen holds for a different number of frames in
 the two engines, so a single offset is only valid after startup.

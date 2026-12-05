@@ -117,11 +117,11 @@ rejection (`vbl_nmi_disable` F8 02).
 **Conclusion:** the phase-locked stepping rework does not unlock the class. The schedule change fixes the
 software-visible `read2002` phase but the structured events are pinned by the dot constants, and those constants
 are load-bearing for the authoritative hardware tests. The worktree is clean at `44d52828`, nothing was merged,
-and the experimental patch is preserved outside git at `/tmp/opencode/phaseb-artifacts/stage-b-blocked.patch`.
+and the experimental patch is preserved at `~/.cache/accuracy-evidence/archive-2026-12-05/patches/stage-b-blocked.patch`.
 ## Stage C result: schedule + ares event dots together — rejected at the gate (2026-12-05)
 
 The untested combination from the Stage B conclusion was implemented behind the same switch, commit
-`036dac8b` on branch `exp/stepping-dots` (worktree `/tmp/opencode/stepdots`):
+`036dac8b` on branch `exp/stepping-dots` (series archived at `~/.cache/accuracy-evidence/archive-2026-12-05/branches/exp_stepping-dots/`):
 
 - the Stage B cumulative schedule (bus access at the cycle-start dot, `floor(c * cpu / ppu)` dots per cycle);
 - **and** ares' two-event split: `STATUS_VBLANK` at dot 0, NMI line at dot 2 of the vblank scanline,
