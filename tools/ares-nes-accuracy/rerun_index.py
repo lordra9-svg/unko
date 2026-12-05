@@ -12,6 +12,7 @@ Usage:
     rerun_index.py --titles "Akuma-kun" "Bayou Billy"
     rerun_index.py A --pal-sprite-aware   # PAL rows use the corrected score
     rerun_index.py --titles-file=rows.txt --pal-sprite-aware
+    rerun_index.py --titles-file=rows.txt --max-shift 8
 
 The --pal-sprite-aware mode is opt-in and affects PAL rows only.  Their
 video_pct becomes the per-pixel correct percentage from
@@ -22,9 +23,13 @@ provenance of every headline number is visible.  NTSC and DENDY rows take the
 unchanged plain path.
 
 The primary score is the mean per-pixel index agreement over frames 30..119,
-using the best +/-3 frame alignment. In the leading warm-up run, uniform frames
-whose colours differ between engines are excluded from the score (see
-agreement). The final frame and the fraction of frames with byte-identical
+using the best +/-3 frame alignment. --max-shift N widens that search to
++/-N; the default stays 3, so the recorded score is unchanged unless the
+option is passed. The 2026-12-05 shift-cap audit that used --max-shift 8 wrote
+per-row evidence to
+/var/home/Lordra/.cache/accuracy-evidence/shift-cap-audit-20261205.jsonl.
+In the leading warm-up run, uniform frames whose colours differ between
+engines are excluded from the score (see agreement). The final frame and the fraction of frames with byte-identical
 index hashes are kept as diagnostics.
 
 A secondary scroll-phase diagnostic (phase_metrics) is printed alongside the
@@ -154,11 +159,11 @@ def agreement(ours, ref, shift, start=30, end=FRAMES, mask=None, exclude_uniform
     return same, total, excluded, scored
 
 
-def index_metrics(ours, ref, mask=None, start=30, end=None):
+def index_metrics(ours, ref, mask=None, start=30, end=None, max_shift=3):
     if end is None:
         end = FRAMES
     best_rate, best_shift = -1.0, 0
-    for shift in range(-3, 4):
+    for shift in range(-max_shift, max_shift + 1):
         same, total, _, _ = agreement(ours, ref, shift, start, end, mask)
         if total and same / total > best_rate:
             best_rate, best_shift = same / total, shift
@@ -519,7 +524,7 @@ def oracle_env(region):
     }
 
 
-def process(title, rom, sha, region, tmp, sprite_aware=False):
+def process(title, rom, sha, region, tmp, sprite_aware=False, max_shift=3):
     ours_seq = os.path.join(tmp, 'ours.idxseq')
     ours_trace = os.path.join(tmp, 'ours.trace')
     trace_cmd = [UNKO, 'trace', rom, '--frames', str(FRAMES), '--out', ours_trace,
@@ -543,7 +548,8 @@ def process(title, rom, sha, region, tmp, sprite_aware=False):
         raise RuntimeError(
             f'index sequences are incomplete ({len(ours)} / {len(ref)} of {expected})'
         )
-    metrics = index_metrics(ours, ref, PAL_MASK if region == 'PAL' else None)
+    metrics = index_metrics(
+        ours, ref, PAL_MASK if region == 'PAL' else None, max_shift=max_shift)
     if sprite_aware and region == 'PAL':
         aggregate, fallback = sprite_aware_aggregate(
             title, rom, region, ours, ref, metrics, tmp)
@@ -643,12 +649,49 @@ def _fmt_iqr(value):
     return f"{value:.2f}"
 
 
+DEFAULT_MAX_SHIFT = 3
+
+
+def parse_max_shift(argv):
+    """Return (max_shift, argv without the --max-shift option).
+
+    Both --max-shift N and --max-shift=N are accepted. The default is the
+    historical +/-3 window, so an invocation without the option behaves
+    exactly as it did before the option existed.
+    """
+    max_shift = DEFAULT_MAX_SHIFT
+    rest = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == '--max-shift':
+            if index + 1 >= len(argv):
+                raise SystemExit('--max-shift requires an integer')
+            value = argv[index + 1]
+            index += 2
+        elif arg.startswith('--max-shift='):
+            value = arg.split('=', 1)[1]
+            index += 1
+        else:
+            rest.append(arg)
+            index += 1
+            continue
+        try:
+            max_shift = int(value)
+        except ValueError:
+            raise SystemExit(f'--max-shift must be an integer, got {value!r}')
+        if max_shift < 0:
+            raise SystemExit('--max-shift must be non-negative')
+    return max_shift, rest
+
+
 def main():
-    args = [arg for arg in sys.argv[1:] if not arg.startswith('--')]
-    flags = {arg for arg in sys.argv[1:] if arg.startswith('--')}
+    max_shift, argv = parse_max_shift(sys.argv[1:])
+    args = [arg for arg in argv if not arg.startswith('--')]
+    flags = {arg for arg in argv if arg.startswith('--')}
     explicit = None if args and len(args[0]) == 1 else args
     letter = args[0] if args and len(args[0]) == 1 else ''
-    mapper_flag = next((arg for arg in sys.argv[1:] if arg.startswith('--mappers=')), None)
+    mapper_flag = next((arg for arg in argv if arg.startswith('--mappers=')), None)
     mappers = None
     if mapper_flag:
         mappers = {int(value, 0) for value in mapper_flag.split('=', 1)[1].split(',') if value}
@@ -677,7 +720,7 @@ def main():
             if record and record.get('region') in ('PAL', 'DENDY'):
                 region = record['region']
             metrics = process(title, rom, sha, region, tmp,
-                               sprite_aware=sprite_aware)
+                               sprite_aware=sprite_aware, max_shift=max_shift)
             targets = [row for row in rows if row.get('sha256') == sha]
             if not targets:
                 record = {'system': 'nes', 'format': 'Headered', 'title': title,

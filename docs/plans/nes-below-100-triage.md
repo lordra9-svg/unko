@@ -4584,3 +4584,184 @@ and Mednafen's emphasis-shaded RGB collapses under base-palette nearest-mapping,
 measurement. The verdict was propagated to the byte-identical `Kick Off (Europe)` duplicate.
 
 The full four-oracle evidence is in `/var/home/Lordra/.cache/accuracy-evidence/pal-remaining-20261205.jsonl`.
+
+## The ±3 frame-alignment cap: 31 rows re-measured at ±8 (2026-12-05)
+
+`rerun_index.index_metrics` searched `range(-3, 4)` while the
+campaign's arbitration (`rerun_index.agreement`, `mesen_compare`) uses
+±8. Yoshi (USA) is byte-identical to ares at +5 but was recorded at
+95.8079 with `index_shift` pinned at +3, and Back to the Future Part II
+& III is 98.7709 at −4 versus 95.2743 at −3. This audit added
+`--max-shift N` (default 3, so nothing changes unless it is passed), then
+re-measured every measured, policy-eligible content below 100 whose
+recorded `index_shift` was exactly ±3: **31 unique SHA-256 contents**.
+The harness is the standard one — `unko trace --indices-seq`, ares
+capture, PAL mask/region, 120 frames. PAL rows keep their sprite-aware
+headline: the correction was re-run at both the old and the wide shift.
+Per-row evidence (old/new score and shift, per-frame cross-check, the
+full score-vs-shift curve and, for the rows the wide window moved, a
+deep argmax-set check) is in
+`/var/home/Lordra/.cache/accuracy-evidence/shift-cap-audit-20261205.jsonl`.
+
+The ledger, `docs/nes-accuracy-not-100.*` and the default `--max-shift 3`
+were not changed. This section is a measurement, not an adoption.
+
+### Result
+
+- **12 of the 31 cross 100** at ±8 (listed below). The count is
+  not inflated: every one has the wide shift in the per-frame argmax set
+  for at least 94% of scored frames, with zero mean penalty against each
+  frame's own best.
+- **No row moves down.** Widening can only raise the best global score.
+  The four PAL rows first looked like drops because their ledger headline
+  is the sprite-aware corrected score, not the raw index score; after
+  recomputing the correction at the wide shift all four are unchanged
+  (Super Spy Hunter 99.5248 -> 99.5249 is capture noise).
+- **27 of 31 change `index_shift`.** That is the real diagnostic
+  cost: the chosen shift feeds `frame_seq_pct` and `phase_metrics`, so
+  adopting ±8 would rewrite those diagnostics even where the score is
+  unchanged. Several changes are pure tie/flat-curve artefacts (below).
+
+### The 31 rows
+
+| Title | Rgn | Old | Old sh | New | New sh | Δ | per-frame | shift changed |
+|---|---|---:|---:|---:|---:|---:|---:|:---:|
+| Yoshi (USA) | NTSC | 95.8079 | +3 | 100.0000 | +5 | +4.1921 | 100.0000 | yes |
+| America Daitouryou Senkyo (Japan) | NTSC | 95.8328 | +3 | 100.0000 | -1 | +4.1672 | 100.0000 | yes |
+| Back to the Future Part II & III (USA) | NTSC | 95.2743 | -3 | 98.7709 | -4 | +3.4966 | 99.9999 | yes |
+| Tenka no Goikenban - Mito Koumon (Japan) | NTSC | 97.4068 | -3 | 99.9896 | -7 | +2.5828 | 99.9856 | yes |
+| Dynamite Bowl (Japan) | NTSC | 94.5078 | +3 | 96.4536 | +8 | +1.9458 | 95.1252 | yes |
+| Flying Hero (Japan) | NTSC | 98.7566 | -3 | 99.6566 | -7 | +0.9000 | 99.6591 | yes |
+| Dynamite Bowl (Japan) (En) (Rev 1) | NTSC | 93.1655 | +3 | 93.9109 | +8 | +0.7454 | 92.4525 | yes |
+| Robin Hood - Prince of Thieves (USA) (Rev 1) | NTSC | 99.2834 | -3 | 100.0000 | -4 | +0.7166 | 100.0000 | yes |
+| Overlord (USA) | NTSC | 99.7964 | -3 | 100.0000 | -4 | +0.2036 | 100.0000 | yes |
+| Hissatsu Shigoto Nin (Japan) | NTSC | 99.9048 | -3 | 100.0000 | -5 | +0.0952 | 100.0000 | yes |
+| Eliminator Boat Duel (World) (Evercade) | NTSC | 99.9239 | -3 | 100.0000 | -4 | +0.0761 | 100.0000 | yes |
+| Just Breed (Japan) | NTSC | 99.9336 | +3 | 99.9955 | +5 | +0.0619 | 99.9938 | yes |
+| Days of Thunder (USA) | NTSC | 99.9391 | +3 | 100.0000 | +5 | +0.0609 | 100.0000 | yes |
+| Tokoro-san no Mamoru mo Semeru mo (Japan) | NTSC | 99.9508 | +3 | 100.0000 | +5 | +0.0492 | 100.0000 | yes |
+| Digital Devil Story - Megami Tensei (Japan) | NTSC | 99.1881 | +3 | 99.2306 | +8 | +0.0425 | 98.6972 | yes |
+| Digital Devil Story - Megami Tensei (Japan) (Rev 1) | NTSC | 99.1881 | +3 | 99.2306 | +8 | +0.0425 | 98.6972 | yes |
+| Digital Devil Story - Megami Tensei (Japan) (Rev 1) (Namcot Collection) | NTSC | 99.1881 | +3 | 99.2306 | +8 | +0.0425 | 98.6972 | yes |
+| Day Dreamin' Davey (USA) | NTSC | 99.9665 | -3 | 100.0000 | -4 | +0.0335 | 100.0000 | yes |
+| Dragon Quest III - Soshite Densetsu e... (Japan) | NTSC | 99.9703 | -3 | 100.0000 | -4 | +0.0297 | 100.0000 | yes |
+| Ghostbusters II (USA) | NTSC | 99.9827 | -3 | 100.0000 | -4 | +0.0173 | 100.0000 | yes |
+| Taito Chase H.Q. (Japan) | NTSC | 99.9854 | -3 | 100.0000 | -4 | +0.0146 | 100.0000 | yes |
+| Kaiketsu Yanchamaru 2 - Karakuri Land (Japan) | NTSC | 99.8448 | +3 | 99.8523 | -8 | +0.0075 | 99.8537 | yes |
+| Super Spy Hunter (USA) | NTSC | 99.4634 | +3 | 99.4660 | +7 | +0.0026 | 99.5023 | yes |
+| Battletoads-Double Dragon (USA) | NTSC | 99.9120 | +3 | 99.9128 | +8 | +0.0008 | 99.9274 | yes |
+| Super Spy Hunter (Europe) | PAL | 99.5248 | +3 | 99.5249 | +3 | +0.0001 | 99.4966 | no |
+| Challenger (Japan) | NTSC | 99.9968 | +3 | 99.9968 | +7 | +0.0000 | 100.0000 | yes |
+| City Connection (Europe) | PAL | 99.8904 | -3 | 99.8904 | -8 | +0.0000 | 99.0204 | yes |
+| Famicom Jump II - Saikyou no 7 Nin (Japan) | NTSC | 96.8084 | -3 | 96.8084 | -3 | +0.0000 | 96.2540 | no |
+| Kick Off (Europe) (En,Fr,De,It,Nl) | PAL | 99.9685 | -3 | 99.9685 | -8 | +0.0000 | 97.8581 | yes |
+| Little Ninja Brothers (USA) | NTSC | 99.9997 | +3 | 99.9997 | +3 | +0.0000 | 99.9997 | no |
+| Side Pocket (Europe) | PAL | 99.8744 | -3 | 99.8744 | -3 | +0.0000 | 98.7453 | no |
+
+`per-frame` is each scored frame's own best shift (over the non-uniform
+frames; it skips uniform frames, so it is a consistency diagnostic, not a
+comparable headline). Δ is new − old.
+For the four PAL rows this column and the score-vs-shift curve are the raw
+index figures; the sprite-aware correction is applied to the old/new headline
+only.
+
+### Rows that cross 100
+
+Yoshi (USA), America Daitouryou Senkyo (Japan), Robin Hood - Prince of Thieves (USA) (Rev 1), Overlord (USA), Hissatsu Shigoto Nin (Japan), Eliminator Boat Duel (World) (Evercade), Days of Thunder (USA), Tokoro-san no Mamoru mo Semeru mo (Japan), Day Dreamin' Davey (USA), Dragon Quest III - Soshite Densetsu e... (Japan), Ghostbusters II (USA), Taito Chase H.Q. (Japan).
+
+Each of these has the wide shift in the argmax set of at least 94% of
+scored frames and mean penalty 0.00 pp against the per-frame best; the
+two +5 rows (Days of Thunder, Tokoro-san) are a 100% plateau at +5..+8,
+so +5 is the tie-break at the bottom of the plateau rather than a sharp
+peak. None is a scrolling coincidence.
+
+### False-positive check
+
+For every row the wide window moved, and every cross-100 row, the frames
+were re-captured and, for each of the 90 scored frames, the set of shifts
+that achieve that frame's best agreement was computed (`deep` in the
+evidence). A static frame matches at every shift and is uninformative; a
+genuine temporal offset puts the same shift in the argmax set of the
+frames that can discriminate.
+
+| Title | Δ | shift | argmax contains global | mean penalty | peak margin |
+|---|---:|---:|---:|---:|---:|
+| Yoshi (USA) | +4.1921 | +5 | 0.94 | 0.0000 | 2.1204 |
+| America Daitouryou Senkyo (Japan) | +4.1672 | -1 | 1.00 | 0.0000 | 3.2743 |
+| Back to the Future Part II & III (USA) | +3.4966 | -4 | 0.99 | 0.0000 | 3.4966 |
+| Tenka no Goikenban - Mito Koumon (Japan) | +2.5828 | -7 | 1.00 | 0.0000 | 0.6461 |
+| Dynamite Bowl (Japan) | +1.9458 | +8 | 0.90 | 0.0000 | 0.4159 |
+| Flying Hero (Japan) | +0.9000 | -7 | 0.79 | 0.1136 | 0.1314 |
+| Dynamite Bowl (Japan) (En) (Rev 1) | +0.7454 | +8 | 0.90 | 0.0000 | 0.1318 |
+| Robin Hood - Prince of Thieves (USA) (Rev 1) | +0.7166 | -4 | 1.00 | 0.0000 | 0.7166 |
+| Overlord (USA) | +0.2036 | -4 | 1.00 | 0.0000 | 0.2036 |
+| Hissatsu Shigoto Nin (Japan) | +0.0952 | -5 | 1.00 | 0.0000 | 0.0476 |
+| Eliminator Boat Duel (World) (Evercade) | +0.0761 | -4 | 1.00 | 0.0000 | 0.0761 |
+| Just Breed (Japan) | +0.0619 | +5 | 0.92 | 0.0000 | 0.0938 |
+| Days of Thunder (USA) | +0.0609 | +5 | 0.94 | 0.0000 | 0.0000 |
+| Tokoro-san no Mamoru mo Semeru mo (Japan) | +0.0492 | +5 | 0.94 | 0.0000 | 0.0000 |
+| Digital Devil Story - Megami Tensei (Japan) | +0.0425 | +8 | 0.54 | 0.0006 | 0.0089 |
+| Digital Devil Story - Megami Tensei (Japan) (Rev 1) | +0.0425 | +8 | 0.54 | 0.0006 | 0.0089 |
+| Digital Devil Story - Megami Tensei (Japan) (Rev 1) (Namcot Collection) | +0.0425 | +8 | 0.54 | 0.0006 | 0.0089 |
+| Day Dreamin' Davey (USA) | +0.0335 | -4 | 1.00 | 0.0000 | 0.0335 |
+| Dragon Quest III - Soshite Densetsu e... (Japan) | +0.0297 | -4 | 1.00 | 0.0000 | 0.0297 |
+| Ghostbusters II (USA) | +0.0173 | -4 | 1.00 | 0.0000 | 0.0173 |
+| Taito Chase H.Q. (Japan) | +0.0146 | -4 | 1.00 | 0.0000 | 0.0146 |
+| Kaiketsu Yanchamaru 2 - Karakuri Land (Japan) | +0.0075 | -8 | 0.74 | 0.0014 | 0.0028 |
+| Super Spy Hunter (USA) | +0.0026 | +7 | 0.07 | 0.0369 | 0.0011 |
+
+Strong (argmax contains the wide shift on essentially every frame, zero
+penalty): Yoshi (+5), America Daitouryou Senkyo (−1), Back to the Future
+Part II & III (−4), Tenka no Goikenban (−7), Robin Hood (−4), Overlord
+(−4), Hissatsu Shigoto Nin (−5), Eliminator Boat Duel (−4), Just Breed
+(+5), Days of Thunder (+5), Tokoro-san (+5), Day Dreamin' Davey (−4),
+Dragon Quest III (−4), Ghostbusters II (−4), Taito Chase H.Q. (−4).
+
+Moderate but real: Dynamite Bowl (both contents) and Flying Hero point at
++8 / −7 with 79–90% argmax support and zero-to-tiny penalty. Dynamite
+Bowl's best is at +8, the edge of the window, and the curve is still
+rising, so 96.4536 / 93.9109 are lower bounds and the true offset may be
+larger than +8.
+
+Not supported by the frames:
+
+- **Super Spy Hunter (USA), +7, +0.0026 pp.** Only 6.7% of the 90 scored
+  frames have +7 anywhere in the argmax set; the per-frame best is spread
+  over every shift from −8 to +8. The global peak margin is 0.0011 pp.
+  This is the flat-curve coincidence the wider window exposes, not a real
+  offset; the title's residual is the known rendering-path difference.
+- **Digital Devil Story — Megami Tensei (three contents), +8,
+  +0.0425 pp.** 54% argmax support, 0.0006 pp mean penalty, peak margin
+  0.0089 pp, and the best sits on the +8 boundary. The small gain is not
+  a reliable alignment.
+- **Kaiketsu Yanchamaru 2, −8, +0.0075 pp.** 74% argmax support, 34.5%
+  unique, 0.0014 pp penalty, margin 0.0028 pp; at the boundary.
+- **Battletoads-Double Dragon, +8, +0.0008 pp.** Margin 0.0005 pp at the
+  boundary; a tie, not an offset.
+- **Challenger (+3→+7), City Connection (PAL, −3→−8) and Kick Off (PAL,
+  −3→−8) do not change score at all.** The score-vs-shift curve is tied
+  (Challenger at +1/+3/+5/+7) or flat at every shift (City Connection,
+  Kick Off), so the wider window's lowest-shift tie-break rewrites
+  `index_shift` without evidence of a real offset. Those three are the
+  clearest "diagnostic only" changes.
+
+### PAL note
+
+Four rows are sprite-aware PAL: Super Spy Hunter (Europe), Side Pocket
+(Europe), City Connection (Europe) and Kick Off (Europe). The raw index
+score is lower than the ledger headline for all four (e.g. Kick Off
+97.8581 raw vs 99.9685 corrected), so a raw re-run is not comparable.
+Re-running the sprite-aware correction at the wide shift leaves the
+headline unchanged in every case: 99.5249 / 99.8744 / 99.8904 / 99.9685
+at shifts +3 / −3 / −8 / −8. No PAL row crosses 100.
+
+### Decision left to the lead
+
+The measurement supports widening only where the score gains are backed
+by a consistent per-frame shift: the 12 cross-100 rows and the
+Dynamite/Flying Hero gains. It also shows the cost: 27 recorded shifts
+move, three of them purely from flat/tied curves, and the boundary cases
+(Dynamite +8, Digital Devil +8, Battletoads +8) are underdetermined. If
+the campaign adopts ±8, the flat-curve tie-break should be considered
+separately so `index_shift` does not become arbitrary; that is a policy
+change and was deliberately not made here.

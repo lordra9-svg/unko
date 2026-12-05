@@ -6,6 +6,7 @@ logic directly.
 
 import json
 import os
+from array import array
 import tempfile
 import unittest
 from unittest import mock
@@ -236,6 +237,62 @@ class TargetTitlesTests(unittest.TestCase):
                     mock.patch.object(rerun_index.sys, 'argv', argv):
                 result = rerun_index.target_titles('', False, None)
         self.assertEqual(result, ['Foo (Europe)'])
+
+
+class ParseMaxShiftTests(unittest.TestCase):
+    def test_default_is_three_and_argv_is_untouched(self):
+        argv = ['A', '--all']
+        max_shift, rest = rerun_index.parse_max_shift(argv)
+        self.assertEqual(max_shift, 3)
+        self.assertEqual(rest, argv)
+
+    def test_space_separated_value_is_consumed(self):
+        max_shift, rest = rerun_index.parse_max_shift(['A', '--max-shift', '8'])
+        self.assertEqual(max_shift, 8)
+        self.assertEqual(rest, ['A'])
+
+    def test_equals_value_is_consumed(self):
+        max_shift, rest = rerun_index.parse_max_shift(['--max-shift=8', 'A'])
+        self.assertEqual(max_shift, 8)
+        self.assertEqual(rest, ['A'])
+
+    def test_non_integer_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            rerun_index.parse_max_shift(['--max-shift', 'wide'])
+
+    def test_negative_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            rerun_index.parse_max_shift(['--max-shift=-1'])
+
+    def test_missing_value_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            rerun_index.parse_max_shift(['--max-shift'])
+
+
+class IndexMetricsShiftWindowTests(unittest.TestCase):
+    def _frames(self, count, pixels):
+        seq = array('H')
+        for frame in range(count):
+            seq.extend(frame * 16 + x for x in range(pixels))
+        return seq
+
+    def test_max_shift_widens_the_search_without_touching_the_default(self):
+        pixels = 8
+        with mock.patch.object(rerun_index, 'PIXELS', pixels):
+            ours = self._frames(12, pixels)
+            # ref has five leading frames, then exactly ours: ref[i + 5] == ours[i].
+            ref = self._frames(5, pixels) + ours
+            default = rerun_index.index_metrics(ours, ref, start=0, end=12)
+            narrow = rerun_index.index_metrics(
+                ours, ref, start=0, end=12, max_shift=3)
+            wide = rerun_index.index_metrics(
+                ours, ref, start=0, end=12, max_shift=8)
+        # The historical +/-3 window cannot see the +5 alignment.
+        self.assertEqual(default['index_shift'], narrow['index_shift'])
+        self.assertLess(default['video_pct'], 100.0)
+        # Widening to +/-8 does, and finds the exact +5 offset.
+        self.assertEqual(wide['index_shift'], 5)
+        self.assertEqual(wide['video_pct'], 100.0)
 
 
 if __name__ == '__main__':
