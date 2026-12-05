@@ -1,0 +1,70 @@
+# PPU/CPU stepping rework (phase-locked)
+
+## Why
+
+The one-dot phase difference is the last structural class left in the NES backlog:
+
+    unko   vblank flag and NMI line rise together at (241, dot 1)
+    ares   flag at (241, dot 0), NMI line at (241, dot 2)   (ares/fc/ppu/ppu.cpp:169-174)
+    Mesen  _nmiScanline = 291 for Dendy, same shape
+
+It costs rows directly (Ice Hockey DENDY 92.14 with its residual at `dx +2`; Dynamite Bowl 93.17 through the
+NMI-vs-`$2002` race) and indirectly through every NMI-driven raster routine.
+
+Every *constant* lever was measured and refused: moving the flag dot, the line dot, a 3+0 interleave, the combined
+model and the ares hold model each break `vbl_nmi_disable`, `vbl_nmi_control` or `vbl_nmi_even_odd_timing`. The
+problem is not the constant; it is that the stepping model fixes the CPU/PPU phase at 2-dots-before/rest-after
+per bus access, so any dot change moves everything at once.
+
+## Current model (unko)
+
+    system.rs:1684  next_cpu_dots(): ppu_credit += cpu_divider; dots = credit / ppu_divider   (3 on NTSC)
+    begin_cycle():  advance_ppu_cycle(before = dots.min(2))
+    end_cycle():    advance_ppu_cycle(end_dots = dots - before)
+
+Each CPU cycle advances 2 PPU dots before the bus access and the remainder after. The phase is therefore pinned at
+2/1 (NTSC) and (2,1) or (2,2) for PAL/Dendy, and the vblank dot follows from it.
+
+## Reference model (ares)
+
+`CPU::step(rate)` advances the CPU thread and synchronizes; the PPU thread consumes its own rate on the same
+scheduler timeline (ares/fc/cpu/cpu.cpp:127). There is no per-access split: the ratio is a fixed rational and the
+scheduler's accumulated time decides how many dots land between two CPU cycles. The flag and NMI dots are then
+independent constants on top of a stable schedule.
+
+## Target invariant
+
+For every CPU cycle `c`, the PPU dot count elapsed by the **end** of `c` is exactly
+`floor(c * ppu_rate / cpu_rate)` (integer maths, no per-access split), and the bus access happens at a fixed
+fraction within that cycle matching the reference. Dot ordering inside the PPU is unchanged.
+
+## Stages
+
+**A - measure, no behaviour change.**
+Extract the reference schedule from ares (event log on a fixed ROM), build `tools/ares-nes-accuracy/dot_phase_diff.py`
+to compare unko's `UNKO_PPU_EVENT_LOG` with ares' `ARES_PPU_EVENT_LOG` per CPU cycle, and add a unit test that pins
+the current 2/1 split so any change is visible. Deliver the exact ares dot offsets per cycle.
+
+**B - implement behind a switch.**
+`UNKO_PPU_STEPPING=phase-locked`: cumulative dot model, bus access at the measured fraction, no default change.
+Assertions: dots per cycle and per line match the reference within the model's own arithmetic. Compare event logs
+on 3-5 ROMs, then run the full gate.
+
+**C - enable only on evidence.**
+If stage B is gate-green and the dot phase matches ares, enable by default, measure the phase-class rows and the 24
+controls, and keep or revert on the numbers.
+
+## Gate (mandatory at B and C)
+
+    cargo test -p unko-nes --test ppu -- --nocapture        # 31-ROM table, only spr_overflow_emulator divergent
+    blargg vbl_nmi_timing: nmi_disable, nmi_timing, even_odd; ppu_vbl_nmi; sprite hit; MMC3 IRQ
+    cargo test -p unko-nes ; cargo test --workspace
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p unko-nes --features apu-trace --all-targets -- -D warnings
+    cargo fmt --all --check ; cargo check -p unko-nes --no-default-features
+    controls: the 24 titles, no previously-perfect row may drop
+
+## Risk and rollback
+
+High: this is the stepper every mapper, DMA path and APU interaction rides on. Default off in stage B, one commit
+per stage, revert by dropping the branch. No ledger or accuracy claim until stage C is measured.
