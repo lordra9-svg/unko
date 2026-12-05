@@ -3547,3 +3547,26 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
 - `build_shortfall.py` gives an `ares-outlier` row an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and drops it from the below-100 list; `video_pct` is untouched. `oracle-failure` and `unresolved` rows keep their ares score.
 - Result: **below 236 -> 148**, errors **36 -> 36**, measured **2,644** (unchanged). Ares remains the primary oracle everywhere else.
 - Note: `Kick Off (Europe)` is a byte-identical duplicate (same SHA-256) of the oracle-failure row and was not in the evidence set; it is left without arbitration and stays below 100. No emulator code changed.
+
+### 2026-12-05 — GxROM mid-frame CHR window: SMB + Duck Hunt rows reach 100
+
+- `GxRom` (mapper 66) now implements `chr_mapping_write`, so a write in
+  `$8000-$FFFF` refreshes the PPU's 8 KiB CHR window immediately instead of
+  waiting for the once-per-frame `sync_cartridge` copy (`7f779464`, merged
+  `371df0e6`). The multi-game carts switch banks mid-frame for a raster split:
+  a temporary probe showed `$BF03=0x11` at scanline 119 selecting CHR bank 1
+  and `$BF02=0x10` at scanline 247 returning to bank 0 every frame. Unko kept
+  the previous bank, so the lower title-screen logo used the wrong tiles. The
+  frame-boundary CHR/CIRAM/OAM dumps matched byte-for-byte, which is why the
+  earlier memory dumps missed it.
+- Fail-before test `gxrom_chr_bank_write_refreshes_the_pattern_window_mid_frame`
+  (`left: 128 / right: 136`). Gate: 31-ROM PPU test table clean (only the
+  documented `spr_overflow_emulator` divergence), `cargo test -p unko-nes`
+  **551 passed**, workspace tests, both clippy configurations,
+  `cargo fmt --all --check` and `cargo check -p unko-nes --no-default-features`
+  all pass.
+- Re-measured all 26 mapper-66 ledger rows on the merged build; none dropped.
+  `Super Mario Bros. + Duck Hunt (Europe, Asia) (En)` **92.587 -> 100.000** and
+  `Super Mario Bros. + Duck Hunt (USA)` **92.733 -> 100.000**.
+- Final state: **below 100 148 -> 146, errors 36, measured 2,644 unique
+  contents**.
