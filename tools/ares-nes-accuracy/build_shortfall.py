@@ -194,13 +194,13 @@ def main():
         '',
         '**Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.',
         '',
-        '**PAL arbitration (2026-12-05):** a PAL row is reclassified only when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. '
-        f'This reclassified **{len(reclassified)}** measured rows. Ares remains the primary oracle for every row that is not double-confirmed.',
+        '**ares-outlier (PAL, 2026-12-05):** one of the two reclassification rules. A PAL row is reclassified when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. '
+        f'This rule reclassified **{len(reclassified)}** measured rows.',
         '',
-        '**unko-wins arbitration (2026-12-05):** a row is also reclassified when its `arbitration.verdict` is `unko-wins` and at least two of `ares`/`mesen`/`fceux`/`mednafen` are >= 99.9%, i.e. two independent renderers back unko. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`) and leaves the below-100 list; `video_pct` is unchanged. A row with only one confirming renderer stays below 100. '
-        f'This rule reclassified **{len(unko_wins)}** measured rows today. '
-        'The ares-outlier and unko-wins rules together account for '
-        f'**{len(reclassified) + len(unko_wins)}** of the measured rows.',
+        '**unko-wins (2026-12-05):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the four recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`) are >= 99.9%. Any two count, and `ares` is one of the four: Super Spike V\'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. '
+        f'This rule reclassified **{len(unko_wins)}** measured rows on 2026-12-05. '
+        'Together the two rules account for '
+        f'**{len(reclassified) + len(unko_wins)}** of the measured rows; ares remains the primary oracle for every row that no rule reclassifies.',
         '',
         '**Counting:** each distinct ROM content (identified by its SHA-256) is counted once. '
         'Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, '
