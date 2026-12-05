@@ -118,3 +118,59 @@ rejection (`vbl_nmi_disable` F8 02).
 software-visible `read2002` phase but the structured events are pinned by the dot constants, and those constants
 are load-bearing for the authoritative hardware tests. The worktree is clean at `44d52828`, nothing was merged,
 and the experimental patch is preserved outside git at `/tmp/opencode/phaseb-artifacts/stage-b-blocked.patch`.
+## Stage C result: schedule + ares event dots together — rejected at the gate (2026-12-05)
+
+The untested combination from the Stage B conclusion was implemented behind the same switch, commit
+`036dac8b` on branch `exp/stepping-dots` (worktree `/tmp/opencode/stepdots`):
+
+- the Stage B cumulative schedule (bus access at the cycle-start dot, `floor(c * cpu / ppu)` dots per cycle);
+- **and** ares' two-event split: `STATUS_VBLANK` at dot 0, NMI line at dot 2 of the vblank scanline,
+  with `latch_visible_frame` left at dot 1 and the pending-edge/suppression semantics unchanged.
+
+### The dots moved exactly as intended
+
+`UNKO_PPU_EVENT_LOG` vs `ARES_PPU_EVENT_LOG`, SMB and SMB3, `dot_phase_diff.py`:
+
+| class | switch off (dot) | switch on (dot) |
+|---|---:|---:|
+| `vblank_set` | +1 | **0** |
+| `nmi_assert` | −1 | **0** |
+| `read2002` | +5 (modal) | **+3** |
+
+Dynamite Bowl shows the same raw-dot movement (`vblank_set` +1→0, `nmi_assert` −1→0, `read2002` +5→+3).
+So the event positions now match ares; the residual "phase" column is a whole-cycle origin skew, not a dot offset.
+
+### Default path is untouched
+
+Switch unset: SMB event log is byte-identical to the `main` baseline (`sha256 ee70a7ef…`), the 31-ROM table
+passes (3/3, only `spr_overflow_emulator` divergent), 554 lib tests pass, workspace/clippy/fmt/no-default all
+green.
+
+### Switch on: fixed `disable`/`control`, broke five other ROMs and the DMC path
+
+```
+vbl_nmi_disable            PASS      (the Stage B failure)
+vbl_nmi_control            PASS
+vbl_nmi_clear_timing       F8 07     regressed
+vbl_nmi_suppression        F8 06     regressed
+vbl_nmi_even_odd_frames    F8 03     regressed
+vbl_nmi_even_odd_timing    Failed #3 "Clock is skipped too late"
+vbl_nmi_on_timing          Failed
+vbl_nmi_set_time           Failed
+sprite suite               18/19, spr_overflow_emulator F8 03 (already divergent)
+mmc3_irq_tests             6/6 pass
+```
+
+Two lib tests also fail under the switch: the default 2/1 split pin (it asserts the default unconditionally) and
+`dmc_dma_stealing_matches_the_reference_benchmark` (left 56,823 / right 54,264) — the cumulative schedule
+changes DMC DMA stealing.
+
+### Why, and the narrowed follow-up
+
+This is structural, not a constant to tune: the suppression and clear windows
+(`nmi_suppress_dot` / `vblank_suppress_dot` / `vblank_clear_dot` = 1) and the DMC DMA path are still keyed to
+the old same-dot model. Making those schedule-aware is the next bounded step, together with making the split
+pin mode-aware. Do not retry the same commit without them — it fails the same way.
+
+The branch is kept at `036dac8b` for that follow-up. The switch stays off by default; nothing was merged and no
+accuracy row moved.
