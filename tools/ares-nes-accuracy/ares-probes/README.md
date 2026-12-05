@@ -329,3 +329,15 @@ This exists because the older bus and PC traces do not share conventions: ares l
 post-instruction PC and omitted some dummy reads, which made cross-engine cycle comparison unsound and
 produced at least one wrong hypothesis. Compare with tools/ares-nes-accuracy/cpu_cycle_diff.py, which
 aligns strictly on cpu_cycle.
+
+## ares-dendy-output-offset.patch (behavioural, not a probe)
+
+Unlike the probes above, this file is a **behavioural fix to the oracle**, not instrumentation.
+ua6538Raster() carried outputOffset 18 while RP2C02 uses 16 and RP2C07 uses 18 together with its own
+viewportX; the mismatch shifted every Dendy capture two columns against the other engines. With 16:
+
+    Ice Hockey (Europe) (Virtual Console)   92.1377, phase 99.53, dx +2  ->  100.0000, phase 100.00, dx 0
+    ares vs Mesen                           98.36 at dx -2              ->  98.50 at dx 0
+
+git apply --reverse --check passes against the patched tree. Apply this patch to a fresh ares checkout before
+building the headless oracle; without it Dendy rows regress by two columns and Ice Hockey drops back to 92.14.
