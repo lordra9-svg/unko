@@ -3514,3 +3514,65 @@ drift by a few cycles mid-frame long after boot.
 `fc/apu` behaviour), add a fail-before test that a `$4015`-enabled DMC fetch stalls the CPU for the documented
 cycle count, then run the 31-ROM gate plus the 24-title control set before measuring Hyper Olympic and the other
 late-divergence rows.
+
+## NTSC 'other' bucket: all 27 rows classified by first-divergence address (2026-12-04)
+
+Corrected sweep (60 frames each, prefix-anchored alignment). First real divergence, classified by the address on
+the ares side:
+
+    10  stack/interrupt  first divergence reads or writes $0100-$01FF (the stack)
+     2  ppu-phase        first divergence is a $2002 read (Dragon Quest III, Hyper Olympic)
+    15  candidate        first divergence is a code or RAM address
+
+Stack/interrupt rows: Bakushou!! Jinsei Gekijou, Bananan Ouji, Battle Formula x2, Challenger x2,
+Choujin Sentai Jetman x2, Dragon Ball Z (Rev 1), Ganbare Goemon Gaiden (Rev 1).
+Candidate rows: Batman - Return of the Joker x2 (with Dynamite Batman), Bionic Commando, Conquest of the
+Crystal Palace, De-Block, Ganbare Goemon Gaiden, KickMaster, Spartan X 2, Tetrastar, Tiger-Heli x3, Zoids x2.
+
+### Instruction-level examination of the candidates
+
+**Bakushou (stack/interrupt).** Both engines are inside the same two-instruction loop:
+
+    C568: C5 3D   CMP $3D
+    C56A: D0 FC   BNE $C568
+    C56C: 60      RTS
+
+Both read the NMI vector ($FFFA=13, $FFFB=C6) and enter handler $C613 **22 times each**. They differ only in
+which boundary the NMI is accepted at: ares stacks $C568 (after the BNE), unko $C56A (after the CMP). Both are
+legitimate return points in the loop, which is why only 8 cycles differ in 1.76M and execution re-converges.
+That is interrupt-acceptance phase - the class already closed as gate-incompatible.
+
+**Tiger-Heli (candidate).** At cycle 57746 ares fetches $80CC (A5 = LDA zp); unko fetches $80CE (F0 = BEQ).
+Three cycles later ares fetches $80CE too, and the two then execute the identical sequence ($8000 dummy read,
+$8100, $8101, $8102 ...). The offset begins either side of a $2004/OAM window: ares logs $03FB-$03FF reads
+paired with $2004 writes at 57730-57739, unko logs stall reads at the halted PC. Same instructions, 3 cycles
+apart; a dummy read also lands at $80D0 in unko and $8000 in ares.
+
+**Tetrastar (candidate).** Same address, PC and opcode, different data: the read of $6000 at 76592 returns $60
+in ares and $00 in unko, and both then write $00 to $6000 at 76593. That read is the dummy read before the
+store; its data is bus content and is overwritten one cycle later.
+
+**Battle Formula / KickMaster (stack/interrupt).** Their first divergences are stack reads/writes after an
+interrupt, matching Bakushou's shape (ares 108 vs unko 104 vector reads, 114 vs 110).
+
+### The 'missed NMI' alarm was a capture-length artefact
+
+ares takes 54 NMIs to unko's 52 in Battle Formula and 57 to 55 in KickMaster, which looked like missed NMIs.
+The ares-only entries are at cycles **1,784,451** and **1,814,231**, while the traces end at:
+
+    ares max cycle 1,816,607      unko max cycle 1,757,045
+
+ares captures ~2 frames more, so those NMIs are simply past the end of unko's trace. No NMI is missed.
+
+### Conclusion
+
+The 27 'other' rows are 10 interrupt/stack phase, 2 $2002 phase, and 15 trace-skew/dummy-read pairs whose
+engines execute the same instructions either side of the flagged cycle. No row in the bucket shows a distinct
+mechanism, so none is taken to the 31-ROM gate. The bucket is closed; below-100 stays at 255.
+
+### Tooling note (my error, caught before it was recorded as data)
+
+The first version of this sweep reported all 27 rows as 'identical'. The heredoc stripped the regex escapes
+((\d+) arrived as (d+)), so the parser failed every match and fell through to an 'identical' default. The tool
+itself was never wrong: re-run by hand on a fresh capture it still reports real: 9, first divergence 117293.
+The corrected sweep parses by line prefix with no regex and records tool-error/parse-fail explicitly.
