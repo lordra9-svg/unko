@@ -4486,3 +4486,59 @@ the deferred `$2006` transfer and before any fetch or sprite-evaluation work, so
 
 The frame counters are independent between the engines, and the offset is not constant across a run (a title
 screen can hold for a different number of frames), so pair frames by pixel agreement before comparing state.
+### Measurement (120 frames, PAL)
+
+Both engines were run for 121 frames (unko `--frames 121 --region pal`, ares `ARES_SYSTEM=Famicom`
+`ARES_REGION=PAL`, 121 frames) and the captures in `/tmp/opencode/scanline-work` compared. Frame labels are
+not aligned, so each unko frame was paired by PAL-masked pixel agreement (the campaign `rerun_index.agreement`
+helper, PAL mask, ares frame `g` in `[f-8, f+8]`). The title screen holds for a different number of frames in
+the two engines, so a single offset is only valid after startup.
+
+    title                        best offset   pixel agreement   state agreement (39..120)
+    Side Pocket (Europe)              -3            98.73%         39524/39524 samples, all fields
+    Adventures of Bayou Billy (Eur)   -1            99.81%         57631/57840 samples (99.81%)
+    Super Spy Hunter (Europe)      not stable       99.46% at every offset   v/t/x/ctrl/mask 39524/39524
+
+(`offset` is `ares frame = unko frame + offset`.) For Super Spy Hunter the picture and `v`/`t` are constant
+across the whole window, so pixel agreement is flat at 99.46% for every offset and the frame pairing cannot be
+fixed from content.
+
+**Side Pocket - no mid-line state difference.** For frames 39..120 at offset -3 the two logs match on every
+one of the 39524 samples in every field (`v`, `t`, `x`, `ctrl`, `mask`, `oam`). The ten localised frames
+(40/41, 56/57, 72/73, 88/89, 104/105) have **zero** differing samples in every field:
+
+    unko f    ares g    differing samples (v,t,x,ctrl,mask,oam)
+    40        37        0 0 0 0 0 0
+    41        38        0 0 0 0 0 0
+    56        53        0 0 0 0 0 0
+    57        54        0 0 0 0 0 0
+    72        69        0 0 0 0 0 0
+    73        70        0 0 0 0 0 0
+    88        85        0 0 0 0 0 0
+    89        86        0 0 0 0 0 0
+    104       101       0 0 0 0 0 0
+    105       102       0 0 0 0 0 0
+
+The scroll/register state that drives rendering is identical at the aligned frames, including the OAM address
+counter (which matches at dot 256, so sprite evaluation is in phase as well). The recurring frame difference is
+therefore **not** a mid-line state/timing defect: it is in the rendering/OAM-content path - consistent with the
+earlier finding that the game's own OAM carries different sprite attribute bytes on exactly those frames. The
+probe logs the OAM *address*, not OAM *contents*, so it cannot see that difference directly.
+
+**Bayou Billy - split-line phase, not a scroll-state defect.** At offset -1 there are 209 differing samples out
+of 57840 (0.36%): `v` 190, `t` 15, `x` 16, `ctrl` 2, `mask` 0, `oam` 0. The first is unko f=4 y=45 dot=256
+`v=2009` vs ares 2008. Every differing sample sits on a mid-frame split scanline (y = 27, 32, 43, 48, 52, 64,
+72/73, 89, 119, 131, 140) where the game rewrites `$2005`/`$2000`; the same v values appear in both engines at
+adjacent samples. The PPU write logs show the same writes with unko's dot exactly one ahead of ares' (e.g. unko
+f=20 y=131 x=288 vs ares f=19 y=131 x=287, same `r=5` value), i.e. the known one-dot CPU/PPU stepping phase.
+The localised two-frame pairs (40/41 ... 104/105) have zero differing samples. So the residual 0.19% pixel
+difference is confined to the split lines and follows the one-dot write phase, not a persistent scroll state.
+
+**Super Spy Hunter - rendering state identical.** Over frames 39..120 at offset -1 the `v`, `t`, `x`, `ctrl`
+and `mask` fields are identical on all 39524 samples: no state difference at all. Only `oam` differs (16224
+samples) and every one of those is at **dot 256**, never dot 0; the counter is zero at line start in both engines
+and diverges only mid-line, while sprite evaluation is running. Its value depends on which ares frame is paired.
+That is the OAM-evaluation counter (which depends on the game's OAM contents), not the register state that
+determines the rendered picture, and it cannot be attributed to a state defect. So the 0.5% scattered pixel
+difference is a rendering-path difference, and the frame pairing is not stable enough to localise the OAM
+contents on this title.
