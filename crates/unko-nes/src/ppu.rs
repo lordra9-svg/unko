@@ -453,6 +453,71 @@ fn oam_render_log_write(frame: u64, oam: &[u8; 256]) {
     let _ = file.flush();
 }
 
+/// Destination for the diagnostic per-scanline PPU state log.
+///
+/// `UNKO_PPU_SCANLINE_LOG`, when set to a path, appends one line per sample
+/// at dot 0 and dot 256 of every rendered line (0..=239) and of the pre-render
+/// line (261 NTSC / 311 PAL):
+///
+/// ```text
+/// f=<frame> y=<scanline> dot=<0|256> v=<hex4> t=<hex4> x=<fine-x> ctrl=<hex2> mask=<hex2> oam=<hex2> line=<n>
+/// ```
+///
+/// The sample is taken at the start of the dot, before that dot's fetches,
+/// sprite evaluation or register side effects, so it is the state the line
+/// (dot 0) or the second half of the line (dot 256) begins with. `line` is a
+/// monotonic sample counter. Diagnostic only; the file is opened on the first
+/// sample and nothing is recorded when the variable is unset. The ares build
+/// has a matching `ARES_PPU_SCANLINE_LOG` probe with the same columns.
+fn scanline_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        std::env::var_os("UNKO_PPU_SCANLINE_LOG")
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            })
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
+/// Appends one per-scanline state sample if `UNKO_PPU_SCANLINE_LOG` is set.
+#[allow(clippy::too_many_arguments)]
+fn scanline_log_write(
+    frame: u64,
+    scanline: u16,
+    dot: u16,
+    v: u16,
+    t: u16,
+    fine_x: u8,
+    ctrl: u8,
+    mask: u8,
+    oam: u8,
+) {
+    let Some(log) = scanline_log() else {
+        return;
+    };
+    let Ok(mut file) = log.lock() else {
+        return;
+    };
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LINE: AtomicU64 = AtomicU64::new(0);
+    let line = LINE.fetch_add(1, Ordering::Relaxed);
+    let _ = writeln!(
+        file,
+        "f={frame} y={scanline} dot={dot} v={v:04X} t={t:04X} x={fine_x} ctrl={ctrl:02X} mask={mask:02X} oam={oam:02X} line={line}",
+    );
+    // The headless hosts can end on a path that never runs the stdio flush at
+    // exit, so flush each line (two per rendered line).
+    let _ = file.flush();
+}
+
 /// Destination for the diagnostic PPU-event log.
 ///
 /// `UNKO_PPU_EVENT_LOG`, when set to a path, records the dot-level events that
@@ -1004,6 +1069,24 @@ impl Ppu {
 
     /// Advances one PPU dot.
     pub fn step_dot(&mut self) {
+        // Per-scanline state sample (dot 0 and dot 256 of every rendered line),
+        // before this dot's fetches or register side effects. Diagnostic only;
+        // off unless UNKO_PPU_SCANLINE_LOG names a path.
+        if (self.scanline < 240 || self.scanline == self.pre_render_line())
+            && (self.dot == 0 || self.dot == 256)
+        {
+            scanline_log_write(
+                self.frames,
+                self.scanline,
+                self.dot,
+                self.v,
+                self.t,
+                self.fine_x,
+                self.ctrl,
+                self.mask,
+                self.oam_addr,
+            );
+        }
         // Render-time OAM sample: one record per frame at the fixed point
         // where the visible picture begins, before any fetch, sprite
         // evaluation or register-write side effect of this frame.
