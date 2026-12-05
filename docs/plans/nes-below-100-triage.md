@@ -4085,3 +4085,24 @@ FCEUX all agree at 99.8865, ares at 98.8574. Super Spy Hunter differs by about 2
 The ledger's existing `arbitration` objects now carry `mednafen` (and `mednafen_ares` / `mednafen_fceux` where
 measured) plus the new verdict; the Zelda rows also carry `mednafen_raw` and `mednafen_excluded_frames`. No
 `video_pct`, metric, default or `build_shortfall` behaviour changed.
+
+## The four PAL still-splits: Mednafen verdicts (2026-12-05)
+
+Run through the fixed comparator (per-frame +/-8, PAL mask, 90 scored frames 30..119):
+
+| title | unko/Mednafen | ares | mesen | fceux | verdict |
+|---|---:|---:|---:|---:|---|
+| Iron Tank (Europe) | **100.0000** | 95.72 | 85.56 | 81.27 | timing-drift |
+| Bayou Billy (Europe) | 99.7742 | 97.84 | 99.73 | 99.51 | genuine-small |
+| Side Pocket (Europe) | 99.8842 | 96.92 | 99.89 | 100.00 | genuine-small |
+| Super Spy Hunter (Europe) | 99.5019 | 97.51 | 99.48 | 98.70 | genuine-small |
+
+**Iron Tank (Europe)** is not a rendering difference: Mednafen matches unko on every one of the 90 frames, and the
+low ares/Mesen/FCEUX numbers are frame-alignment drift - the same family as the USA dump, whose screen changes
+landed 0-2 frames early. The pixels agree once aligned.
+
+The other three are **real, small differences** (0.1-0.5% of pixels) that every engine sees, not an oracle
+artefact: Mednafen agrees with unko only to 99.50-99.88, and so do Mesen/FCEUX. They are below the 100 bar and
+stay counted; identifying their exact cause is pixel-level work, not arbitration.
+
+None reaches two oracles at >=99.9, so no row is reclassified and the count stays **139**.
