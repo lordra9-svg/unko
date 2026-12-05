@@ -3385,3 +3385,31 @@ Net effect on the headline: roughly +2 rows (256 -> ~254), under the sprite-awar
 and the same trade had already been landed once and reverted on those numbers. The phase class therefore stays
 closed as gate-incompatible, and no further lever in it will be attempted without new evidence (Visual6502 or
 a hardware capture, as the NES accuracy stub note records).
+
+## NTSC 'other' bucket, sub-classified by divergence kind: the top eight are all clean at 15 frames (2026-12-04)
+
+Ranked the remaining 'other' rows by score gap, excluded the three already handled (Kid Dracula closed, SMB +
+Duck Hunt interrupt class, Dragon Ball Z phase family), and ran the normalised comparator with full context
+on the top eight:
+
+    gap    kind           title
+    0.812  no-divergence  Digital Devil Story - Megami Tensei (Japan) (Rev 1) (Namcot Collection)
+    0.812  no-divergence  Digital Devil Story - Megami Tensei (Japan) (Rev 1)
+    0.812  no-divergence  Digital Devil Story - Megami Tensei (Japan)
+    0.613  no-divergence  Dragon Spirit - Aratanaru Densetsu (Japan) (Namcot Collection)
+    0.613  no-divergence  Dragon Spirit - Aratanaru Densetsu (Japan)
+    0.537  no-divergence  Hyper Olympic (Japan) (Genteiban!)
+    0.537  no-divergence  Hyper Olympic (Japan) (En) (Genteiban!)
+    0.537  no-divergence  Super Spy Hunter (USA)
+
+**Every one is identical for all 15 frames.** So the 'other' bucket is not holding high-gap defects with an
+unusual mechanism: after the three handled rows the largest remaining gap is 0.812 points, and those rows do
+not diverge at boot at all - they diverge later, like NES Open Golf (657k cycles) and Famicom Jump II.
+
+That closes the bucket as a source of cheap fixes: the rows with a real gap are phase or closed; the rest are
+within 0.9 points of 100 and diverge only in later state. Classic case for the phase/latch family rather than
+a new defect class.
+
+**State of the NES backlog after this:** below-100 255, of which the great majority are (a) PAL rows scored
+against a now-corrected oracle (116), (b) NTSC phase-class rows whose only levers are gate-incompatible, and
+(c) a long tail within a point of 100 that diverges late. No high-value structural defect remains identified.
