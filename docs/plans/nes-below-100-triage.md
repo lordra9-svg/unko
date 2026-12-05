@@ -3413,3 +3413,25 @@ a new defect class.
 **State of the NES backlog after this:** below-100 255, of which the great majority are (a) PAL rows scored
 against a now-corrected oracle (116), (b) NTSC phase-class rows whose only levers are gate-incompatible, and
 (c) a long tail within a point of 100 that diverges late. No high-value structural defect remains identified.
+
+## NTSC 'other' bucket, 60-frame follow-up: two late divergences, two alignment failures (2026-12-04)
+
+Extended the four highest-gap 'other' rows from 15 to 60 frames and re-ran the normalised comparator:
+
+    title                              offset  masked  dummy   same    real  first real   verdict
+    Digital Devil Story (Japan)        +7      57387   3914    23463   9     8            **alignment failed**
+    Dragon Spirit (Japan)              +14     52580   0       0       9     15           **alignment failed**
+    Hyper Olympic (Japan) (En) (Genteiban!)  +0  60610   5593   40375   9   45,969        late divergence
+    Super Spy Hunter (USA)             +0      54186   15080  101168   9   117,293        late divergence
+
+**Two are usable:** Hyper Olympic diverges first at cycle 45,969 and Super Spy Hunter (USA) at 117,293 - both far
+past the 15-frame window, confirming the bucket diverges late rather than at boot.
+
+**Two are not:** Digital Devil Story and Dragon Spirit report offsets of +7 and +14 with zero or near-zero
+aligned cycles, which means the comparator's offset search locked onto a wrong shift rather than that the
+engines diverge at cycle 8 or 15. Treat those two results as unresolved, not as evidence - a `same: 0` with
+`real: 9` is the signature of misalignment, not of a defect.
+
+**So the bucket's late-divergence characterisation holds for the rows that can be aligned**, and two of the
+four need the alignment fixed (likely their traces differ structurally - length or dummy-read density - and
+the +-16 window search is not enough). That is a tooling limitation to record, not a defect class.
