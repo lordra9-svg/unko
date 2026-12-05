@@ -3653,3 +3653,48 @@ cycle or if the pushed PC became the current instruction rather than the next on
 **Update to the coverage-gap note above:** CPU poll timing is now pinned at the unit level. It is still not
 covered by a ROM-level blargg `cpu_interrupts` suite, which is what would independently corroborate the
 branch/IRQ quirk against hardware.
+
+## The 3-cycle offsets are interrupt phase, not DMA accounting; the truncated rows are bad dumps (2026-12-04)
+
+### Premise tested and refuted
+
+The suggestion was that the 2-3 cycle offsets in the 27-row bucket come from the `dmc_carry` (OAM/DMC
+interleave) and DMA-abort paths not advancing `cycle_count` in `system.rs`. The traces say otherwise.
+
+**Tiger-Heli**, raw records:
+
+    ares  57170-73  CMP #$03 then fetch BCS at $CBDC
+          57174-76  push PCH CB, PCL DC, P = A4   -> returns to $CBDC
+    unko  57172-74  push PCH CB, PCL DA, P = 24   -> returns to $CBDA
+
+Two cycles apart at an NMI acceptance (both read the NMI vector immediately before). The `$4014` write then
+falls at 57225 (ares) vs 57223 (unko) as a consequence, and the OAM transfer takes 515 vs 514 cycles, which is
+the documented 513/514 parity behaviour, not a defect.
+
+**Bionic Commando**: the last NMI vector read before the flagged cycle is at 206081 (ares) / 206078 (unko),
+three cycles earlier in unko; the `$4014` write at 206168/206165 inherits that offset. Same origin.
+
+**The interleave path never fires in these traces.** Scanning every OAM DMA window in the four captured
+titles (Tiger-Heli, Tetrastar, Bionic Commando, Battle Formula), 144 ares windows, **0** contain a read at or
+above $8000 - so no DMC sample fetch overlaps an OAM transfer and `dmc_carry` is never set. The abort path
+needs a `$4015` disable during a fetch, which these traces do not show either.
+
+So closing those accounting gaps would not remove these offsets; they originate at the one-dot PPU NMI
+difference recorded earlier. The gaps remain real but unexercised here, and fixing accuracy-critical DMA
+timing for no measurable effect would violate the campaign's own rule.
+
+### The 'image truncated' errors are malformed dumps, not emulator defects
+
+Inspecting the payloads behind `image truncated: expected 40976 bytes, got 16400`:
+
+| title | payload evidence |
+|---|---|
+| Galaxian (Japan) / (En) | PRG begins `COPR.1984 NAMCO ` (ASCII text); RESET vector $2010 (RAM) |
+| Magi Cube (USA) (Proto) | RESET vector $FFFF, NMI $0F1F; ares renders **one uniform colour** |
+| Controller Test Program (Japan) | PRG all $FF |
+| [BIOS] Wide Boy (World) (Rev 1) | PRG all $FF |
+
+unko rejects the file; ares pads it and executes garbage or a blank. That is a policy difference on invalid
+input, and unko's rejection is defensible. The 16K file with a 32K+8K header cannot be mapped faithfully, and
+there is no reference behaviour to match because ares' iNES loader lives in its frontend (`pak`/mia), not in
+the source tree.
