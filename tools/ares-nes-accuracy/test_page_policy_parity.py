@@ -123,10 +123,10 @@ class PagePolicyParityTests(unittest.TestCase):
     def test_exact_counts(self):
         sources = [result['source'] for result in self.results]
         self.assertEqual(sources.count('ares-outlier'), 88)
-        self.assertEqual(sources.count('unko-wins'), 18)
+        self.assertEqual(sources.count('unko-wins'), 19)
         arbitrated = [result for result in self.results if result['source'] is not None]
-        self.assertEqual(len(arbitrated), 106)
-        self.assertEqual(len({result['sha256'] for result in arbitrated}), 105)
+        self.assertEqual(len(arbitrated), 107)
+        self.assertEqual(len({result['sha256'] for result in arbitrated}), 106)
 
     def test_named_rows(self):
         by_title = {result['title']: result for result in self.results}

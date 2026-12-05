@@ -6,7 +6,7 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 **ares-outlier (PAL, 2026-12-05):** one of the two reclassification rules. A PAL row is reclassified when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. This rule reclassified **88** measured rows.
 
-**unko-wins (2026-12-05):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the four recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`) are >= 99.9%. Any two count, and `ares` is one of the four: Super Spike V'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. This rule reclassified **18** measured rows on 2026-12-05. Together the two rules account for **106** of the measured rows; ares remains the primary oracle for every row that no rule reclassifies.
+**unko-wins (2026-12-05):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the four recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`) are >= 99.9%. Any two count, and `ares` is one of the four: Super Spike V'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. This rule reclassified **19** measured rows on 2026-12-05. Together the two rules account for **107** of the measured rows; ares remains the primary oracle for every row that no rule reclassifies.
 
 **Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,853 policy-eligible measured rows collapse to 2,644 unique contents (209 duplicate re-releases).
 
@@ -15,19 +15,19 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Unique measured contents (SHA-256): **2644**
 - Duplicate re-releases collapsed: **209**
 - Reclassified by ares-outlier arbitration: **88**
-- Reclassified by unko-wins arbitration: **18**
+- Reclassified by unko-wins arbitration: **19**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **126**
+- Below 100% by the relevant ares metric (unique contents): **125**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **162**
+- Total needing attention: **161**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 13 |
+| 90-99% | 12 |
 | 99-100% | 113 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -47,7 +47,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 96.81% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
 | 97.41% | index | Tenka no Goikenban - Mito Koumon (Japan) |
 | 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
-| 98.60% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) |
 | 98.76% | index | Flying Hero (Japan) |
 | 99.16% | index | Ninja JaJaMaru's Big Adventure (USA) (Retro-Bit Generations) |
 | 99.19% | index | Digital Devil Story - Megami Tensei (Japan) |
@@ -86,6 +85,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.96% | index | Heracles no Eikou II - Titan no Metsubou (Japan) |
 | 99.97% | index | Major League Baseball (USA) |
 | 99.97% | index | Major League Baseball (USA) (Rev 1) |
+| 99.97% | index | Day Dreamin' Davey (USA) |
 
 ## No measurement / oracle errors
 

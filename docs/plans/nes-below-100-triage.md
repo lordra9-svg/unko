@@ -4584,3 +4584,56 @@ and Mednafen's emphasis-shaded RGB collapses under base-palette nearest-mapping,
 measurement. The verdict was propagated to the byte-identical `Kick Off (Europe)` duplicate.
 
 The full four-oracle evidence is in `/var/home/Lordra/.cache/accuracy-evidence/pal-remaining-20261205.jsonl`.
+
+
+## Four worst-12 oracle/alignment rows settled (2026-12-05)
+
+Fresh four-oracle sweep of the four alignment/oracle rows in the worst 12: NTF2 Test Cartridge, Iron Tank Europe,
+Famicom Jump II and Dragon Ball Z - Kyoushuu! Saiya Jin. Captures are 128 frames; the scored window stays unko
+frames 30..119, so a positive global shift still has a forward reference at the window tail. Unko vs
+ares/Mesen/FCEUX use the campaign **global +/-8** alignment over absolute trace frame numbers (primary), with
+**per-frame +/-8** as the cross-check; Mednafen uses its per-frame +/-8 RGB comparator. PAL rows use the PAL mask
+(x 2..253, y 1..239) and `-nes.pal 1`/PAL captures. `video_pct` is unchanged in every row. Below 100:
+**126 -> 125**.
+
+| Title | Region | ares global (shift) | Mesen global (shift) | FCEUX global (shift) | Mednafen per-frame | per-frame cross-check a/m/f | verdict |
+|---|---|---:|---:|---:|---:|---|---|
+| Nintendo NTF2 Test Cartridge (USA) | NTSC | 94.1546 (-2) | 94.1546 (-2) | 94.1546 (-3) | 98.8889 | 99.3056 / 99.3056 / 100.0000 | unresolved (kept) |
+| Iron Tank - The Invasion of Normandy (Europe) | PAL | 97.6415 (-1) | 91.6667 (-1) | 86.9847 (0) | 100.0000 | 100.0000 / 91.6667 / 87.2463 | timing-drift (kept) |
+| Famicom Jump II - Saikyou no 7 Nin (Japan) | NTSC | 96.8084 (-3) | 7.8652 (-8) | 0.0280 (-8) | 91.4843 (raw 84.3688) | 96.8367 / 7.8652 / 0.0280 | oracle-failure (kept) |
+| Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) | NTSC | 99.9870 (-1) | 99.9870 (-1) | 99.9870 (+1) | 66.9130 | 99.9870 / 99.9870 / 99.9870 | **unko-wins** |
+
+**Reclassified: Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) only.** ares, Mesen and FCEUX are all 99.9870 on the
+primary global alignment (and on the per-frame cross-check), so the two-engine rule is met. The row leaves the
+below-100 list (126 -> 125); `video_pct` stays 98.6024. The 8-pixel constant deficit at y=192, x=0..7 is the
+only difference and sits well above the 99.9 bar.
+
+**Mednafen is not a state failure on Dragon Ball Z.** Its 66.9130 is the documented emphasis-shaded RGB /
+base-palette nearest-mapping collapse, not a different game state: the structural black/non-black mask is
+identical across unko, ares, Mesen and FCEUX on all 128 frames (hash `331b6f`) and matches Mednafen from frame 1
+(frame 0 is a different uniform screen). The value is recorded and not used; the ares/Mesen/FCEUX trio already
+carries the reclassification.
+
+**NTF2 is confirmed as an ares screen-drop, but not reclassified.** The transient screen (unko frame 92, hash
+`1f868da9`) exists in **FCEUX frame 88** and **Mednafen frame 85**, both at 100.0000%; ares and Mesen drop it and
+are 100.0000% identical to each other. Content mapping around it: unko 91->92->93 maps to FCEUX 87->88->89,
+Mednafen 84->85->86, while ares maps 91->89 and 93->91 (frame 92 has no ares frame) and Mesen maps 91->85 and
+93->87. The old note's frame numbers are reproduced. On the primary global alignment all three index engines are
+94.1546 and Mednafen is 98.8889, so no engine reaches 99.9; only FCEUX reaches it on the per-frame cross-check
+(100.0000). Mednafen's tail frames 108/113-119 read 87.5 at shift -8 (radius boundary, not content) and frames
+30..107 plus the transient are 100.0000. The two-engine rule is therefore not met and the row stays unresolved.
+
+**Iron Tank Europe stays timing-drift.** The ares deficit is frame-alignment drift: per-frame ares is 100.0000,
+while the global 97.6415 reflects the frame offset changing across the run. Mesen and FCEUX also emit `0xFF` for
+39991 and 60437 pixels respectively (PPU emphasis their RGB->index converters cannot represent), so their low
+values are not pure drift. Only Mednafen reaches 99.9 on the primary alignment, so the two-engine rule is not
+met and the verdict is unchanged.
+
+**Famicom Jump II has no usable second oracle.** Mesen is frozen on one screen for all 128 frames (single run,
+hash `bb35fa`) and FCEUX on another (`d2258c`); both are oracle failures. Mednafen's structural black-mask
+screen runs match unko's first four screens with a constant lead (unko 0/37/38/39, ares 0/34/35/36, Mednafen
+1/32/33/34) but diverge after unko frame 45 (unko `e553fa`, ares `586515`, Mednafen `7365c6`), so it is not in
+the same game state and is not used. Ares alone measures the row at 96.8084; no engine reaches 99.9 and the row
+stays below 100.
+
+Evidence: `/var/home/Lordra/.cache/accuracy-evidence/top12-oracle-20261205.jsonl`.
