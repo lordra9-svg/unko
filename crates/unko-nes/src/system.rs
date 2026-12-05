@@ -2957,8 +2957,9 @@ impl System {
             0x6000..=0x7FFF => {
                 // Mirror the CPU read path: consult the mapper's work-RAM
                 // capability as well, so boards that keep the window in a
-                // private field still drive DMA reads. `WorkRam::None` boards
-                // keep today's behaviour exactly.
+                // private field still drive DMA reads. A board with no PRG RAM
+                // either passes the open bus through or drives its own fixed
+                // byte (the MMC1 family drives `0x00`).
                 let drives_window = !self.cart.prg_ram().is_empty()
                     || self.cart.prg_rom_at_6000()
                     || self.cart.drives_6000()
@@ -2974,7 +2975,7 @@ impl System {
                     }
                     self.cart.cpu_read(address)
                 } else {
-                    self.open_bus
+                    self.cart.prg_ram_absent_value().unwrap_or(self.open_bus)
                 }
             }
             0x8000..=0xFFFF => {
@@ -3081,8 +3082,9 @@ impl CpuBus for System {
             0x6000..=0x7FFF => {
                 // Consult the mapper's work-RAM capability as well: boards
                 // that keep the window in a private field (and so expose no
-                // `prg_ram()`) still drive the bus. `WorkRam::None` boards keep
-                // today's behaviour exactly.
+                // `prg_ram()`) still drive the bus. A board with no PRG RAM
+                // either passes the open bus through or drives its own fixed
+                // byte (the MMC1 family drives `0x00`).
                 let drives_window = !self.cart.prg_ram().is_empty()
                     || self.cart.prg_rom_at_6000()
                     || self.cart.drives_6000()
@@ -3090,7 +3092,7 @@ impl CpuBus for System {
                 if drives_window {
                     self.cart.cpu_read(address)
                 } else {
-                    self.open_bus
+                    self.cart.prg_ram_absent_value().unwrap_or(self.open_bus)
                 }
             }
             0x8000..=0xFFFF => {
@@ -4292,6 +4294,15 @@ mod tests {
         for i in 0..32u16 {
             system.ppu.debug_write_vram(0x2400 + i, 0x01);
         }
+        // CIRAM powers on as 0xFF for ares parity, so clear the attribute
+        // tables these lines read; unwritten attributes would select
+        // palette 3 instead of palette 0.
+        for address in 0x23C0..0x2400u16 {
+            system.ppu.debug_write_vram(address, 0x00);
+        }
+        for address in 0x27C0..0x2800u16 {
+            system.ppu.debug_write_vram(address, 0x00);
+        }
         assert_eq!(system.ppu.debug_read_vram(0x2000), 0x00);
         assert_eq!(system.ppu.debug_read_vram(0x2400), 0x01);
 
@@ -4535,11 +4546,13 @@ mod tests {
         let write_nt = |system: &mut System, addr: u16, value: u8| {
             CpuBus::write(system, 0x2006, (addr >> 8) as u8);
             CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3); // the $2006 transfer lands three dots later
             CpuBus::write(system, 0x2007, value);
         };
         let read_nt = |system: &mut System, addr: u16| -> u8 {
             CpuBus::write(system, 0x2006, (addr >> 8) as u8);
             CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3); // the $2006 transfer lands three dots later
             let _ = CpuBus::read(system, 0x2007); // start the buffered read
             system.ppu.step_dots(8);
             CpuBus::read(system, 0x2007)
@@ -4585,11 +4598,13 @@ mod tests {
         let write_nt = |system: &mut System, addr: u16, value: u8| {
             CpuBus::write(system, 0x2006, (addr >> 8) as u8);
             CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3); // the $2006 transfer lands three dots later
             CpuBus::write(system, 0x2007, value);
         };
         let read_nt = |system: &mut System, addr: u16| -> u8 {
             CpuBus::write(system, 0x2006, (addr >> 8) as u8);
             CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3); // the $2006 transfer lands three dots later
             let _ = CpuBus::read(system, 0x2007); // start the buffered read
             system.ppu.step_dots(8);
             CpuBus::read(system, 0x2007)
@@ -5668,6 +5683,7 @@ mod tests {
         // still report the completed frame.
         system.ppu.write_register(6, 0x3F);
         system.ppu.write_register(6, 0x00);
+        system.ppu.step_dots(3);
         system.ppu.write_register(7, 0x30);
         // Re-writing PPUMASK refreshes the RGB palette cache, then the dots
         // compose the new backdrop colour into the live buffer.
@@ -5757,6 +5773,15 @@ mod tests {
         let vector = 16 + prg_len - 4;
         rom[vector] = 0x00;
         rom[vector + 1] = 0x80;
+        rom
+    }
+
+    /// Like [`synthetic_mapper`] but with a NES 2.0 header whose byte 10
+    /// declares the cartridge PRG-RAM size.
+    fn synthetic_nes2_mapper(mapper: u8, prg_kib: usize, byte10: u8) -> Vec<u8> {
+        let mut rom = synthetic_mapper(mapper, prg_kib);
+        rom[7] |= 0x08; // NES 2.0
+        rom[10] = byte10;
         rom
     }
 
@@ -5878,6 +5903,39 @@ mod tests {
             system.read(0x6000),
             0x33,
             "PRG RAM contents must win over the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn mmc1_without_prg_ram_reads_zero_not_the_open_bus() {
+        // Guerrilla War (Europe/USA) header: mapper 1, NES 2.0, byte 10 = 0.
+        // ares' hvc-sxrom `readPRG` returns `0x00` when `programRAM` is
+        // absent, so the window must not echo the byte the game just wrote.
+        let mut system = System::from_ines(&synthetic_nes2_mapper(1, 128, 0x00)).expect("load");
+        system.write(0x6000, 0x60);
+        assert_eq!(
+            system.read(0x6000),
+            0x00,
+            "MMC1 without PRG RAM drives 0x00, not the written byte"
+        );
+        assert_eq!(
+            system.dma_read(0x6000),
+            0x00,
+            "the DMA path must agree with the CPU read path"
+        );
+    }
+
+    #[test]
+    fn mmc1_with_prg_ram_still_round_trips() {
+        // NES 2.0 byte 10 = 0x70 declares 8 KiB battery PRG-RAM.
+        let mut system = System::from_ines(&synthetic_nes2_mapper(1, 128, 0x70)).expect("load");
+        system.write(0x6000, 0x60);
+        // Clobber the open-bus latch so a passing read cannot be the latch.
+        assert_eq!(system.read(0x8000), 0x4C, "JMP opcode from synthetic PRG");
+        assert_eq!(
+            system.read(0x6000),
+            0x60,
+            "declared PRG RAM must still win over the open bus"
         );
     }
 

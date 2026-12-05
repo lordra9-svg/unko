@@ -831,6 +831,18 @@ pub trait Mapper: fmt::Debug + MapperState {
         false
     }
 
+    /// Byte the board drives at `$6000-$7FFF` when it has no PRG RAM.
+    ///
+    /// `None` passes the CPU open bus through (NROM, CNROM, UxROM, AxROM,
+    /// Sunsoft-3 and the other boards whose ares `readPRG` returns `data`).
+    /// `Some(0x00)` is for the MMC1 family: ares `hvc-sxrom` returns `0x00`
+    /// from `readPRG` when `programRAM` is absent, so the window must not echo
+    /// the byte the game just wrote. Only consulted when
+    /// [`Mapper::work_ram`] is [`WorkRam::None`].
+    fn prg_ram_absent_value(&self) -> Option<u8> {
+        None
+    }
+
     /// Handles a CPU write in the PPU mirror range `$2008-$3FFF` (OneBus
     /// boards place their bank registers there). Returns true if claimed.
     fn native_ppu_write(&mut self, _address: u16, _value: u8) -> bool {
@@ -1997,6 +2009,12 @@ impl Cartridge {
         self.mapper.drives_6000()
     }
 
+    /// Byte the board drives at `$6000-$7FFF` when it has no PRG RAM.
+    #[must_use]
+    pub fn prg_ram_absent_value(&self) -> Option<u8> {
+        self.mapper.prg_ram_absent_value()
+    }
+
     /// Routes a CPU write in `$2008-$3FFF` to the cartridge, if it claims it.
     pub fn native_ppu_write(&mut self, address: u16, value: u8) -> bool {
         self.mapper.native_ppu_write(address, value)
@@ -2629,6 +2647,18 @@ impl Mapper for Mmc1 {
 
     fn prg_ram(&self) -> &[u8] {
         &self.prg_ram
+    }
+
+    fn prg_ram_absent_value(&self) -> Option<u8> {
+        // ares hvc-sxrom `readPRG`: a SNROM image with the CHR register's bit
+        // 4 set passes the open bus through; otherwise an absent programRAM
+        // reads back `0x00`, not the open bus.
+        let snrom = self.chr_ram && self.prg.len() <= 0x40000;
+        if snrom && self.chr0 & 0x10 != 0 {
+            None
+        } else {
+            Some(0x00)
+        }
     }
 
     fn set_cpu_cycle(&mut self, cycle: u64) {

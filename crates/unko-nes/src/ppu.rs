@@ -98,6 +98,14 @@ pub struct Ppu {
     pub fine_x: u8,
     /// First/second write latch.
     pub write_latch: bool,
+    /// Dots until the queued second `$2006` write reaches `v`.
+    ///
+    /// ares sets `scroll.transferDelay = 3` and copies `t` into `v` on the
+    /// third following dot (`PPU::scrollTransferDelay()`). The window is
+    /// three dots long, so it stays out of the save-state stream; a state
+    /// saved inside it restores with `v` still holding the pre-write address.
+    #[serde(skip)]
+    transfer_delay: u8,
     /// Read buffer for $2007.
     pub read_buffer: u8,
     /// PPU data state-machine countdown (0 = idle).
@@ -457,6 +465,12 @@ impl Ppu {
     /// Creates a PPU for a region.
     #[must_use]
     pub fn new(timing: Timing, chr: Vec<u8>, vertical_mirroring: bool, chr_ram: bool) -> Self {
+        // ares fills the physical 2 KiB CIRAM with 0xFF at power-on
+        // (fc/ppu/ppu.cpp: `ciram.allocate(2048)` then `ciram.fill()`). The
+        // array holds a second 2 KiB page for four-screen boards, which ares
+        // does not model here, so that page starts cleared.
+        let mut vram = [0xFFu8; 0x1000];
+        vram[0x0800..].fill(0);
         let mut ppu = Self {
             ctrl: 0,
             mask: 0,
@@ -466,6 +480,7 @@ impl Ppu {
             t: 0,
             fine_x: 0,
             write_latch: false,
+            transfer_delay: 0,
             read_buffer: 0,
             data_read: 0,
             data_read_address: 0,
@@ -484,12 +499,16 @@ impl Ppu {
             } else {
                 33_132u32
             }) * 3,
-            vram: [0; 0x1000],
+            vram,
             palette: CGRAM_BOOT,
             // Rebuilt from the power-on palette values in the constructor
             // prologue below; this is just the field's initial storage.
             palette_rgb: [NES_PALETTE[0]; 32],
-            oam: [0; 256],
+            // ares' `PPU::power()` calls `oam.fill()`, and Memory::Writable's
+            // default fill value is `~0ull` truncated to a byte, so primary
+            // OAM powers on as 0xFF. Games that render before uploading OAM
+            // (or that read it through `$2004`) see that value.
+            oam: [0xFF; 256],
             chr,
             chr_ram_map: None,
             nt_map: None,
@@ -962,6 +981,15 @@ impl Ppu {
                 self.mask_delay -= 1;
             }
         }
+        // ares runs `PPU::scrollTransferDelay()` at the top of every dot: the
+        // second `$2006` write queues `v <- t` and it lands three dots later,
+        // so the fetches in between still read the previous address.
+        if self.transfer_delay != 0 {
+            self.transfer_delay -= 1;
+            if self.transfer_delay == 0 {
+                self.transfer_scroll_delay();
+            }
+        }
         self.io_bus_age = self.io_bus_age.saturating_add(1);
         if self.io_bus_age > 1_500_000 {
             self.io_bus = 0;
@@ -1245,6 +1273,9 @@ impl Ppu {
             self.dot = 0;
             self.scanline = 0;
             self.frames += 1;
+            // ares clears the PPU I/O latch (io.mdr) when io.ly wraps to 0
+            // (ppu.cpp:112-117); $2002 bits 4-0 must not leak across frames.
+            self.io_bus = 0;
             self.sync_mmc5_in_frame();
             return;
         }
@@ -1254,6 +1285,7 @@ impl Ppu {
             if self.scanline == self.timing.scanlines {
                 self.scanline = 0;
                 self.frames += 1;
+                self.io_bus = 0;
             }
             self.sync_mmc5_in_frame();
         }
@@ -1501,8 +1533,10 @@ impl Ppu {
                 } else {
                     let old_low = self.v as u8;
                     self.t = (self.t & 0xFF00) | u16::from(value);
-                    self.v = self.t;
-                    self.observe_mmc3_a12(self.v);
+                    // ares defers the transfer: the second write only arms
+                    // `scrollTransferDelay`, and the copy happens three dots
+                    // later (see `transfer_scroll_delay`).
+                    self.transfer_delay = 3;
                     if (self.scanline < 240 || self.scanline == self.pre_render_line())
                         && self.mask & 0x18 != 0
                     {
@@ -2805,6 +2839,39 @@ impl Ppu {
         self.v = (self.v & !0x7BE0) | (self.t & 0x7BE0);
     }
 
+    /// Applies the deferred second-`$2006` transfer.
+    ///
+    /// Mirrors ares `PPU::scrollTransferDelay()` (`fc/ppu/scroll.cpp:53`):
+    /// both halves of `t` are always copied into `v`. The
+    /// `isTransferX`/`isTransferY` guards do not gate that copy; they gate
+    /// an extra AND of the half being latched with the live `v` when the dot
+    /// is a background-fetch boundary. So a mid-frame write always reaches
+    /// `v`, but on a boundary dot the coarse X (or, at dot 256, the Y half)
+    /// written is first ANDed with what the PPU is already holding.
+    fn transfer_scroll_delay(&mut self) {
+        let rendering = (self.scanline < 240 || self.scanline == self.pre_render_line())
+            && self.mask & 0x18 != 0;
+        let is_transfer_x = rendering
+            && self.dot != 0
+            && self.dot.is_multiple_of(8)
+            && (self.dot <= 256 || self.dot > 320);
+        let is_transfer_y = rendering && self.dot == 256;
+        if is_transfer_x {
+            self.t = (self.t & !0x041F) | (self.t & self.v & 0x041F);
+        }
+        if is_transfer_y {
+            self.t = (self.t & !0x7BE0) | (self.t & self.v & 0x7BE0);
+        }
+        self.copy_horizontal();
+        self.copy_vertical();
+        if !rendering {
+            // ares drives the cartridge address bus from the deferred write
+            // only in forced blank; while rendering the fetch pipeline owns
+            // the bus.
+            self.observe_mmc3_a12(self.v);
+        }
+    }
+
     /// Latches the completed visible frame into the presented buffers.
     ///
     /// The live buffers are swapped rather than copied: rendering the next
@@ -3282,9 +3349,11 @@ mod tests {
         let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x8000], true, true);
         ppu.set_oeka_chr(aux.clone());
         ppu.write_register(6, 0x21); // first write: page 1 goes on the bus
-        ppu.write_register(6, 0x00); // second write: v = $2100
+        ppu.write_register(6, 0x00); // second write: v = $2100 after 3 dots
+        ppu.step_dots(3);
         ppu.write_register(6, 0x00); // point v at $0000 for the upload
         ppu.write_register(6, 0x00);
+        ppu.step_dots(3);
         ppu.write_register(7, 0x5A); // lands in page 1
 
         // Page 0 was never written.
@@ -3488,6 +3557,37 @@ mod tests {
         for (index, address) in [0x2000u16, 0x2400, 0x2800, 0x2C00].into_iter().enumerate() {
             assert_eq!(ppu.read_vram(address), index as u8);
         }
+    }
+
+    #[test]
+    fn power_on_fills_ciram_with_ff_and_keeps_2007_working() {
+        // ares fills the physical 2 KiB CIRAM with 0xFF at power-on
+        // (fc/ppu/ppu.cpp: `ciram.allocate(2048)` then `ciram.fill()`). The
+        // upper 2 KiB exists only on four-screen boards and starts cleared.
+        let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x2000], true, false);
+        assert!(
+            ppu.vram[..0x0800].iter().all(|&byte| byte == 0xFF),
+            "physical CIRAM should power on as 0xFF"
+        );
+        assert!(ppu.vram[0x0800..].iter().all(|&byte| byte == 0x00));
+
+        // A `$2007` write then read still round-trips over the new fill.
+        ppu.end_warmup();
+        ppu.write_register(6, 0x24);
+        ppu.write_register(6, 0x00);
+        ppu.step_dots(3); // the transfer in feat/v-transfer lands three dots later
+        ppu.write_register(7, 0x42);
+        assert_eq!(ppu.read_vram(0x2400), 0x42);
+
+        ppu.write_register(6, 0x24);
+        ppu.write_register(6, 0x00);
+        ppu.step_dots(3); // the transfer in feat/v-transfer lands three dots later
+        ppu.read_register(7); // discard the stale buffer and start a read
+        for _ in 0..4 {
+            ppu.step_dot();
+        }
+        assert_eq!(ppu.read_buffer, 0x42);
+        assert_eq!(ppu.read_register(7), 0x42);
     }
 
     #[test]
@@ -3756,9 +3856,11 @@ mod tests {
         let mut ppu = ppu();
         ppu.write_register(6, 0x21);
         ppu.write_register(6, 0x08);
+        ppu.step_dots(3); // the second write's transfer lands three dots later
         assert_eq!(ppu.v, 0x2108);
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
+        ppu.step_dots(3);
         assert_eq!(ppu.v, 0x3F00);
     }
 
@@ -3777,6 +3879,7 @@ mod tests {
         let mut ppu = ppu();
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
+        ppu.step_dots(3);
         ppu.write_register(7, 0x2A);
         assert_eq!(ppu.palette[0], 0x2A);
         assert_eq!(ppu.palette_rgb[0], NES_PALETTE[0x2A]);
@@ -3789,9 +3892,143 @@ mod tests {
         let mut ppu = ppu();
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x10);
+        ppu.step_dots(3);
         ppu.write_register(7, 0x2A);
         ppu.write_register(6, 0x3F);
         ppu.write_register(6, 0x00);
+        ppu.step_dots(3);
         assert_eq!(ppu.read_register(7), 0x2A);
+    }
+
+    #[test]
+    fn io_bus_decays_at_frame_boundary() {
+        // ares clears the PPU's io.mdr latch when io.ly wraps to 0
+        // (ppu.cpp:112-117), so $2002 bits 4-0 cannot leak from the previous
+        // frame. Drive one complete frame and read $2002 right after the wrap.
+        let mut ppu = ppu();
+        ppu.scanline = 0;
+        ppu.dot = 0;
+        ppu.write_register(0, 0x1F); // $2000 drives the low five I/O lines
+        assert_eq!(ppu.io_bus & 0x1F, 0x1F, "write must latch the low lines");
+        while ppu.frames == 0 {
+            ppu.step_dot();
+        }
+        let value = ppu.read_register(2);
+        assert_eq!(
+            value & 0x1F,
+            0,
+            "the PPU I/O latch must decay to zero at the frame boundary, got ${value:02X}"
+        );
+    }
+
+    #[test]
+    fn io_bus_refreshes_on_write_and_persists_within_a_frame() {
+        let mut ppu = ppu();
+        ppu.scanline = 0;
+        ppu.dot = 0;
+        ppu.write_register(0, 0x1F);
+        while ppu.frames == 0 {
+            ppu.step_dot();
+        }
+        assert_eq!(ppu.read_register(2) & 0x1F, 0, "decayed at the boundary");
+        // A register write after the boundary puts new bits on the bus.
+        ppu.write_register(5, 0x15);
+        assert_eq!(ppu.read_register(2) & 0x1F, 0x15);
+        // The low bits persist across later $2002 reads inside the same frame.
+        assert_eq!(ppu.frames, 1);
+        ppu.step_dots(10_000);
+        assert_eq!(ppu.frames, 1, "still inside the frame");
+        assert_eq!(ppu.read_register(2) & 0x1F, 0x15);
+    }
+
+    #[test]
+    fn io_bus_decays_on_odd_frame_skip() {
+        // The odd-frame skipped dot also wraps io.ly to 0, so ares clears
+        // io.mdr there too.
+        let mut ppu = ppu();
+        ppu.scanline = ppu.pre_render_line();
+        ppu.dot = 0;
+        ppu.write_register(1, 0x1E); // rendering on, low bits set
+        ppu.frames = 1; // odd frame
+        ppu.dot = 338;
+        let frames = ppu.frames;
+        while ppu.frames == frames {
+            ppu.step_dot();
+        }
+        assert_eq!(ppu.scanline, 0);
+        let value = ppu.read_register(2);
+        assert_eq!(
+            value & 0x1F,
+            0,
+            "the skipped-dot frame wrap must also decay the I/O latch, got ${value:02X}"
+        );
+    }
+
+    #[test]
+    fn second_2006_write_defers_the_v_transfer() {
+        let mut ppu = ppu();
+        ppu.mask = 0x18;
+        ppu.scanline = 100;
+        // The write lands just after dot 0, so the three-dot countdown ticks
+        // on dots 1, 2 and 3. Dot 3 is not a fetch boundary, so the boundary
+        // AND in ares' scrollTransferDelay() is not in play.
+        ppu.dot = 1;
+        ppu.v = 0x2405;
+        ppu.t = 0x2C1A;
+        ppu.write_register(6, 0x2C);
+        ppu.write_register(6, 0x1A);
+        assert_eq!(ppu.t, 0x2C1A);
+        assert_eq!(ppu.v, 0x2405, "the second $2006 write must not move v yet");
+        ppu.step_dot();
+        assert_eq!(ppu.v, 0x2405, "v still holds the old address one dot later");
+        ppu.step_dot();
+        assert_eq!(ppu.v, 0x2405);
+        ppu.step_dot();
+        assert_eq!(ppu.v, 0x2C1A, "the queued transfer lands on the third dot");
+        assert_eq!(ppu.t, 0x2C1A, "a non-boundary transfer leaves t alone");
+    }
+
+    #[test]
+    fn second_2006_write_on_a_fetch_boundary_ands_t_with_v() {
+        let mut ppu = ppu();
+        ppu.mask = 0x18;
+        ppu.scanline = 100;
+        // The write lands just after dot 5, so the countdown ticks on dots 6,
+        // 7 and 8 and the transfer lands on dot 8, a coarse-X boundary.
+        ppu.dot = 6;
+        ppu.v = 0x2405;
+        ppu.t = 0x2C1A;
+        ppu.write_register(6, 0x2C);
+        ppu.write_register(6, 0x1A);
+        ppu.step_dot(); // dot 6
+        ppu.step_dot(); // dot 7
+        assert_eq!(ppu.v, 0x2405);
+        // Dot 8 is a coarse-X boundary: ares ANDs the latched X half with the
+        // live v first (t.tileX = 5 & 26 = 0, t.nametableX = 0 & 1 = 0), then
+        // copies unconditionally, then the dot-8 coarse-X step bumps v.
+        ppu.step_dot();
+        assert_eq!(ppu.t, 0x2C00, "the boundary AND applies to t");
+        assert_eq!(
+            ppu.v, 0x2C01,
+            "v gets the ANDed t plus the dot-8 coarse-X step"
+        );
+    }
+
+    #[test]
+    fn second_2006_write_transfers_with_rendering_off() {
+        let mut ppu = ppu();
+        ppu.mask = 0;
+        ppu.scanline = 100;
+        ppu.dot = 1;
+        ppu.v = 0x2405;
+        ppu.t = 0x2C1A;
+        ppu.write_register(6, 0x2C);
+        ppu.write_register(6, 0x1A);
+        assert_eq!(ppu.v, 0x2405);
+        ppu.step_dots(3);
+        // ares' isTransferX/isTransferY guards need rendering; the guards do
+        // not gate the copy, so a forced-blank write still reaches v.
+        assert_eq!(ppu.v, 0x2C1A, "the delayed copy runs in forced blank too");
+        assert_eq!(ppu.t, 0x2C1A, "no boundary AND without rendering");
     }
 }
