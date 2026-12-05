@@ -3903,3 +3903,18 @@ rendering difference. The score is left unchanged; the next step for this row is
 differs and what the cartridge is doing at that point.
 
 Dynamite Bowl (94.51) still needs the same treatment.
+## Dynamite Bowl (Japan) (En) (Rev 1): same NMI-phase family as the 93.17 entry (2026-12-05)
+
+Row score 94.51. Per-frame best-shift and distinct-frame-order, unko vs ares, 120 frames:
+
+    distinct screens   unko 21, ares 11   (unko advances further in the same 120 frames)
+    screen changes     unko 42, 61, 63, 67, 70, 73, 75 ...
+                       ares 48, 75, 78, 81, 89, 92, 101 ...
+    early by           6, 14, 15, 14, 19, 19, 26 frames  (drift grows)
+    per-frame best     100.0 until the drift exceeds the search, then 88.4
+
+The drift starts at 6 frames and grows to 26 - the same signature as `Dynamite Bowl (Japan)` at 93.17, whose
+cause was measured as the NMI-vs-`$2002` race: unko services the NMI where ares' poll wins, the handler's
+`$2000` re-enable re-asserts, and the game's NMI-driven timer runs fast. This is the phase class that Stage B
+proved blocked (`vbl_nmi_disable` F8 02), so the row is recorded as the same blocked family and the score is
+left unchanged. No re-trade.
