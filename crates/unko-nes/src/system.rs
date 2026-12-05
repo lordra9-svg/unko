@@ -2957,8 +2957,9 @@ impl System {
             0x6000..=0x7FFF => {
                 // Mirror the CPU read path: consult the mapper's work-RAM
                 // capability as well, so boards that keep the window in a
-                // private field still drive DMA reads. `WorkRam::None` boards
-                // keep today's behaviour exactly.
+                // private field still drive DMA reads. A board with no PRG RAM
+                // either passes the open bus through or drives its own fixed
+                // byte (the MMC1 family drives `0x00`).
                 let drives_window = !self.cart.prg_ram().is_empty()
                     || self.cart.prg_rom_at_6000()
                     || self.cart.drives_6000()
@@ -2974,7 +2975,7 @@ impl System {
                     }
                     self.cart.cpu_read(address)
                 } else {
-                    self.open_bus
+                    self.cart.prg_ram_absent_value().unwrap_or(self.open_bus)
                 }
             }
             0x8000..=0xFFFF => {
@@ -3081,8 +3082,9 @@ impl CpuBus for System {
             0x6000..=0x7FFF => {
                 // Consult the mapper's work-RAM capability as well: boards
                 // that keep the window in a private field (and so expose no
-                // `prg_ram()`) still drive the bus. `WorkRam::None` boards keep
-                // today's behaviour exactly.
+                // `prg_ram()`) still drive the bus. A board with no PRG RAM
+                // either passes the open bus through or drives its own fixed
+                // byte (the MMC1 family drives `0x00`).
                 let drives_window = !self.cart.prg_ram().is_empty()
                     || self.cart.prg_rom_at_6000()
                     || self.cart.drives_6000()
@@ -3090,7 +3092,7 @@ impl CpuBus for System {
                 if drives_window {
                     self.cart.cpu_read(address)
                 } else {
-                    self.open_bus
+                    self.cart.prg_ram_absent_value().unwrap_or(self.open_bus)
                 }
             }
             0x8000..=0xFFFF => {
@@ -5769,6 +5771,15 @@ mod tests {
         rom
     }
 
+    /// Like [`synthetic_mapper`] but with a NES 2.0 header whose byte 10
+    /// declares the cartridge PRG-RAM size.
+    fn synthetic_nes2_mapper(mapper: u8, prg_kib: usize, byte10: u8) -> Vec<u8> {
+        let mut rom = synthetic_mapper(mapper, prg_kib);
+        rom[7] |= 0x08; // NES 2.0
+        rom[10] = byte10;
+        rom
+    }
+
     #[test]
     fn ram_write_sets_open_bus_latch_for_empty_prg_ram_window() {
         // NROM has no PRG RAM, so $6000-$7FFF floats to the CPU open bus.
@@ -5887,6 +5898,39 @@ mod tests {
             system.read(0x6000),
             0x33,
             "PRG RAM contents must win over the open-bus latch"
+        );
+    }
+
+    #[test]
+    fn mmc1_without_prg_ram_reads_zero_not_the_open_bus() {
+        // Guerrilla War (Europe/USA) header: mapper 1, NES 2.0, byte 10 = 0.
+        // ares' hvc-sxrom `readPRG` returns `0x00` when `programRAM` is
+        // absent, so the window must not echo the byte the game just wrote.
+        let mut system = System::from_ines(&synthetic_nes2_mapper(1, 128, 0x00)).expect("load");
+        system.write(0x6000, 0x60);
+        assert_eq!(
+            system.read(0x6000),
+            0x00,
+            "MMC1 without PRG RAM drives 0x00, not the written byte"
+        );
+        assert_eq!(
+            system.dma_read(0x6000),
+            0x00,
+            "the DMA path must agree with the CPU read path"
+        );
+    }
+
+    #[test]
+    fn mmc1_with_prg_ram_still_round_trips() {
+        // NES 2.0 byte 10 = 0x70 declares 8 KiB battery PRG-RAM.
+        let mut system = System::from_ines(&synthetic_nes2_mapper(1, 128, 0x70)).expect("load");
+        system.write(0x6000, 0x60);
+        // Clobber the open-bus latch so a passing read cannot be the latch.
+        assert_eq!(system.read(0x8000), 0x4C, "JMP opcode from synthetic PRG");
+        assert_eq!(
+            system.read(0x6000),
+            0x60,
+            "declared PRG RAM must still win over the open bus"
         );
     }
 
