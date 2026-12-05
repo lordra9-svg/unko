@@ -88,3 +88,33 @@ cycle. `read2002` is not constant because it is a software-issued read whose CPU
 That result is what justifies the rework over a constant tweak: the error is not a single dot value, it is the
 position of every event inside its CPU cycle, which the 2-before/rest-after split fixes at 2/1. Stage B changes
 the schedule, not the dot constants.
+## Stage B result: blocked — the schedule alone breaks the authoritative ROMs (2026-12-05)
+
+The cumulative schedule (bus access at the cycle-start dot, `floor(c * cpu_divider / ppu_divider)` dots per
+cycle, behind `UNKO_PPU_STEPPING=phase-locked`) was implemented, measured, then reverted. Result:
+
+**Switch-on ROM table: FAILED.**
+
+    --- vbl_nmi_disable.nes --- pc E535 cyc 4809423 F8 02
+    --- vbl_nmi_basics.nes / vbl_nmi_control.nes / spr_hit_*.nes --- F8 00/01
+    test result: FAILED. 2 passed; 1 failed   (failures: vbl_nmi_suite)
+
+Default mode (switch unset) stays green: `cargo test --workspace` pass, 3 passed in the 31-ROM table with only
+`spr_overflow_emulator` divergent, both clippy configs, fmt, `no-default-features` all pass.
+
+**Event-log comparison**, SMB 60 frames, priming clock kept, log `c=` origin counting the priming cycle:
+
+    class        raw dot   phase
+    read2002        +3        0     <- the bus-access move does fix this once the origin is right
+    nmi_assert      -1       -1     <- cannot become 0 by any cycle-origin shift
+    vblank_set      +1       -2
+
+unko emits the NMI at `(241,1)` and ares at `(241,2)`, so `dot_offset = -1` and no integer cycle shift makes the
+phase 0. The same holds for the flag (`(241,1)` vs `(241,0)`). The only remaining fix is moving those dots to
+ares' constants — the constant lever already measured and refused, and the switch-on gate reproduces exactly that
+rejection (`vbl_nmi_disable` F8 02).
+
+**Conclusion:** the phase-locked stepping rework does not unlock the class. The schedule change fixes the
+software-visible `read2002` phase but the structured events are pinned by the dot constants, and those constants
+are load-bearing for the authoritative hardware tests. The worktree is clean at `44d52828`, nothing was merged,
+and the experimental patch is preserved outside git at `/tmp/opencode/phaseb-artifacts/stage-b-blocked.patch`.
