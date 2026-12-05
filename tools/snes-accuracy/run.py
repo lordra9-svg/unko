@@ -7,7 +7,7 @@ AUDIO_DIFF=os.path.join(ROOT,'tools/snes-oracle/diff-audio-raw.py')
 MANIFEST=os.environ.get('UNKO_MANIFEST','/tmp/opencode/compat-manifest.jsonl')
 DEFAULT_DIR=os.environ.get('UNKO_SNES_DIR','/var/home/Lordra/ai/refs/Minerva_Myrient/No-Intro/Nintendo - Super Nintendo Entertainment System')
 IPL=os.environ.get('UNKO_SNES_IPL','/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/ipl.rom')
-LEDGER=os.path.join(ROOT,'compatibility/accuracy-snes.jsonl')
+LEDGER=os.environ.get('UNKO_ACC_LEDGER',os.path.join(ROOT,'compatibility/accuracy-snes.jsonl'))
 FRAMES=int(os.environ.get('UNKO_ACC_FRAMES','120'))
 TMP_ROOT=os.environ.get('UNKO_ACC_TMP','/var/home/Lordra/.cache/unko-snes-acc')
 os.makedirs(TMP_ROOT,exist_ok=True)
@@ -60,7 +60,7 @@ def main(limit=None):
         if limit is not None and processed>=limit: break
         if r['path'] in done: continue
         processed+=1
-        rec={'system':'snes','format':'SNES','title':r['title'],'path':r['path'],'oracle':'ares','frames':FRAMES,'tested':'2026-11-25'}
+        rec={'system':'snes','format':'SNES','title':r['title'],'path':r['path'],'oracle':'ares','frames':FRAMES,'tested':time.strftime('%Y-%m-%d')}
         try:
             rom,sha=extract_rom(r['path'])
             if sha in done_shas:
@@ -81,7 +81,11 @@ def main(limit=None):
             ares_dir=os.path.join(work,'ares'); os.makedirs(ares_dir,exist_ok=True)
             env=os.environ.copy(); env['ARES_RAW_AUDIO']=os.path.join(ares_dir,'raw.i16'); env['TMPDIR']=TMP
             if region=='PAL': env['ARES_REGION']='PAL'
-            p=subprocess.run([CAPTURE,rom,str(FRAMES+2),ares_dir],capture_output=True,text=True,env=env)
+            # Capture the SAME frame index from ares. unko@N and ares@N are the
+            # same emulated frame (measured 2026-12-04: FRAMES=122 vs ares 122 and
+            # FRAMES=120 vs ares 120 both score 100.000%; 118..121 vs ares 122 all
+            # score 0.000%). Do not add an offset here; it compares frame N with N+2.
+            p=subprocess.run([CAPTURE,rom,str(FRAMES),ares_dir],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ares: '+(p.stderr or p.stdout).strip()[:250])
             ares_frame=os.path.join(ares_dir,'frame.raw')
             size=os.path.getsize(ours_frame)
@@ -116,6 +120,11 @@ def main(limit=None):
         except Exception as e:
             rec['status']='error'; rec['error']=re.sub(r'/tmp/[^: ]+','<tmp>',str(e))[:300]; failed+=1
         ledger.write(json.dumps(rec)+'\n'); ledger.flush(); os.fsync(ledger.fileno())
+        # Remember this path for the rest of this run too, so a manifest that lists
+        # the same ROM twice cannot append duplicate ledger lines. (Deliberately do
+        # not seed done_shas here: distinct titles with byte-identical content are
+        # still distinct ledger rows, e.g. the two Super Tetris 2 Gentei Ban entries.)
+        done.add(r['path'])
         shutil.rmtree(os.path.join(TMP,'run'), ignore_errors=True)
         if processed%5==0:
             rate=processed/(time.time()-started)
