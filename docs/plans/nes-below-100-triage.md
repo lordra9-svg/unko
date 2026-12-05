@@ -4376,3 +4376,23 @@ Two fail and stay counted:
 For both, only one of the independent pair reaches the bar - the same rule that kept Back to the Future and
 Yoshi (USA) from moving. The `unko-wins` standard is now demonstrated to be strict in both directions: it admits
 rows where three renderers agree and rejects rows where one of the pair lags.
+## The A12 clock-dot hypothesis is refuted (2026-12-05)
+
+The previous entry named the MMC3 A12 crossing threshold (`dot < 260 && dot_after >= 260`,
+`system.rs:2876`) as the candidate lever for SMB3's 5-dot split offset. **That was wrong, and the code says why:**
+
+- the 260-crossing branch calls `Cart::clock_scanline()`, and for the core `Mmc3` that method is a **no-op**;
+- SMB3 (mapper 4) drives its scanline IRQ through `has_mmc3_a12` -> `Cart::sync_a12()`, fed by
+  `Ppu::observe_mmc3_a12` from the actual CHR fetch addresses, not from the crossing.
+
+Measured confirmation: with the threshold parameterised, 260 vs 265 produced **byte-identical** write logs and
+IRQ logs on SMB3 (`cmp` reports both files identical), including `IRQ f=68 y=192 x=262`. The constant cannot move
+the offset because nothing on this path reads it for mapper 4.
+
+So the 5-dot handler offset is not the scanline clock dot. It belongs to the stepping/phase class documented in
+`docs/plans/ppu-cpu-stepping.md` (unko's 2-before/rest-after bus-access split), whose phase-locked rework was
+implemented and reverted because it broke `vbl_nmi_disable`, `vbl_nmi_control` and `spr_hit`.
+
+If this is pursued further, the next candidate is the **A12 observation dot** in `Ppu::latch_sprite` (dot 261)
+against ares' sprite-fetch bus timing and its `irqDelay` model - not the 260 threshold. No code change was kept;
+the experimental edit was reverted and the branch dropped.
