@@ -4494,9 +4494,9 @@ not aligned, so each unko frame was paired by PAL-masked pixel agreement (the ca
 helper, PAL mask, ares frame `g` in `[f-8, f+8]`). The title screen holds for a different number of frames in
 the two engines, so a single offset is only valid after startup.
 
-    title                        best offset   pixel agreement   state agreement (39..120)
+    title                        best offset   pixel agreement   state agreement, frames 39..120
     Side Pocket (Europe)              -3            98.73%         39524/39524 samples, all fields
-    Adventures of Bayou Billy (Eur)   -1            99.81%         57631/57840 samples (99.81%)
+    Adventures of Bayou Billy (Eur)   -1            99.81%         39437/39524 (57631/57840 whole run)
     Super Spy Hunter (Europe)      not stable       99.46% at every offset   v/t/x/ctrl/mask 39524/39524
 
 (`offset` is `ares frame = unko frame + offset`.) For Super Spy Hunter the picture and `v`/`t` are constant
@@ -4531,8 +4531,12 @@ of 57840 (0.36%): `v` 190, `t` 15, `x` 16, `ctrl` 2, `mask` 0, `oam` 0. The firs
 72/73, 89, 119, 131, 140) where the game rewrites `$2005`/`$2000`; the same v values appear in both engines at
 adjacent samples. The PPU write logs show the same writes with unko's dot exactly one ahead of ares' (e.g. unko
 f=20 y=131 x=288 vs ares f=19 y=131 x=287, same `r=5` value), i.e. the known one-dot CPU/PPU stepping phase.
-The localised two-frame pairs (40/41 ... 104/105) have zero differing samples. So the residual 0.19% pixel
-difference is confined to the split lines and follows the one-dot write phase, not a persistent scroll state.
+Concretely, the `$2000` (`r=0`) write that starts the split is logged one dot apart (unko x=258, ares x=257),
+either side of the dot-257 horizontal copy from `t` to `v` in the two engines' step order: one engine's `v`
+carries the new horizontal nametable bit for line 131 (unko 0x361C at dot 0 vs ares 0x321C), the other catches
+it at line 132, where both read 0x461C again. The localised two-frame pairs (40/41 ... 104/105) have zero differing samples. So
+the residual 0.19% pixel difference is confined to the split lines and follows the one-dot write phase, not a
+persistent scroll state.
 
 **Super Spy Hunter - rendering state identical.** Over frames 39..120 at offset -1 the `v`, `t`, `x`, `ctrl`
 and `mask` fields are identical on all 39524 samples: no state difference at all. Only `oam` differs (16224
