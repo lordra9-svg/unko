@@ -3849,3 +3849,24 @@ either: the CPUs and the tile data agree, and the difference is confined to pale
 **Decision:** the row is recorded as **unresolved (oracle split)** and stays below 100. No emulator change is
 made on a 2-2 split. Resolving it needs a further independent renderer (Mednafen produces RGB sequences and is
 the natural next arbiter) or a hardware capture.
+## Mednafen arbitration for Thexder failed to validate; Iron Tank has no clean oracle pair (2026-12-05)
+
+**Thexder.** Mednafen was captured (120 frames, 256x224, `screen_top=8`) to break the unko/FCEUX vs
+ares/Mesen split. The self-check - map each unko palette value through mednafen's own derived palette and
+compare with the mednafen RGB at the same pixel - scores **0.0-5.4% at every shift from -4 to +4**, including
+pixels that are black in Mednafen but a palette colour in unko. With the mapping unvalidated, the Mednafen vote
+cannot be used. The row remains **unresolved (2-2 split)**; no conclusion is drawn from the Mednafen capture.
+
+**Iron Tank - The Invasion of Normandy (USA)** (93.96), three-oracle pairwise agreement with the best constant
+frame shift in +/-10:
+
+    unko vs ares    91.84  (shift +1)      ares vs mesen   81.04  (shift -9)
+    unko vs mesen   84.15  (shift -8)      ares vs fceux   76.68  (shift -2)
+    unko vs fceux   79.72  (shift -1)      mesen vs fceux  94.73  (shift +7)
+
+No pair approaches 100% - even the two oracles disagree at 94.73% - and the required shifts range from -9 to +7,
+so the engines' frame numbering/boot offsets differ by up to 16 frames and a **constant shift cannot align
+them**. The row is therefore **unresolved by this method**; deciding it needs per-frame best-shift alignment or
+a CPU-trace comparison, which is the next step rather than a verdict.
+
+Neither row yields an emulator fix on this evidence, and neither is reclassified.
