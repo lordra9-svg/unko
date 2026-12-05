@@ -499,7 +499,7 @@ function renderTable(system, games) {
           mark.textContent = "*";
           value.append(mark);
           value.title = `${arbitrationSummary(record)} · effective ${arbitration.score.toFixed(2)}%`;
-          detail.textContent = raw == null ? "arbitrated" : `arbitrated · ares ${raw.toFixed(2)}`;
+          detail.textContent = raw == null ? "arbitrated" : `arbitrated · ares ${raw.toFixed(2)}%`;
         } else if (record.geometry_pct != null) {
           const match = record.best_geometry_pct ?? record.geometry_pct;
           value.textContent = `${labels[oracle] ?? oracle} ${match.toFixed(2)}%`;
