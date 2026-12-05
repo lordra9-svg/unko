@@ -4195,3 +4195,27 @@ already recorded for Super Spy Hunter (no band, no block, no spatial offset). Ge
 
 Neither is reclassified and neither score changes; both are recorded in their ledger `arbitration` notes as
 genuine-small with the localisation.
+## Side Pocket's eight frames: state-level explanation exhausted (2026-12-05)
+
+Follow-up on the eight differing frames (72/73/88/89/104/105 and neighbours), lower-right region
+x 128-223 / y 160-239:
+
+- **Not a frame phase**: no neighbouring Mednafen frame matches better (best region diff 727/900/1062 px at
+  frames 69/85/101, and neighbours are worse in both directions).
+- **Not a spatial offset**: a local (dx,dy) search over +-8 leaves the best at (0,0), 533/841/938 px.
+- **Palette RAM matches**: unko and ares CGRAM at frame 72 differ only in `$3F10/$3F14/$3F18/$3F1C`, the mirrored
+  sprite colour-0 slots - and `palette_index()` mirrors them for reads/writes in unko, so those stale values are a
+  frame-state-dump detail, not a rendered colour. The same four-byte difference is present at frame 71, which
+  renders pixel-identically.
+- **CHR and CIRAM are byte-identical** at frames 71 and 72.
+- **OAM is not usable as evidence**: at frame 72 it differs by 145 bytes, but at frame 71 - which renders
+  pixel-identically - it differs by 198 bytes. The frame-boundary OAM dump samples the game's OAM update cycle at
+  different points in the two engines, so it does not reflect what was rendered.
+
+What remains is a mid-frame effect that frame-boundary dumps cannot see: in those 8 frames the region's colour
+histogram has identical shape to Mednafen's (309/309, 116/116 px) but different palette entries, i.e. the same
+picture drawn with different colours for part of the frame. That is the signature of a mid-frame palette or
+attribute change whose timing differs, and it affects 8 of 90 frames.
+
+Recorded as a timing/phase effect, not a rendering defect; the row stays at 99.8842. Exhausting it further needs
+per-scanline palette capture on both engines, which neither currently provides.
