@@ -14,17 +14,17 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Duplicate re-releases collapsed: **209**
 - Reclassified by PAL three-oracle arbitration: **88**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **140**
+- Below 100% by the relevant ares metric (unique contents): **139**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **176**
+- Total needing attention: **175**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 16 |
+| 90-99% | 15 |
 | 99-100% | 124 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -35,7 +35,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 |---:|---|---|
 | 92.14% | index | Ice Hockey (Europe) (Virtual Console) |
 | 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
-| 93.65% | index | Thexder (Japan) (En) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
 | 94.15% | index | Nintendo NTF2 Test Cartridge (USA) (Test Program) |
 | 94.51% | index | Dynamite Bowl (Japan) |
@@ -83,6 +82,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.92% | index | Eliminator Boat Duel (World) (Evercade) |
 | 99.93% | index | Just Breed (Japan) |
 | 99.94% | index | Days of Thunder (USA) |
+| 99.94% | index | Dragon Ball - Le Secret du Dragon (France) |
 
 ## No measurement / oracle errors
 

@@ -1,7 +1,6 @@
 title,status,accuracy_pct,metric,steady_geometry_pct,video_pct,final_video_pct,frame_seq_pct,palette_pct,best_geometry_pct,same_index_geometry_pct,frames,error,sha256
 Ice Hockey (Europe) (Virtual Console),ok,92.1377,index,,92.1377,92.2005,0.0,,,,120,,8adbdd972a2662d8253b32a0384934c71781641f347fda2022514993e42261c1
 Dynamite Bowl (Japan) (En) (Rev 1),ok,93.1655,index,,93.1655,0.0,31.1111,,,,120,,2dc804b9b89a9ec35748eae109205fdccd485319ff73d7ecf7d62c9423f26f0d
-Thexder (Japan) (En),ok,93.6513,index,,93.6513,0.0,36.6667,,,,120,ares: ares: frame dump missing (<tmp>,d047d6bd011eb1868190660955451f5f6cec7a14271024a2123b14a8504abcf9
 Iron Tank - The Invasion of Normandy (USA),ok,93.9564,index,,93.9564,0.0,87.7778,,,,120,,e219538626a929b5b6c570b9b2d9843afba171d3032de0bd3122f38077a71184
 Nintendo NTF2 Test Cartridge (USA) (Test Program),ok,94.1546,index,,94.1546,75.0,67.7778,,,,120,,e50f12a062613bc288a648c451ea80e5af0ff0c547cdf856ba705a82e711fd9b
 Dynamite Bowl (Japan),ok,94.5078,index,,94.5078,0.0,31.1111,,,,120,,4d62414bdac00f86b6ca4809ae3ef896f3a4003c1f39342217a9ce503b67341e
