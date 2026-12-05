@@ -3918,3 +3918,27 @@ cause was measured as the NMI-vs-`$2002` race: unko services the NMI where ares'
 `$2000` re-enable re-asserts, and the game's NMI-driven timer runs fast. This is the phase class that Stage B
 proved blocked (`vbl_nmi_disable` F8 02), so the row is recorded as the same blocked family and the score is
 left unchanged. No re-trade.
+## PAL splits re-arbitrated against the current build (2026-12-05)
+
+Of the 24 rows left unresolved after the first arbitration, 14 now measure >=99.9 (the original sweep predates
+the GxROM and Dendy fixes), leaving 10 genuine splits. Re-measured on the current build, best shift +/-8 frames:
+
+    title                    U/A    U/M    U/F    | A/M    A/F    M/F
+    Bayou Billy             97.84  99.73  99.51  | 97.68  97.49  99.51
+    City Connection         97.07  99.64  99.64  | 96.72  96.72 100.00
+    Iron Tank (Europe)      95.72  85.56  81.27  | 83.80  79.45  95.50
+    Jetsons                 97.18  99.86  95.22  | 97.12  92.43  95.08
+    Zelda (Europe) x3       95.66 100.00  94.44  | 95.63  91.23  98.84/100
+    Robo Warrior            97.24 100.00  99.31  | 97.24  96.94  99.31
+    Side Pocket             96.92  99.89 100.00  | 96.88  96.88  99.88
+    Super Spy Hunter        97.51  99.48  98.70  | 97.50  96.74  98.69
+
+**ares is the lowest oracle in all ten** and unko tracks Mesen/FCEUX - the same direction as the 88 rows already
+arbitrated as ares outliers. But none reaches the campaign's bar of matching **both** other oracles at >=99.9
+(closest: Bayou Billy 99.73/99.51, City Connection 99.64/99.64, Side Pocket 99.89/100.00), and the oracles
+themselves disagree by up to 20 points (Iron Tank Europe). The threshold is not loosened for them: all ten are
+recorded as `split` / unresolved, with the current three-oracle numbers in the ledger `arbitration` field.
+
+Resolving them needs a validated fourth renderer (Mednafen's RGB comparison still fails its self-check) or a
+hardware capture. The systematic direction - ares lowest, unko with Mesen/FCEUX - is evidence that ares' PAL
+output remains the weak oracle, but it is not the >=99.9 double confirmation the rule requires.
