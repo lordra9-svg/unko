@@ -6,7 +6,7 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 **PAL arbitration (2026-12-05):** a PAL row is reclassified only when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. This reclassified **88** measured rows. Ares remains the primary oracle for every row that is not double-confirmed.
 
-**unko-wins arbitration (2026-12-05):** a row is also reclassified when its `arbitration.verdict` is `unko-wins` and at least two of `ares`/`mesen`/`fceux`/`mednafen` are >= 99.9%, i.e. two independent renderers back unko. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`) and leaves the below-100 list; `video_pct` is unchanged. A row with only one confirming renderer stays below 100. This rule reclassified **11** measured rows today. The ares-outlier and unko-wins rules together account for **99** of the measured rows.
+**unko-wins arbitration (2026-12-05):** a row is also reclassified when its `arbitration.verdict` is `unko-wins` and at least two of `ares`/`mesen`/`fceux`/`mednafen` are >= 99.9%, i.e. two independent renderers back unko. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`) and leaves the below-100 list; `video_pct` is unchanged. A row with only one confirming renderer stays below 100. This rule reclassified **18** measured rows today. The ares-outlier and unko-wins rules together account for **106** of the measured rows.
 
 **Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,853 policy-eligible measured rows collapse to 2,644 unique contents (209 duplicate re-releases).
 
@@ -15,20 +15,20 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Unique measured contents (SHA-256): **2644**
 - Duplicate re-releases collapsed: **209**
 - Reclassified by ares-outlier arbitration: **88**
-- Reclassified by unko-wins arbitration: **11**
+- Reclassified by unko-wins arbitration: **18**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **133**
+- Below 100% by the relevant ares metric (unique contents): **126**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **169**
+- Total needing attention: **162**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
 | 90-99% | 13 |
-| 99-100% | 120 |
+| 99-100% | 113 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -79,13 +79,13 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.92% | index | Eliminator Boat Duel (World) (Evercade) |
 | 99.93% | index | Just Breed (Japan) |
 | 99.94% | index | Days of Thunder (USA) |
-| 99.94% | index | Dragon Ball - Le Secret du Dragon (France) |
-| 99.94% | index | Dragon Ball - Le Secret du Dragon (France) (Rev 1) |
 | 99.95% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
 | 99.96% | index | Super Pitfall (Japan) |
 | 99.96% | index | Super Pitfall (USA) |
 | 99.96% | index | Tecmo Bowl (USA) |
 | 99.96% | index | Heracles no Eikou II - Titan no Metsubou (Japan) |
+| 99.97% | index | Major League Baseball (USA) |
+| 99.97% | index | Major League Baseball (USA) (Rev 1) |
 
 ## No measurement / oracle errors
 
