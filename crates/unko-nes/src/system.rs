@@ -4575,6 +4575,40 @@ mod tests {
     }
 
     #[test]
+    fn gxrom_chr_bank_write_refreshes_the_pattern_window_mid_frame() {
+        // Super Mario Bros. + Duck Hunt (mapper 66) switches its 8 KiB CHR
+        // bank at scanline ~118 so the lower logo uses a different tile set
+        // from the rest of the title screen. The renderer reads its own
+        // `ppu.chr` copy, so a write must refresh it at once instead of once
+        // per frame.
+        let rom = crate::cart::tests::synth_banked(66, 128, 128);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 66);
+        // `synth_banked` fills 1 KiB CHR bank N with `0x80 | (N & 0x7F)`.
+        // GxROM powers on with 8 KiB bank 0 at $0000.
+        assert_eq!(system.ppu.chr[0x0000], 0x80);
+        assert_eq!(system.ppu.chr[0x1000], 0x84);
+
+        // GxROM: bits 0-1 select the 8 KiB CHR bank, bits 4-5 the 32 KiB PRG
+        // bank. Value 0x01 selects CHR bank 1 = 1 KiB banks 8-15.
+        CpuBus::write(&mut system, 0x8000, 0x01);
+        assert_eq!(
+            system.ppu.chr[0x0000], 0x88,
+            "CHR bank 1 must be visible at once"
+        );
+        assert_eq!(system.ppu.chr[0x1000], 0x8C);
+
+        // Selecting a PRG bank (0x10) leaves the CHR bits unchanged, so the
+        // pattern window must stay on CHR bank 1.
+        CpuBus::write(&mut system, 0x8000, 0x11);
+        assert_eq!(system.ppu.chr[0x0000], 0x88);
+
+        // Returning to CHR bank 0 for the rest of the frame updates at once.
+        CpuBus::write(&mut system, 0x8000, 0x10);
+        assert_eq!(system.ppu.chr[0x0000], 0x80);
+    }
+
+    #[test]
     fn mmc1_chr_bank_write_refreshes_the_pattern_window_mid_frame() {
         // Bayou Billy's title screen switches CHR banks at scanline ~146 so
         // the logo and the menu/copyright text use different tile sets. The

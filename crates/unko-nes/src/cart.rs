@@ -25447,6 +25447,14 @@ impl Mapper for GxRom {
     fn number(&self) -> u16 {
         66
     }
+
+    /// GxROM latches the CHR bank on any write in `$8000-$FFFF`. The title
+    /// screens of the multi-game carts (e.g. Super Mario Bros. + Duck Hunt)
+    /// switch banks mid-frame, so the PPU's 8 KiB pattern window must be
+    /// refreshed immediately rather than once per frame.
+    fn chr_mapping_write(&self, address: u16) -> bool {
+        address >= 0x8000
+    }
 }
 
 /// Camerica (mapper 71): 16 KiB switchable + fixed last, CHR-RAM.
