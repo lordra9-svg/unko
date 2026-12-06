@@ -211,3 +211,65 @@ ares parity is a separate decision with its own full-ROM measurement.
 - The frame-label offset (`unko FRAME = ares FRAME + 1`) is load-bearing here. If the reset
   sequence ever stops consuming the power-on frame, this parity rule becomes wrong. The regression
   test pins the relationship for the phase-locked model.
+## Read/write phase split: rejected, the origin stays a single coupled knob (2026-12-06)
+
+Base: `4a0e2f80`, branch `exp/read-write-phase`. The hypothesis was that the phase-locked bus
+access could use one origin for reads and another for writes: reads at `-1` for the `$2002` poll
+(Great Tank, Iron Tank, BTTF), writes after the cycle's PPU dots at the origin-0 position for the
+mid-frame split (Snake, Street Fighter 2010). The switch
+`UNKO_CPU_PPU_WRITE_PHASE=post-dot` (default off) delivered a normal write cycle's scheduled dots
+in `begin_cycle` before the bus access, leaving `end_cycle` nothing to do; reads and the default
+stepper were untouched. Gate: 12/12 `vbl_nmi` and the 31-ROM table under the split, 562 lib
+under the split, `cargo test --workspace` / both clippy / fmt / no-default on the default path (all
+pass), a fail-before test pinned the write access moving from the cycle-start dot to the third dot,
+and the default path was byte-identical. The split was then measured against the anchors and
+rejected; no code is kept.
+
+### Measured matrix (`--max-shift 8`, 120 frames)
+
+"split `-1`" is the new switch with the origin lever at `-1`; "split `0`" is the same code with
+the origin at `0`. The no-split columns are the triage record (`nes-below-100-triage.md`).
+
+| row | no split `-1` | no split `0` | split `-1` | split `0` | needs |
+|---|---:|---:|---:|---:|---|
+| Snake Rattle n Roll (USA) | 99.630 | **100.000** | 99.630 | **100.000** | origin 0 |
+| Street Fighter 2010 (USA) | 99.9999 | **100.000** | **100.000** | **100.000** | write +3 |
+| Great Tank (Japan) | **100.000** | **100.000** | **100.000** | 99.941 | not write +3 at origin 0 |
+| Famicom Jump II (Japan) | **100.000** | **100.000** | **100.000** | **100.000** | - |
+| Dynamite Bowl (Japan) (En) (Rev 1) | **100.000** | **100.000** | **100.000** | **100.000** | - |
+| Dynamite Bowl (Japan) | **100.000** | **100.000** | **100.000** | **100.000** | - |
+| Iron Tank (USA) | **100.000** | 93.956 | **100.000** | 93.956 | origin -1 |
+| Back to the Future II & III (USA) | **100.000** | 98.771 | **100.000** | 98.771 | origin -1 |
+| Al Unser Jr. Turbo Racing (USA) | 99.9995 | 99.9995 | **100.000** | **100.000** | write +3 |
+| Idol Hakkenden (Japan) | 99.9999 | 99.9999 | **100.000** | **100.000** | write +3 |
+
+The 24 controls were not measured: an anchor ("must hold" Snake or Great Tank) fails in every
+built variant, so the keep condition cannot be met.
+
+### Why the split cannot close the gap
+
+The split moves *when inside a CPU cycle* the write is observed: at the origin-`-1` schedule a
+write now sees the cycle's third dot instead of the cycle-start dot, which is exactly where a read
+sits under an origin-`0` schedule. It does not move the cumulative dot schedule, so every cycle
+boundary, and with it the PPU event phase, is unchanged.
+
+- Four rows react to the access position: Street Fighter 2010 (4 px), Al Unser (5 px) and Idol
+  (8 px) become exact, and the origin-`-1` gains hold.
+- Snake is invariant: 99.630 with writes at the cycle start and 99.630 with writes three dots
+  later. Its residual is the global schedule phase (the object layer moves against the background
+  while OAM and the frame boundary agree), which the origin sets; moving a CPU write within its
+  cycle does not change it.
+- Iron Tank and BTTF are invariant in the other direction: 93.956 / 98.771 at origin `0` with or
+  without the split, 100 at origin `-1`. They need the origin, not the write access.
+
+So Snake needs origin `0` and Iron Tank/BTTF need origin `-1`, and the write split moves neither.
+The third listed variant (write one dot later) was not built: Snake is unchanged between the two
+built write offsets, and a one-dot lead between them has no mechanism to alter its schedule phase.
+
+### Decision
+
+Reject. The acceptance condition (four holds, four gains, no control drop) fails on Snake in every
+variant that keeps the four origin-`-1` gains, and on Great Tank/Iron Tank/BTTF in every variant
+that keeps Snake. Closing this route: decoupling the two behaviours needs a scheduler that changes
+the *event* phase independently of the CPU's access position (or shifts the DMA stall boundaries),
+not another bus-access ordering. The phase model stays unmerged and off; no code change is kept.
