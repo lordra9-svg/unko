@@ -336,6 +336,18 @@ pub struct System {
     phase_cycles: u64,
     /// PPU dots the phase-locked scheduler has advanced.
     phase_dots: u64,
+    /// Whole-CPU-cycle lag of the phase-locked PPU origin.
+    ///
+    /// Diagnostic lever (UNKO_PPU_ORIGIN_SHIFT): the dot-phase comparison
+    /// reports a constant whole-cycle residual between unko's CPU cycle
+    /// counter and ares' at the same PPU dot. Moving the schedule origin by
+    /// that many CPU cycles (three NTSC dots each) is the only way to express
+    /// it without touching a dot constant. Negative values make the PPU lag the
+    /// CPU; zero is the measured model. The value is ignored unless the
+    /// phase-locked stepper is active, and a positive value is not supported:
+    /// leading the PPU at power-on would re-origin the first frame, which moves
+    /// the frame boundary the event logs align on.
+    phase_origin: i32,
     /// A normal CPU cycle whose scheduled PPU dots are delivered in end_cycle.
     phase_cycle_pending: bool,
     /// Global CPU cycle phase (get/put).
@@ -1038,6 +1050,42 @@ fn phase_stepping_gate(region: crate::clock::Region, requested: bool) -> bool {
     requested && region == crate::clock::Region::Ntsc
 }
 
+/// Cumulative PPU dots the phase-locked schedule has delivered by the end of
+/// CPU cycle `cycles`, with the origin moved by `origin` whole CPU cycles.
+///
+/// This is `floor((cycles + origin) * cpu_divider / ppu_divider)` clamped at
+/// zero: a negative origin means the PPU starts behind the CPU and the first
+/// cycle delivers fewer dots, which is exactly the whole-cycle residual the
+/// dot-phase comparison reports. Zero origin reproduces the measured model.
+fn scheduled_dots(cycles: u64, origin: i32, timing: Timing) -> u64 {
+    let signed = cycles as i64 + i64::from(origin);
+    let numerator = signed * i64::from(timing.cpu_divider);
+    if numerator <= 0 {
+        0
+    } else {
+        (numerator / i64::from(timing.ppu_divider)) as u64
+    }
+}
+
+/// Parses the diagnostic origin shift (`UNKO_PPU_ORIGIN_SHIFT`).
+///
+/// Unset, empty or non-integer values mean zero, so an accidental value can
+/// never perturb the default build. Only a PPU lag is representable: a
+/// positive value would need the PPU to start ahead of its power-on position,
+/// which re-origins the first frame, so it is clamped to zero. The magnitude is
+/// clamped to two cycles because the lever expresses a whole-cycle residual and
+/// anything larger would be a dot change in disguise.
+fn parse_phase_origin(value: Option<&str>) -> i32 {
+    let parsed = value
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    parsed.clamp(-2, 0)
+}
+
+fn phase_origin_requested() -> i32 {
+    parse_phase_origin(std::env::var("UNKO_PPU_ORIGIN_SHIFT").ok().as_deref())
+}
+
 impl System {
     /// Builds a system from an iNES image.
     ///
@@ -1144,6 +1192,11 @@ impl System {
         // `set_region`, so the split model is used for every other region even
         // when the environment requests the experiment.
         let phase_locked = phase_stepping_requested(timing.region);
+        let phase_origin = if phase_locked {
+            phase_origin_requested()
+        } else {
+            0
+        };
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
         let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
@@ -1244,7 +1297,8 @@ impl System {
             ppu_credit: 0,
             phase_locked,
             phase_cycles: 0,
-            phase_dots: 0,
+            phase_dots: scheduled_dots(0, phase_origin, timing),
+            phase_origin,
             phase_cycle_pending: false,
             phase: false,
             shift: [0; 2],
@@ -1726,8 +1780,7 @@ impl System {
             self.phase_locked = phase_locked;
             self.ppu.phase_locked = phase_locked;
             self.phase_cycles = self.cycle_count;
-            self.phase_dots = self.cycle_count * u64::from(self.timing.cpu_divider)
-                / u64::from(self.timing.ppu_divider);
+            self.phase_dots = scheduled_dots(self.cycle_count, self.phase_origin, self.timing);
             self.phase_cycle_pending = false;
         }
         self.set_sample_rate(self.audio_rate);
@@ -1754,8 +1807,7 @@ impl System {
     /// and Dendy (three dots) and repeats 3,3,3,3,4 on PAL.
     fn advance_scheduled_cycle(&mut self) {
         self.phase_cycles += 1;
-        let target = self.phase_cycles * u64::from(self.timing.cpu_divider)
-            / u64::from(self.timing.ppu_divider);
+        let target = scheduled_dots(self.phase_cycles, self.phase_origin, self.timing);
         let dots = target.saturating_sub(self.phase_dots) as u32;
         // The model's own arithmetic: once the fractional clocks are paid
         // off, no CPU cycle can contain more than four PPU dots (PAL's
@@ -6013,6 +6065,59 @@ mod tests {
                 "cycle {cycle}: cumulative dot schedule"
             );
         }
+    }
+
+    /// The origin shift is the whole-cycle residual the dot-phase comparison
+    /// reports. Behind the switch it must move the cumulative schedule by
+    /// exactly that many CPU cycles and change nothing else about the model.
+    #[test]
+    fn phase_origin_shift_moves_the_schedule_by_whole_cpu_cycles() {
+        let mut delivered = Vec::new();
+        for origin in [-1, 0] {
+            let mut locked = System::from_ines(&synthetic_nrom(0)).expect("load");
+            locked.ppu.end_warmup();
+            locked.ppu.scanline = 100;
+            locked.ppu.dot = 100;
+            locked.phase_locked = true;
+            locked.end_dots = 0;
+            locked.phase_cycle_pending = false;
+            locked.phase_origin = origin;
+            locked.phase_cycles = 0;
+            locked.phase_dots = scheduled_dots(0, origin, locked.timing);
+            for _ in 0..4u64 {
+                locked.begin_cycle(None, None);
+                locked.end_cycle();
+            }
+            let (cycles, dots) = locked.phase_schedule();
+            assert_eq!(cycles, 4);
+            // The cumulative relation is floor((c + origin) * 3), clamped at
+            // zero: the switch expresses the whole-cycle residual, not a dot.
+            assert_eq!(
+                dots,
+                scheduled_dots(4, origin, locked.timing),
+                "origin {origin}: cumulative dots follow floor((c + origin) * 3)"
+            );
+            delivered.push(dots);
+        }
+        // A one-cycle lag moves the whole schedule by three NTSC dots: the
+        // first cycle delivers nothing and the rest deliver three each.
+        assert_eq!(delivered, vec![9, 12]);
+    }
+
+    #[test]
+    fn phase_origin_parsing_defaults_to_zero() {
+        assert_eq!(parse_phase_origin(None), 0);
+        assert_eq!(parse_phase_origin(Some("")), 0);
+        assert_eq!(parse_phase_origin(Some("junk")), 0);
+        assert_eq!(parse_phase_origin(Some("0")), 0);
+        assert_eq!(parse_phase_origin(Some("-1")), -1);
+        // Only a PPU lag is representable: a lead would re-origin the first
+        // frame the event logs align on, so a positive value means zero.
+        assert_eq!(parse_phase_origin(Some("+1")), 0);
+        assert_eq!(parse_phase_origin(Some("7")), 0);
+        // The lever only expresses a whole-cycle residual; anything larger is
+        // a dot change in disguise and is clamped.
+        assert_eq!(parse_phase_origin(Some("-9")), -2);
     }
 
     /// A mapper-99 image whose PRG/RAM/stack area loops forever.
