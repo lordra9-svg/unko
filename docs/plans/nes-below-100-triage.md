@@ -4950,3 +4950,32 @@ Major League Baseball contents and Ai Sensei no Oshiete. `rerun_index.py`,
 its docstring and the README now default the alignment search to ±8;
 `--max-shift N` still overrides. The ledger and
 `docs/nes-accuracy-not-100.*` were regenerated from the re-measurement.
+
+## Iron Tank is the closed phase class, not a separate timing bug (2026-12-06)
+
+The USA and Europe dumps were traced frame by frame. Both are pure temporal drift: **every unko frame 30..119 is
+pixel-identical to some ares frame within ±2**, so no rendering difference exists.
+
+```
+USA screen changes (>=30)
+  unko  38 43 44 46 47 50 54 55 56 58 59 60
+  ares  37 43 46 48 49 52 54 55 56 59 60 61
+  delta  0 +1  0 -2 -2 -2 -2  0  0  0 -1 -1 -1   (mean 0.92)
+```
+
+First raw divergence: cycle 235,854 (frame ~7.9), in the same `$F854/$F858` wait loop; unko takes the NMI three
+cycles earlier. First NMI-count divergence: **ares misses the NMI at cycle 1,099,498 (frame 36)** because the game
+reads `$2002` at `(241,1)` and ares clears vblank before its dot-2 NMI assert, while unko reads at `(241,5)` after
+its dot-1 assert and services it.
+
+That missed NMI defers ares' frame-36 nametable/palette upload: unko writes `$2001=EA` at cycle 1,100,548 where
+ares writes the same bytes at 1,099,521 (a frame-boundary latch effect), and the framewise uploads then stay one
+frame apart in lockstep (~29,781 cycles). The visible change lands at ares index 37 vs unko 38.
+
+PAL shows the same family: change points unko `[44,48,53,57]` vs ares `[42,46,52,56]` under the `&0x3F` mask.
+
+**Conclusion: reject; the row is not a separate cause.** The mechanism is the same one-dot vblank/NMI ordering
+(unko flag+NMI at `(241,1)`; ares flag `(241,0)`, NMI `(241,2)`) interacting with the game's `$2002` poll and
+NMI-driven per-frame state machine - the phase class closed above. Fixing it requires the same redesigned
+CPU/PPU interleave with an explicit interrupt-poll point, not a dot tweak. The fail-before test for any future
+attempt is the 13-screen change sequence above. No emulator code was changed.
