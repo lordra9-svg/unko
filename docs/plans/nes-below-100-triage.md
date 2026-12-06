@@ -4931,3 +4931,22 @@ move, three of them purely from flat/tied curves, and the boundary cases
 the campaign adopts ±8, the flat-curve tie-break should be considered
 separately so `index_shift` does not become arbitrary; that is a policy
 change and was deliberately not made here.
+
+### Adoption (2026-12-05)
+
+The lead adopted ±8. The full campaign re-measured all 125 below-100 unique
+contents with the default model at `--max-shift 8`, propagating each result to
+the other rows that share its SHA-256. **16 unique contents cross to 100.000,
+none drop, and the below-100 count falls 125 -> 109.** The 16 are: Yoshi (USA),
+America Daitouryou Senkyo (Japan), Robin Hood - Prince of Thieves (USA) (Rev 1),
+Overlord (USA), Conquest of the Crystal Palace (USA), Hissatsu Shigoto Nin
+(Japan), Eliminator Boat Duel (World) (Evercade), Days of Thunder (USA),
+Tokoro-san no Mamoru mo Semeru mo (Japan), Major League Baseball (USA), Major
+League Baseball (USA) (Rev 1), Day Dreamin' Davey (USA), Dragon Quest III -
+Soshite Densetsu e... (Japan), Ghostbusters II (USA), Taito Chase H.Q. (Japan),
+and Ai Sensei no Oshiete - Watashi no Hoshi (Japan). That is the 12 rows the
+31-row audit already identified plus Conquest of the Crystal Palace, the two
+Major League Baseball contents and Ai Sensei no Oshiete. `rerun_index.py`,
+its docstring and the README now default the alignment search to ±8;
+`--max-shift N` still overrides. The ledger and
+`docs/nes-accuracy-not-100.*` were regenerated from the re-measurement.

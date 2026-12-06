@@ -42,7 +42,7 @@ but has the wrong cycle count is a failure.
 ### Commercial accuracy metric (ares palette index, 2026-11-28)
 
 Commercial titles are scored by `tools/ares-nes-accuracy/rerun_index.py` on the
-PPU's native 9-bit palette indices over frames 30..119, with the best `-3..3`
+PPU's native 9-bit palette indices over frames 30..119, with the best `-8..8`
 frame alignment (`video_pct`).
 
 Palette RAM has no hardware-defined power-on contents (NESdev, *PPU power up

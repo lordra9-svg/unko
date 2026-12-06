@@ -240,10 +240,10 @@ class TargetTitlesTests(unittest.TestCase):
 
 
 class ParseMaxShiftTests(unittest.TestCase):
-    def test_default_is_three_and_argv_is_untouched(self):
+    def test_default_is_eight_and_argv_is_untouched(self):
         argv = ['A', '--all']
         max_shift, rest = rerun_index.parse_max_shift(argv)
-        self.assertEqual(max_shift, 3)
+        self.assertEqual(max_shift, 8)
         self.assertEqual(rest, argv)
 
     def test_space_separated_value_is_consumed(self):
@@ -276,7 +276,7 @@ class IndexMetricsShiftWindowTests(unittest.TestCase):
             seq.extend(frame * 16 + x for x in range(pixels))
         return seq
 
-    def test_max_shift_widens_the_search_without_touching_the_default(self):
+    def test_default_is_the_wide_window_and_max_shift_overrides_it(self):
         pixels = 8
         with mock.patch.object(rerun_index, 'PIXELS', pixels):
             ours = self._frames(12, pixels)
@@ -287,12 +287,13 @@ class IndexMetricsShiftWindowTests(unittest.TestCase):
                 ours, ref, start=0, end=12, max_shift=3)
             wide = rerun_index.index_metrics(
                 ours, ref, start=0, end=12, max_shift=8)
-        # The historical +/-3 window cannot see the +5 alignment.
-        self.assertEqual(default['index_shift'], narrow['index_shift'])
-        self.assertLess(default['video_pct'], 100.0)
-        # Widening to +/-8 does, and finds the exact +5 offset.
-        self.assertEqual(wide['index_shift'], 5)
-        self.assertEqual(wide['video_pct'], 100.0)
+        # The default is now the +/-8 window, so it finds the exact +5 offset.
+        self.assertEqual(default['index_shift'], 5)
+        self.assertEqual(default['video_pct'], 100.0)
+        self.assertEqual(default, wide)
+        # A narrower override still cannot see the +5 alignment.
+        self.assertNotEqual(narrow['index_shift'], 5)
+        self.assertLess(narrow['video_pct'], 100.0)
 
 
 if __name__ == '__main__':

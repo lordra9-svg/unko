@@ -33,11 +33,11 @@ python3 tools/ares-nes-accuracy/rerun_index.py A --all    # every A record
 It upserts records in `compatibility/accuracy-ares.jsonl`, runs 120 frames, and
 records:
 
-- `video_pct` - mean per-pixel index agreement, frames 30+, best `-3..3`
-  alignment (the primary score). `--max-shift N` widens that search to
-  `-N..N`; the default stays 3, so a run without the option records exactly
-  what it did before. The 2026-12-05 `--max-shift 8` audit wrote its per-row
-  evidence to `/var/home/Lordra/.cache/accuracy-evidence/shift-cap-audit-20261205.jsonl`
+- `video_pct` - mean per-pixel index agreement, frames 30+, best `-8..8`
+  alignment (the primary score; the default was widened from 3 on
+  2026-12-05). `--max-shift N` overrides that search to `-N..N`. The
+  2026-12-05 `--max-shift 8` audit wrote its per-row evidence to
+  `/var/home/Lordra/.cache/accuracy-evidence/shift-cap-audit-20261205.jsonl`
 - `final_video_pct` - last-frame agreement
 - `frame_seq_pct` - fraction of frames whose index hashes are byte-identical
 - `excluded_frames` - frames removed from the score because both engines
@@ -59,7 +59,7 @@ that is always scored. An equal-uniform frame is scored normally (100), and a
 differing uniform frame after the run is scored (a miss), not excluded. Because
 an excluded frame can only have contributed zero matching pixels, removing it
 from the numerator and denominator can only raise the score: the metric is
-monotonic. The rule is applied per aligned frame inside the `-3..3` shift search,
+monotonic. The rule is applied per aligned frame inside the `-8..8` shift search,
 so best-shift selection uses it too. If only one engine is uniform the frame is
 scored normally and contributes 0 when the pixels disagree, so a real divergence
 cannot be hidden. A title whose whole scoring range is excluded reports

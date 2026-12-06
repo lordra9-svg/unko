@@ -192,7 +192,7 @@ def main():
         '',
         'Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frames. RustyNES remains secondary.',
         '',
-        '**Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.',
+        '**Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`), with the best alignment searched over ±8 frames; records not yet revisited keep their historical steady-geometry or final-frame value.',
         '',
         '**ares-outlier (PAL, 2026-12-05):** one of the two reclassification rules. A PAL row is reclassified when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. '
         f'This rule reclassified **{len(reclassified)}** measured rows.',
