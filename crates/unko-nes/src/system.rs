@@ -1017,6 +1017,27 @@ struct Dma {
     dmc_state: u8,
 }
 
+/// Whether the opt-in phase-locked stepper applies to `region`.
+///
+/// The experiment is NTSC-only: its event dots and odd-frame sample are
+/// calibrated to the RP2C02. PAL and Dendy always take the historical split
+/// model, matching `main` byte-for-byte even when the environment asks for
+/// the experiment. Kept as a pure predicate so the region gate is testable
+/// without mutating process-wide environment variables.
+fn phase_stepping_requested(region: crate::clock::Region) -> bool {
+    phase_stepping_gate(
+        region,
+        std::env::var_os("UNKO_PPU_STEPPING")
+            .is_some_and(|value| value.to_str() == Some("phase-locked")),
+    )
+}
+
+/// The region half of the gate, separated from the environment read so the
+/// NTSC-only rule is unit-testable without touching process-wide state.
+fn phase_stepping_gate(region: crate::clock::Region, requested: bool) -> bool {
+    requested && region == crate::clock::Region::Ntsc
+}
+
 impl System {
     /// Builds a system from an iNES image.
     ///
@@ -1116,8 +1137,13 @@ impl System {
     }
 
     fn build_traced(cart: Cartridge, timing: Timing, bus_trace: Option<Box<dyn Write>>) -> Self {
-        let phase_locked = std::env::var_os("UNKO_PPU_STEPPING")
-            .is_some_and(|value| value.to_str() == Some("phase-locked"));
+        // The phase-locked stepper is an NTSC-only experiment: its event dots
+        // and odd-frame sample are calibrated to the RP2C02 schedule, and the
+        // PAL/Dendy regressions in the full ledger come from applying them to
+        // RP2C07/UA6538. The region gate is applied here *and* in
+        // `set_region`, so the split model is used for every other region even
+        // when the environment requests the experiment.
+        let phase_locked = phase_stepping_requested(timing.region);
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
         let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
@@ -1690,6 +1716,20 @@ impl System {
         self.timing = Timing::for_region(region);
         self.ppu.timing = self.timing;
         self.ppu_credit = 0;
+        // Keep the NTSC-only gate true across a runtime region change: a
+        // caller that builds an NTSC image and then selects PAL (or the
+        // reverse) must not leave the phase-locked stepper enabled on the
+        // wrong region. When the mode changes, reseed the schedule counters
+        // from the current CPU cycle so the cumulative relation still holds.
+        let phase_locked = phase_stepping_requested(region);
+        if phase_locked != self.phase_locked {
+            self.phase_locked = phase_locked;
+            self.ppu.phase_locked = phase_locked;
+            self.phase_cycles = self.cycle_count;
+            self.phase_dots = self.cycle_count * u64::from(self.timing.cpu_divider)
+                / u64::from(self.timing.ppu_divider);
+            self.phase_cycle_pending = false;
+        }
         self.set_sample_rate(self.audio_rate);
     }
 
@@ -5258,6 +5298,20 @@ mod tests {
             System::from_ines_traced_timed(&rom, Timing::PAL, Box::new(Vec::new())).expect("load");
         assert_eq!(traced.timing(), Timing::PAL);
         assert_eq!(traced.ppu.timing, Timing::PAL);
+    }
+
+    #[test]
+    fn phase_stepping_is_ntsc_only() {
+        use crate::clock::Region;
+        // The switch may request the experiment on any region, but only NTSC
+        // may take it: PAL and Dendy keep the split model byte-identical to
+        // `main` (the 35 PAL ledger regressions came from ignoring this).
+        assert!(phase_stepping_gate(Region::Ntsc, true));
+        assert!(!phase_stepping_gate(Region::Pal, true));
+        assert!(!phase_stepping_gate(Region::Dendy, true));
+        assert!(!phase_stepping_gate(Region::Ntsc, false));
+        assert!(!phase_stepping_gate(Region::Pal, false));
+        assert!(!phase_stepping_gate(Region::Dendy, false));
     }
 
     #[test]
