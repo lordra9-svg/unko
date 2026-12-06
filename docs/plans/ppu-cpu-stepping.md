@@ -371,3 +371,41 @@ then a re-measure of Snake Rattle and a re-capture of the Fuzzical baseline agai
 Evidence: `/var/home/Lordra/.cache/accuracy-evidence/phase-arbitration-20261206.jsonl` (eight JSONL
 records: measured scores, pairwise engine scores, phase-vs-main pixel sets with coordinates, and the
 Great Tank cadence/emphasis table).
+
+## Flag-set ordering fix: Great Tank and Snake are fixed, but the phase gains are coupled to the same race (2026-12-06)
+
+The ordering fix (`exp/phase-flagdot`, `d56bd6af`) sets the vblank hold at `(vbs-1, 340)`, copies it to the
+flag at `(vbs, 0)` before the dot-0 bus access, asserts NMI at dot 2, mirrors the clear at `(L-2,340)/(L-1,0)`,
+and moves the phase-locked pre-render clear to the wrap. It is **gate-green in both modes** (31 ROMs, 555 lib,
+workspace, clippy x2, fmt, no-default; DMC test passes) and default-byte-identical.
+
+### Result against main (47 rows measured: 15 phase gains, 24 controls, 8 former drops)
+
+```
+fixed       Great Tank x2 90.03 -> 100.000
+            Snake Rattle n Roll 99.63 -> 100.000
+            Hissatsu Shigoto Nin 99.9997 -> 100.000
+            Fuzzical, Al Unser, Idol Hakkenden, Street Fighter 2010 -> 99.9995..99.9999 (1-5 px)
+gains       Hana no Star Kaidou, Zoids x2, Indiana Jones (Taito)  99.9999 -> 100
+            (4 rows)
+lost gains  Dynamite Bowl x2  100 -> 96.45 / 93.91 (back to main)
+            BTTF II & III     100 -> 98.77 (back to main)
+            Battletoads-DD    100 -> 99.91 (back to main)
+controls    24/24 at 100.000
+net         +4 gains, -4 drops of 1-5 px, 0 net rows
+```
+
+The four remaining drops are 1-5 pixel differences (Al Unser 5 px, Fuzzical/SF2010 2 px, Idol 1 px), not the
+severe cadence regression.
+
+### Why
+
+The same dot-0 `$2002` behaviour that lets Great Tank's poll see the flag is what produced the phase model's
+Dynamite Bowl/BTTF/Battletoads gains. Making the flag visible at dot 0 fixes the cadence and removes the gains;
+leaving it invisible keeps the gains and breaks the cadence. They are two sides of one ordering decision, not
+independent bugs.
+
+So neither variant is enableable under "no perfect row may drop": the old NTSC model is +15/-8 with two severe
+drops, and this one is net zero with four 1-5 px drops. Closing the phase model here. The only remaining route
+is a deeper scheduler model that reproduces both behaviours via the NMI assert's absolute CPU-cycle position —
+a stepper redesign, not a dot tweak. The branch stays unmerged and off.
