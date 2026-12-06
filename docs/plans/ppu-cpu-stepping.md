@@ -264,3 +264,110 @@ So the NTSC model is net +7 rows (109 -> 102) but violates "no perfect row may d
 Snake Rattle n Roll. Enabling it requires deciding whether ares' dot-0 read or the hardware race is right, or
 arbitrating Great Tank against Mesen/FCEUX/Mednafen under the phase model. Until then the branch stays
 unmerged and off by default.
+## Four-oracle arbitration of the eight NTSC drops (2026-12-06)
+
+Measurement only: `main` is `685787db`, the phase model is `exp/phase-ntsc` (`3198c52a`, NTSC gate
+active), and no ledger value or score was changed. Branch `measure/phase-arbitration`, release binary
+`/var/home/Lordra/.cache/arbphase/release/unko`, `UNKO_PPU_STEPPING=phase-locked`. Each row was captured
+for 128 frames against ares, Mesen 2, FCEUX 2.8 and Mednafen 1.32.1 and scored with the campaign
+comparator (`rerun_index`/`mesen_compare` method): **primary global +/-8 over absolute trace frame
+numbers** (uniform-prefix exclusion, unko frames 30..119), **secondary per-frame +/-8 cross-check**,
+Mednafen per-frame +/-8 RGB. The phase-on ares numbers reproduce the gate session exactly
+(Great Tank 90.0259, Snake Rattle 99.6280, 99.9997-99.9999 for the rest).
+
+The eight rows are seven games: the two Great Tank dumps render identically. The table also carries
+the **same binary with the switch off** (`main` byte-for-byte in the tested cases) to separate a
+phase effect from a stale oracle baseline.
+
+| Title | main vs ares | phase ares global (shift) | phase ares per-frame | Mesen global (shift) | FCEUX global (shift) | Mednafen | verdict |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Great Tank (Japan) | 100.0000 (-1) | **90.0259** (-1) | 100.0000 (90/90 exact) | 89.0280 (-4) | 84.8841 (-3) | 100.0000 | cadence regression |
+| Great Tank (SNK 40th) | 100.0000 (-1) | **90.0259** (-1) | 100.0000 (90/90 exact) | 89.0280 (-4) | 84.8841 (-3) | 100.0000 | cadence regression |
+| Snake Rattle n Roll (USA) | 100.0000 (-1) | **99.6280** (-2) | 99.6520 | 99.6164 (-2) | 99.6142 (0) | 99.6402 | real divergence |
+| Fuzzical Fighter (Japan) | **99.9998** (-1) | 99.9998 (-1) | 99.9998 | 99.9998 | 99.9998 | 99.9998 | baseline drift |
+| Al Unser Jr. Turbo Racing (USA) | 100.0000 (-1) | 99.9999 (-2) | 99.9999 | 99.9999 (-2) | 99.9988 (0) | 99.9999 | real, 5 px |
+| Idol Hakkenden (Japan) | 100.0000 (-1) | 99.9999 (-1) | 99.9999 | 99.9999 (-1) | 99.9999 (+1) | 99.9998 | real, 8 px |
+| Street Fighter 2010 (USA) | 100.0000 (+0) | 99.9999 (-1) | 99.9999 | 99.9999 (-2) | 99.9999 (0) | 99.9999 | real, 6 px |
+| Hissatsu Shigoto Nin (Japan) | 100.0000 (-5) | 99.9997 (-5) | 100.0000 | 99.9997 (+2) | 99.9513 (+8) | 100.0000 | alignment boundary |
+
+**Answer: ares is the outlier on none of the eight rows.** The drops split into four classes, and the
+two-engine rule does not identify an ares artefact on any of them. On the five rows where two or more
+independent engines reach 99.9, ares is also >=99.9 and the engines agree with ares on the differing
+pixels; on the two large rows no two independent engines reach 99.9. The pixel work:
+
+### Great Tank: real cadence regression, not an ares artefact
+
+The flash is a full-screen emphasis applied to the whole frame. The rendered index is `0x0F` (no
+emphasis) <-> `0xCF` (emphasis bits 5+6, i.e. `$2001` emphasis = 3) on all 61,440 pixels; the recorded
+last `$2001` write is `0x0A` <-> `0xEA`. Per-frame emphasis (own frame numbers, frames 36-59):
+
+```
+phase-on  1111111 000 1111 0000 11 00 11 00
+ares      111111 00 11 00 11 00 1111 0000
+Mesen     . . . . 1 . . 1 1 1 1 . . 1 1 . . 1 1 . . . (0xFF on emphasised non-black only)
+FCEUX     . . . . . . 1 . . . 1 1 . . 1 1 . . . . 1 1 1 1
+```
+
+Mesen and FCEUX have no emphasis entries in their RGB->index tables: an emphasised non-black pixel is
+written `0xFF` and an emphasised black pixel is written as base black, so their 0xFF counts are only a
+lower bound and they cannot score the emphasis bits. Mednafen renders emphasis in RGB.
+
+**The global 90.0259 is real but it is a frame-cadence change, and the per-frame 100 hides it.** At
+per-frame +/-8 the phase capture is pixel-identical to ares on all 90 scored frames (90/90 exact); the
+screens are the same, but they are shown on different frames. Emphasis-invariant non-black screen-run
+boundaries for frames 30-70:
+
+```
+ares      41 45 49 53
+Mednafen  40 45 49 55
+main      42 46 50 54   (ares + 1)
+phase-on  42 47 55 59   (1-6 frames behind)
+```
+
+Two independent engines (ares and Mednafen) share the faster cadence; the phase model falls behind by
+up to six frames by the fourth screen. The `$2002` race is not merely an oracle artefact: it changes how
+long the game holds each flash screen. The candidate dot-0 `$2002` fix should be evaluated with this
+cadence in mind, not only with the pixel score.
+
+### The six remaining rows
+
+- **Snake Rattle n Roll: real divergence, and ares was the outlier on main.** Phase-on differs from ares
+  on 20,568 px over all 90 scored frames (~200-267 px/frame; unko draws `0x0F` where ares draws `0x08`/
+  `0x28`/`0x38`, a sprite edge). But main is 100.0000 vs ares and only 99.6394/99.6370/99.6754 vs Mesen/
+  FCEUX/Mednafen, so the 100 baseline was an ares-only match. Phase-on lands at the multi-engine
+  consensus (~99.61-99.64 vs all four). No engine reaches 99.9, so this is a genuine multi-engine
+  divergence, not an ares artefact of the phase drop.
+- **Fuzzical Fighter: not a phase drop at all.** The switch-off binary also scores 99.9998 against the
+  current four captures, at different pixels (12 px at frames 53/73/75) from the phase capture (10 px at
+  37/49/93/97/101). The ledger's 100 was tested 2026-12-02; the local ares binary is dated 2026-12-05.
+  The recorded 100 predates the current oracle build. This row should be removed from the drop list, not
+  attributed to the phase model.
+- **Al Unser Jr. (5 px), Idol Hakkenden (8 px), Street Fighter 2010 (6 px): real but sub-0.1%.** In each
+  case ares, Mesen and Mednafen agree with each other on the reference value at the differing pixels and
+  the phase capture is the only one that differs (frame 116 x250-254, frame 72 x240-247, frame 51
+  x105-111). These are one-frame sprite-edge differences. They are real unko changes at the 99.9999
+  level, not ares artefacts, and are far above the 99.9 bar in both directions.
+- **Hissatsu Shigoto Nin: alignment boundary, not a rendering difference.** The 15 px (frame 113) exist
+  only at the global shift -5; per-frame ares and Mesen are 100.0000. FCEUX's 99.9513 is present on main
+  too (99.9516) and is a separate pre-existing oracle difference. Not a phase regression.
+
+### Implication for enabling the NTSC model
+
+The gate's "8 drops" overstates the risk and misattributes most of it:
+
+- **2 rows (Great Tank x2)** are a real cadence regression that the global metric reports correctly and
+  the per-frame metric masks. This is the row the dot-0 `$2002` decision has to settle.
+- **1 row (Snake Rattle)** is a real divergence from all four engines, but ares was the outlier on main,
+  so the 100 -> 99.63 drop is the loss of an ares-only match.
+- **3 rows (Al Unser, Idol, Street Fighter)** are 5-8 px on one frame: real, negligible.
+- **1 row (Hissatsu)** is a global-alignment boundary.
+- **1 row (Fuzzical)** is a stale oracle baseline, not a phase effect.
+
+No row is reclassifiable as an ares artefact under the campaign rule. The NTSC model should stay off:
+the two real findings (Great Tank cadence, Snake Rattle divergence) are exactly what the gate exists to
+catch, and neither is explained by the oracle. The next step is the dot-0 `$2002` decision on Great Tank,
+then a re-measure of Snake Rattle and a re-capture of the Fuzzical baseline against the current ares.
+
+Evidence: `/var/home/Lordra/.cache/accuracy-evidence/phase-arbitration-20261206.jsonl` (eight JSONL
+records: measured scores, pairwise engine scores, phase-vs-main pixel sets with coordinates, and the
+Great Tank cadence/emphasis table).
