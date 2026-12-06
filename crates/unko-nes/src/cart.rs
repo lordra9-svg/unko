@@ -32766,6 +32766,15 @@ impl Mapper for Taito33 {
     fn number(&self) -> u16 {
         33
     }
+
+    /// TC0190 CHR registers are `$8002`/`$8003` (2 KiB windows) and
+    /// `$A000`-`$A003` (1 KiB windows). A write there must refresh the PPU's
+    /// pattern window immediately: games switch banks mid-frame to draw a
+    /// split screen, and waiting for the per-frame sync draws the second band
+    /// with the previous bank set.
+    fn chr_mapping_write(&self, address: u16) -> bool {
+        matches!(address & 0xA003, 0x8002 | 0x8003 | 0xA000..=0xA003)
+    }
 }
 
 /// Konami VRC1 (mapper 75): three 8 KiB PRG banks, two 4 KiB CHR banks with
