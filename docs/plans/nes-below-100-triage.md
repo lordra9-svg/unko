@@ -5038,3 +5038,26 @@ Wolf, Power Blazer, Takeshi no Sengoku Fuuunji all 100.000; Bakushou 1 99.7828 a
 and 24 controls across mappers 0/1/2/3/4/7/9/66 are all 100.000. Gate green (31-ROM, workspace, clippy x2,
 fmt, no-default). Do not extend `chr_mapping_write` to Taito48 without separate evidence.
 The row stays below 100 on the 2 px residual; that is a separate follow-up, not this mechanism.
+
+## Bakushou 2 residual: the 2 px is the closed poll-phase class (2026-12-06)
+
+After the mapper-33 fix the row is 99.9989 (76/119 frames identical). The residual is **2 px on 40 frames**, and
+every one is at **row 127, columns 253-254** - the rightmost two pixels of the last background tile of that
+scanline. There is no scattered difference and no sprite/OAM/attribute involvement.
+
+Mechanism, from both engines' probes:
+
+- line 127 has `ctrl=0x88`, background base `$0000`; the last tile (x=248..255) is id 0, `fine_y=7`, CHR
+  `$0007/$000F`, fetched by unko at dot 237 (low) and 239 (high);
+- the game polls `$2002` for sprite-0 hit in a 9-cycle loop, then does `STA $8002` (PC `$EC91`);
+- old bank `$4D` fetches `00/00` (blank), new bank `$40` fetches `06/06` (nonzero only at tile offsets 5,6 =
+  x 253,254), and `00/06` appears when the write lands between dots 237 and 239;
+- the sprite-0 hit itself is identical (unko x=124, dot 125; ares consistent with the same x);
+- the **poll-loop phase** differs by ~7 dots: unko reads at x=19,46,73,100,127; ares at 12,39,66,93,120,147.
+  Unko's x=127 read catches the hit; ares' x=120 misses and the next read is x=147, so the write lands on the
+  other side of the fetch boundary. The CPU write cycles themselves are ~7 cycles apart (282532 vs 282539).
+
+So the mapper fix is correct and complete; the residual is the CPU/PPU poll-phase class already closed above
+(the same vblank/`$2002` ordering family as Iron Tank). It is **not bounded**: closing it requires the
+interleave/vblank-read phase change that moves many rows and needs the full phase control set. No emulator code
+was changed for it; the row stays at 99.9989.
