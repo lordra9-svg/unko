@@ -409,3 +409,34 @@ So neither variant is enableable under "no perfect row may drop": the old NTSC m
 drops, and this one is net zero with four 1-5 px drops. Closing the phase model here. The only remaining route
 is a deeper scheduler model that reproduces both behaviours via the NMI assert's absolute CPU-cycle position —
 a stepper redesign, not a dot tweak. The branch stays unmerged and off.
+## Whole-cycle origin shift: phase 0 is reachable, but it is the coupling (2026-12-06)
+
+`exp/phase-origin` (`942cf6d1`) adds `UNKO_PPU_ORIGIN_SHIFT` (clamped -2..=0, read only when the NTSC
+phase-locked gate is on) and computes the schedule from `floor((cycles + origin) * cpu_divider / ppu_divider)`.
+With `-1` the event phase goes from +3 to **0** on every class (SMB and SMB3; `read2002` modal 0), and the
+lever is real (cycle counts and frame hashes move).
+
+**Gate: green.** 12/12 `vbl_nmi`, 31-ROM table, 19 sprite (only `spr_overflow_emulator`), MMC3 65/65,
+557 lib, workspace, clippy x2, fmt, no-default; default byte-identical.
+
+**Scores (origin 0 -> -1, `--max-shift 8`):**
+
+```
+Great Tank (Japan)               100.000 -> 98.830   lost
+Snake Rattle n Roll              100.000 -> 99.630   lost
+Dynamite Bowl (Japan) (En)(Rev1)  93.911 -> 100.000  gained
+Dynamite Bowl (Japan)             96.454 -> 100.000  gained
+BTTF II & III                     98.771 -> 100.000  gained
+Battletoads-Double Dragon         99.913 ->  99.913  no gain
+24 controls                      100.000 -> 100.000  unchanged
+```
+
+This is the old phase-model trade exactly: the whole-cycle origin is the **same coupling** as the dot-0 flag
+decision. An origin of 0 keeps Great Tank and Snake but loses the Dynamite Bowl/BTTF gains; an origin of -1
+does the reverse. There is no single value that reproduces both, and no dot/window/origin tweak can.
+
+**Final closure of the phase model.** Reproducing both behaviours requires decoupling the CPU's interrupt
+sampling from the PPU flag-read ordering — a redesigned per-cycle CPU/PPU interleave (ares-style scheduler
+with the interrupt poll point modelled explicitly), not another offset. The experiment branches
+(`exp/phase-ntsc`, `exp/phase-flagdot`, `exp/phase-origin`) stay unmerged and off. Main remains at ±8, 109
+below 100.
