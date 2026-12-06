@@ -1,0 +1,181 @@
+# CPU/PPU interleave: the interrupt poll tick and the frame-parity bug (2026-12-06)
+
+Base: `exp/phase-origin` (`942cf6d1`), event phase 0, origin `-1`, gate green, Dynamite Bowl
+x2 = 100.000, BTTF = 100, Great Tank = 98.830, Snake = 99.630. The question for this phase was
+*when the CPU samples the NMI line relative to the PPU's dot-2 assert* - the interrupt-poll tick.
+
+**Result: the poll tick already matches ares. The remaining one-dot error was the odd-frame
+pre-render skip running on the wrong frame parity.** Fixing the parity makes the CPU/PPU dot
+phase zero on every `$2002` read, restores Great Tank to 100.000, and keeps Dynamite Bowl at
+100.000.
+
+## 1. The ares tick model
+
+ares' master clock is `6 x colorburst` = 21.477 MHz (ares/fc/system/system.cpp:57). Both the CPU
+and PPU threads are created on that clock with integer dividers (ares/fc/cpu/cpu.hpp:21,
+ares/fc/ppu/ppu.hpp:24):
+
+| unit | ares rate | ticks |
+|---|---|---|
+| CPU cycle | `cpuDivider = 12` master ticks | 1.789 MHz |
+| PPU dot | `raster.clockDivider = 4` master ticks | 5.369 MHz |
+| dots per CPU cycle | 12 / 4 | 3 (exact on NTSC) |
+
+`CPU::step` advances by `rate()` and synchronizes (ares/fc/cpu/cpu.cpp:127). `CPU::main`
+executes a whole instruction; every bus access is `step(rate())` **after** the access
+(ares/fc/cpu/timing.cpp:1-16). The PPU loop processes one dot, then `Thread::step(rate())`, then
+`Thread::synchronize(cpu)` (ares/fc/ppu/ppu.cpp:186-212).
+
+Scheduler order at a CPU cycle boundary: the PPU is synchronized up to the CPU clock, so when the
+CPU performs the access at clock `T = 12n` the PPU has already run the dot at `4k = T` (the CPU
+runs in the same wall tick immediately after the dot event). The access is therefore observed
+*after* dot `D = T/4`'s logic, and the event log records `x = D` as the last processed dot. This is
+what ares' own log shows at `(241,2)`: `nmi_assert` is written before the `$2002` read at the same
+`(c,x)`.
+
+PPU events (ares/fc/ppu/ppu.cpp:193-207):
+
+| event | tick |
+|---|---|
+| vblank hold set | `(vbs-1, 340)` |
+| hold copied to the visible flag | `(vbs, 0)` |
+| NMI line evaluated from `nmiEnable && nmiFlag` | `(vbs, 2)` |
+| hold cleared / flag copied | `(L-1, 340)` then `(L-1, 0)` |
+| NMI line released | `(L-1, 2)` |
+| odd-frame pre-render dot skipped | `field == 1 && rendering`, applied at `(L-1, 340)` (ares/fc/ppu/render.cpp:240-256) |
+
+### Interrupt poll tick
+
+`MOS6502` marks the last cycle of every instruction with `L`, which expands to `lastCycle()`
+*inside the instruction body, before the final bus access* (ares/component/processor/mos6502/
+instruction.cpp, instructions.cpp:9-24). `CPU::lastCycle` latches
+`interruptPending = irqPending() | nmiPending` (ares/fc/cpu/timing.cpp:20-31), and `CPU::main`
+consumes `interruptPending` at the top of the next call - i.e. at the instruction boundary
+(ares/fc/cpu/cpu.cpp:57-79).
+
+So ares samples the NMI **as of the penultimate cycle's end / the start of the final cycle**, and
+the NMI edge itself is latched by `CPU::nmiLine` when the PPU evaluates dot 2, independent of the
+poll. Taken in-page branches defer the IRQ one instruction but still poll the NMI
+(`delayIrq()`, algorithms.cpp:100-118).
+
+## 2. unko's phase model against that
+
+- `System::begin_cycle` increments the cycle counter; the CPU bus access runs there.
+- `System::end_cycle` calls `advance_scheduled_cycle`, which delivers
+  `floor((N + origin) * cpu_divider / ppu_divider)` cumulative dots (origin `-1` = the measured
+  whole-cycle residual). The access is therefore at the start of the cycle, before that cycle's
+  three dots - the same place as ares' access.
+- `Cpu::sample_cycle` runs after `end_cycle`, i.e. after the cycle's dots; it edge-detects
+  `bus.nmi_line()` into the sticky `nmi_latched`.
+- `Cpu::step` takes the NMI when `prev_latched` was set - the latch as of the **penultimate**
+  cycle's sample, which is the start of the final cycle.
+
+That is the same tick as ares' `lastCycle()`. The poll point is **not** one tick off; no
+`UNKO_CPU_PPU_POLL` variant was needed.
+
+### What was actually one tick off: the odd-frame skip parity
+
+ares skips the pre-render line's dot 340 when `io.field == 1`; `io.field` starts at 0 on the first
+frame after power. unko's completed-frame counter is one ahead of `io.field` (the documented
+`unko FRAME = ares FRAME + 1` offset: the reset sequence completes the power-on frame before the
+first traced frame), but the skip tested the **odd label**:
+
+    ares:  skip when field  == 1       (physical frames 1, 3, 5 ...)
+    unko:  skip when frames & 1 == 1   -> physical frames 0, 2, 4 ...  (one frame late)
+
+The engines therefore made the pre-render line one dot shorter on *opposite* frames. Because
+`341*262 = 89342` is not divisible by 3, losing that dot shifts the CPU/PPU phase by one dot; the
+error alternates 0 / -1 across frames and disappears whenever rendering is off.
+
+Consequence in `$2002` polling: the CPU access lands one dot earlier (dot 339 instead of 340) on the
+`vbs-1` line, before the dot-340 `nmiHold := 1`. A `$2002` read there does not clear the hold, the
+vblank flag is set at `(vbs,0)`, the NMI is asserted at dot 2, and the game takes an NMI ares
+suppresses.
+
+## 3. Evidence
+
+### 3.1 First instruction-level divergence (cycle traces)
+
+`unko trace --cycle-trace` vs `ARES_CYCLE_TRACE`, Great Tank (Japan), 60 frames, phase-locked /
+origin -1. The streams are **PC- and cycle-identical for 373,323 instructions** up to
+instruction 373,324:
+
+    index    ares_cycle  unko_cycle  ares  unko
+    373321   1039933     1039933     C44C  C44C
+    373322   1039937     1039937     C44F  C44F
+    373323   1039940     1039940     C44C  C44C
+    373324   1039944     1039947     C44F  C21D   <- first divergence
+
+`$C44C: AD 02 20  LDA $2002` / `$C44F: 10 FB  BPL $C44C` is the vblank poll loop. ares branches
+back and keeps polling; unko takes the NMI and enters the handler at `$C21D`. There is no missing
+or extra CPU cycle before it: the divergence is the interrupt *decision*, not a cycle count.
+
+### 3.2 The decision is the frame parity
+
+PPU event logs at the frame boundary:
+
+    c=1012542  ares  f=33 (261,337) odd_sample rendering=1 skip=1 field=1  -> odd_skip
+    c=1012542  unko  f=34 (261,337) odd_sample rendering=1 frame_odd=0     -> no skip
+
+so ares skipped dot 340 and unko did not. At the poll:
+
+    ares  (240,340) read2002 d=00  -> hold cleared -> (241,0) vblank_clear -> no nmi_assert
+    unko  (240,339) read2002 d=00  -> hold stands  -> (241,0) vblank_set   -> (241,2) nmi_assert
+
+After the parity fix every `read2002` pair has dot offset 0:
+
+| Great Tank read2002 pairs keyed by CPU cycle | before fix | after fix |
+|---|---:|---:|
+| dot offset +0 | 28,230 | **53,730 (all)** |
+| dot offset -1 | 8,751 | 0 |
+| dot offset +340 (line wrap) | 26 | 0 |
+
+and the streams at the divergence now agree: `(241,2) nmi_assert` then `read2002 d=80` in both
+engines.
+
+### 3.3 The `$2002`-at-`(vbs,2)` re-assert is correct
+
+The earlier observation "ares suppresses the NMI, unko re-asserts it" was the parity bug, not the
+re-assert. ares' own log for Dynamite Bowl at `c=1307957`:
+
+    nmi_assert vblank_set
+    read2002 d=80
+    vblank_clear reason=read2002
+    nmi_release reason=read2002
+
+The dot-2 evaluation runs before the `$2002` read at the same dot (the access is after the dot's
+logic), the read clears the flag, and the edge stays latched. unko's `nmi_release_pending` /
+dot-5 release reproduces exactly that, so it stays.
+
+## 4. Variant matrix
+
+| variant | gate | phase | Dynamite Bowl (Rev 1) | Great Tank | decision |
+|---|---|---|---|---|---|
+| baseline, origin -1 | green | 0 (mean; 0/-1 dither by frame) | 100.000 | 98.830 | reject |
+| poll at the final-cycle tick | not built | - | - | - | not needed: poll already matches ares |
+| remove the `(vbs,2)` re-assert | not built | - | - | - | refuted by ares' own event order |
+| **odd skip on ares' field parity** | green: 12/12 `vbl_nmi`, 558 lib tests, workspace, both clippy, fmt, no-default | **0 on every read** | **100.000** | **100.000** | **keep** |
+
+`CONTROLS_RESULT`
+
+## 5. Change
+
+`crates/unko-nes/src/ppu.rs`: under the phase-locked stepper only, skip the pre-render dot when
+`frames & 1 == 0` (unko's label for ares' `field == 1`). The default 2-before/rest-after stepper
+keeps its calibrated odd label and is byte-identical. Regression test
+`phase_locked_odd_skip_uses_the_ares_field_parity` fails on the old condition and passes on the
+new one.
+
+Why gated: the default split is calibrated against the blargg suite with its own dot offsets; this
+experiment changes only the phase-locked schedule. Whether the default path should also use the
+ares parity is a separate decision with its own full-ROM measurement.
+
+## 6. Risks / open items
+
+- The parity change touches every rendered frame of every title under the switch, so the control
+  set is the real gate, not the two anchors.
+- PAL/Dendy: the phase-locked stepper is NTSC-only (`phase_stepping_gate`), so this change cannot
+  reach PAL; the 35 PAL regressions of the phase model are untouched.
+- The frame-label offset (`unko FRAME = ares FRAME + 1`) is load-bearing here. If the reset
+  sequence ever stops consuming the power-on frame, this parity rule becomes wrong. The regression
+  test pins the relationship for the phase-locked model.
