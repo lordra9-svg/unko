@@ -174,3 +174,52 @@ pin mode-aware. Do not retry the same commit without them — it fails the same 
 
 The branch is kept at `036dac8b` for that follow-up. The switch stays off by default; nothing was merged and no
 accuracy row moved.
+## Stage C full-ledger result: the phase model is net-negative as a default (2026-12-05)
+
+The gate-green phase model (`exp/phase-campaign`, cherry-picked onto main `3d7a4b58`) was revalidated
+against all 2,652 unique measured contents with `UNKO_PPU_STEPPING=phase-locked` and the corrected ±8
+alignment. Every row was re-measured; the eight shard ledgers were merged by SHA-256.
+
+**Result: 27 rows move below-100 -> 100.000, 42 rows move 100.000 -> below. Net below-100: 125 -> 140.**
+The model is rejected as a default.
+
+### Gains (27, all NTSC)
+
+```
+Dynamite Bowl (Japan) (En) (Rev 1)   93.17 -> 100.000
+Dynamite Bowl (Japan)                94.51 -> 100.000
+Back to the Future Part II & III     95.27 -> 100.000
+Yoshi (USA)                          95.81 -> 100.000
+America Daitouryou Senkyo            95.83 -> 100.000
++ 22 rows between 99.28 and 99.999
+```
+
+Twelve of the 27 also cross with the default model at ±8 alone (the shift-cap audit), so the phase
+model's own contribution is the remaining 15, including both Dynamite Bowl dumps, BTTF, and America.
+
+### Regressions (42: 35 PAL, 7 NTSC)
+
+```
+Great Tank (Japan)                   100 -> 90.03    (also the SNK 40th re-release)
+Snake Rattle n Roll (USA)            100 -> 99.63
+Fuzzical Fighter (Japan)             100 -> 99.9998
+Al Unser Jr. Turbo Racing (USA)      100 -> 99.9999
+Idol Hakkenden (Japan)               100 -> 99.9999
+Street Fighter 2010 (USA)            100 -> 99.9999
+35 PAL/Europe rows                   100 -> 99.03 .. 99.92
+```
+
+The concentration in PAL rows (35 of 42) points at the vblank window constants being NTSC-specific:
+the split model applies `vblank_scanline` generically, but RP2C07/PAL and Dendy need their own event
+dots. The NTSC drops are separate: Great Tank at 90.03 is large and needs its own diagnosis; Snake
+Rattle n Roll at 99.63 is a second; five rows sit at 99.9998-99.9999, one or two pixels.
+
+### Decision
+
+- Do not enable the model by default. The project rule (no perfect row may drop) is violated by 42 rows.
+- Keep the branch (gate-green, default byte-identical, 24 controls clean) as the base for a region-gated
+  follow-up: NTSC-only would remove the 35 PAL regressions and keep the 27 NTSC gains, leaving 7 NTSC
+  drops to fix (Great Tank and Snake Rattle n Roll first).
+- The optional ±8 alignment is independent and is being measured separately with the default model;
+  widening the search can only raise scores, and the shift-cap audit found 12 boundary rows crossing
+  with zero drops.
