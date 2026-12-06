@@ -1515,10 +1515,25 @@ impl Ppu {
                 ),
             );
         }
+        // ares skips the pre-render dot when `io.field == 1`
+        // (ares/fc/ppu/render.cpp:240), and its `field` starts at zero on the
+        // first frame after power. unko's completed-frame counter starts one
+        // ahead of ares' `field` because the reset sequence completes the
+        // power-on frame before the first traced frame (the documented
+        // `unko FRAME = ares FRAME + 1` offset). The phase-locked schedule
+        // therefore has to skip on the even label to stay on ares' frames;
+        // testing the odd label skips the opposite frame, which leaves a
+        // one-dot CPU/PPU phase error on alternating frames. The default split
+        // keeps its calibrated odd label and is byte-identical.
+        let skip_this_frame = if self.phase_locked {
+            self.frames & 1 == 0
+        } else {
+            self.frames & 1 == 1
+        };
         if self.timing.region == crate::clock::Region::Ntsc
             && self.scanline == self.pre_render_line()
             && self.dot == 340
-            && self.frames & 1 == 1
+            && skip_this_frame
             && self.rendering_at_339
         {
             event_log_write(
@@ -4108,6 +4123,40 @@ mod tests {
         assert_eq!(steps_to_wrap(1, true), 2);
         // No skip when rendering is disabled, whatever the frame parity.
         assert_eq!(steps_to_wrap(1, false), 3);
+    }
+
+    /// Regression: the phase-locked schedule has to skip ares' odd field, not
+    /// unko's odd label. unko's completed-frame counter runs one ahead of
+    /// ares' `io.field`, so frame 0 (ares field 1) is the skip frame and
+    /// frame 1 is full length. Getting this backwards leaves the CPU one dot
+    /// out of phase on alternating frames; Great Tank's `LDA $2002` poll then
+    /// lands on dot 339 instead of ares' dot 340 and takes an NMI ares
+    /// suppresses.
+    #[test]
+    fn phase_locked_odd_skip_uses_the_ares_field_parity() {
+        fn steps_to_wrap(frames: u64) -> u32 {
+            let mut ppu = ppu();
+            ppu.phase_locked = true;
+            ppu.mask = 0x18;
+            ppu.frames = frames;
+            ppu.scanline = ppu.pre_render_line();
+            // Start before the phase-locked dot-337 rendering sample so
+            // `rendering_at_339` is set by the normal path.
+            ppu.dot = 336;
+            let mut steps = 0;
+            while ppu.frames == frames {
+                ppu.step_dot();
+                steps += 1;
+                assert!(steps < 8, "frame wrap never happened");
+            }
+            steps
+        }
+        // Frame 0 carries ares' odd field (field 1 after the power-on frame),
+        // so its pre-render line is one dot shorter. From dot 336 a full line
+        // costs five steps (336..340) and the skipping line four.
+        assert_eq!(steps_to_wrap(0), 4, "phase-locked frame 0 must skip");
+        // Frame 1 is ares' even field and keeps dot 340.
+        assert_eq!(steps_to_wrap(1), 5, "phase-locked frame 1 must not skip");
     }
 
     #[test]
