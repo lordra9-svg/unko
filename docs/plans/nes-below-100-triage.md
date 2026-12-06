@@ -4951,6 +4951,8 @@ its docstring and the README now default the alignment search to ±8;
 `--max-shift N` still overrides. The ledger and
 `docs/nes-accuracy-not-100.*` were regenerated from the re-measurement.
 
+
+
 ## Iron Tank is the closed phase class, not a separate timing bug (2026-12-06)
 
 The USA and Europe dumps were traced frame by frame. Both are pure temporal drift: **every unko frame 30..119 is
@@ -5011,3 +5013,28 @@ an all-zero screen at 400 frames and with an iNES 1.0 header. Input is not the c
 with the corrected note; no score changed.
 
 Evidence: `/var/home/Lordra/.cache/accuracy-evidence/ntf2-fj2-20261206.jsonl`.
+
+## Bakushou 2: mapper-33 mid-frame CHR switches never reached the PPU (2026-12-06)
+
+The band was a real mapper bug. Per-scanline state (`v`, `t`, fine X, `ctrl`, `mask`, OAM) is identical at
+dot 0 and 256 of every rendered line for aligned frames, and the positional mapper probe shows the same TC0190
+writes at the same positions in both engines:
+
+    vblank    y=246-247        banks 4D 4E B7 B8 00 00
+    mid-frame y=127  PC $EC81  banks 40 41 B7 B8 00 00
+
+An offline render of row 144 from the dumped CIRAM/CGRAM and raw CHR ROM reproduces unko exactly with bank set
+(4D,4E) and ares exactly with (40,41): unko drew the band with the vblank set. The cause is that `System`
+refreshes the PPU CHR window on a mapper write only when `Mapper::chr_mapping_write` opts in, and `Taito33`
+did not - so the mid-frame switch was invisible until the next per-frame sync.
+
+Fix (9 lines): `Taito33::chr_mapping_write` returns true for `$8002`, `$8003`, `$A000-$A003`. Regression test
+`mapper33_chr_bank_writes_reach_the_ppu_mid_frame` fails with the predicate forced false (the mid-frame `$8002`
+write does not reach the pattern window) and passes with the fix.
+
+Result: Bakushou 2 **95.1033 -> 99.9989**; the band is gone (76/119 frames identical), residual 2 px on 30
+frames. The eleven other mapper-33 rows are unchanged (Akira, Don Doko Don, Golfkko Open, Insector X, Operation
+Wolf, Power Blazer, Takeshi no Sengoku Fuuunji all 100.000; Bakushou 1 99.7828 and its beta 99.8754 unchanged),
+and 24 controls across mappers 0/1/2/3/4/7/9/66 are all 100.000. Gate green (31-ROM, workspace, clippy x2,
+fmt, no-default). Do not extend `chr_mapping_write` to Taito48 without separate evidence.
+The row stays below 100 on the 2 px residual; that is a separate follow-up, not this mechanism.

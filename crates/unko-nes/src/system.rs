@@ -3793,6 +3793,35 @@ mod tests {
     }
 
     #[test]
+    fn mapper33_chr_bank_writes_reach_the_ppu_mid_frame() {
+        // 32 KiB PRG, 64 KiB CHR. `synth_banked` fills every 1 KiB CHR bank
+        // with `0x80 | bank`, so each window has a distinct first byte.
+        let rom = crate::cart::tests::synth_banked(33, 32, 64);
+        let mut system = System::from_ines(&rom).expect("load");
+        // Power-on mapping: the two 2 KiB windows select banks 0 and 1.
+        assert_eq!(system.ppu.chr[0x0000], 0x80);
+        assert_eq!(system.ppu.chr[0x0800], 0x82);
+
+        // $8002 selects the 2 KiB CHR window at $0000-$07FF. Bank 10 is the
+        // pair of 1 KiB chunks 20 and 21.
+        CpuBus::write(&mut system, 0x8002, 10);
+        assert_eq!(
+            system.ppu.chr[0x0000],
+            0x80 | 20,
+            "mid-frame $8002 write did not reach the rendered pattern window"
+        );
+        assert_eq!(system.ppu.chr[0x0400], 0x80 | 21);
+
+        // A PRG bank write must not disturb the CHR window.
+        CpuBus::write(&mut system, 0x8001, 3);
+        assert_eq!(system.ppu.chr[0x0000], 0x80 | 20);
+
+        // $A000 selects the 1 KiB CHR window at $1000-$13FF.
+        CpuBus::write(&mut system, 0xA000, 33);
+        assert_eq!(system.ppu.chr[0x1000], 0x80 | 33);
+    }
+
+    #[test]
     fn the_first_executed_audio_sample_is_dropped_once() {
         let rom = crate::cart::tests::synth_banked(0, 32, 8);
         let mut system = System::from_ines(&rom).expect("load");
