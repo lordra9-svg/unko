@@ -17,17 +17,17 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Reclassified by ares-outlier arbitration: **88**
 - Reclassified by unko-wins arbitration: **20**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **108**
+- Below 100% by the relevant ares metric (unique contents): **107**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **144**
+- Total needing attention: **143**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 11 |
+| 90-99% | 10 |
 | 99-100% | 97 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -39,7 +39,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 93.91% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
 | 96.45% | index | Dynamite Bowl (Japan) |
-| 96.81% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
 | 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
 | 97.84% | index | Wrath of the Black Manta (Europe) |
 | 97.86% | index | Kick Off (Europe) (En,Fr,De,It,Nl) |
@@ -86,6 +85,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.98% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
 | 99.98% | index | Tiger-Heli (Japan) |
 | 99.99% | index | Tetrastar - The Fighter (Japan) |
+| 99.99% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
 
 ## No measurement / oracle errors
 
