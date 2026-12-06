@@ -63,8 +63,9 @@ poll. Taken in-page branches defer the IRQ one instruction but still poll the NM
 - `System::begin_cycle` increments the cycle counter; the CPU bus access runs there.
 - `System::end_cycle` calls `advance_scheduled_cycle`, which delivers
   `floor((N + origin) * cpu_divider / ppu_divider)` cumulative dots (origin `-1` = the measured
-  whole-cycle residual). The access is therefore at the start of the cycle, before that cycle's
-  three dots - the same place as ares' access.
+  whole-cycle residual). The access therefore sits on the cycle boundary before that cycle's three
+  dots; the dot-order constants then place the boundary dot's logic on the correct side, which the
+  `$2002` read-offset measurement below checks directly.
 - `Cpu::sample_cycle` runs after `end_cycle`, i.e. after the cycle's dots; it edge-detects
   `bus.nmi_line()` into the sticky `nmi_latched`.
 - `Cpu::step` takes the NMI when `prev_latched` was set - the latch as of the **penultimate**
@@ -80,8 +81,8 @@ frame after power. unko's completed-frame counter is one ahead of `io.field` (th
 `unko FRAME = ares FRAME + 1` offset: the reset sequence completes the power-on frame before the
 first traced frame), but the skip tested the **odd label**:
 
-    ares:  skip when field  == 1       (physical frames 1, 3, 5 ...)
-    unko:  skip when frames & 1 == 1   -> physical frames 0, 2, 4 ...  (one frame late)
+    ares:  skip when field  == 1       (ares frames 1, 3, 5 ...)
+    unko:  skip when frames & 1 == 1   -> ares frames 0, 2, 4 ...  (the opposite frame)
 
 The engines therefore made the pre-render line one dot shorter on *opposite* frames. Because
 `341*262 = 89342` is not divisible by 3, losing that dot shifts the CPU/PPU phase by one dot; the
@@ -156,8 +157,12 @@ dot-5 release reproduces exactly that, so it stays.
 | remove the `(vbs,2)` re-assert | not built | - | - | - | refuted by ares' own event order |
 | **odd skip on ares' field parity** | green: 12/12 `vbl_nmi`, 558 lib tests, workspace, both clippy, fmt, no-default | **0 on every read** | **100.000** | **100.000** | **keep** |
 
-Controls and secondary rows, phase-locked + origin -1, `--max-shift 8` (120 frames). Baseline is
-the same env without the parity change; "default" is the ledger value for the shipped stepper.
+Controls and secondary rows, phase-locked + origin -1, `--max-shift 8` (120 frames). "default" is
+the ledger value for the shipped stepper. "phase baseline" for Great Tank, Dynamite Bowl (Rev 1),
+Snake, Battletoads-Double Dragon and both Bionic rows was re-measured for this note on a release
+binary built from the parent commit `942cf6d1` in a separate worktree with the same env; the
+Dynamite Bowl (Japan) and BTTF baselines are the phase-campaign record
+(`docs/plans/ppu-cpu-stepping.md`, Stage C: 94.51 -> 100 and 95.27 -> 100).
 
 | title | default | phase baseline | with parity fix |
 |---|---:|---:|---:|
