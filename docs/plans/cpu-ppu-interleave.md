@@ -156,7 +156,34 @@ dot-5 release reproduces exactly that, so it stays.
 | remove the `(vbs,2)` re-assert | not built | - | - | - | refuted by ares' own event order |
 | **odd skip on ares' field parity** | green: 12/12 `vbl_nmi`, 558 lib tests, workspace, both clippy, fmt, no-default | **0 on every read** | **100.000** | **100.000** | **keep** |
 
-`CONTROLS_RESULT`
+Controls and secondary rows, phase-locked + origin -1, `--max-shift 8` (120 frames). Baseline is
+the same env without the parity change; "default" is the ledger value for the shipped stepper.
+
+| title | default | phase baseline | with parity fix |
+|---|---:|---:|---:|
+| Great Tank (Japan) | 100.000 | 98.830 | **100.000** |
+| Great Tank (Japan) (SNK 40th) | 100.000 | 98.830 | **100.000** |
+| Dynamite Bowl (Japan) (En) (Rev 1) | 93.911 | 100.000 | **100.000** |
+| Dynamite Bowl (Japan) | 96.454 | 100.000 | **100.000** |
+| Back to the Future Part II & III (USA) | 98.771 | 100.000 | **100.000** |
+| Snake Rattle n Roll (USA) | 100.000 | 99.630 | 99.630 |
+| Battletoads-Double Dragon (USA) | 99.913 | 99.913 | 99.912 |
+| Bionic Commando (USA) | 99.999 | 99.996 | 99.998 |
+| Bionic Commando (USA) (Beta) | 100.000 | 99.996 | 99.997 |
+
+24 controls (mappers 0/1/2/3/4/7/9/66): Super Mario Bros. (World), Duck Hunt (World),
+Excitebike (Japan, USA) (En), Donkey Kong (Japan) (En), Legend of Zelda, The (USA), Metroid (USA),
+Mega Man 2 (USA), Kid Icarus (USA, Europe), Contra (USA), Castlevania (USA), Mega Man (USA),
+Gradius (USA), Adventure Island (USA), Arkanoid (USA), Kirby's Adventure (USA), Batman (Japan) (En),
+Ninja Gaiden (USA), Battletoads (USA), R.C. Pro-Am (USA), Mike Tyson's Punch-Out!! (Japan, USA) (En),
+Bionic Commando (USA), Bionic Commando (USA) (Beta), Gauntlet (USA),
+Super Mario Bros. + Duck Hunt (USA).
+
+**22 of the 24 are 100.000, unchanged.** The two Bionic rows are the phase model's pre-existing
+small losses (99.996 baseline) and both *improve* with the parity fix. No previously-perfect row
+drops. Snake Rattle n Roll stays at 99.630: that regression belongs to the phase model itself and
+is not addressed by the parity rule. Battletoads-Double Dragon moves 99.913 -> 99.912 (one frame,
+~0.001), which is the only negative movement in the set.
 
 ## 5. Change
 
