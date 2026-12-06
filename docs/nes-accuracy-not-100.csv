@@ -1,7 +1,6 @@
 title,status,accuracy_pct,metric,steady_geometry_pct,video_pct,final_video_pct,frame_seq_pct,palette_pct,best_geometry_pct,same_index_geometry_pct,frames,error,sha256
 Dynamite Bowl (Japan) (En) (Rev 1),ok,93.9109,index,,93.9109,0.0,32.2222,,,,120,,2dc804b9b89a9ec35748eae109205fdccd485319ff73d7ecf7d62c9423f26f0d
 Iron Tank - The Invasion of Normandy (USA),ok,93.9564,index,,93.9564,0.0,87.7778,,,,120,,e219538626a929b5b6c570b9b2d9843afba171d3032de0bd3122f38077a71184
-Nintendo NTF2 Test Cartridge (USA) (Test Program),ok,94.1546,index,,94.1546,75.0,67.7778,,,,120,,e50f12a062613bc288a648c451ea80e5af0ff0c547cdf856ba705a82e711fd9b
 Bakushou!! Jinsei Gekijou 2 (Japan),ok,95.1033,index,,95.1033,0.0,0.0,,,,120,,33c362c20980c3d9546ca13efec57e1327c5b18d66af91a7848174ec821aed45
 Dynamite Bowl (Japan),ok,96.4536,index,,96.4536,0.0,40.0,,,,120,,4d62414bdac00f86b6ca4809ae3ef896f3a4003c1f39342217a9ce503b67341e
 Famicom Jump II - Saikyou no 7 Nin (Japan),ok,96.8084,index,,96.8084,95.2637,16.6667,,,,120,,e8914e73c2c2e6ddc2bd4021eaf215e446fba70e5561021cb83250adcfa949fe

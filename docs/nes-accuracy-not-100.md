@@ -6,7 +6,7 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 **ares-outlier (PAL, 2026-12-05):** one of the two reclassification rules. A PAL row is reclassified when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. This rule reclassified **88** measured rows.
 
-**unko-wins (2026-12-05):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the four recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`) are >= 99.9%. Any two count, and `ares` is one of the four: Super Spike V'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. This rule reclassified **19** measured rows on 2026-12-05. Together the two rules account for **107** of the measured rows; ares remains the primary oracle for every row that no rule reclassifies.
+**unko-wins (2026-12-05):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the four recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`) are >= 99.9%. Any two count, and `ares` is one of the four: Super Spike V'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. This rule reclassified **20** measured rows on 2026-12-05. Together the two rules account for **108** of the measured rows; ares remains the primary oracle for every row that no rule reclassifies.
 
 **Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,853 policy-eligible measured rows collapse to 2,644 unique contents (209 duplicate re-releases).
 
@@ -15,19 +15,19 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Unique measured contents (SHA-256): **2644**
 - Duplicate re-releases collapsed: **209**
 - Reclassified by ares-outlier arbitration: **88**
-- Reclassified by unko-wins arbitration: **19**
+- Reclassified by unko-wins arbitration: **20**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **109**
+- Below 100% by the relevant ares metric (unique contents): **108**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **145**
+- Total needing attention: **144**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 13 |
+| 90-99% | 12 |
 | 99-100% | 96 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
@@ -38,7 +38,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 |---:|---|---|
 | 93.91% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
-| 94.15% | index | Nintendo NTF2 Test Cartridge (USA) (Test Program) |
 | 95.10% | index | Bakushou!! Jinsei Gekijou 2 (Japan) |
 | 96.45% | index | Dynamite Bowl (Japan) |
 | 96.81% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
@@ -86,6 +85,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.98% | index | Tiger-Heli (USA) (Rev 1) (Possible Proto) |
 | 99.98% | index | Gambler Jiko Chuushinha 2 (Japan) |
 | 99.98% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
+| 99.98% | index | Tiger-Heli (Japan) |
 
 ## No measurement / oracle errors
 

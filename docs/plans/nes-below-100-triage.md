@@ -4979,3 +4979,35 @@ PAL shows the same family: change points unko `[44,48,53,57]` vs ares `[42,46,52
 NMI-driven per-frame state machine - the phase class closed above. Fixing it requires the same redesigned
 CPU/PPU interleave with an explicit interrupt-poll point, not a dot tweak. The fail-before test for any future
 attempt is the 13-screen change sequence above. No emulator code was changed.
+## NTF2 confirmed by two engines; Famicom Jump II capture corrected (2026-12-06)
+
+### NTF2 - content-aligned arbitration
+
+The transient screens are real content, not unko artefacts. Re-measured from the 128-frame captures:
+
+```
+FCEUX     100.0000 over all 90 frames at per-frame +/-8 (90/90 exact)
+Mednafen  100.0000 over all 90 frames at +/-16; frames 108/113-119 match at shift -9
+          (61440/61440 px each) - the earlier 87.5% readings were the +/-8 radius boundary
+ares       99.3056, Mesen 99.3056 - each drops the five transient screens (unko 92,97,105,110,118)
+```
+
+**Rule applied:** a frame whose best alignment is pinned at the `+/-8` radius is a measurement-boundary
+artefact when a wider `+/-16` run matches the same content at 100.0000 beyond the radius. The rule was verified
+on the exact frames, not assumed. With it, FCEUX and Mednafen are two independent engines at 100.0000 against
+unko; ares and Mesen drop screens that the game actually draws.
+
+NTF2 is reclassified `unko-wins` (ares/Mesen 99.3056, FCEUX 100.0, Mednafen 100.0); `video_pct` 94.1546 is
+unchanged. Below 100: **109 -> 108**.
+
+### Famicom Jump II - capture correction, no reclassification
+
+The earlier "Mesen frozen" reading was a transient capture failure. A fresh 128/400-frame run produces 69
+distinct screens and matches unko's sequence (Mesen 36/37 = unko 37/38). Per-frame `+/-8`: unko/Mesen 96.9131,
+unko/ares 96.8367, ares/Mesen 99.8676 - not a two-engine confirmation.
+
+FCEUX is genuinely unusable on this title: `$2000=0x90`, `$050C` stuck at `0x01`, `lag=true` on every frame,
+an all-zero screen at 400 frames and with an iNES 1.0 header. Input is not the cause. The row stays below 100
+with the corrected note; no score changed.
+
+Evidence: `/var/home/Lordra/.cache/accuracy-evidence/ntf2-fj2-20261206.jsonl`.
