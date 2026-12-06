@@ -5143,3 +5143,174 @@ observe or acknowledge the first before the second: the double fire is unobserva
 `irqEnable` on wrap, so one shot is the hardware model, but this is left as a separate cleanup rather
 than folded into this fix. (Also unko fires at `counter == 0` while ares fires when the next decrement
 wraps to `$FFFF`, a one-cycle model difference not exercised by this row.)
+
+## Phase-locked model: the four remaining drops diagnosed (2026-12-06)
+
+Worktree `diag/phase-snake` at `018aa464`, merged binary, ares probe build
+`/tmp/opencode/ares-scan/build_headless/desktop-ui/ares`. Default = stepper unset; phase =
+`UNKO_PPU_STEPPING=phase-locked` with `UNKO_PPU_ORIGIN_SHIFT` varied. Every row below was measured by
+running unko and the ares capture over 120 frames and scoring with `rerun_index`'s own
+`index_metrics` (palette-index metric, frames 30-119, best shift in -8..8). ROM set: the local No-Intro
+zips with `test-roms/` symlinked into the worktree.
+
+### What the four drops actually are
+
+Testing each drop at origin `0`, `-1` and `-2` splits them into two independent causes:
+
+| row | default | phase origin 0 | phase origin -1 | phase origin -2 | cause |
+|---|---:|---:|---:|---:|---|
+| Snake Rattle n Roll (USA) | 100.000 | **100.000** | 99.6304 | 99.6522 | origin only |
+| Street Fighter 2010 (USA) | 100.000 | **100.000** | 99.9999 | **100.000** | origin only |
+| Al Unser Jr. Turbo Racing (USA) | 100.000 | 99.9995 | 99.9995 | 99.9995 | stepper only |
+| Idol Hakkenden (Japan) | 100.000 | 99.9999 | 99.9999 | 99.9999 | stepper only |
+
+So **the origin shift, not the phase-locked interleave, is responsible for Snake and Street Fighter
+2010**, and **the interleave, not the origin, is responsible for Al Unser and Idol Hakkenden**. No
+single origin value recovers all four.
+
+The nine "gains" separate the same way (default -> phase origin 0 / -1):
+
+| title | default | origin 0 | origin -1 | needs |
+|---|---:|---:|---:|---|
+| Dynamite Bowl (Japan) | 96.4536 | **100.000** | **100.000** | stepper |
+| Dynamite Bowl (Japan) (En) (Rev 1) | 93.9109 | **100.000** | **100.000** | stepper |
+| Zoids - Chuuou Tairiku no Tatakai (Japan) | 99.9999 | **100.000** | **100.000** | stepper |
+| Hana no Star Kaidou (Japan) | 99.9999 | **100.000** | **100.000** | stepper |
+| Iron Tank - The Invasion of Normandy (USA) | 93.9564 | 93.9564 | **100.000** | origin -1 |
+| Back to the Future Part II & III (USA) | 98.7709 | 98.7709 | **100.000** | origin -1 |
+| My Life My Love - Boku no Yume - Watashi no Negai (Japan) | 99.9789 | 99.9789 | **100.000** | origin -1 |
+| Win, Lose or Draw (USA) | 99.9999 | 99.9999 | **100.000** | origin -1 |
+| Crisis Force (Japan) | 99.9999 | 99.9999 | 99.9999 | **not reproduced** |
+
+At origin 0 Iron Tank, BTTF, My Life and Win Lose are byte-identical in score and per-frame diff to
+default (the stepper has no effect on them); only the origin recovers them. `Crisis Force (Japan)`
+stays at 99.9999 with one 5-pixel frame (frame 44) in every variant, so it is **not** a gain on this
+build; that line of the brief is not reproduced here.
+
+The acceptance condition therefore cannot be met by either origin: origin 0 recovers Snake and Street
+Fighter but loses the four origin-dependent gains; origin -1 keeps those gains but still fails Snake,
+Street Fighter and both 1-pixel-stepper rows.
+
+### Snake Rattle n Roll: origin-shift content phase, not a renderer defect
+
+At origin `0` the phase-locked stepper scores **100.000 at shift -1 with zero differing pixels on all
+90 scored frames**. At origin `-1` the best shift moves to -2 and every scored frame differs:
+
+| frame (unko) / ares | 30/28 | 31/29 | 32/30 | 33/31 | 34/32 | 35/33 | 36/34 | 37/35 | 38/36 | 39/37 | 40/38 | ... | 86/84 | ... | 119/117 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| differing px | 139 | 172 | 173 | 174 | 176 | 192 | 208 | 218 | 219 | 225 | 219 | ... | 270 | ... | 236 |
+
+The differences are not whole-frame offsets: no global or local `(dx,dy)` in +/-8 makes a frame exact
+(frame 86 best is 255 px at dx=-6, dy=-8). They are small, isolated object sprites. The cluster shape is
+a plus/cross: e.g. frame 86 has a 1-px vertical arm at x=45 rows 6-11 plus a 5-px horizontal arm at
+row 8, and the same shape at x=137 rows 37-44. In ares (frame 84) those pixels are backdrop `0x0F`; in
+unko they are sprite colours `0x16/0x26/0x36`. The background, palettes and OAM at the frame boundary
+agree; only the moving objects are at different positions.
+
+That is the signature of a **sub-frame update-phase mismatch between the object layer and the
+background**, produced by moving the CPU/PPU schedule one whole CPU cycle (three PPU dots). It is not a
+CHR/attribute/sprite-evaluation bug, and it disappears exactly when the origin shift is removed. The
+first differing scored frame is 30; the worst is 86 at 270 px.
+
+### The three 1-5 px rows: exact pixels, one shared class
+
+**Al Unser Jr. Turbo Racing (USA)** — 6 frames, 5 px each, always the same place:
+
+```
+unko frame / ares frame   pixels              unko -> ares
+31 / 30                   x=250..254, y=111   0x16 -> 0x20  (5 px)
+39 / 38                   x=250..254, y=111   0x16 -> 0x20
+47/55/63/119 / 46/54/62/118  x=250..254, y=111  0x16 -> 0x20
+```
+
+The line is a uniform `0x20` background in ares and default-unko; phase-unko adds a 5-pixel horizontal
+run in the last background tile of the line. Checked and excluded as the cause:
+
+- **not the odd-frame skip / sample dot**: the row persists at origin 0, -1 and -2; it persists with the
+  phase skip parity flipped to the default odd label (the artifact simply moves one frame, to 32/40/…);
+  it persists with the phase skip removed entirely. The skip is not the cause.
+- **not a sprite edge**: the render-time OAM log is byte-identical to ares at the affected frames; OAM
+  has no entry with `x >= 240`; the full PPU dump (8192 CHR + 2048 CIRAM + 256 OAM) is byte-identical
+  to ares at the frame boundary.
+- **not an attribute/emphasis**: `mask=0x1E` from line 0 on both sides, `ctrl=0x90`, and no
+  `$2000`/`$2001` write occurs anywhere in the frame.
+- **not a scroll/loopy difference**: the per-scanline log (`v`, `t`, `fine_x`, `ctrl`, `mask`, `oam`)
+  is identical at dot 0 and 256 of lines 110, 111 and 112.
+
+**Idol Hakkenden (Japan)** — 1 frame, 8 px:
+
+```
+unko frame / ares frame   pixels              unko -> ares
+72 / 71                   x=240..247, y=69    0x34 (x=246 = 0x01) -> 0x0F
+```
+
+This is the **last background tile of the first line after a mid-frame rendering enable**: the game
+writes `$2000=0x88` at (line 68, dot 279) and `$2001=0x1E` at (line 68, dot 300); ares' first rendered
+line is 70 and unko emits one partial tile line at 69. Under phase origin 0 the register writes are
+logged at **exactly** ares' dots (default is +2 dots), OAM/CIRAM/CHR are identical, and there are no
+other writes in the frame. The `$2001` enable is applied before line 69 in both engines, so the
+remaining difference is the one-dot ordering of the bus access against the dot's rendering work, not
+the write's scanline.
+
+**Street Fighter 2010 (USA)** — 1 frame, 4 px, and only at origin -1:
+
+```
+unko frame / ares frame   pixels              unko -> ares
+39 / 38                   x=104..107, y=186   0x25 -> 0x0F (4 px)
+```
+
+Origin 0 and origin -2 are exactly 100.000; only the origin -1 shift moves this single fragment.
+
+**Classification (all three rows).** Same class: a **single-scanline background tile fragment**, 4-8 px
+wide, on a line where the game changes PPU/mapper state during visible rendering. PPU memory, OAM and
+the line-boundary scroll state are identical; the only in-frame variable left is the one-dot ordering
+of a CPU bus access relative to the PPU dot it lands on. They are **not** the odd-frame skip, **not** a
+sprite edge and **not** an attribute difference. Al Unser and Idol are produced by the phase-locked
+interleave itself (every origin); Street Fighter 2010 is produced by the origin shift.
+
+### Experiments run (and what they rule out)
+
+| variant | build | Al Unser | Idol | Snake | conclusion |
+|---|---|---:|---:|---:|---|
+| phase, origin 0 / -1 / -2 | `018aa464` | 99.9995 | 99.9999 | 100 / 99.630 / 99.652 | origin splits the rows |
+| phase skip parity = odd (default label) | scratch | 99.9995 | 99.9999 | 99.630 | skip parity is not the cause |
+| phase skip removed | scratch | 99.9993 | 99.9999 | 99.639 | skip itself is not the cause |
+
+The two scratch builds were reverted; the `diag/phase-snake` branch contains no emulator change.
+
+### Decision: reject enabling the phase model; no code kept
+
+- The interleave recovers Dynamite Bowl x2, Zoids and Hana no Star, but on its own costs Al Unser and
+  Idol Hakkenden (5 px and 8 px).
+- The origin shift recovers Iron Tank, BTTF, My Life and Win Lose, and it is what breaks Snake (0.37%)
+  and Street Fighter 2010 (4 px).
+- No origin value passes acceptance: origin 0 loses four gains; origin -1 fails all four rows; origin
+  -2 fixes Street Fighter but not Snake, Al Unser or Idol.
+
+The model stays off by default, as merged. The smallest proposed next change (not made, because it is
+not a bounded one-file edit and needs the full gate) is to separate the two effects inside the phase
+model: keep the origin residual for the poll/frame timing, but move the **write** side of the bus
+access to after the current dot's PPU work (matching ares' "access after dot D" order) instead of
+relying on one global origin to line up both reads and writes. That should let Iron Tank/BTTF/My
+Life/Win Lose keep their fix at origin 0 while removing the Snake/Street Fighter 2010 phase error; the
+four drops would then need re-measuring against the 9 gains and the 24 controls before anything is
+enabled.
+
+### Evidence commands
+
+```sh
+# default vs phase, 120 frames, palette-index metric with best shift +/-8
+UNKO_PPU_STEPPING=phase-locked UNKO_PPU_ORIGIN_SHIFT=-1 unko trace ROM --frames 120 \
+  --out t.txt --indices-seq ours.idx --no-state
+ARES=/tmp/opencode/ares-scan/build_headless/desktop-ui/ares \
+  tools/snes-oracle/ares-capture.sh ROM 120 ares-out
+
+# per-line PPU state, register writes, OAM at render time
+UNKO_PPU_SCANLINE_LOG=s.log UNKO_PPU_WRITE_LOG=w.log UNKO_OAM_RENDER_LOG=oam.bin unko trace ...
+ARES_PPU_SCANLINE_LOG=s.log ARES_PPU_WRITE_LOG=w.log ARES_OAM_RENDER_LOG=oam.bin ares-capture.sh ...
+```
+
+Gate on the unmodified branch: `cargo test -p unko-nes --test ppu` 3/3 suites pass (12 `vbl_nmi` + 19
+sprite ROMs, with only the documented `spr_overflow_emulator` divergence inside the suite's baseline),
+`cargo test -p unko-nes` 559 lib tests plus every integration test pass, `cargo clippy -p unko-nes
+--all-targets -- -D warnings` clean, `cargo fmt --all --check` clean. No ledger row was edited.
