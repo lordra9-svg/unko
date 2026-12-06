@@ -4127,11 +4127,11 @@ mod tests {
 
     /// Regression: the phase-locked schedule has to skip ares' odd field, not
     /// unko's odd label. unko's completed-frame counter runs one ahead of
-    /// ares' `io.field`, so frame 0 (ares field 1) is the skip frame and
-    /// frame 1 is full length. Getting this backwards leaves the CPU one dot
-    /// out of phase on alternating frames; Great Tank's `LDA $2002` poll then
-    /// lands on dot 339 instead of ares' dot 340 and takes an NMI ares
-    /// suppresses.
+    /// ares' `io.field`, so the ares `field == 1` skip falls on an even unko
+    /// label (frame 0 here) and the next label keeps its full length. Getting
+    /// this backwards leaves the CPU one dot out of phase on alternating
+    /// frames; Great Tank's `LDA $2002` poll then lands on dot 339 instead of
+    /// ares' dot 340 and takes an NMI ares suppresses.
     #[test]
     fn phase_locked_odd_skip_uses_the_ares_field_parity() {
         fn steps_to_wrap(frames: u64) -> u32 {
