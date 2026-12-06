@@ -4247,9 +4247,14 @@ mod tests {
         assert_eq!(system.cpu.registers.pc, 0x8000);
         assert_eq!(system.apu.cycles(), 8, "reset APU phase");
         assert_eq!(system.ppu.frames, 1, "power-on frame already latched");
+        // The boot phase is the measured origin-zero calibration at (0, 23).
+        // The diagnostic whole-cycle origin lever (UNKO_PPU_ORIGIN_SHIFT) moves
+        // the PPU by three dots per cycle it lags, and the CPU/APU phase is
+        // unchanged. Unset, phase_origin is zero and this is the exact pin.
+        let expected_dot = (23i64 + 3 * i64::from(system.phase_origin)) as u16;
         assert_eq!(
             (system.ppu.scanline, system.ppu.dot),
-            (0, 23),
+            (0, expected_dot),
             "PPU reset phase"
         );
     }
@@ -6031,6 +6036,9 @@ mod tests {
         locked.ppu.scanline = 100;
         locked.ppu.dot = 100;
         locked.phase_locked = true;
+        // This pin characterises the measured (origin-zero) cumulative model;
+        // the origin lever is covered by its own test below.
+        locked.phase_origin = 0;
         locked.phase_cycles = locked.cycle_count;
         locked.phase_dots = locked.cycle_count * 3;
         locked.end_dots = 0;

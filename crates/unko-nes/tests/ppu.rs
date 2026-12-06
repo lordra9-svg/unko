@@ -160,10 +160,29 @@ fn phase_locked() -> bool {
         .is_some_and(|value| value.to_str() == Some("phase-locked"))
 }
 
+/// Whole-CPU-cycle lag the production schedule applies to the PPU origin,
+/// mirroring `System`'s `UNKO_PPU_ORIGIN_SHIFT` parse.
+///
+/// The harness drives the PPU three dots per CPU cycle directly, so the only
+/// place the origin can move is the post-reset priming cycle: a one-cycle lag
+/// means that cycle delivers no dots, which is the same cumulative position
+/// the production schedule reaches at the first instruction.
+fn phase_origin() -> i32 {
+    std::env::var("UNKO_PPU_ORIGIN_SHIFT")
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .unwrap_or(0)
+        .min(0)
+}
+
 fn reset_cpu(bus: &mut SystemBus) -> Cpu {
     let mut cpu = Cpu::new();
     cpu.reset(bus);
-    bus.ppu.step_dots(3);
+    // With a negative origin the priming cycle delivers fewer dots; only the
+    // one-cycle lag the comparison measured is modelled here (the harness has
+    // no cumulative counter to express a larger shift).
+    let priming = if phase_origin() < 0 { 0 } else { 3 };
+    bus.ppu.step_dots(priming);
     cpu
 }
 
