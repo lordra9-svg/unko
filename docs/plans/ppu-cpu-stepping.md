@@ -223,3 +223,44 @@ Rattle n Roll at 99.63 is a second; five rows sit at 99.9998-99.9999, one or two
 - The optional ±8 alignment is independent and is being measured separately with the default model;
   widening the search can only raise scores, and the shift-cap audit found 12 boundary rows crossing
   with zero drops.
+## NTSC gate: +15 phase-only gains, but Great Tank is a hardware-race conflict (2026-12-06)
+
+The phase model was gated to `Region::Ntsc` (`3198c52a`): PAL/Dendy take the old split path, and the gate is
+re-evaluated on region change. Verification:
+
+- gate green in both configurations (31 ROMs, 555 lib tests, workspace, clippy x2, fmt, no-default);
+- PAL byte-identical to `main` on Side Pocket and Iron Tank Europe (event log, idxseq, trace all identical);
+- switch-off byte-identical on SMB; switch-on moves `vblank_set` 1->0 and `nmi_assert` 1->2.
+
+**Scores vs shipped main (±8): 15 phase-only gains, 8 drops (7 games).** The other 12 of the campaign's 27
+gains already cross at ±8 on main.
+
+```
+gains   BTTF 98.77->100, Battletoads-DD 99.91->100, Crisis Force 99.9999->100,
+        Dynamite Bowl x2 96.45/93.91->100, Eliminator 99.72->100, Hana no Star 99.9999->100,
+        Indiana Jones 99.9999->100, My Life My Love 99.98->100, Robin Hood 99.28->100,
+        Tecmo Bowl 99.96->100, Win Lose or Draw 99.9999->100, Yoshi no Tamago 95.70->100,
+        Zoids x2 99.9999->100
+drops   Great Tank (Japan) 100->90.03, Great Tank (SNK) 100->90.03, Snake Rattle n Roll 100->99.63,
+        Fuzzical Fighter / Al Unser Jr. / Idol Hakkenden / Street Fighter 2010 100->99.9998-9999,
+        Hissatsu Shigoto Nin 100->99.9997
+```
+
+The 35 PAL regressions are gone; the gate does its job. The 24 controls are all 100.000.
+
+### Great Tank is a `$2002` race, not a mapper bug
+
+Frames 36-59 only (60-119 pixel-identical). The screen is a title flash of the PPU emphasis bits:
+indices alternate `0x0F` <-> `0x1CF`, `$2001` `0x0A` <-> `0xEA`. Geometry, tiles, sprites, OAM and scroll are
+identical; only the emphasis bit differs. The game times the flash from a dense `$2002` polling loop (a read
+every 21 dots), not an NMI handler. At its frame 43/vblank dot 0 ares returns `$2002 d=80`; the phase model
+reads at dot 0, returns `d=00`, sets `vblank_suppressed`, and the game misses the write.
+
+A candidate fix (dot-0 `$2002` returns the flag set, as ares does) takes Great Tank to 100.0000 in a scratch
+build, but it removes the documented hardware `$2002` race that the project deliberately preserves (the
+Tokoro-san case, where a read on the flag-set dot returns 0 and suppresses the NMI). It was not committed.
+
+So the NTSC model is net +7 rows (109 -> 102) but violates "no perfect row may drop" through Great Tank and
+Snake Rattle n Roll. Enabling it requires deciding whether ares' dot-0 read or the hardware race is right, or
+arbitrating Great Tank against Mesen/FCEUX/Mednafen under the phase model. Until then the branch stays
+unmerged and off by default.
