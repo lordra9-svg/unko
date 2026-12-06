@@ -23,10 +23,10 @@ provenance of every headline number is visible.  NTSC and DENDY rows take the
 unchanged plain path.
 
 The primary score is the mean per-pixel index agreement over frames 30..119,
-using the best +/-3 frame alignment. --max-shift N widens that search to
-+/-N; the default stays 3, so the recorded score is unchanged unless the
-option is passed. The 2026-12-05 shift-cap audit that used --max-shift 8 wrote
-per-row evidence to
+using the best +/-8 frame alignment (the default was widened from 3 on
+2026-12-05 after the shift-cap audit; see docs/plans/nes-below-100-triage.md).
+--max-shift N overrides that search window. The 2026-12-05 shift-cap audit
+that used --max-shift 8 wrote per-row evidence to
 /var/home/Lordra/.cache/accuracy-evidence/shift-cap-audit-20261205.jsonl.
 In the leading warm-up run, uniform frames whose colours differ between
 engines are excluded from the score (see agreement). The final frame and the fraction of frames with byte-identical
@@ -159,7 +159,7 @@ def agreement(ours, ref, shift, start=30, end=FRAMES, mask=None, exclude_uniform
     return same, total, excluded, scored
 
 
-def index_metrics(ours, ref, mask=None, start=30, end=None, max_shift=3):
+def index_metrics(ours, ref, mask=None, start=30, end=None, max_shift=8):
     if end is None:
         end = FRAMES
     best_rate, best_shift = -1.0, 0
@@ -524,7 +524,7 @@ def oracle_env(region):
     }
 
 
-def process(title, rom, sha, region, tmp, sprite_aware=False, max_shift=3):
+def process(title, rom, sha, region, tmp, sprite_aware=False, max_shift=8):
     ours_seq = os.path.join(tmp, 'ours.idxseq')
     ours_trace = os.path.join(tmp, 'ours.trace')
     trace_cmd = [UNKO, 'trace', rom, '--frames', str(FRAMES), '--out', ours_trace,
@@ -649,15 +649,14 @@ def _fmt_iqr(value):
     return f"{value:.2f}"
 
 
-DEFAULT_MAX_SHIFT = 3
+DEFAULT_MAX_SHIFT = 8
 
 
 def parse_max_shift(argv):
     """Return (max_shift, argv without the --max-shift option).
 
     Both --max-shift N and --max-shift=N are accepted. The default is the
-    historical +/-3 window, so an invocation without the option behaves
-    exactly as it did before the option existed.
+    +/-8 window adopted on 2026-12-05; pass --max-shift to override it.
     """
     max_shift = DEFAULT_MAX_SHIFT
     rest = []

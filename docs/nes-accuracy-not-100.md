@@ -2,7 +2,7 @@
 
 Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frames. RustyNES remains secondary.
 
-**Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`); records not yet revisited keep their historical steady-geometry or final-frame value.
+**Metric:** newly re-run letters use the NES palette-index agreement over frames 30+ (`video_pct`), with the best alignment searched over ±8 frames; records not yet revisited keep their historical steady-geometry or final-frame value.
 
 **ares-outlier (PAL, 2026-12-05):** one of the two reclassification rules. A PAL row is reclassified when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. This rule reclassified **88** measured rows.
 
@@ -17,18 +17,18 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Reclassified by ares-outlier arbitration: **88**
 - Reclassified by unko-wins arbitration: **19**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **125**
+- Below 100% by the relevant ares metric (unique contents): **109**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **161**
+- Total needing attention: **145**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 12 |
-| 99-100% | 113 |
+| 90-99% | 13 |
+| 99-100% | 96 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -36,56 +36,56 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
 | Accuracy | Metric | Game |
 |---:|---|---|
-| 93.17% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
+| 93.91% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
 | 94.15% | index | Nintendo NTF2 Test Cartridge (USA) (Test Program) |
-| 94.51% | index | Dynamite Bowl (Japan) |
 | 95.10% | index | Bakushou!! Jinsei Gekijou 2 (Japan) |
-| 95.27% | index | Back to the Future Part II & III (USA) |
-| 95.81% | index | Yoshi (USA) |
-| 95.83% | index | America Daitouryou Senkyo (Japan) |
+| 96.45% | index | Dynamite Bowl (Japan) |
 | 96.81% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
-| 97.41% | index | Tenka no Goikenban - Mito Koumon (Japan) |
 | 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
-| 98.76% | index | Flying Hero (Japan) |
+| 97.84% | index | Wrath of the Black Manta (Europe) |
+| 97.86% | index | Kick Off (Europe) (En,Fr,De,It,Nl) |
+| 98.55% | index | Racket Attack (Europe) |
+| 98.65% | index | Goal! (Europe) |
+| 98.77% | index | Back to the Future Part II & III (USA) |
+| 98.87% | index | Side Pocket (Europe) |
+| 99.02% | index | City Connection (Europe) |
+| 99.13% | index | Jetsons, The - Cogswell's Caper (Europe) |
 | 99.16% | index | Ninja JaJaMaru's Big Adventure (USA) (Retro-Bit Generations) |
-| 99.19% | index | Digital Devil Story - Megami Tensei (Japan) |
-| 99.19% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) |
-| 99.19% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) (Namcot Collection) |
-| 99.28% | index | Robin Hood - Prince of Thieves (USA) (Rev 1) |
+| 99.17% | index | Athletic World (Europe) |
+| 99.23% | index | Digital Devil Story - Megami Tensei (Japan) |
+| 99.23% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) |
+| 99.23% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) (Namcot Collection) |
+| 99.32% | index | Felix the Cat (Europe) (Hudson) |
 | 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) |
 | 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) (Namcot Collection) |
+| 99.42% | index | Ice Hockey (Europe) |
 | 99.46% | index | Hyper Olympic (Japan) (En) (Genteiban!) |
-| 99.46% | index | Super Spy Hunter (USA) |
+| 99.47% | index | Super Spy Hunter (USA) |
+| 99.47% | index | Super Spy Hunter (Europe) |
 | 99.51% | index | Battle Formula (Japan) |
-| 99.52% | index | Super Spy Hunter (Europe) |
-| 99.71% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
-| 99.72% | index | Jetsons, The - Cogswell's Caper (Europe) |
+| 99.66% | index | Flying Hero (Japan) |
+| 99.66% | index | Adventure Island Classic (Europe) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) (Virtual Console) |
-| 99.80% | index | Overlord (USA) |
+| 99.81% | index | Adventures of Bayou Billy, The (Europe) |
 | 99.82% | index | Tecmo Bowl (Japan) |
 | 99.82% | index | Tecmo Bowl (USA) (Rev 1) |
 | 99.82% | index | Tecmo Bowl (World) (Rev 1) (Virtual Console, Classic Mini, Switch Online) |
-| 99.83% | index | Win, Lose or Draw (USA) |
-| 99.84% | index | Kaiketsu Yanchamaru 2 - Karakuri Land (Japan) |
-| 99.86% | index | Conquest of the Crystal Palace (USA) |
-| 99.87% | index | Side Pocket (Europe) |
-| 99.88% | index | Adventures of Bayou Billy, The (Europe) |
-| 99.89% | index | City Connection (Europe) |
-| 99.90% | index | Hissatsu Shigoto Nin (Japan) |
+| 99.85% | index | Kaiketsu Yanchamaru 2 - Karakuri Land (Japan) |
+| 99.86% | index | Star Trek - 25th Anniversary (Germany) |
 | 99.91% | index | Battletoads-Double Dragon (USA) |
-| 99.92% | index | Eliminator Boat Duel (World) (Evercade) |
-| 99.93% | index | Just Breed (Japan) |
-| 99.94% | index | Days of Thunder (USA) |
-| 99.95% | index | Tokoro-san no Mamoru mo Semeru mo (Japan) |
 | 99.96% | index | Super Pitfall (Japan) |
 | 99.96% | index | Super Pitfall (USA) |
 | 99.96% | index | Tecmo Bowl (USA) |
 | 99.96% | index | Heracles no Eikou II - Titan no Metsubou (Japan) |
-| 99.97% | index | Major League Baseball (USA) |
-| 99.97% | index | Major League Baseball (USA) (Rev 1) |
-| 99.97% | index | Day Dreamin' Davey (USA) |
+| 99.97% | index | Dai-2-ji Super Robot Taisen (Japan) |
+| 99.98% | index | World Grand-Prix - Pole to Finish (Japan) |
+| 99.98% | index | My Life My Love - Boku no Yume - Watashi no Negai (Japan) |
+| 99.98% | index | Tiger-Heli (USA) |
+| 99.98% | index | Tiger-Heli (USA) (Rev 1) (Possible Proto) |
+| 99.98% | index | Gambler Jiko Chuushinha 2 (Japan) |
+| 99.98% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
 
 ## No measurement / oracle errors
 
