@@ -27,8 +27,8 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 12 |
-| 99-100% | 96 |
+| 90-99% | 11 |
+| 99-100% | 97 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -38,7 +38,6 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 |---:|---|---|
 | 93.91% | index | Dynamite Bowl (Japan) (En) (Rev 1) |
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
-| 95.10% | index | Bakushou!! Jinsei Gekijou 2 (Japan) |
 | 96.45% | index | Dynamite Bowl (Japan) |
 | 96.81% | index | Famicom Jump II - Saikyou no 7 Nin (Japan) |
 | 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
@@ -86,6 +85,7 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.98% | index | Gambler Jiko Chuushinha 2 (Japan) |
 | 99.98% | index | Fantasy Zone (Japan) (En) (Sunsoft) |
 | 99.98% | index | Tiger-Heli (Japan) |
+| 99.99% | index | Tetrastar - The Fighter (Japan) |
 
 ## No measurement / oracle errors
 

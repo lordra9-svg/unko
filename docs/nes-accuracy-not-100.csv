@@ -1,7 +1,6 @@
 title,status,accuracy_pct,metric,steady_geometry_pct,video_pct,final_video_pct,frame_seq_pct,palette_pct,best_geometry_pct,same_index_geometry_pct,frames,error,sha256
 Dynamite Bowl (Japan) (En) (Rev 1),ok,93.9109,index,,93.9109,0.0,32.2222,,,,120,,2dc804b9b89a9ec35748eae109205fdccd485319ff73d7ecf7d62c9423f26f0d
 Iron Tank - The Invasion of Normandy (USA),ok,93.9564,index,,93.9564,0.0,87.7778,,,,120,,e219538626a929b5b6c570b9b2d9843afba171d3032de0bd3122f38077a71184
-Bakushou!! Jinsei Gekijou 2 (Japan),ok,95.1033,index,,95.1033,0.0,0.0,,,,120,,33c362c20980c3d9546ca13efec57e1327c5b18d66af91a7848174ec821aed45
 Dynamite Bowl (Japan),ok,96.4536,index,,96.4536,0.0,40.0,,,,120,,4d62414bdac00f86b6ca4809ae3ef896f3a4003c1f39342217a9ce503b67341e
 Famicom Jump II - Saikyou no 7 Nin (Japan),ok,96.8084,index,,96.8084,95.2637,16.6667,,,,120,,e8914e73c2c2e6ddc2bd4021eaf215e446fba70e5561021cb83250adcfa949fe
 Iron Tank - The Invasion of Normandy (Europe),ok,97.6415,index,,97.6415,100.0,,,,,120,,c12db0e0bd625758b1389bceb51aba3f7df994cb086518fe769e7e240dd47838
@@ -81,6 +80,7 @@ Spartan X 2 (Japan),ok,99.9987,index,,99.9987,100.0,91.1111,,,,120,,50bb67330927
 Sukeban Deka III (Japan),ok,99.9987,index,,99.9987,0.0,81.1111,,,,120,,837e8cfec5d21117157575894f5a76c1bf12b1f3ce6b275954a37741f186e2b1
 Star Voyager (USA),ok,99.9988,index,,99.9988,99.9805,82.2222,,,,120,,6e9531f32b0a00a8f58aa6174982d1a658915f8831c2cbf27a52ba949498297f
 Uncharted Waters (USA),ok,99.9988,index,,99.9988,100.0,91.1111,,,,120,,8534d65168c926deb601f12df524b686c77efb63b9c9ab01485ed1db91894a6f
+Bakushou!! Jinsei Gekijou 2 (Japan),ok,99.9989,index,,99.9989,0.0,66.6667,,,,120,,33c362c20980c3d9546ca13efec57e1327c5b18d66af91a7848174ec821aed45
 Batman - Return of the Joker (USA),ok,99.999,index,,99.999,100.0,94.4444,,,,120,,266bcbd902fb4a23ae4fa44099cb5de8cfdbc367b36a933fc2c88a7628dd7990
 Daikoukai Jidai (Japan),ok,99.9991,index,,99.9991,100.0,93.3333,,,,120,,75a518f0499c75c3843f5b32e67e6509090ba225818e90d15bf2a429d82f48e1
 Bionic Commando (USA),ok,99.9993,index,,99.9993,100.0,97.7778,,,,120,,ade9a70b5cdb94ff24e2f37a0327262e5f94037580256dc36c483fae729f31f2
