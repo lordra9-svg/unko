@@ -5038,3 +5038,84 @@ Wolf, Power Blazer, Takeshi no Sengoku Fuuunji all 100.000; Bakushou 1 99.7828 a
 and 24 controls across mappers 0/1/2/3/4/7/9/66 are all 100.000. Gate green (31-ROM, workspace, clippy x2,
 fmt, no-default). Do not extend `chr_mapping_write` to Taito48 without separate evidence.
 The row stays below 100 on the 2 px residual; that is a separate follow-up, not this mechanism.
+
+
+## Bandai LZ93D50 IRQ latch reload: Famicom Jump II to 100 (2026-12-06)
+
+### Mechanism
+
+Famicom Jump II's title screen is a mid-frame horizontal scroll split. The game programs the Bandai
+LZ93D50 IRQ counter (latch `$3A00 = 14,848` CPU cycles) and the handler at `$C68F` writes the split with
+`$2005=0x51`, `$2005=0x00`, `$2000=0x91` before disabling the counter at `$800A`.
+
+The PPU write logs show the same split sequence in both engines but at different scanlines: ares writes
+it at line **111** every frame, unko at lines **160, 155, 155, 172, 186, 154, ...**. The band below the
+split therefore renders with the wrong scroll: unko's lower scroll `t` stays `0000` while ares has
+`040A`. The per-scanline state is identical above the split (rows 0-110: `v/t/x/ctrl/mask` all match)
+and identical below unko's later split (rows 161+ match ares exactly); everything between is the band.
+
+The counter arithmetic isolates the cause. ares writes `$800A=01` at CPU cycle 1,248,443 and the split
+lands at 1,263,404, i.e. latch + the handler prologue. unko's `$800A` write is at 1,308,001, but the split
+lands at 1,328,565. The game rewrites the latch bytes `$800B=00/$800C=3A` at 1,313,596/1,313,603, i.e.
+**5,595 cycles after arming**. unko's `$800B`/`$800C` arms reloaded `irq_counter` from the latch
+(`self.irq_counter = self.irq_latch`), restarting the countdown: 1,313,596 + 14,848 = 1,328,444,
+matching the observed fire at 1,328,451. ares' `BandaiLZ93D50::writePRG` only assigns
+`irqLatch.byte(0/1)` for `$800B`/`$800C` and reloads `irqCounter` in the `$800A` case alone.
+
+Classification: **scroll split timing** (mapper IRQ counter reload), not sprite/OAM, CHR bank, attribute
+or frame phase. The CPU cycle traces are otherwise aligned; the only real divergences are `$2002` vblank
+flag phase reads (ares `0x80`, unko `0x00` at cycle 444,323), which persist but no longer affect the
+scored frames.
+
+### Fix
+
+`BandaiFcg::prg_write`: the LZ93D50 arms (mapper 153, mapper 159 fall-through, and mapper 16
+submapper 5) now set `irq_latch` only for `$800B`/`$800C`; only `$800A` reloads `irq_counter`.
+Plain-FCG mapper 16 and mapper 157 are untouched. Regression test
+`crates/unko-nes/tests/bandai_irq.rs::lz93d50_latch_write_does_not_reload_the_running_counter`
+arms a 256-cycle latch, rewrites the latch at cycle ~128, and requires the IRQ at ~256 cycles:
+**fails on the old code at 384 cycles**, passes at ~256 with the fix.
+
+### Result
+
+| title | mapper | before | after |
+|---|---|---:|---:|
+| Famicom Jump II - Saikyou no 7 Nin (Japan) | 153 | 96.8084 | **100.000** |
+| Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) | 159 | 98.6024 | 99.987 |
+| Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) | 159 | 99.987 | 99.987 |
+| Dragon Ball Z Gaiden - Saiya Jin Zetsumetsu Keikaku (Japan) | 16:5 | 99.9999 | 100.000 |
+| Crayon Shin-chan - Ora to Poi Poi (Japan) | 16:5 | 100.000 | 100.000 |
+| Dragon Ball Z II - Gekishin Freeza!! (Japan) | 16:5 | 100.000 | 100.000 |
+| Dragon Ball Z II - Gekishin Freeza!! (Japan) (Rev 1) | 16:5 | 100.000 | 100.000 |
+| Dragon Ball Z III - Ressen Jinzou Ningen (Japan) | 16:5 | 100.000 | 100.000 |
+| Rokudenashi Blues (Japan) | 16:5 | 100.000 | 100.000 |
+| SD Gundam Gaiden - Knight Gundam Monogatari 2 - Hikari no Knight (Japan) | 16:5 | 100.000 | 100.000 |
+| SD Gundam Gaiden - Knight Gundam Monogatari 3 - Densetsu no Kishi Dan (Japan) | 16:5 | 100.000 | 100.000 |
+| Magical Taruruuto-kun - Fantastic World!! (Japan) | 159 | 100.000 | 100.000 |
+| Magical Taruruuto-kun - Fantastic World!! (Japan) (Rev 1) | 159 | 100.000 | 100.000 |
+| Magical Taruruuto-kun 2 - Mahou Daibouken (Japan) | 159 | 100.000 | 100.000 |
+| SD Gundam Gaiden - Knight Gundam Monogatari (Japan) | 159 | 100.000 | 100.000 |
+| SD Gundam Gaiden - Knight Gundam Monogatari (Japan) (Rev 1) | 159 | 100.000 | 100.000 |
+
+FJ2 details: `final_video_pct` 95.2637 -> 100.000, `frame_seq_pct` 16.67 -> 100.00, `phase_pct`
+96.22 -> 100.00. No Bandai row regressed. Some perfect rows' `index_shift` moved from -3 to -8 because
+every shift is an exact tie at 100%; the score did not move.
+
+24 controls across mappers 0/1/2/3/4/7/9/66 (10-Yard Fight x3, 89 Dennou Kyuusei Uranai, 720 Degrees,
+A Ressha de Ikou, 1943 x3, Adventure Island, Adventures of Dino Riki, Alpha Mission, 1999, 2010 Street
+Fighter, 8 Eyes, Arch Rivals, Battletoads x2, Punch-Out x3, Doraemon x2, Dragon Ball - Shen Long no Nazo)
+all remain 100.000 steady.
+
+Gate: 31-ROM PPU table (12 vbl_nmi + 19 sprite, `cargo test -p unko-nes --test ppu`), `cargo test
+-p unko-nes`, `cargo test --workspace`, both clippy, `cargo fmt --all --check`, `cargo check -p
+unko-nes --no-default-features` all green.
+
+### Follow-up: double fire
+
+`BandaiFcg::clock_cpu` sets `irq_pending` when the counter decrements to zero but leaves
+`irq_enabled` set, so the next clock enters the `counter == 0` branch and sets `irq_pending` a second
+time. `irq_pending` is a boolean and the two mapper clocks are consecutive CPU cycles, so the CPU cannot
+observe or acknowledge the first before the second: the double fire is unobservable. ares clears
+`irqEnable` on wrap, so one shot is the hardware model, but this is left as a separate cleanup rather
+than folded into this fix. (Also unko fires at `counter == 0` while ares fires when the next decrement
+wraps to `$FFFF`, a one-cycle model difference not exercised by this row.)

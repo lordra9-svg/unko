@@ -29405,12 +29405,14 @@ impl Mapper for BandaiFcg {
                     self.irq_counter = self.irq_latch;
                 }
                 0x0B => {
+                    // LZ93D50 latch byte only: the running counter is reloaded
+                    // by `$800A`, never by a latch write. ares'
+                    // BandaiLZ93D50::writePRG sets `irqLatch.byte(0) = data`
+                    // here and only `$800A` assigns `irqCounter = irqLatch`.
                     self.irq_latch = (self.irq_latch & 0xFF00) | u16::from(value);
-                    self.irq_counter = self.irq_latch;
                 }
                 0x0C => {
                     self.irq_latch = (self.irq_latch & 0x00FF) | (u16::from(value) << 8);
-                    self.irq_counter = self.irq_latch;
                 }
                 0x0D => {
                     self.wram_enabled = value & 0x20 != 0;
@@ -29489,12 +29491,13 @@ impl Mapper for BandaiFcg {
                     }
                 }
                 0x0B => {
+                    // LZ93D50 latch byte only (ares
+                    // BandaiLZ93D50::writePRG): `$800A` reloads the counter,
+                    // a latch write must not restart the running countdown.
                     self.irq_latch = (self.irq_latch & 0xFF00) | u16::from(value);
-                    self.irq_counter = self.irq_latch;
                 }
                 0x0C => {
                     self.irq_latch = (self.irq_latch & 0x00FF) | (u16::from(value) << 8);
-                    self.irq_counter = self.irq_latch;
                 }
                 0x0D => self.wram_enabled = value & 0x20 != 0,
                 _ => {}
@@ -29584,12 +29587,13 @@ impl Mapper for BandaiFcg {
                 }
             }
             0x0B => {
+                // LZ93D50 latch byte only (ares BandaiLZ93D50::writePRG):
+                // `$800A` reloads the counter, a latch write must not restart
+                // the running countdown.
                 self.irq_latch = (self.irq_latch & 0xFF00) | u16::from(value);
-                self.irq_counter = self.irq_latch;
             }
             0x0C => {
                 self.irq_latch = (self.irq_latch & 0x00FF) | (u16::from(value) << 8);
-                self.irq_counter = self.irq_latch;
             }
             0x0D => {
                 self.wram_enabled = value & 0x20 != 0;
