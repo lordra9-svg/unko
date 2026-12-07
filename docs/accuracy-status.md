@@ -3660,3 +3660,30 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
 - Only each row's `arbitration` object changed; `video_pct` is untouched.
   New ledger fields: `nestopia`, `nestopia_shift`, `nestopia_per_frame`,
   `nestopia_ares`, `nestopia_mesen`. No emulator code changed.
+
+### 2026-12-07 — Emphasis-aware Mesen/FCEUX captures: Kick Off and Felix the Cat (below 100 100 -> 98)
+
+- The two remaining `oracle-failure` rows failed because the Mesen and FCEUX
+  converters mapped RGB to a 64-entry base palette and wrote `0xFF` for every
+  emphasised pixel. Both capture paths now invert a 512-entry palette
+  (8 emphasis states x 64 colours) derived from the emulator itself with the
+  shared first-party fixture in `nes_palette_fixture.py`, and write the same
+  9-bit index (`emphasis << 6 | colour`) unko, ares and Nestopia write. The
+  decoder is one shared module, `tools/snes-oracle/nes_emphasis.py`.
+- Mesen also logs the `$2001` value and the scanline of every write, so
+  pixels whose RGB collides across emphasis states (black stays black) resolve
+  to the state the PPU was in; FCEUX exposes no scanline hook, so its converter
+  uses the emphasis that explains the most pixels of the frame, with the logged
+  `$2001` shadow as the tie-break.
+- Controls: SMB (World) unko/Mesen **100.0000** (shift -1) and unko/FCEUX
+  **100.0000** (shift +1); Gradius (USA) **100.0000** on both (shifts -1/+1).
+  All four are 90/90 exact frames on the PAL mask.
+- Rows (120 frames, frames 30..119, PAL mask, global +/-8, full 9-bit index):
+  Kick Off unko/Mesen **100.0000** (shift -8) and unko/FCEUX **100.0000**
+  (shift -8); Felix the Cat unko/Mesen **100.0000** (shift 0) and unko/FCEUX
+  **100.0000** (shift +1). Nestopia is 100.0000 against unko on both and
+  against the new Mesen capture, so two independent engines reach the bar.
+- Both rows are reclassified `unko-wins` and leave the list. **Below 100
+  100 -> 98.** Mednafen still collapses (0.2856 / 31.4225) and ares stays
+  97.8581 / 99.3162; `video_pct` is unchanged in every row.
+- Only each row's `arbitration` object changed. No emulator code changed.

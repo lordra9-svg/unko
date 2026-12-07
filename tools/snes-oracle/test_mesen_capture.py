@@ -1,7 +1,7 @@
 """Unit tests for the Mesen capture parser and comparator.
 
 No ROMs, Mesen, or subprocesses: the log, index sequences and trace are built
-synthetically.
+synthetically from the committed palette table.
 """
 
 import contextlib
@@ -12,14 +12,24 @@ import unittest
 
 import mesen_capture
 import mesen_compare
+import nes_emphasis
 
 WIDTH = 256
 HEIGHT = 240
 PIXELS = WIDTH * HEIGHT
+TABLE = nes_emphasis.load_table(mesen_capture.TABLE)
 
 
-def capture_line(frame, value, unmatched=0):
-    return 'MESENCAP\t%d\t%d\t%s\n' % (frame, unmatched, ('%02X' % value) * PIXELS)
+def frame_line(frame, colour, emphasis=0, palette=None, rgb=None):
+    """One MESENCAP line whose every pixel is a single colour."""
+    palette = list(palette or [colour] + [0] * 31)
+    if rgb is None:
+        rgb = TABLE[nes_emphasis.index9(emphasis, colour)]
+    if isinstance(rgb, int):
+        rgb = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF)
+    return 'MESENCAP\t%d\t%s\t%s\t%02X%02X%02X\t%s\n' % (
+        frame, bytes(palette).hex().upper(), ('%X' % emphasis) * HEIGHT,
+        rgb[0], rgb[1], rgb[2], '00' * PIXELS)
 
 
 def write_log(path, lines):
@@ -32,7 +42,7 @@ def write_log(path, lines):
 def write_seq(path, frames):
     with open(path, 'wb') as handle:
         for frame in frames:
-            handle.write(mesen_capture.u16le(frame))
+            handle.write(nes_emphasis.indices_to_u16(frame))
 
 
 def quiet(func, *args):
@@ -42,38 +52,51 @@ def quiet(func, *args):
 
 
 class ParserTests(unittest.TestCase):
-    def test_writes_u16_sequence_and_trace(self):
+    def test_writes_9bit_sequence_and_trace(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, 'raw.log')
-            write_log(log, [capture_line(5, 0x0F), capture_line(6, 0x2A)])
+            write_log(log, [frame_line(5, 0x11), frame_line(6, 0x11, emphasis=7)])
             self.assertEqual(quiet(mesen_capture.main, ['mesen_capture.py', log, '2', tmp]), 0)
 
             with open(os.path.join(tmp, 'frame.raw.idxseq'), 'rb') as handle:
                 seq = handle.read()
             self.assertEqual(len(seq), 2 * PIXELS * 2)
-            self.assertEqual(seq[0:2], b'\x0f\x00')
-            self.assertEqual(seq[2 * PIXELS:2 * PIXELS + 2], b'\x2a\x00')
+            self.assertEqual(seq[0:2], b'\x11\x00')
+            # emphasis 7 is bits 6-8 of the index, so the high byte carries it.
+            self.assertEqual(seq[2 * PIXELS:2 * PIXELS + 2], b'\xd1\x01')
 
             with open(os.path.join(tmp, 'frame.raw.idx'), 'rb') as handle:
                 last = handle.read()
             self.assertEqual(len(last), PIXELS * 2)
-            self.assertEqual(last[0:2], b'\x2a\x00')
+            self.assertEqual(last[0:2], b'\xd1\x01')
 
-            expected = mesen_capture.fnv1a(bytes([0x0F, 0x00]) * PIXELS)
+            expected = mesen_capture.fnv1a(bytes([0x11, 0x00]) * PIXELS)
             with open(os.path.join(tmp, 'trace.txt'), encoding='ascii') as handle:
                 trace = handle.read()
             self.assertIn('frame 5 %016x' % expected, trace)
 
+    def test_unmatched_pixels_are_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, 'raw.log')
+            write_log(log, [frame_line(5, 0x11, rgb=0x010203)])
+            self.assertEqual(quiet(mesen_capture.main, ['mesen_capture.py', log, '1', tmp]), 0)
+            with open(os.path.join(tmp, 'frame.raw.idxseq'), 'rb') as handle:
+                seq = handle.read()
+            self.assertEqual(seq[0:2], b'\xff\xff')
+            with open(os.path.join(tmp, 'info.txt'), encoding='ascii') as handle:
+                info = handle.read()
+            self.assertIn('unmatched_pixels=%d' % PIXELS, info)
+
     def test_rejects_gap(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, 'raw.log')
-            write_log(log, [capture_line(5, 0x0F), capture_line(7, 0x2A)])
+            write_log(log, [frame_line(5, 0x11), frame_line(7, 0x11)])
             self.assertEqual(quiet(mesen_capture.main, ['mesen_capture.py', log, '2', tmp]), 1)
 
     def test_rejects_short_capture(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, 'raw.log')
-            write_log(log, [capture_line(5, 0x0F)])
+            write_log(log, [frame_line(5, 0x11)])
             self.assertEqual(quiet(mesen_capture.main, ['mesen_capture.py', log, '2', tmp]), 1)
 
 
@@ -87,8 +110,8 @@ class ComparatorTests(unittest.TestCase):
             with open(os.path.join(mesen_dir, 'trace.txt'), 'w', encoding='ascii') as handle:
                 handle.write('# unko trace v1\ncore mesen\nframes 2\n')
                 handle.write('frame 5 %016x\nframe 6 %016x\n'
-                             % (mesen_capture.fnv1a(mesen_capture.u16le(mesen_frames[0])),
-                                mesen_capture.fnv1a(mesen_capture.u16le(mesen_frames[1]))))
+                             % (mesen_capture.fnv1a(nes_emphasis.indices_to_u16(mesen_frames[0])),
+                                mesen_capture.fnv1a(nes_emphasis.indices_to_u16(mesen_frames[1]))))
 
             engine_path = os.path.join(tmp, 'engine.idxseq')
             write_seq(engine_path, mesen_frames)

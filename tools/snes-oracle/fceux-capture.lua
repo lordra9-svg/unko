@@ -16,6 +16,11 @@
 -- frames.txt carries the 32 bytes per frame next to emu.framecount(), which
 -- lets fceux_capture.py resolve every pixel to the value the game is using.
 --
+-- PPU emphasis is baked into the framebuffer RGB, and the 512-entry palette
+-- cannot always separate emphasis states from a single pixel (black is black
+-- everywhere).  The last $2001 value is logged alongside the palette so the
+-- converter can break those ties with the emphasis the game actually set.
+--
 -- FCEUX's Lua sandbox has io, so there is no stdout protocol to parse: the
 -- script closes both files and writes done.txt when the requested number of
 -- frames has been captured.  emu.exit() is not reliable from an end-of-frame
@@ -37,6 +42,13 @@ local ppuaddr = 0
 local latch = 0
 local palette = {}
 for i = 0, 31 do palette[i] = 0 end
+local mask = 0
+
+local function on2001(_address, _size, value)
+  mask = value % 256
+end
+
+memory.registerwrite(0x2001, 1, on2001)
 
 local function on2006(_address, _size, value)
   if latch == 0 then
@@ -90,7 +102,7 @@ local function emit()
     body = body .. string.rep("\0", BYTES - #body)
   end
   raw:write(body)
-  log:write(string.format("frame %d %s\n", emu.framecount(), palette_hex()))
+  log:write(string.format("frame %d %s %02X\n", emu.framecount(), palette_hex(), mask))
   count = count + 1
   if count >= FRAMES then
     raw:close()

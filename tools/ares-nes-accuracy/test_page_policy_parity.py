@@ -122,10 +122,12 @@ class PagePolicyParityTests(unittest.TestCase):
     def test_exact_counts(self):
         sources = [result['source'] for result in self.results]
         self.assertEqual(sources.count('ares-outlier'), 88)
-        self.assertEqual(sources.count('unko-wins'), 27)
+        # 27 -> 30 when the emphasis-aware Mesen/FCEUX captures moved Kick Off
+        # (two SKUs, one SHA-256) and Felix the Cat to unko-wins (2026-12-07).
+        self.assertEqual(sources.count('unko-wins'), 30)
         arbitrated = [result for result in self.results if result['source'] is not None]
-        self.assertEqual(len(arbitrated), 115)
-        self.assertEqual(len({result['sha256'] for result in arbitrated}), 114)
+        self.assertEqual(len(arbitrated), 118)
+        self.assertEqual(len({result['sha256'] for result in arbitrated}), 116)
 
     def test_named_rows(self):
         by_title = {result['title']: result for result in self.results}
