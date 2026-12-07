@@ -176,3 +176,112 @@ grep -E 'read2002|vblank_set|nmi_assert|vblank_clear' /tmp/ares.events
 # tests (no emulator)
 (cd tools/snes-oracle && python3 -m unittest test_vblank_probe_rom)
 ```
+
+## Route C tight probe (2026-12-07): main-loop read, 2-dot set bracket
+
+The 23-dot set bracket above comes from the NMI handler's entry quantisation, not from the PPU event.
+A second first-party NROM, `tools/snes-oracle/gen-vblank-probe-tight-rom.py`, removes that jitter and
+re-measures the same two edges. The original generator is unchanged; its result stays reproducible.
+
+### Design
+
+The probe is a free-running main-loop program, not a handler. It anchors once at the first NMI (the
+handler disables NMI and sets a flag; the main loop then waits 60 cycles and enters the loop), and every
+loop iteration is exactly **59,561 CPU cycles = 178,683 PPU dots = two NTSC frames**. Two frames are an
+exact number of CPU cycles because 89,342 + 89,341 is divisible by three, so the CPU/PPU phase at the
+start of every iteration is identical: no handler entry, no drift. Each iteration contains two
+`LDA $2002` reads, one in each frame, separated by **89,343 dots = 29,781 cycles**. That is one dot
+more than the even frame, so the second read's offset from its frame's event differs from the first's by
+one dot (even second frame) or two dots (odd second frame).
+
+The existing one-cycle `PHA`/`NOP` ladder supplies phases 0 and 2..31 (3 dots per phase); phase 1 is
+the one cycle 2/3-cycle instructions cannot express, so it is realised by making the preceding coarse
+delay one cycle longer. Thirty-two phases sweep 93 dots, centred on the event. Each coarse delay is an
+exact cycle count, and every delay loop is kept inside one 256-byte page: the 6502 adds a cycle to a
+taken branch that crosses a page, which would otherwise lengthen a slot by hundreds of cycles. The
+generator asserts each slot is exactly 59,561 cycles and the test simulates the emitted delay loops,
+including page crossings.
+
+The read value and the ladder phase are stored at `$0300..$033F` and `$03C0..$03FF`, and painted as the
+same two 8x8 solid-tile grids (status rows 8..15, ladder rows 17..24, columns 12..19). The status cell
+is red when bit 7 was set; the ladder grid shows the phase modulo four, so the WRAM table is the
+authoritative phase record.
+
+### Resolution
+
+A CPU read is schedulable only on the 3-dot CPU grid, and there is no sub-cycle PPU-to-CPU signal. The
+two frame parities give two residues, one or two dots apart; the union of the 32-phase ladder and the
+two residues has 1- and 2-dot gaps. The event is therefore bracketed to **at most two dots**. A 1-dot
+bracket occurs only when the event happens to fall in the 1-dot residue gap; the 2-dot case occurs when
+it falls in the 2-dot gap. The tight probe cannot place a read on the intermediate dot, so 2 dots is the
+guaranteed CPU-only limit, not a measurement error. (A sprite-0 hit does not help: its CPU-visible
+quantisation is the polling loop length, which is wider than one dot.)
+
+### Per-engine measurements (2026-12-07)
+
+`dot` is `scanline * 341 + dot` within the frame; `(240,339)` is 82,179 and `(241,0)` is 82,181.
+ares and Mesen expose per-read dots; FCEUX and Nestopia expose only the WRAM status table, so their
+columns are the **phase entry** (probe index 2k and 2k+1 are the A and B reads of phase k). Their
+transitions are phase-adjacent; the exact dot width is the A/B residue separation (one or two dots),
+which those engines do not expose. Mednafen's painted status table is non-monotonic (see below).
+
+| engine | set: last `0x00` | set: first `0x80` | set bracket | clear: last `0x80` | clear: first `0x00` | clear bracket | NMI |
+|---|---|---|---:|---|---|---:|---|
+| ares (patched) | (240,339) 82,179 | **(241,0) 82,181** | **2 dots** | (260,340) 89,000 | (261,0) 89,001 | **1 dot** | **(241,2)** |
+| Mesen | (240,340) 82,180 | (241,1) 82,182 | 2 dots | (261,0) 89,001 | (261,1) 89,002 | 1 dot | not exposed |
+| FCEUX 2.8 | index 26 = phase 13A | index 27 = phase 13B | 1-2 dots (phase-adjacent A/B; exact unexposed) | index 28 = phase 14A | index 29 = phase 14B | 1-2 dots (phase-adjacent A/B; exact unexposed) | not exposed |
+| Nestopia UE | index 21 = phase 10B | index 22 = phase 11A | 1-2 dots (phase-adjacent B/A; exact unexposed) | index 23 = phase 11B | index 24 = phase 12A | 1-2 dots (phase-adjacent B/A; exact unexposed) | not exposed |
+| Mednafen 1.32 | readout-blocked | - | - | - | - | - | - |
+
+Mednafen's painted status grid is not a single 0-to-1 transition: the set run's ones are at probe
+phases 3, 8, 13, 18, 22 and 27 (both A and B of each), and the clear run is similarly striped. The
+59,561-cycle two-frame loop therefore does not phase-lock to Mednafen's NES frame timing, so its table
+cannot be decoded as a bracket; it is marked blocked rather than guessed. The 170-frame capture itself
+completed and the ladder grid is correct, so this is a timing-model mismatch, not a failed capture.
+
+### Verdict
+
+- **The set bracket is 2 dots in ares and Mesen, down from 23.** ares: last `0x00` at (240,339), first
+  `0x80` at (241,0); Mesen: (240,340) to (241,1). Both brackets contain exactly two adjacent dots.
+- **ares pins its own set to dot 0.** Its first `0x80` is (241,0), the logged `vblank_set` dot, so a copy
+  at (241,1) is excluded in ares. The remaining two-dot cell is (240,340)..(241,0).
+- **Mesen does not sample (241,0)**, so its first `0x80` at (241,1) is consistent with a copy at either
+  (241,0) or (241,1); it cannot exclude dot 0.
+- **FCEUX and Nestopia expose only the residue pair.** FCEUX's set is phase 13A->13B and clear
+  14A->14B; Nestopia's set is 10B->11A and clear 11B->12A. Both are phase-adjacent, i.e. inside the
+  same 1-2-dot residue gap, but the absolute dot is not exposed.
+- **The cross-engine dot-0 vs dot-1 question is still not settled.** ares excludes a dot-1 copy; Mesen
+  misses dot 0; FCEUX/Nestopia have no dot. The tight probe narrows every engine to at most two
+  adjacent dots, but the engines' first-1 dots still differ by one (ares (241,0), Mesen (241,1)). Route B
+  (hardware) still owns the absolute dot if the scheduler needs it. This is a sharper negative result
+  than the 23-dot Route C run: the CPU-only probe cannot do better than two dots, and the remaining
+  one-dot disagreement is inside that bound, not a probe artefact.
+- **The clear is 1 dot in ares and Mesen**, but the two engines disagree by one dot about which dot it
+  is: ares (260,340)->(261,0), Mesen (261,0)->(261,1). The same one-dot cell appears on the clear.
+
+### Reproduction
+
+```sh
+python3 tools/snes-oracle/gen-vblank-probe-tight-rom.py /tmp/vblank-tight-set.nes
+python3 tools/snes-oracle/gen-vblank-probe-tight-rom.py /tmp/vblank-tight-clear.nes
+
+# ares: per-read dots and event log
+ARES_SYSTEM=Famicom ARES_PPU_EVENT_LOG=/tmp/ares-tight.events ARES_PPU_READ_LOG=/tmp/ares-tight.reads tools/snes-oracle/ares-capture.sh /tmp/vblank-tight-set.nes 170 /tmp/ares-tight-set
+grep -E 'vblank_set|nmi_assert|vblank_clear' /tmp/ares-tight.events
+python3 tools/snes-oracle/analyse-vblank-probe-tight.py --kind ares --window set /tmp/ares-tight.reads
+
+# Mesen: per-read dots (stdout)
+#   Mesen --lua tools/snes-oracle/nes_2002_read_log.lua /tmp/vblank-tight-set.nes > /tmp/mesen-tight.txt
+python3 tools/snes-oracle/analyse-vblank-probe-tight.py --kind mesen --window set /tmp/mesen-tight.txt
+
+# FCEUX: RAM table (@FRAME@ = 150, @OUT@ = a path)
+#   fceux --loadlua tools/snes-oracle/nes_wram_dump_fceux.lua /tmp/vblank-tight-set.nes
+python3 tools/snes-oracle/analyse-vblank-probe-tight.py --kind fceux --window set /tmp/fceux-tight.txt
+
+# Nestopia: RAM dump
+#   NESTOPIA_WRAM=/tmp/nest-tight.bin NESTOPIA_CORE=.../nestopia_libretro.so tools/snes-oracle/nestopia-capture.sh /tmp/vblank-tight-set.nes 170 /tmp/nest-tight
+python3 tools/snes-oracle/analyse-vblank-probe-tight.py --kind nestopia --window set /tmp/nest-tight.bin
+
+# generator and decoder tests (no emulator)
+(cd tools/snes-oracle && python3 -m unittest test_vblank_probe_tight_rom test_vblank_probe_tight_analysis)
+```
