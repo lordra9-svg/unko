@@ -5373,3 +5373,24 @@ The ledger's `arbitration` objects now carry `nestopia`, `nestopia_shift`,
 `nestopia_per_frame`, `nestopia_ares` and `nestopia_mesen`; `video_pct` is
 unchanged. `build_shortfall.py`'s engine tuple now includes `nestopia`, and
 its tests cover the fifth engine.
+
+## Racket Attack and Star Trek: a boot-pose and a PAL convention, not bounded bugs (2026-12-07)
+
+Re-measured from fresh unko/ares/Mesen/Nestopia captures (PAL mask, global +/-8). The ledger reproduced:
+Racket `unko/Nestopia 98.9560`, `unko/Mesen 98.9560`, `unko/ares 98.5454`, `Nestopia/Mesen 100.0000`.
+
+**Racket Attack** - the difference is the title screen's tennis player pose, frames 32-67 only, converging at
+68. unko and ares show the serving pose; Nestopia and Mesen show a crouched pose. CHR, CIRAM and OAM are
+byte-identical at the frame boundary; rendering unko's own OAM matches unko, so the pattern data is the same
+and the pose is a game-state choice. The differing pixels are 98.2% recovered at dx=+2 against ares (the known
+PAL sprite artefact), but only 13.9% against Nestopia (a different image, not a shift). A zero-WRAM rebuild
+did not change the frames, ruling out the 0xFF fill. The remaining candidate is boot-visible state shared by
+unko and ares but not by Nestopia/Mesen - MMC1 power-on shift register, the boot `$2002`/vblank phase, or a
+boot frame counter. That is the phase-class question, not a bounded rendering bug.
+
+**Star Trek** - the differences are scattered 1-4 px clusters at rectangle edges; 75.7% are recovered at
+dx=+2 against ares (the PAL sprite artefact), and Nestopia and Mesen agree with each other at 99.9834. This is
+an oracle-convention row (PAL sprite/rounding), not an emulator defect.
+
+**Decision:** no bounded emulator fix is demonstrated for either. Racket Attack is covered by the phase-class
+plan (a boot-phase test ROM would settle it); Star Trek is a metric/convention decision, not code.
