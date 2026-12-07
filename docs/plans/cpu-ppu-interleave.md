@@ -356,3 +356,12 @@ suite enforces exactly that. No anchors were measured (the rule is anchors only 
 variant) and no ledger row changed. The phase-locked model stays unmerged and off; the switch is
 kept as the recorded negative result.
 
+## Stage-1 baseline for Route A (2026-12-07)
+
+The cycle-by-cycle baseline the ares-faithful scheduler will be measured
+against is in `docs/plans/phase-baseline.md`: the first divergence for Great
+Tank, Dynamite Bowl (Rev 1), Iron Tank and Snake under the default and
+phase-locked configurations, the event-phase table as it stands, and the gaps
+stage 2 must close. It is produced by
+`tools/ares-nes-accuracy/phase_baseline.py`.
+

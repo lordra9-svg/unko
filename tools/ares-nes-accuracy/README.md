@@ -176,3 +176,21 @@ after the ares cycle-start dot (the current 2/1 split), independent of a whole
 CPU cycle of counter skew. Exit status is 0 when every class has a constant
 offset and no event was skipped, 1 when not, and 2 for malformed input. The
 events are diagnostic only: unset variables record nothing and cost no work.
+
+## Interleave baseline (`phase_baseline.py`)
+
+`phase_baseline.py` runs one ROM through both engines with all three traces
+and reports the first per-cycle divergence as `(cycle, PC, PPU dot/event,
+class)`, the instruction drift, and the event-phase table over the prefix
+before that divergence:
+
+    python3 tools/ares-nes-accuracy/phase_baseline.py ROM --frames 60 --config default
+    python3 tools/ares-nes-accuracy/phase_baseline.py ROM --frames 60 --config phase-locked
+
+`phase-locked` applies `UNKO_PPU_STEPPING=phase-locked UNKO_PPU_ORIGIN_SHIFT=-1`.
+The event table uses the frame-label offset (unko = ares + 1) and trims one
+frame from each edge, so a missing per-frame heartbeat is not mistaken for a
+divergence. It is measurement only; the report it produced is
+`docs/plans/phase-baseline.md`. Unit tests are synthetic and need no ROMs:
+
+    python3 -m unittest tools/ares-nes-accuracy/test_phase_baseline.py
