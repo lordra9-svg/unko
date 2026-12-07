@@ -598,14 +598,15 @@ shipped manuals.
 |---|---|---|---|
 | FCEUX 2.8.0 | `brew install fceux` (bottle, Qt6 + SDL2) | `--loadlua`; the Lua sandbox has `io` and `gui.gdscreenshot()` returns the raw 256x240 framebuffer | **built** |
 | Mednafen 1.32.1 | `brew install mednafen` (bottle, SDL2) | `-qtrecord` with `qtrecord.vcodec png` records every rendered frame losslessly; `ffmpeg` extracts it | **built** (bonus, not in the original list) |
-| Nestopia UE 1.53.2 | `brew install nestopia-ue` (bottle, FLTK) | none: no scripting and no frame dump on the command line; screenshots exist only in the GUI, and under `cage` (Xwayland, no window manager) FLTK ignored `xdotool` key and mouse events, so the menu/hotkey path cannot be driven | not built |
+| Nestopia UE 1.53.2 | `brew install nestopia-ue` (bottle, FLTK), or build the libretro core from `libretro/nestopia` | the GUI has no frame dump, but the libretro core exposes `retro_run`/`video_refresh`; `nestopia-capture.sh` drives it through `dlopen` and records the raw framebuffer | **built** (libretro core) |
 | puNES 0.111 | `flatpak install flathub io.github.punesemu.puNES` | Qt GUI, no CLI output (`--help` prints nothing), no window appeared under `cage`, screenshots are GUI-only | not built |
 | NintendulatorNRS | Windows only; no host binary and no host Wine (a Fedora container has wine 11.0 in its repos) | GUI-only; would need Wine plus input injection | not built |
 
 Effort ranking (lowest first): FCEUX (Lua writes the framebuffer, no palette
 guesswork once palette RAM is reconstructed), Mednafen (CLI-only recording;
-palette and overscan measured from its own output), puNES (GUI input), Nestopia
-UE (GUI input), NintendulatorNRS (Wine + GUI input).
+palette and overscan measured from its own output), Nestopia (libretro core +
+tiny dlopen driver, native index through its `raw` palette; see below), puNES
+(GUI input), NintendulatorNRS (Wine + GUI input).
 
 ## NES: Mesen headless capture (PAL sprite placement)
 
@@ -691,6 +692,58 @@ FCEUX and Mednafen differ in one place: FCEUX is captured as palette indices and
 compares exactly; Mednafen is RGB because its index is unobservable, so a pixel
 that one engine draws as `$0F` black and the other as `$0D` black counts as
 equal (all ten blacks are `#000000` in its palette).  Both conclusions agree.
+
+
+## NES: Nestopia libretro headless capture
+
+Nestopia UE's GUI has no frame-dump interface, but its libretro core has a
+clean one. `nestopia-capture.sh` builds a small `dlopen` driver
+(`nestopia-capture.c`) that calls `retro_run` and copies each XRGB8888
+framebuffer into `frames.raw`; `nestopia_capture.py` converts that to the same
+u16 index sequence the other NES oracles write.
+
+```sh
+# build the core once (no GTK/SDL needed):
+git clone --depth 1 https://github.com/libretro/nestopia.git /tmp/opencode/nestopia-src
+make -C /tmp/opencode/nestopia-src/libretro -j"$(nproc)"
+# -> /tmp/opencode/nestopia-src/libretro/nestopia_libretro.so
+
+NESTOPIA_CAPTURE=1 NESTOPIA_CORE=/tmp/opencode/nestopia-src/libretro/nestopia_libretro.so tools/snes-oracle/nestopia-capture.sh ROM.nes 120 /tmp/nestopia-cap
+# frame.raw.idxseq  all frames, u16 LE native NES indices, 256x240
+# trace.txt         frame <n> <fnv1a of the u16 bytes>
+# info.txt          region, geometry, source
+# frames.raw        the RGB24 dump the indices came from
+```
+
+**Why the index is exact, not a nearest-colour guess.** The driver pins
+`nestopia_palette=raw`, a mode the core documents: each output pixel's RGB
+channels carry the PPU's raw chroma (0..15), level (0..3) and emphasis
+(0..7), so R=chroma*255/15, G=level*255/3, B=emphasis*255/7. Decoding recovers
+the native 9-bit index `emphasis << 6 | colour` exactly. That is the same value
+`unko trace --indices-seq` and `ares-capture.sh` write, so emphasis is
+preserved rather than being turned into `0xFF` (Mesen/FCEUX) or collapsed
+through a base palette (Mednafen). The core negotiates
+`RETRO_PIXEL_FORMAT_XRGB8888`; the driver converts to RGB24 in `frames.raw`.
+
+**Configuration.** `nestopia_blargg_ntsc_filter=disabled` (the core's default is
+`composite`) and `nestopia_overscan_*=0` (the default masks 8 rows top and
+bottom) are required for a 1:1 256x240 picture. Region comes from the core
+(`retro_get_region`), which reads the ROM header/database, so PAL dumps run at
+50 Hz without an override. The capture is env-gated with `NESTOPIA_CAPTURE=1`
+and `NESTOPIA_CORE` names the core.
+
+**Validation (Super Mario Bros. (World), 120 frames).** The screen-change
+sequence is identical to ares and Mesen at their content offsets:
+
+    nestopia  0 1 9 27 32 33 63 71 79 87 111 119
+    ares      0   9 27 32 33 63 71 79 87 111 119   (100.0000%, shift 0)
+    mesen     0   6 24 29 30 60 68 76 84 108 116   (99.9999%, shift -3; absolute +3)
+    unko      0 1 2 10 28 33 34 64 72 80 88 112    (100.0000%, shift +1 after unko's extra boot frame)
+
+Nestopia vs ares is 100.0000% over frames 30..119 (and 1..59); Nestopia vs
+Mesen is 99.9999% (six pixels in 90 frames); unko vs Nestopia is 100.0000% at
+the constant +1 offset. That is the control that licenses using Nestopia as a
+fifth renderer.
 
 NES ares captures use the same `ares-capture.sh` with `ARES_SYSTEM=Famicom`;
 see `tools/ares-nes-accuracy/README.md` for the ledger and scoring tooling.
