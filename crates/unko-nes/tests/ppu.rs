@@ -159,6 +159,13 @@ fn phase_locked() -> bool {
     std::env::var_os("UNKO_PPU_STEPPING")
         .is_some_and(|value| value.to_str() == Some("phase-locked"))
         || ares_timeline()
+        || ownership()
+}
+
+/// Route A stage 3's switch, mirrored from the production System. Ownership
+/// implies the phase-locked event model and the fixed ares origin.
+fn ownership() -> bool {
+    std::env::var_os("UNKO_CPU_PPU_OWNERSHIP").is_some_and(|value| value.to_str() == Some("ares"))
 }
 
 /// Route A stage 2's switch, mirrored from the production System. The
@@ -176,8 +183,9 @@ fn ares_timeline() -> bool {
 /// means that cycle delivers no dots, which is the same cumulative position
 /// the production schedule reaches at the first instruction.
 fn phase_origin() -> i32 {
-    // The ares timeline fixes the measured origin; it does not read the lever.
-    if ares_timeline() {
+    // The ares timeline and the ownership model fix the measured origin; they
+    // do not read the lever.
+    if ares_timeline() || ownership() {
         return -1;
     }
     std::env::var("UNKO_PPU_ORIGIN_SHIFT")

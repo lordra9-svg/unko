@@ -1288,8 +1288,7 @@ impl System {
         // when the environment requests the experiment.
         let ares_timeline = ares_timeline_requested(timing.region);
         let ownership = ownership_requested(timing.region);
-        let phase_locked =
-            phase_stepping_requested(timing.region) || ares_timeline || ownership;
+        let phase_locked = phase_stepping_requested(timing.region) || ares_timeline || ownership;
         let phase_origin = if ownership {
             ARES_ACCESS_ORIGIN
         } else {
@@ -6274,6 +6273,9 @@ mod tests {
         locked.ppu.scanline = 100;
         locked.ppu.dot = 100;
         locked.phase_locked = true;
+        // The process environment may select the ownership model; this pin is
+        // about the phase-locked schedule itself, so clear it explicitly.
+        locked.ownership = false;
         // This pin characterises the measured (origin-zero) cumulative model;
         // the origin lever is covered by its own test below.
         locked.phase_origin = 0;
@@ -6325,6 +6327,7 @@ mod tests {
             locked.ppu.scanline = 100;
             locked.ppu.dot = 100;
             locked.phase_locked = true;
+            locked.ownership = false;
             locked.end_dots = 0;
             locked.phase_cycle_pending = false;
             locked.phase_origin = origin;
@@ -6435,6 +6438,7 @@ mod tests {
         system.ppu.dot = 100;
         system.phase_locked = true;
         system.ppu.phase_locked = true;
+        system.ownership = false;
         system.ares_timeline = true;
         system.phase_origin = ARES_ACCESS_ORIGIN;
         system.phase_cycles = system.cycle_count;
