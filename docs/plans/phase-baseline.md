@@ -344,3 +344,36 @@ Reproduce:
 
     python3 tools/ares-nes-accuracy/phase_baseline.py ROM --frames 60 --config ares
     UNKO_CPU_PPU_INTERLEAVE=ares cargo test -p unko-nes --test ppu
+
+## Stage 3 result: a uniform read tick cannot reach ares parity (2026-12-07)
+
+The last lever was to make a PPU register read observe the ares tick (`UNKO_CPU_PPU_READ_TICK=ares`,
+delivering part or all of the pending cycle's PPU dots before a `$2000-$3FFF` read), so the `$2002` poll sees
+the same flag ares sees. Baseline reproduced exactly: Great Tank/Iron Tank instruction-identical at origin -1,
+Dynamite first divergence 86951, Snake 108806.
+
+Variant matrix (ares timeline + read tick, 60 frames), first divergence per ROM:
+
+| shift | Great Tank | Iron Tank | Dynamite | Snake |
+|---|---|---|---|---|
+| 3 dots (full cycle) | **27392** `$2002 data` | **27392** `$2002 data` | not measured | not measured |
+| 1 dot | **1,039,930** (f~35) | **1,099,497** | unchanged 86951 | PC div later (89,716) |
+| 2 dots | **1,039,930** | **1,337,735** | unchanged 86951 | **worse: 27394** |
+
+No variant is gate-green, so the gate and the score matrix were not run. The structural finding is the
+important part: **the read cannot be a global shift.** Great Tank and Iron Tank are instruction-identical
+precisely because their polls land on the ares dots; moving every PPU read by even one dot changes poll
+decisions at the vblank edges and breaks them within ~35 frames. A read-tick switch would have to be
+conditioned on something ares-faithful, not on ROM identity, and no such condition was found.
+
+The remaining route is therefore the one the plan already named in its largest form: match ares' CPU/PPU
+**thread synchronization** (a per-dot ownership model), not move only PPU register reads. That is larger than
+this brief.
+
+Two instrument notes for any future attempt: at the 1-dot Great Tank divergence the unko per-cycle trace shows
+`$2002 R 80` while the event log at the same `c` says `read2002 d=00` (x=320) - the trace and event log need
+to agree before a shifted-read result is trusted; and the first full-batch run hit the `/tmp` tmpfs quota, so
+Dynamite/Snake full-batch rows are missing rather than failed (runs moved to `/var/tmp`).
+
+Rejected. The experimental patch is saved at `/tmp/opencode/stage3-read-tick.patch`; no code was merged, the
+default path was not modified, and the phase class remains closed with this as its last measured lever.
