@@ -158,6 +158,14 @@ fn result_text(bus: &SystemBus) -> String {
 fn phase_locked() -> bool {
     std::env::var_os("UNKO_PPU_STEPPING")
         .is_some_and(|value| value.to_str() == Some("phase-locked"))
+        || ares_timeline()
+}
+
+/// Route A stage 2's switch, mirrored from the production System. The
+/// standalone harness drives the PPU directly, so it has to recognise the
+/// ares timeline to exercise the same schedule the production system uses.
+fn ares_timeline() -> bool {
+    std::env::var_os("UNKO_CPU_PPU_INTERLEAVE").is_some_and(|value| value.to_str() == Some("ares"))
 }
 
 /// Whole-CPU-cycle lag the production schedule applies to the PPU origin,
@@ -168,6 +176,10 @@ fn phase_locked() -> bool {
 /// means that cycle delivers no dots, which is the same cumulative position
 /// the production schedule reaches at the first instruction.
 fn phase_origin() -> i32 {
+    // The ares timeline fixes the measured origin; it does not read the lever.
+    if ares_timeline() {
+        return -1;
+    }
     std::env::var("UNKO_PPU_ORIGIN_SHIFT")
         .ok()
         .and_then(|value| value.trim().parse::<i32>().ok())

@@ -332,6 +332,17 @@ pub struct System {
     /// byte-identical. When on, the PPU advances from a cumulative dot schedule
     /// and the CPU bus access lands on the cycle-start dot, matching ares.
     phase_locked: bool,
+    /// The ares-style timeline switch (UNKO_CPU_PPU_INTERLEAVE=ares).
+    ///
+    /// Route A stage 2. When set, the interleave is the cumulative schedule
+    /// with the bus access at the measured ares tick, and the whole-cycle
+    /// origin lever is not available: the tick is a property of the timeline,
+    /// not a tunable residual. The timeline is the same cumulative arithmetic
+    /// as the phase-locked model (one master dot clock, a rational number of
+    /// dots per CPU cycle, the PPU consuming its dots after the access); it is
+    /// NTSC-only because the event dots and odd-frame parity are calibrated to
+    /// the RP2C02. Off by default, so the split stepper is byte-identical.
+    ares_timeline: bool,
     /// CPU cycles the phase-locked scheduler has accounted for.
     phase_cycles: u64,
     /// PPU dots the phase-locked scheduler has advanced.
@@ -1050,6 +1061,55 @@ fn phase_stepping_gate(region: crate::clock::Region, requested: bool) -> bool {
     requested && region == crate::clock::Region::Ntsc
 }
 
+/// Whether the ares-style timeline is requested (UNKO_CPU_PPU_INTERLEAVE=ares).
+///
+/// Route A stage 2: a single master timeline with the CPU bus access at the
+/// ares tick. Like the phase-locked model it is NTSC-only: the event dots,
+/// the odd-frame parity and the odd-sample dot are calibrated to the RP2C02,
+/// so PAL and Dendy keep the historical split byte-identical. Any other value
+/// (including unset) leaves the default path alone.
+fn ares_timeline_requested(region: crate::clock::Region) -> bool {
+    ares_timeline_gate(
+        region,
+        std::env::var_os("UNKO_CPU_PPU_INTERLEAVE")
+            .is_some_and(|value| value.to_str() == Some("ares")),
+    )
+}
+
+/// The region half of the ares-timeline gate, separated from the environment
+/// read so the NTSC-only rule is unit-testable without touching process-wide
+/// state.
+fn ares_timeline_gate(region: crate::clock::Region, requested: bool) -> bool {
+    requested && region == crate::clock::Region::Ntsc
+}
+
+/// The schedule origin (in whole CPU cycles) the ares timeline locks in.
+///
+/// ares evaluates the PPU dot before the CPU access at the same master tick,
+/// so at CPU cycle `n` the access observes the dots delivered by the previous
+/// cycle. The cumulative schedule delivers a cycle's dots in `end_cycle`
+/// (after the access), so the origin has to lag one whole CPU cycle for the
+/// access to see the same dot. This is the measured residual recorded in
+/// `docs/plans/phase-baseline.md`: at origin -1 Great Tank and Iron Tank are
+/// instruction-identical to ares with every event class at dot offset 0.
+const ARES_ACCESS_ORIGIN: i32 = -1;
+
+/// Picks the schedule origin for the requested stepper.
+///
+/// The ares timeline fixes its own origin; the phase-locked experiment keeps
+/// its diagnostic lever; the split model ignores both. Split out as a pure
+/// function so the switch semantics are testable without process-wide
+/// environment state.
+fn timeline_origin(ares_timeline: bool, phase_locked: bool, lever: i32) -> i32 {
+    if ares_timeline {
+        ARES_ACCESS_ORIGIN
+    } else if phase_locked {
+        lever
+    } else {
+        0
+    }
+}
+
 /// Cumulative PPU dots the phase-locked schedule has delivered by the end of
 /// CPU cycle `cycles`, with the origin moved by `origin` whole CPU cycles.
 ///
@@ -1191,12 +1251,9 @@ impl System {
         // RP2C07/UA6538. The region gate is applied here *and* in
         // `set_region`, so the split model is used for every other region even
         // when the environment requests the experiment.
-        let phase_locked = phase_stepping_requested(timing.region);
-        let phase_origin = if phase_locked {
-            phase_origin_requested()
-        } else {
-            0
-        };
+        let ares_timeline = ares_timeline_requested(timing.region);
+        let phase_locked = phase_stepping_requested(timing.region) || ares_timeline;
+        let phase_origin = timeline_origin(ares_timeline, phase_locked, phase_origin_requested());
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
         let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
@@ -1296,6 +1353,7 @@ impl System {
             timing,
             ppu_credit: 0,
             phase_locked,
+            ares_timeline,
             phase_cycles: 0,
             phase_dots: scheduled_dots(0, phase_origin, timing),
             phase_origin,
@@ -1775,10 +1833,14 @@ impl System {
         // reverse) must not leave the phase-locked stepper enabled on the
         // wrong region. When the mode changes, reseed the schedule counters
         // from the current CPU cycle so the cumulative relation still holds.
-        let phase_locked = phase_stepping_requested(region);
-        if phase_locked != self.phase_locked {
+        let ares_timeline = ares_timeline_requested(region);
+        let phase_locked = phase_stepping_requested(region) || ares_timeline;
+        if phase_locked != self.phase_locked || ares_timeline != self.ares_timeline {
+            self.ares_timeline = ares_timeline;
             self.phase_locked = phase_locked;
             self.ppu.phase_locked = phase_locked;
+            self.phase_origin =
+                timeline_origin(ares_timeline, phase_locked, phase_origin_requested());
             self.phase_cycles = self.cycle_count;
             self.phase_dots = scheduled_dots(self.cycle_count, self.phase_origin, self.timing);
             self.phase_cycle_pending = false;
@@ -6155,6 +6217,108 @@ mod tests {
         // The lever only expresses a whole-cycle residual; anything larger is
         // a dot change in disguise and is clamped.
         assert_eq!(parse_phase_origin(Some("-9")), -2);
+    }
+
+    #[test]
+    fn ares_timeline_is_ntsc_only() {
+        use crate::clock::Region;
+        // The timeline's event dots and odd-frame parity are RP2C02
+        // calibrations. PAL and Dendy must keep the split stepper even when the
+        // environment requests the ares timeline.
+        assert!(ares_timeline_gate(Region::Ntsc, true));
+        assert!(!ares_timeline_gate(Region::Pal, true));
+        assert!(!ares_timeline_gate(Region::Dendy, true));
+        assert!(!ares_timeline_gate(Region::Ntsc, false));
+        assert!(!ares_timeline_gate(Region::Pal, false));
+        assert!(!ares_timeline_gate(Region::Dendy, false));
+    }
+
+    #[test]
+    fn ares_timeline_fixes_its_origin_and_ignores_the_lever() {
+        // The ares timeline is not a tunable residual: it always uses the
+        // measured access origin, whatever UNKO_PPU_ORIGIN_SHIFT would say.
+        assert_eq!(timeline_origin(true, true, 0), ARES_ACCESS_ORIGIN);
+        assert_eq!(timeline_origin(true, true, -2), ARES_ACCESS_ORIGIN);
+        // The phase-locked experiment keeps its diagnostic lever, and the
+        // split model ignores it entirely.
+        assert_eq!(timeline_origin(false, true, -1), -1);
+        assert_eq!(timeline_origin(false, true, 0), 0);
+        assert_eq!(timeline_origin(false, false, -2), 0);
+        // The measured ares residual is one whole CPU cycle of PPU lag; if it
+        // ever changes, the baseline report must change with it.
+        assert_eq!(ARES_ACCESS_ORIGIN, -1);
+    }
+
+    #[test]
+    fn ares_timeline_consumes_a_rational_number_of_dots_per_cpu_cycle() {
+        // One master timeline: the cumulative schedule is exact for each
+        // region's clock dividers, and a cycle's share is the difference of
+        // consecutive targets. NTSC and Dendy are exactly three dots per CPU
+        // cycle; PAL repeats 3,3,3,3,4 (16 / 5).
+        let per_cycle = |timing: Timing| {
+            (1..=8u64)
+                .map(|cycle| {
+                    scheduled_dots(cycle, 0, timing) - scheduled_dots(cycle - 1, 0, timing)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(per_cycle(Timing::NTSC), vec![3; 8]);
+        assert_eq!(per_cycle(Timing::DENDY), vec![3; 8]);
+        assert_eq!(
+            per_cycle(Timing::PAL),
+            vec![3, 3, 3, 3, 4, 3, 3, 3],
+            "PAL's 16/5 ratio must stay exact over a multi-cycle window"
+        );
+        // At the ares origin the first cycle delivers no dots: the access sees
+        // the boundary left by the previous cycle, exactly as ares' PPU does.
+        assert_eq!(scheduled_dots(1, ARES_ACCESS_ORIGIN, Timing::NTSC), 0);
+        assert_eq!(scheduled_dots(2, ARES_ACCESS_ORIGIN, Timing::NTSC), 3);
+        assert_eq!(scheduled_dots(4, ARES_ACCESS_ORIGIN, Timing::NTSC), 9);
+    }
+
+    #[test]
+    fn ares_timeline_bus_access_sits_on_the_ares_tick() {
+        // The access in cycle n runs before that cycle's dots, so it observes
+        // floor((n - 1 + origin) * 3). With the ares origin that is the dots
+        // delivered by cycle n-1: ares executes dot D before the CPU access at
+        // the same master tick.
+        let mut system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        system.ppu.end_warmup();
+        system.ppu.scanline = 100;
+        system.ppu.dot = 100;
+        system.phase_locked = true;
+        system.ppu.phase_locked = true;
+        system.ares_timeline = true;
+        system.phase_origin = ARES_ACCESS_ORIGIN;
+        system.phase_cycles = system.cycle_count;
+        system.phase_dots = scheduled_dots(system.cycle_count, ARES_ACCESS_ORIGIN, system.timing);
+        system.end_dots = 0;
+        system.phase_cycle_pending = false;
+
+        for cycle in 1..=6u64 {
+            let dot_before = system.ppu.dot;
+            system.begin_cycle(None, None);
+            assert_eq!(
+                system.ppu.dot, dot_before,
+                "cycle {cycle}: the whole cycle lands after the bus access"
+            );
+            let (_, dots) = system.phase_schedule();
+            assert_eq!(
+                dots,
+                scheduled_dots(system.cycle_count - 1, ARES_ACCESS_ORIGIN, system.timing),
+                "cycle {cycle}: the access must see the previous cycle's dots"
+            );
+            system.end_cycle();
+            assert_eq!(system.ppu.dot, dot_before + 3, "cycle {cycle}: three dots");
+            assert_eq!(
+                system.phase_schedule(),
+                (
+                    system.cycle_count,
+                    scheduled_dots(system.cycle_count, ARES_ACCESS_ORIGIN, system.timing)
+                ),
+                "cycle {cycle}: cumulative target after the access"
+            );
+        }
     }
 
     /// A mapper-99 image whose PRG/RAM/stack area loops forever.

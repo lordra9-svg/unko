@@ -11,11 +11,12 @@ is the stage-1 deliverable of the phase-class fix plan
 (docs/plans/phase-class-fix-plan.md): it records the current interleave so the
 stage-2 scheduler has a repeatable before/after measurement.
 
-The two configurations are the shipped stepper and the off-by-default
-phase-locked model:
+The configurations are the shipped stepper, the off-by-default phase-locked
+model and the Route A stage-2 ares timeline (UNKO_CPU_PPU_INTERLEAVE=ares):
 
     phase_baseline.py ROM --frames 60 --config default
     phase_baseline.py ROM --frames 60 --config phase-locked
+    phase_baseline.py ROM --frames 60 --config ares
 
 Both engines write the same trace formats (see the README in this directory).
 The tool only measures; it never changes emulator state or the default path.
@@ -48,6 +49,9 @@ CONFIGS = {
         "UNKO_PPU_STEPPING": "phase-locked",
         "UNKO_PPU_ORIGIN_SHIFT": "-1",
     },
+    # Route A stage 2: the ares-style timeline. The switch fixes the access
+    # origin itself, so no UNKO_PPU_ORIGIN_SHIFT is passed.
+    "ares": {"UNKO_CPU_PPU_INTERLEAVE": "ares"},
 }
 
 DOTS_PER_LINE = 341
