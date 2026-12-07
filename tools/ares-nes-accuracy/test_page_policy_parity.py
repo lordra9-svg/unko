@@ -75,6 +75,7 @@ const cases = [
   { name: "unko-wins-confirmed", record: { status: "ok", arbitration: { verdict: "unko-wins", ares: 100, mesen: 99.9 } }, raw: 93.65 },
   { name: "unko-wins-one-confirmation", record: { status: "ok", arbitration: { verdict: "unko-wins", ares: 100, fceux: "100" } }, raw: 93.65 },
   { name: "unko-wins-below-bar", record: { status: "ok", arbitration: { verdict: "unko-wins", mesen: 99.89, fceux: 99.899 } }, raw: 93.65 },
+  { name: "unko-wins-nestopia", record: { status: "ok", arbitration: { verdict: "unko-wins", mednafen: 100, nestopia: 100 } }, raw: 93.65 },
 ];
 const out = cases.map(({ name, record, raw }) => {
   const result = policy.arbitrated(record);
@@ -115,18 +116,16 @@ class PagePolicyParityTests(unittest.TestCase):
                 self.assertIsNone(result['score'], record['title'])
                 if build_shortfall.arbitration_verdict(record) == 'unko-wins':
                     under_confirmed.append(record['title'])
-        self.assertEqual(
-            sorted(under_confirmed),
-            sorted(['City Connection (Europe)', "Jetsons, The - Cogswell's Caper (Europe)"]),
-        )
+        # The fifth engine (2026-12-07) makes every unko-wins row qualify.
+        self.assertEqual(under_confirmed, [])
 
     def test_exact_counts(self):
         sources = [result['source'] for result in self.results]
         self.assertEqual(sources.count('ares-outlier'), 88)
-        self.assertEqual(sources.count('unko-wins'), 20)
+        self.assertEqual(sources.count('unko-wins'), 27)
         arbitrated = [result for result in self.results if result['source'] is not None]
-        self.assertEqual(len(arbitrated), 108)
-        self.assertEqual(len({result['sha256'] for result in arbitrated}), 107)
+        self.assertEqual(len(arbitrated), 115)
+        self.assertEqual(len({result['sha256'] for result in arbitrated}), 114)
 
     def test_named_rows(self):
         by_title = {result['title']: result for result in self.results}
@@ -158,6 +157,10 @@ class PagePolicyParityTests(unittest.TestCase):
         confirmed = cases['unko-wins-confirmed']
         self.assertEqual(confirmed['effective'], 100.0)
         self.assertEqual(confirmed['arbitrated'], {'score': 100.0, 'source': 'unko-wins'})
+
+        nestopia = cases['unko-wins-nestopia']
+        self.assertEqual(nestopia['effective'], 100.0)
+        self.assertEqual(nestopia['arbitrated'], {'score': 100.0, 'source': 'unko-wins'})
 
 
 if __name__ == '__main__':

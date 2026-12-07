@@ -3630,3 +3630,33 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   stays below; the net content drop is 4, the same behaviour already documented
   for the `Kick Off (Europe)` duplicate. No emulator code changed; no
   non-arbitration ledger field changed.
+
+### 2026-12-07 — Nestopia fifth oracle: 7 PAL rows reclassified (below 100 107 -> 100)
+
+- Built the Nestopia UE libretro core from `libretro/nestopia` `d613c2c`
+  (shallow clone, no GTK/SDL) and added `tools/snes-oracle/nestopia-capture.{c,sh}`,
+  `nestopia_capture.py` and `test_nestopia_capture.py`. The core negotiates
+  `RETRO_PIXEL_FORMAT_XRGB8888`; the driver pins no NTSC filter, no overscan
+  mask, and `nestopia_palette=raw`.
+- The raw palette is lossless: R/G/B carry chroma/level/emphasis, so the
+  converter recovers the native 9-bit index (`emphasis << 6 | colour`) exactly.
+  This makes Nestopia the first oracle capture that keeps PPU emphasis, which
+  the Mesen/FCEUX index captures lose and Mednafen's RGB comparator collapses.
+- SMB (World) control: Nestopia/ares **100.0000%** with the same screen-change
+  frames, Nestopia/Mesen **99.9999%**, unko/Nestopia **100.0000%** at the
+  constant +1 offset (unko's extra boot frame).
+- 11 rows captured at 120 frames, PAL mask x2..253/y1..239, global ±8 primary
+  and per-frame ±8 cross-check; the re-measured ares/Mesen values reproduce the
+  2026-12-05 ledger exactly.
+- Reclassified `unko-wins` (Mednafen + Nestopia at >= 99.9): City Connection,
+  Jetsons, Adventure Island Classic, Goal!, Athletic World, Wrath of the Black
+  Manta, Ice Hockey. **Below 100 107 -> 100.**
+- Not reclassified: Racket Attack (Nestopia 98.9560; Nestopia/Mesen 100.0000,
+  both below unko) and Star Trek - 25th Anniversary (Nestopia 99.8405;
+  Nestopia/Mesen 99.9834) stay `unresolved`. Kick Off and Felix the Cat stay
+  `oracle-failure` below 100: Nestopia agrees with unko at 100.0000, but ares
+  is 97.8581 / 99.3162 and the other captures still fail on emphasis, so only
+  one engine reaches the bar.
+- Only each row's `arbitration` object changed; `video_pct` is untouched.
+  New ledger fields: `nestopia`, `nestopia_shift`, `nestopia_per_frame`,
+  `nestopia_ares`, `nestopia_mesen`. No emulator code changed.

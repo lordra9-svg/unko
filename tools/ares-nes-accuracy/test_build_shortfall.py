@@ -140,6 +140,27 @@ class UnkoWinsArbitrationTests(unittest.TestCase):
                          'arbitration:ares-outlier')
         self.assertEqual(below_100([record]), [])
 
+    def test_nestopia_plus_mednafen_is_two_engines(self):
+        # The fifth renderer counts like the other four: Nestopia + Mednafen.
+        record = row('Game (Europe)', 'ff', 99.02, {
+            'date': '2026-12-07', 'ares': 99.02, 'mesen': 99.63,
+            'fceux': 99.63, 'mednafen': 100.0, 'nestopia': 100.0,
+            'verdict': 'unko-wins'})
+        self.assertEqual(build_shortfall.score(record), 100.0)
+        self.assertEqual(build_shortfall.score_source(record),
+                         'arbitration:unko-wins')
+
+    def test_nestopia_alone_is_not_enough(self):
+        record = row('Game (Europe)', 'gg', 99.02, {
+            'date': '2026-12-07', 'ares': 99.02, 'mesen': 99.63,
+            'fceux': 99.63, 'mednafen': 99.63, 'nestopia': 100.0,
+            'verdict': 'unko-wins'})
+        self.assertEqual(build_shortfall.score(record), 99.02)
+        self.assertEqual(build_shortfall.score_source(record), 'ares')
+
+    def test_nestopia_is_in_the_engine_set(self):
+        self.assertIn('nestopia', build_shortfall.ARBITRATION_ENGINES)
+
     def test_unko_wins_without_numeric_values_is_unaffected(self):
         record = row('Game (Japan)', 'dd', 91.0, {
             'date': '2026-12-05', 'verdict': 'unko-wins',
