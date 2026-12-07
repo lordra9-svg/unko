@@ -1938,23 +1938,29 @@ impl System {
 
     /// Advances one PPU dot on the ownership timeline.
     ///
-    /// This is `advance_ppu_cycle(1)` with one difference: a dot the PPU
-    /// skipped (the odd-frame pre-render dot) does not advance the PPU master
-    /// clock, exactly as ares' skip does not call `step(1)`. The caller keeps
-    /// running dots until the ownership point is reached, so the next cycle
-    /// executes one extra dot instead.
+    /// The master clock charges every dot slot, including the odd-frame
+    /// pre-render skip. That is the measured rule: the CPU does not stall for
+    /// the PPU, so a skipped dot cannot create an extra dot before the next
+    /// bus access. Charging it keeps the CPU-cycle-to-dot relation identical
+    /// to the phase-locked schedule while the coordinate is lost, which is
+    /// what ares' unsynchronised skip is observable as (see
+    /// `docs/plans/per-dot-ownership.md`). The `skipped_dot` flag is kept for
+    /// the diagnostic assertion below and for future skip-aware work.
     fn ownership_step_dot(&mut self) {
         // Only the diagnostic event log reads this; the emulation does not.
         self.ppu.cpu_cycle = self.cycle_count;
         let line = self.ppu.scanline;
         let dot = self.ppu.dot;
         self.ppu.step_dot();
-        if !self.ppu.skipped_dot {
-            self.ownership_ppu = self
-                .ownership_ppu
-                .saturating_add(u64::from(self.timing.ppu_divider));
+        self.ownership_ppu = self
+            .ownership_ppu
+            .saturating_add(u64::from(self.timing.ppu_divider));
+        if self.ppu.skipped_dot {
+            // A skip drops one PPU coordinate. It still consumes the slot; a
+            // catch-up dot here would move the next access by one dot and
+            // break Great Tank / Iron Tank at the first skip (measured).
+            self.ppu.skipped_dot = false;
         }
-        self.ppu.skipped_dot = false;
         let line_after = self.ppu.scanline;
         let dot_after = self.ppu.dot;
         let rendered = (line_after <= 239 || line_after == 261) && self.ppu.mask & 0x18 != 0;
@@ -1983,8 +1989,8 @@ impl System {
     /// The CPU clock moves by one cycle and the PPU consumes dots until it has
     /// reached the ownership point for the next bus access. The point lags the
     /// CPU clock by one CPU cycle, the measured origin the ares timeline locks
-    /// in (see `ARES_ACCESS_ORIGIN`). Skipped dots cost no master time, so a
-    /// cycle that contains one executes four dots instead of three.
+    /// in (see `ARES_ACCESS_ORIGIN`). Every dot slot is charged, skipped or
+    /// not, so NTSC consumes exactly three slots per cycle.
     fn ownership_advance_cycle(&mut self) {
         self.ownership_cpu = self
             .ownership_cpu
@@ -1996,8 +2002,8 @@ impl System {
         while self.ownership_ppu < target {
             self.ownership_step_dot();
             dots += 1;
-            // Three dots per NTSC cycle plus at most one catch-up dot for a
-            // skipped dot. The guard only protects against a corrupted clock.
+            // Exactly three dots per NTSC cycle. The guard only protects
+            // against a corrupted clock.
             if dots > 8 {
                 break;
             }
