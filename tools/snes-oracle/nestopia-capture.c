@@ -135,6 +135,7 @@ static void (*p_retro_unload_game)(void);
 static void (*p_retro_run)(void);
 static void (*p_retro_get_system_av_info)(struct retro_system_av_info *);
 static unsigned (*p_retro_get_region)(void);
+static void *(*p_retro_get_memory_data)(unsigned id);
 
 static const char *g_system_dir = ".";
 static const char *g_save_dir = ".";
@@ -450,6 +451,9 @@ int main(int argc, char **argv)
             handle, "retro_get_system_av_info");
     p_retro_get_region =
         (unsigned (*)(void))must_sym(handle, "retro_get_region");
+    /* Optional: used by the vblank probe to dump the 2 KiB CPU RAM. */
+    p_retro_get_memory_data =
+        (void *(*)(unsigned))dlsym(handle, "retro_get_memory_data");
     if (!p_retro_init || !p_retro_deinit || !p_retro_set_environment ||
         !p_retro_set_video_refresh || !p_retro_set_audio_sample ||
         !p_retro_set_audio_sample_batch || !p_retro_set_input_poll ||
@@ -497,6 +501,28 @@ int main(int argc, char **argv)
         unsigned i;
         for (i = 0; i < frames; i++)
             p_retro_run();
+    }
+
+    /* Optional CPU work-RAM dump for the first-party vblank probe.  The
+     * core exposes 2 KiB of system RAM through the standard libretro
+     * RETRO_MEMORY_SYSTEM_RAM (2) id. */
+    {
+        const char *wram_path = getenv("NESTOPIA_WRAM");
+        if (wram_path && *wram_path && p_retro_get_memory_data) {
+            const unsigned char *ram =
+                (const unsigned char *)p_retro_get_memory_data(2);
+            if (ram) {
+                FILE *wram = fopen(wram_path, "wb");
+                if (wram) {
+                    fwrite(ram, 1, 2048, wram);
+                    fclose(wram);
+                } else {
+                    fprintf(stderr, "nestopia: cannot write %s\n", wram_path);
+                }
+            } else {
+                fprintf(stderr, "nestopia: core has no system RAM pointer\n");
+            }
+        }
     }
 
     p_retro_unload_game();
