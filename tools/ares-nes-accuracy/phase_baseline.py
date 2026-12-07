@@ -17,6 +17,7 @@ model and the Route A stage-2 ares timeline (UNKO_CPU_PPU_INTERLEAVE=ares):
     phase_baseline.py ROM --frames 60 --config default
     phase_baseline.py ROM --frames 60 --config phase-locked
     phase_baseline.py ROM --frames 60 --config ares
+    phase_baseline.py ROM --frames 60 --config ownership
 
 Both engines write the same trace formats (see the README in this directory).
 The tool only measures; it never changes emulator state or the default path.
@@ -52,6 +53,10 @@ CONFIGS = {
     # Route A stage 2: the ares-style timeline. The switch fixes the access
     # origin itself, so no UNKO_PPU_ORIGIN_SHIFT is passed.
     "ares": {"UNKO_CPU_PPU_INTERLEAVE": "ares"},
+    # Route A stage 3: the per-dot ownership model. A skipped dot costs no
+    # master time, so the CPU/PPU phase follows ares' thread synchronization
+    # instead of a cumulative 3-dot-per-cycle schedule.
+    "ownership": {"UNKO_CPU_PPU_OWNERSHIP": "ares"},
 }
 
 DOTS_PER_LINE = 341

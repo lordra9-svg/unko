@@ -244,6 +244,12 @@ pub struct Ppu {
     /// read or a `$2000` disable; released at dot 5, after the sample.
     #[serde(skip)]
     pub nmi_release_pending: bool,
+    /// Set by `step_dot` when the current dot was the odd-frame pre-render
+    /// skip. The per-dot ownership scheduler uses it to charge no master-clock
+    /// time for a dot the PPU did not execute (ares' skip does not call
+    /// `step(1)`). Transient; skipped by save states.
+    #[serde(skip)]
+    pub skipped_dot: bool,
     /// Rendering state sampled at dot 339 of the pre-render line.
     pub rendering_at_339: bool,
     /// Whether rendering was enabled at the previous dot.
@@ -686,6 +692,7 @@ impl Ppu {
             nmi_pending: false,
             nmi_suppressed: false,
             vblank_suppressed: false,
+            skipped_dot: false,
             rendering_at_339: false,
             prev_rendering: false,
             corruption_seed: 0,
@@ -1543,6 +1550,7 @@ impl Ppu {
                 self.dot,
                 "ev=odd_skip",
             );
+            self.skipped_dot = true;
             self.dot = 0;
             self.scanline = 0;
             self.frames += 1;

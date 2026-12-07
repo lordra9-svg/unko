@@ -343,6 +343,20 @@ pub struct System {
     /// NTSC-only because the event dots and odd-frame parity are calibrated to
     /// the RP2C02. Off by default, so the split stepper is byte-identical.
     ares_timeline: bool,
+    /// Per-dot ownership switch (UNKO_CPU_PPU_OWNERSHIP=ares).
+    ///
+    /// Route A stage 3. The CPU and PPU advance on one master timeline: the
+    /// CPU clock moves 12 ticks per cycle and each executed PPU dot costs 4
+    /// ticks. The odd-frame skip executes no dot and therefore costs no master
+    /// time, which is the ares behaviour the cumulative-dot schedule misses.
+    /// NTSC-only and off by default.
+    ownership: bool,
+    /// CPU master clock (12 ticks per CPU cycle) after the last accounted
+    /// cycle.
+    ownership_cpu: u64,
+    /// PPU master clock (4 ticks per executed dot). A skipped dot does not
+    /// advance it, so the next cycle has to run one extra dot to catch up.
+    ownership_ppu: u64,
     /// CPU cycles the phase-locked scheduler has accounted for.
     phase_cycles: u64,
     /// PPU dots the phase-locked scheduler has advanced.
@@ -1083,6 +1097,27 @@ fn ares_timeline_gate(region: crate::clock::Region, requested: bool) -> bool {
     requested && region == crate::clock::Region::Ntsc
 }
 
+/// Whether the per-dot ownership model is requested
+/// (`UNKO_CPU_PPU_OWNERSHIP=ares`).
+///
+/// Route A stage 3. NTSC-only like the ares timeline: the skipped-dot rule,
+/// the event dots and the odd-frame parity are calibrated to the RP2C02.
+/// Ownership is a superset of the phase-locked event model but is independent
+/// of `UNKO_CPU_PPU_INTERLEAVE`, so the two experiments stay separable.
+fn ownership_requested(region: crate::clock::Region) -> bool {
+    ownership_gate(
+        region,
+        std::env::var_os("UNKO_CPU_PPU_OWNERSHIP")
+            .is_some_and(|value| value.to_str() == Some("ares")),
+    )
+}
+
+/// The region half of the ownership gate, split out so the NTSC-only rule is
+/// unit-testable without touching process-wide state.
+fn ownership_gate(region: crate::clock::Region, requested: bool) -> bool {
+    requested && region == crate::clock::Region::Ntsc
+}
+
 /// The schedule origin (in whole CPU cycles) the ares timeline locks in.
 ///
 /// ares evaluates the PPU dot before the CPU access at the same master tick,
@@ -1252,8 +1287,14 @@ impl System {
         // `set_region`, so the split model is used for every other region even
         // when the environment requests the experiment.
         let ares_timeline = ares_timeline_requested(timing.region);
-        let phase_locked = phase_stepping_requested(timing.region) || ares_timeline;
-        let phase_origin = timeline_origin(ares_timeline, phase_locked, phase_origin_requested());
+        let ownership = ownership_requested(timing.region);
+        let phase_locked =
+            phase_stepping_requested(timing.region) || ares_timeline || ownership;
+        let phase_origin = if ownership {
+            ARES_ACCESS_ORIGIN
+        } else {
+            timeline_origin(ares_timeline, phase_locked, phase_origin_requested())
+        };
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
         let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
@@ -1354,6 +1395,9 @@ impl System {
             ppu_credit: 0,
             phase_locked,
             ares_timeline,
+            ownership,
+            ownership_cpu: 0,
+            ownership_ppu: 0,
             phase_cycles: 0,
             phase_dots: scheduled_dots(0, phase_origin, timing),
             phase_origin,
@@ -1834,16 +1878,26 @@ impl System {
         // wrong region. When the mode changes, reseed the schedule counters
         // from the current CPU cycle so the cumulative relation still holds.
         let ares_timeline = ares_timeline_requested(region);
-        let phase_locked = phase_stepping_requested(region) || ares_timeline;
-        if phase_locked != self.phase_locked || ares_timeline != self.ares_timeline {
+        let ownership = ownership_requested(region);
+        let phase_locked = phase_stepping_requested(region) || ares_timeline || ownership;
+        if phase_locked != self.phase_locked
+            || ares_timeline != self.ares_timeline
+            || ownership != self.ownership
+        {
             self.ares_timeline = ares_timeline;
+            self.ownership = ownership;
             self.phase_locked = phase_locked;
             self.ppu.phase_locked = phase_locked;
-            self.phase_origin =
-                timeline_origin(ares_timeline, phase_locked, phase_origin_requested());
+            self.phase_origin = if ownership {
+                ARES_ACCESS_ORIGIN
+            } else {
+                timeline_origin(ares_timeline, phase_locked, phase_origin_requested())
+            };
             self.phase_cycles = self.cycle_count;
             self.phase_dots = scheduled_dots(self.cycle_count, self.phase_origin, self.timing);
             self.phase_cycle_pending = false;
+            self.ownership_cpu = 0;
+            self.ownership_ppu = 0;
         }
         self.set_sample_rate(self.audio_rate);
     }
@@ -1880,6 +1934,74 @@ impl System {
             self.phase_dots, target,
             "phase-locked schedule drifted from floor(c * cpu / ppu)"
         );
+    }
+
+    /// Advances one PPU dot on the ownership timeline.
+    ///
+    /// This is `advance_ppu_cycle(1)` with one difference: a dot the PPU
+    /// skipped (the odd-frame pre-render dot) does not advance the PPU master
+    /// clock, exactly as ares' skip does not call `step(1)`. The caller keeps
+    /// running dots until the ownership point is reached, so the next cycle
+    /// executes one extra dot instead.
+    fn ownership_step_dot(&mut self) {
+        // Only the diagnostic event log reads this; the emulation does not.
+        self.ppu.cpu_cycle = self.cycle_count;
+        let line = self.ppu.scanline;
+        let dot = self.ppu.dot;
+        self.ppu.step_dot();
+        if !self.ppu.skipped_dot {
+            self.ownership_ppu = self
+                .ownership_ppu
+                .saturating_add(u64::from(self.timing.ppu_divider));
+        }
+        self.ppu.skipped_dot = false;
+        let line_after = self.ppu.scanline;
+        let dot_after = self.ppu.dot;
+        let rendered = (line_after <= 239 || line_after == 261) && self.ppu.mask & 0x18 != 0;
+        if rendered && line == line_after && dot < 260 && dot_after >= 260 {
+            self.cart.clock_scanline();
+        }
+        // MMC3-family counters clock on filtered PPU A12 edges, including
+        // manual $2006/$2007 address changes while rendering is disabled.
+        if self.has_mmc3_a12 {
+            let irq_before = self.cart.irq_line();
+            self.cart.sync_a12();
+            if !irq_before && self.cart.irq_line() {
+                mmc3_irq_log(
+                    "IRQ",
+                    self.ppu.frames,
+                    self.ppu.scanline,
+                    self.ppu.dot,
+                    self.cart.mmc3_irq_state(),
+                );
+            }
+        }
+    }
+
+    /// Accounts for one CPU cycle on the per-dot ownership timeline.
+    ///
+    /// The CPU clock moves by one cycle and the PPU consumes dots until it has
+    /// reached the ownership point for the next bus access. The point lags the
+    /// CPU clock by one CPU cycle, the measured origin the ares timeline locks
+    /// in (see `ARES_ACCESS_ORIGIN`). Skipped dots cost no master time, so a
+    /// cycle that contains one executes four dots instead of three.
+    fn ownership_advance_cycle(&mut self) {
+        self.ownership_cpu = self
+            .ownership_cpu
+            .saturating_add(u64::from(self.timing.cpu_divider));
+        let target = self
+            .ownership_cpu
+            .saturating_sub(u64::from(self.timing.cpu_divider));
+        let mut dots = 0u32;
+        while self.ownership_ppu < target {
+            self.ownership_step_dot();
+            dots += 1;
+            // Three dots per NTSC cycle plus at most one catch-up dot for a
+            // skipped dot. The guard only protects against a corrupted clock.
+            if dots > 8 {
+                break;
+            }
+        }
     }
 
     /// PPU dots for the current CPU cycle, spreading the fractional remainder.
@@ -2788,7 +2910,9 @@ impl System {
 
     fn clock(&mut self) {
         self.end_dots = 0;
-        if self.phase_locked {
+        if self.ownership {
+            self.ownership_advance_cycle();
+        } else if self.phase_locked {
             self.advance_scheduled_cycle();
         } else {
             let dots = self.next_cpu_dots();
@@ -2984,7 +3108,9 @@ impl System {
             // the same by stepping the scheduler for the halt read
             // (ares/fc/cpu/timing.cpp:70-72); the default split keeps its
             // per-access dot accounting.
-            if self.phase_locked {
+            if self.ownership {
+                self.ownership_advance_cycle();
+            } else if self.phase_locked {
                 self.advance_scheduled_cycle();
             } else {
                 let halt_dots = self.next_cpu_dots();
@@ -3065,7 +3191,14 @@ impl System {
             return;
         }
 
-        if self.phase_locked {
+        if self.ownership {
+            // The ownership point is the ares tick: the PPU consumes dots up
+            // to it in end_cycle, after the access, and a skipped dot costs no
+            // master time. The read therefore observes the same point ares
+            // does without a whole-cycle origin shift.
+            self.end_dots = 0;
+            self.phase_cycle_pending = true;
+        } else if self.phase_locked {
             // ares performs the bus access on the cycle-start dot and lets the
             // PPU consume the whole cycle afterwards. Deliver the scheduled
             // dots in end_cycle so the access sees that boundary.
@@ -3329,7 +3462,11 @@ impl CpuBus for System {
             if self.phase_locked {
                 if self.phase_cycle_pending {
                     self.phase_cycle_pending = false;
-                    self.advance_scheduled_cycle();
+                    if self.ownership {
+                        self.ownership_advance_cycle();
+                    } else {
+                        self.advance_scheduled_cycle();
+                    }
                 }
             } else {
                 self.ppu.step_dots(1);
@@ -3597,7 +3734,11 @@ impl CpuBus for System {
         }
         if self.phase_cycle_pending {
             self.phase_cycle_pending = false;
-            self.advance_scheduled_cycle();
+            if self.ownership {
+                self.ownership_advance_cycle();
+            } else {
+                self.advance_scheduled_cycle();
+            }
             return;
         }
         if self.end_dots == 0 {
