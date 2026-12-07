@@ -245,3 +245,102 @@ The harness tests are synthetic and need no ROMs:
   questions.
 - No emulator code, ledger, or default path changed. The phase-locked model
   remains opt-in.
+
+## 7. Stage 2 result: the ares timeline is the phase model (2026-12-07)
+
+**Status: measurement and an off-by-default switch.** Route A stage 2 of
+`docs/plans/phase-class-fix-plan.md`. Branch `exp/scheduler-core`, base `main`
+`d16c9954`. There is no behaviour claim and no ledger change; the default
+stepper is byte-identical.
+
+### 7.1 The switch
+
+`UNKO_CPU_PPU_INTERLEAVE=ares` (default off, NTSC only) selects the ares-style
+timeline:
+
+- one master timeline: `advance_scheduled_cycle` delivers
+  `floor((n + origin) * cpu_divider / ppu_divider)` cumulative dots by the end
+  of CPU cycle `n`, so NTSC and Dendy consume exactly three dots per CPU cycle
+  and PAL repeats `3,3,3,3,4`;
+- the CPU bus access runs in `begin_cycle`, before that cycle's dots, so it
+  observes the previous cycle's cumulative position - the ares tick;
+- the PPU consumes the cycle's dots after the access (in `end_cycle`), with the
+  ares event dots and the RP2C02 odd-frame parity;
+- the schedule origin is fixed at the measured ares residual (one whole CPU
+  cycle, `ARES_ACCESS_ORIGIN = -1`). Unlike the phase-locked experiment,
+  `UNKO_PPU_ORIGIN_SHIFT` is ignored: the tick is part of the timeline, not a
+  tunable residual. PAL and Dendy keep the split stepper byte-identically.
+
+The implementation reuses the off-by-default cumulative scheduler. In other
+words, the phase-locked model *already is* the stage-2 timeline; the new
+switch fixes the origin and removes the lever. Unit tests pin the arithmetic
+(NTSC/Dendy three dots per cycle, PAL `3,3,3,3,4`), the ares access tick, the
+fixed origin, and the NTSC-only gate (`ares_timeline_*` in
+`crates/unko-nes/src/system.rs`).
+
+### 7.2 Per-ROM result (60 frames)
+
+`phase_baseline.py --config ares` against the phase-locked column of section 3.
+All three trace files (per-instruction, per-cycle, PPU events) are byte-identical
+between the two configurations for every ROM:
+
+| ROM | first per-cycle divergence | first instruction divergence | drift |
+|---|---|---|---|
+| Great Tank (Japan) | none | identical, 598,024 instructions | 0/598,024, +0, 0 steps |
+| Iron Tank (USA) | none | identical, 598,987 instructions | 0/598,987, +0, 0 steps |
+| Dynamite Bowl (Japan) (En) (Rev 1) | 86951, phase (interrupt sequence) | index 24711; ares 86964 `9A00` / unko 86958 `D790` | 430,052/498,570, +448, 129 steps |
+| Snake Rattle n Roll (USA) | 108806, other (`$2007` data) | index 53124; both 176301, ares `0208` / unko `0203` | 431,630/558,702, -4,013, 421 steps |
+
+The stage-2 success criterion (no worse than the phase model) is met by
+equality: no ROM diverges earlier, and the two identical-anchor ROMs stay
+instruction-identical.
+
+### 7.3 Conclusion and the smallest stage-3 delta
+
+**The ares timeline is behaviourally identical to the phase-locked model**, so
+the phase model already implements the stage-2 core. The remaining work is not
+more scheduler arithmetic; it is the interrupt-poll tick.
+
+The smallest stage-3 delta is the **absolute `$2002` poll cycle**, not the phase
+inside the cycle. The phase is already 0; Dynamite Bowl and Snake still read
+`$2002` one CPU cycle (three dots) earlier than ares. In Dynamite Bowl at
+(241,0) unko's poll clears the flag before ares' dot-2 `nmi_assert`, while ares
+reads at (241,3) after the edge. A global origin cannot fix this: Great Tank,
+Iron Tank and BTTF need origin -1, Dynamite Bowl and Snake want origin 0 (the
+coupling recorded in `docs/plans/cpu-ppu-interleave.md`). Stage 3 must make the
+`$2002` read observe the flag and latch the NMI at the instruction's final
+cycle (ares' `lastCycle()` latches `interruptPending` before the final bus
+access), instead of moving every access by a whole-cycle origin.
+
+One observation goes with it: the phase model advances its cumulative dot
+counter across the skipped pre-render dot - the skip is one of the dots in the
+cycle's batch - whereas ares' skip does not execute `step(1)` and does not
+advance the PPU clock. That makes the CPU-cycle-to-dot-coordinate relation
+differ by one dot on skip frames, which is why the `$2002` dot offset dithers
+by frame instead of being constant. It is the second thing stage 3 should
+check after the poll tick, not a change to make here.
+
+The event `c` correlation caveat of section 1 also remains for stage 3.
+
+### 7.4 Gate
+
+Both modes, on this branch:
+
+| check | result |
+|---|---|
+| `cargo test -p unko-nes --test ppu` | 3/3 pass (12 `vbl_nmi` + 19 sprite; documented `spr_overflow_emulator` harness entry) |
+| `cargo test -p unko-nes` | 563 lib tests and every integration target pass |
+| `UNKO_CPU_PPU_INTERLEAVE=ares cargo test -p unko-nes --test ppu` | 3/3 pass |
+| `UNKO_CPU_PPU_INTERLEAVE=ares cargo test -p unko-nes` | 563 lib tests and every integration target pass |
+| `cargo test --workspace` | pass |
+| `cargo clippy -p unko-nes --features apu-trace --all-targets -- -D warnings` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo fmt --all --check` | clean |
+| `cargo check -p unko-nes --no-default-features` | clean |
+| SMB (World), 60 frames, default path, `UNKO_PPU_EVENT_LOG` | `sha256 ee70a7ef52fbdc1d42fc7d709731156d26f0be0972889d86c6ecfd6258e354da`, matches the recorded baseline |
+| `python3 -m unittest tools/ares-nes-accuracy/test_phase_baseline.py` | 15 tests OK |
+
+Reproduce:
+
+    python3 tools/ares-nes-accuracy/phase_baseline.py ROM --frames 60 --config ares
+    UNKO_CPU_PPU_INTERLEAVE=ares cargo test -p unko-nes --test ppu
