@@ -6,7 +6,7 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 
 **ares-outlier (PAL, 2026-12-05):** one of the two reclassification rules. A PAL row is reclassified when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. This rule reclassified **88** measured rows.
 
-**unko-wins (2026-12-05):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the four recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`) are >= 99.9%. Any two count, and `ares` is one of the four: Super Spike V'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. This rule reclassified **20** measured rows on 2026-12-05. Together the two rules account for **108** of the measured rows; ares remains the primary oracle for every row that no rule reclassifies.
+**unko-wins (2026-12-05, fifth engine 2026-12-07):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the five recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`, `nestopia`) are >= 99.9%. Any two count, and `ares` is one of the five: Super Spike V'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. This rule reclassified **27** measured rows (20 on 2026-12-05, 7 with the Nestopia fifth oracle on 2026-12-07). Together the two rules account for **115** of the measured rows; ares remains the primary oracle for every row that no rule reclassifies.
 
 **Counting:** each distinct ROM content (identified by its SHA-256) is counted once. Re-release SKUs that share a SHA-256 are collapsed to their lowest-scoring representative, so a failure can never be hidden. Today 2,853 policy-eligible measured rows collapse to 2,644 unique contents (209 duplicate re-releases).
 
@@ -15,20 +15,20 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Unique measured contents (SHA-256): **2644**
 - Duplicate re-releases collapsed: **209**
 - Reclassified by ares-outlier arbitration: **88**
-- Reclassified by unko-wins arbitration: **20**
+- Reclassified by unko-wins arbitration: **27**
 - Measured contents with the palette-index metric: **2644**
-- Below 100% by the relevant ares metric (unique contents): **107**
+- Below 100% by the relevant ares metric (unique contents): **100**
 - Ignored tagged dump rows below 100%: **1809**
 - No measurement / oracle error: **36**
 - Ignored tagged dumps with errors: **29**
-- Total needing attention: **143**
+- Total needing attention: **136**
 
 | Band | Games |
 |---|---:|
 | 0-50% | 0 |
 | 50-90% | 0 |
-| 90-99% | 10 |
-| 99-100% | 97 |
+| 90-99% | 8 |
+| 99-100% | 92 |
 
 Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 
@@ -40,29 +40,22 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 93.96% | index | Iron Tank - The Invasion of Normandy (USA) |
 | 96.45% | index | Dynamite Bowl (Japan) |
 | 97.64% | index | Iron Tank - The Invasion of Normandy (Europe) |
-| 97.84% | index | Wrath of the Black Manta (Europe) |
 | 97.86% | index | Kick Off (Europe) (En,Fr,De,It,Nl) |
 | 98.55% | index | Racket Attack (Europe) |
-| 98.65% | index | Goal! (Europe) |
 | 98.77% | index | Back to the Future Part II & III (USA) |
 | 98.87% | index | Side Pocket (Europe) |
-| 99.02% | index | City Connection (Europe) |
-| 99.13% | index | Jetsons, The - Cogswell's Caper (Europe) |
 | 99.16% | index | Ninja JaJaMaru's Big Adventure (USA) (Retro-Bit Generations) |
-| 99.17% | index | Athletic World (Europe) |
 | 99.23% | index | Digital Devil Story - Megami Tensei (Japan) |
 | 99.23% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) |
 | 99.23% | index | Digital Devil Story - Megami Tensei (Japan) (Rev 1) (Namcot Collection) |
 | 99.32% | index | Felix the Cat (Europe) (Hudson) |
 | 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) |
 | 99.39% | index | Dragon Spirit - Aratanaru Densetsu (Japan) (Namcot Collection) |
-| 99.42% | index | Ice Hockey (Europe) |
 | 99.46% | index | Hyper Olympic (Japan) (En) (Genteiban!) |
 | 99.47% | index | Super Spy Hunter (USA) |
 | 99.47% | index | Super Spy Hunter (Europe) |
 | 99.51% | index | Battle Formula (Japan) |
 | 99.66% | index | Flying Hero (Japan) |
-| 99.66% | index | Adventure Island Classic (Europe) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) |
 | 99.73% | index | Adventures of Bayou Billy, The (USA) (Virtual Console) |
 | 99.81% | index | Adventures of Bayou Billy, The (Europe) |
@@ -86,6 +79,13 @@ Full list: [`nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv)
 | 99.98% | index | Tiger-Heli (Japan) |
 | 99.99% | index | Tetrastar - The Fighter (Japan) |
 | 99.99% | index | Dragon Ball Z - Kyoushuu! Saiya Jin (Japan) (Rev 1) |
+| 99.99% | index | Tenka no Goikenban - Mito Koumon (Japan) |
+| 99.99% | index | 100 Man Dollar Kid - Maboroshi no Teiou Hen (Japan) |
+| 99.99% | index | Terminator 2 (Japan) |
+| 99.99% | index | Bananan Ouji no Daibouken (Japan) |
+| 99.99% | index | Terminator 2 - Judgment Day (USA) |
+| 99.99% | index | Uchuusen Cosmo Carrier (Japan) |
+| 99.99% | index | Racer Mini Yonku - Japan Cup (Japan) |
 
 ## No measurement / oracle errors
 

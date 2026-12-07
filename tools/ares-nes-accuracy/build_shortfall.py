@@ -25,7 +25,9 @@ def arbitration_verdict(record):
 
 
 # Engines whose unko-vs-engine agreement is recorded on an arbitration object.
-ARBITRATION_ENGINES = ('ares', 'mesen', 'fceux', 'mednafen')
+# Nestopia joined the four original renderers on 2026-12-07; its capture writes
+# the same native 9-bit index as unko and ares, so it is a like-for-like oracle.
+ARBITRATION_ENGINES = ('ares', 'mesen', 'fceux', 'mednafen', 'nestopia')
 # A row is only reclassified when at least this many engines are at or above
 # the same 99.9 bar used by the ares-outlier rule. 'unko-wins' alone is not
 # enough: it must be backed by two independent agreeing renderers.
@@ -62,9 +64,9 @@ def score(record):
     #  * ares-outlier: a PAL row double-confirmed by Mesen and FCEUX at >= 99.9
     #    with ares as the lone outlier.
     #  * unko-wins: a row where at least two of the recorded unko-vs-engine
-    #    values (ares, mesen, fceux, mednafen) are >= 99.9, so unko is backed
-    #    by two independent renderers. A split with one agreeing engine stays
-    #    below 100.
+    #    values (ares, mesen, fceux, mednafen, nestopia) are >= 99.9, so unko
+    #    is backed by two independent renderers. A split with one agreeing
+    #    engine stays below 100.
     # Rows marked oracle-failure or unresolved, still-split/split rows, and
     # rows without arbitration keep the ares score.
     if arbitration_verdict(record) == 'ares-outlier':
@@ -197,8 +199,8 @@ def main():
         '**ares-outlier (PAL, 2026-12-05):** one of the two reclassification rules. A PAL row is reclassified when Unko agrees with **both** Mesen and FCEUX at >= 99.9% while ares disagrees. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:ares-outlier`) and leaves the below-100 list; `video_pct` is unchanged. Rows marked `oracle-failure` or `unresolved` keep their ares score and stay below 100. '
         f'This rule reclassified **{len(reclassified)}** measured rows.',
         '',
-        '**unko-wins (2026-12-05):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the four recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`) are >= 99.9%. Any two count, and `ares` is one of the four: Super Spike V\'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. '
-        f'This rule reclassified **{len(unko_wins)}** measured rows on 2026-12-05. '
+        '**unko-wins (2026-12-05, fifth engine 2026-12-07):** the second rule. A row is reclassified when its `arbitration.verdict` is `unko-wins` and at least **two** of the five recorded unko-vs-engine values (`ares`, `mesen`, `fceux`, `mednafen`, `nestopia`) are >= 99.9%. Any two count, and `ares` is one of the five: Super Spike V\'Ball qualifies on ares + Mesen, while the rows confirmed by Mesen + Mednafen do not involve ares. Such a row gets an explicit effective score of 100.0 (`score_source=arbitration:unko-wins`); `video_pct` is unchanged. A row with only one agreeing engine stays below 100. '
+        f'This rule reclassified **{len(unko_wins)}** measured rows (20 on 2026-12-05, 7 with the Nestopia fifth oracle on 2026-12-07). '
         'Together the two rules account for '
         f'**{len(reclassified) + len(unko_wins)}** of the measured rows; ares remains the primary oracle for every row that no rule reclassifies.',
         '',

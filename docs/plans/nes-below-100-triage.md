@@ -5314,3 +5314,62 @@ Gate on the unmodified branch: `cargo test -p unko-nes --test ppu` 3/3 suites pa
 sprite ROMs, with only the documented `spr_overflow_emulator` divergence inside the suite's baseline),
 `cargo test -p unko-nes` 559 lib tests plus every integration test pass, `cargo clippy -p unko-nes
 --all-targets -- -D warnings` clean, `cargo fmt --all --check` clean. No ledger row was edited.
+## Nestopia UE libretro fifth oracle: 7 PAL rows reclassified (2026-12-07)
+
+The GUI Nestopia has no frame dump, but its libretro core does.
+`tools/snes-oracle/nestopia-capture.{c,sh}` builds a tiny `dlopen` driver,
+pins `nestopia_palette=raw` (the core's documented mode where R/G/B carry
+chroma/level/emphasis), and `nestopia_capture.py` decodes each pixel exactly
+to the native 9-bit index `emphasis << 6 | colour` — the same value unko and
+ares write. The core was built from `libretro/nestopia` commit `d613c2c`
+(shallow clone) at `/tmp/opencode/nestopia-src/libretro/nestopia_libretro.so`
+(6.5 MB); it negotiates `RETRO_PIXEL_FORMAT_XRGB8888`. No GTK/SDL and no
+window are involved.
+
+**Control (Super Mario Bros. (World), 120 frames).** Screen-change frames:
+Nestopia `0 1 9 27 32 33 63 71 79 87 111 119`; ares `0 9 27 32 33 63 71 79 87
+111 119` (100.0000%, shift 0); Mesen `0 6 24 29 30 60 68 76 84 108 116`
+(99.9999%, shift -3, absolute +3). unko/Nestopia is 100.0000% at the constant
++1 offset (unko emits an extra boot frame). That licenses the fifth oracle.
+
+**Rows.** Capture is 120 frames; the PAL mask is x2..253 / y1..239; the primary
+alignment is global ±8 on absolute trace frame numbers (the campaign method)
+with per-frame ±8 as the cross-check. The re-measured ares/Mesen values
+reproduce the 2026-12-05 ledger exactly, which validates the harness.
+
+| Title | unko/Nestopia | Nestopia/ares | Nestopia/Mesen | ares | Mesen | FCEUX | Mednafen | after |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| City Connection (Europe) | 100.0000 (pf 100.0000) | 99.0204 | 99.6314 | 99.0204 | 99.6314 | 99.6314 | 100.0000 | unko-wins |
+| Jetsons, The - Cogswell's Caper (Europe) | 100.0000 (pf 100.0000) | 99.1390 | 99.8589 | 99.1326 | 99.8589 | 95.1213 | 100.0000 | unko-wins |
+| Adventure Island Classic (Europe) | 100.0000 (pf 100.0000) | 99.6567 | 99.0048 | 99.6609 | 99.0332 | 99.0332 | 100.0000 | unko-wins |
+| Goal! (Europe) | 100.0000 (pf 100.0000) | 98.6487 | 99.7778 | 98.6487 | 99.7767 | 98.3961 | 100.0000 | unko-wins |
+| Athletic World (Europe) | 100.0000 (pf 100.0000) | 99.1648 | 99.7742 | 99.1661 | 99.7742 | 97.7845 | 100.0000 | unko-wins |
+| Wrath of the Black Manta (Europe) | 100.0000 (pf 100.0000) | 97.8370 | 98.6657 | 97.8379 | 98.6820 | 96.2473 | 100.0000 | unko-wins |
+| Ice Hockey (Europe) | 100.0000 (pf 100.0000) | 99.4188 | 98.6327 | 99.4188 | 98.6293 | 98.6293 | 100.0000 | unko-wins |
+| Racket Attack (Europe) | 98.9560 (pf 99.2170) | 98.0556 | 100.0000 | 98.5454 | 98.9560 | 98.9560 | 100.0000 | unresolved |
+| Star Trek - 25th Anniversary (Germany) | 99.8405 (pf 99.8473) | 99.8286 | 99.9834 | 99.8591 | 99.8239 | 99.8287 | 100.0000 | unresolved |
+| Kick Off (Europe) (En,Fr,De,It,Nl) | 100.0000 (pf 100.0000) | 97.8581 | 0.0000 | 97.8581 | 0.0000 | 0.0000 | 0.2856 | oracle-failure |
+| Felix the Cat (Europe) (Hudson) | 100.0000 (pf 100.0000) | 99.3162 | 0.0000 | 99.3162 | 0.0000 | 0.0000 | 31.4225 | oracle-failure |
+
+Seven rows now have two engines at >= 99.9 (Mednafen + Nestopia) and are
+reclassified `unko-wins`: City Connection, Jetsons, Adventure Island Classic,
+Goal!, Athletic World, Wrath of the Black Manta and Ice Hockey. Below 100:
+**107 -> 100**.
+
+**Racket Attack and Star Trek stay unresolved, and Nestopia is not a vote for
+unko there.** Nestopia/Mesen is 100.0000 and 99.9834 respectively: Nestopia and
+Mesen agree with each other and both sit below unko, so Nestopia joins Mesen as
+a second renderer that differs from unko (unko/Nestopia 98.9560 / 99.8405). The
+Mednafen 100.0000 remains the only engine above the bar.
+
+**Kick Off and Felix the Cat stay `oracle-failure` below 100, but the emphasis
+question is answered.** Nestopia is the only emphasis-exact capture and agrees
+with unko at 100.0000; ares (the only other valid renderer) is 97.8581 /
+99.3162 and the Mesen/FCEUX/Mednafen captures still fail on emphasis, so only
+one engine reaches the bar. The fifth oracle therefore supports unko without
+changing the count.
+
+The ledger's `arbitration` objects now carry `nestopia`, `nestopia_shift`,
+`nestopia_per_frame`, `nestopia_ares` and `nestopia_mesen`; `video_pct` is
+unchanged. `build_shortfall.py`'s engine tuple now includes `nestopia`, and
+its tests cover the fifth engine.

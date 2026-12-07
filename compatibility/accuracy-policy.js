@@ -21,7 +21,7 @@
   "use strict";
 
   // Engines whose unko-vs-engine agreement is recorded on an arbitration object.
-  const ARBITRATION_ENGINES = ["ares", "mesen", "fceux", "mednafen"];
+  const ARBITRATION_ENGINES = ["ares", "mesen", "fceux", "mednafen", "nestopia"];
   // 'unko-wins' alone is not enough: two independent agreeing renderers are
   // required, using the same 99.9 bar as the ares-outlier rule.
   const UNKO_WINS_CONFIRMATIONS = 2;
