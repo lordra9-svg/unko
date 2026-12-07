@@ -286,6 +286,8 @@ python3 tools/snes-oracle/analyse-vblank-probe-tight.py --kind nestopia --window
 (cd tools/snes-oracle && python3 -m unittest test_vblank_probe_tight_rom test_vblank_probe_tight_analysis)
 ```
 
+
+
 ## Route B-RTL (2026-12-07): nestang FPGA core under Verilator
 
 Route B needs real hardware, but a third *implementation* can be consulted first: the nestang FPGA NES
@@ -385,3 +387,99 @@ NESTANG_HEADLESS=1 NESTANG_MAX_FRAMES=70 ./Vnestang_top -c 0 > /tmp/nestang-set.
 # rebuild with vblank-tight-clear.hex and repeat for the clear window
 ```
 
+## Route A stage 3 target: scheduler conformance suite (2026-12-07)
+
+The vblank probes above measure *when* the flag and the NMI edge appear. The
+phase class is decided one level down: *which instruction boundary observes the
+NMI* and what the poll read sees at that boundary. This suite is the synthetic
+target for that question. It is first-party NROM built on the same hand-
+assembled 6502 infrastructure as the tight probe; no third-party code.
+
+### Layout and design
+
+One ROM per subtest rather than one ROM with a test index. Each subtest needs
+its own reset, PPU/mapper setup and anchor, so a dispatcher would add a second
+phase perturbation and a shared failure mode; the common signature layout still
+lets one decoder read every measured subtest. Subtest 1 is measured, subtest 2
+reuses the tight probe unchanged, and 3-6 are scaffolded (their id, result
+layout and resolution are in the generator's SUBTESTS registry).
+
+Subtest 1 is a chain of 64 frame stubs. Every frame is re-anchored on the
+vblank NMI, so no exact superframe budget has to be maintained:
+
+* the NMI handler reads the interrupted PC from the stack (PCL at $0103,X,
+  PCH at $0104,X after the handler's preamble PHA), records Y remaining in
+  the poll loop, the $2002 byte at handler entry and the last poll read, then
+  returns with RTI so the loop always completes;
+* the frame stub delays, enables NMI, runs a one-CPU-cycle PHA/NOP ladder,
+  and JSRs a shared poll loop (LDA $2002 / STA seen / DEY / BNE / RTS);
+* the suppressed path (a poll read cleared the flag before the dot-2 NMI
+  evaluation) pads by the handler cost, so both paths reach the next frame at
+  the same cycle.
+
+Two consecutive frames use the same ladder phase and opposite frame parity
+(index = 2*phase + parity), so each phase gets an A/B pair; the parity term
+keeps the two-frame total at the exact 59,561 CPU cycles and the PPU's
+fractional frame supplies the 1-dot residue. The signature is six 64-byte
+tables at $0300 (status), $0340 (fired), $0380 (yrem), $03C0 (pclo),
+$0400 (pchi), $0440 (seen); status and fired are also painted as 8x8
+solid-tile grids.
+
+### ares signature (2026-12-07)
+
+tools/snes-oracle/gen-scheduler-conformance-rom.py 1 plus the ares set build,
+170 frames, ARES_PPU_EVENT_LOG / ARES_WRITE_LOG. The write log reconstructed
+$0300..$047F (last write per address wins) and
+analyse-scheduler-conformance.py decoded it against the shared poll loop at
+$C121.
+
+| measure | ares |
+|---|---|
+| fired / suppressed | 43 / 21 of 64 |
+| interrupted PC inside the poll loop | 42 / 43 fired |
+| $2002 at handler entry with bit 7 set | 25 / 43 fired |
+| Y-remaining -> iteration range (fired, in-loop) | 15..30 (outliers 35, 55 from a resync) |
+| window position: vblank set minus first poll read | ~350 cycles (loop is 768) |
+
+The staircase is present: as the ladder phase rises the NMI is taken at
+progressively earlier loop iterations, and the interrupted PC cycles through
+LDA $2002 ($C121), STA ($C124), DEY ($C126) and BNE ($C127).
+status is $80 when the handler read the flag first and $00 when a poll
+read had already cleared it before the boundary. The 21 suppressed entries are
+genuine: the ares event log shows no nmi_assert on those frames, because the
+poll read landed on the vblank-set dot (or the dot after it) and cleared the
+flag before the dot-2 evaluation. That is the synthesised Dynamite Bowl /
+Snake behaviour.
+
+### Honest limits
+
+* The phase -> iteration map is **not strictly monotonic** at the
+  one-iteration level: A/B pairs sometimes differ by one iteration, and one
+  frame (phase 13 A) drops out and the chain re-syncs a few iterations later.
+  The table is a conformance signature, not a calibrated table; the claim is
+  the mechanism (in-loop PC, boundary $2002, suppression) and the
+  ~1-cycle-per-phase read offset, not an exact per-phase iteration.
+* A few seen bytes read $FF in the suppressed region; they are not claimed.
+  The status/fired/yrem/pc tables are the measurement.
+* The read grid is 12 CPU cycles (36 dots), so a run of suppressed phases is
+  expected when the read grid crosses the 2-dot flag window; the width of the
+  suppressed band is not a 2-dot measurement.
+* **The unobservable dot between two consecutive CPU samples is not covered.**
+  A CPU read only exists on the 3-dot grid; the A/B residues narrow the event
+  to 1-3 dots, but the absolute dot of the NMI edge is subtest 2 / Route B.
+* Subtests 3 (sprite-0 hit), 4 (odd-frame skip), 5 (DMA stall) and 6
+  (mid-frame CHR-RAM switch) are scaffolded and **pending**. Subtest 6 needs a
+  CHR-RAM board; NROM has CHR-ROM, so it would test fetch timing only.
+* Engines: only ares is measured. Mesen, FCEUX, Nestopia and Mednafen are
+  printed as not run by the runner; their WRAM readout is the next step.
+
+### Reproduction
+
+    python3 tools/snes-oracle/gen-scheduler-conformance-rom.py 1 /tmp/conf-1.nes
+    ARES_SYSTEM=Famicom ARES_PPU_EVENT_LOG=/tmp/conf/events.txt \
+      ARES_WRITE_LOG=/tmp/conf/writes.txt \
+      tools/snes-oracle/ares-capture.sh /tmp/conf-1.nes 170 /tmp/conf/video
+    python3 tools/snes-oracle/analyse-scheduler-conformance.py \
+      --kind ares-writes --summary /tmp/conf/writes.txt
+    # generator/decoder tests (no emulator)
+    (cd tools/snes-oracle && python3 -m unittest test_scheduler_conformance_rom)
