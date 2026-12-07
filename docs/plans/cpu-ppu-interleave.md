@@ -273,3 +273,86 @@ variant that keeps the four origin-`-1` gains, and on Great Tank/Iron Tank/BTTF 
 that keeps Snake. Closing this route: decoupling the two behaviours needs a scheduler that changes
 the *event* phase independently of the CPU's access position (or shifts the DMA stall boundaries),
 not another bus-access ordering. The phase model stays unmerged and off; no code change is kept.
+
+## Event phase decoupled from the schedule: rejected, the event phase is hardware-fixed (2026-12-07)
+
+Base: `d0af80c7`, branch `exp/event-phase`. This is the lever the read/write split pointed at:
+keep the CPU schedule at origin `-1` (so the `$2002` polls keep the phase Great Tank, Iron Tank
+and BTTF need) and move only the **PPU event evaluation** - the vblank hold/copy, the NMI
+assert/release and their `$2002`/`$2000` windows - by a whole CPU cycle, so a mid-frame split
+sees the origin-`0` event phase. Switch `UNKO_PPU_EVENT_PHASE=<dots>` (default `0`,
+phase-locked only). A positive value evaluates each event that many dots earlier in the real
+stream, a negative value later; the dot/scanline counters, the fetch pipeline, the odd-frame skip,
+the odd-sample dot and the CPU bus access never move.
+
+**Result: the phase-locked model stays green at event phase 0, and every nonzero offset fails the
+12-ROM `vbl_nmi` gate. No offset is a candidate, so no anchor was measured. The phase class is
+closed.**
+
+### 1. Implementation
+
+The event schedule is keyed on fixed `(line, dot)` coordinates. `Ppu::event_position()` returns
+the coordinate of the current position with `event_phase` subtracted (the position at which the
+schedule believes it is), wrapping to the neighbouring line when an event crosses a line boundary;
+events evaluated "as the counter enters" their dot use `entered_position()` so the pre-wrap dot
+`dots_per_line` maps to dot 0 of the next line before the wrap runs. At `event_phase == 0`, or
+outside the phase-locked stepper, `event_position()` is the identity, so the default path and the
+phase-locked origin-`-1` path are byte-identical (the gate below re-proves it).
+
+Moved with the phase: the hold set at `(vbs-1, 340)`, its clear at `(pre_render-1, 340)`, the
+hold-to-flag copy at `(vbs, 0)`, the pre-render flag clear at `(pre_render, 0)`, the NMI assert
+at `(vbs, 2)` and release at `(pre_render, 2)`, the post-assert release at `(vbs, 5)`, and the
+`$2002`/`$2000` suppression, cancel and re-assert windows that guard them. The set and the clear
+move together, so the vblank interval is preserved for any offset.
+
+### 2. Gate: phase 0 green, every offset red
+
+`UNKO_PPU_STEPPING=phase-locked UNKO_PPU_ORIGIN_SHIFT=-1 cargo test -p unko-nes --test ppu`:
+all three targets pass, 12/12 `vbl_nmi` ROMs, only the recorded `spr_overflow_emulator` F8 03
+harness divergence. `cargo test -p unko-nes` passes (561 lib tests and every integration target)
+and `cargo clippy -p unko-nes --all-targets -- -D warnings` is clean on the default path.
+
+`UNKO_PPU_EVENT_PHASE=<offset>` on top of that:
+
+| offset | failing ROMs | report |
+|---:|---|---|
+| `+1` | `vbl_nmi_even_odd_timing`, `spr_hit_timing_order` | Failed #3 "Clock is skipped too late, relative to enabling BG"; F8 03 |
+| `+3` | `vbl_nmi_even_odd_timing`, `spr_hit_timing_basics` | Failed #3 same message; F8 05 |
+| `-3` | `vbl_nmi_even_odd_timing` | Failed #2 "Clock is skipped too soon, relative to enabling BG" |
+
+A narrower variant that moved only the vblank-start events and left the pre-render clear on its
+real dot was also built: it fails `vbl_nmi_clear_timing` at every offset (`-3` reports F8 02,
+"cleared 3 or more PPU clocks too early" in the suite's readme), because moving the set without
+the clear changes the set-to-clear interval the ROM measures. Moving both (the table above) fixes
+`clear_timing` and fails `even_odd_timing` instead. There is no combination that passes both.
+
+### 3. Why no offset can be green
+
+`vbl_nmi_even_odd_timing` enables BG at a dot derived from the flag/NMI phase and then checks
+whether the pre-render clock was skipped. The failure is symmetric: a positive offset makes the
+skip "too late", a negative offset "too soon", moving one step per dot of offset. The ROM is
+measuring the **position of the vblank event within the frame**, which is exactly the quantity the
+lever changes, and that position is hardware-fixed. `vbl_nmi_clear_timing` independently pins the
+set-to-clear interval, so the set cannot be moved without the clear. Only the flag copy and the
+NMI assert are observable to a split, so any offset that could change a split's phase is an offset
+that the suite rejects. The event phase and the CPU schedule cannot be decoupled this way.
+
+### 4. Change
+
+`crates/unko-nes/src/ppu.rs` adds `event_phase` (runtime configuration, `#[serde(skip)]`) and
+the three coordinate helpers; `crates/unko-nes/src/system.rs` parses `UNKO_PPU_EVENT_PHASE`
+(clamped to -8..=8, default 0, ignored unless the phase-locked stepper is on); the gate harness in
+`crates/unko-nes/tests/ppu.rs` mirrors the parse. The lever ships **off**. Regression tests
+`phase_locked_event_phase_moves_vblank_events_without_the_dot_counter` (the three vblank events
+move by exactly the offset and the dot counter does not; it fails when the offset is ignored) and
+`event_phase_parsing_defaults_to_zero_and_keeps_sign` pin the behaviour.
+
+### 5. Decision and what remains
+
+The phase class is closed: the origin lever is the only way to set the phase, and it is one coupled
+knob. Snake Rattle n Roll needing origin `0` while Iron Tank/BTTF need `-1` is not a scheduler
+degree of freedom - the vblank event phase is fixed relative to the frame boundary and the blargg
+suite enforces exactly that. No anchors were measured (the rule is anchors only for a gate-green
+variant) and no ledger row changed. The phase-locked model stays unmerged and off; the switch is
+kept as the recorded negative result.
+
