@@ -285,3 +285,103 @@ python3 tools/snes-oracle/analyse-vblank-probe-tight.py --kind nestopia --window
 # generator and decoder tests (no emulator)
 (cd tools/snes-oracle && python3 -m unittest test_vblank_probe_tight_rom test_vblank_probe_tight_analysis)
 ```
+
+## Route B-RTL (2026-12-07): nestang FPGA core under Verilator
+
+Route B needs real hardware, but a third *implementation* can be consulted first: the nestang FPGA NES
+core (SystemVerilog, GPL-3.0), a from-scratch 2C02 model. It is an implementation, not the chip, so it
+is weaker evidence than a logic analyser, but it is independent of ares and Mesen and its RTL states the
+flag and NMI dots explicitly. **License position:** GPL-3.0, external oracle only. The clone
+(`nand2mario/nestang@5b24a71`), the diagnostic patches and the probe ROM live in `/tmp`; no RTL was
+copied or linked into unko, no ROM is committed, and the only repository change is this section.
+
+### Toolchain and build
+
+- Verilator **5.054** installed with `brew install verilator` (the host is Bazzite/Fedora atomic;
+  system packages were not needed). SDL2 **2.32.74** is already present (`sdl2-config --version`).
+- `cd /tmp/opencode/nestang/verilator && make build` verilates `nestang_top` with `--trace-fst`.
+  Binary: `obj_dir/Vnestang_top` (built into `/var/tmp/nestang-obj` because `/tmp` is a 16 GiB tmpfs
+  with ~4 GiB free; the clone itself stays in `/tmp`, and `obj_dir` is a symlink).
+- Three local build fixes were needed for Verilator 5.054, all confined to the clone:
+  - `src/mappers/generic.sv`: `wire prg_allow;` duplicated Mapper28's ANSI output port; the duplicate
+    was commented out (the other mappers keep their own declaration).
+  - `verilator/Makefile`: added `-Wno-fatal` (the core has dozens of width/pin warnings that newer
+    Verilator treats as errors) and the brew include path for `lz4` (the FST writer includes `lz4.h`).
+  - the build was run with `CPLUS_INCLUDE_PATH=$(brew --prefix)/include` so `verilated_fst_c.cpp`
+    finds the same `lz4` headers.
+
+### The ROM
+
+The tight probe ROM (`tools/snes-oracle/gen-vblank-probe-tight-rom.py`, set and clear variants) is
+loaded with nestang's own convention: `hexdump -ve '1/1 "%02x\n"' probe.nes > src/roms/probe.hex`,
+`INES_SIZE = 24592` (16 KiB PRG + 8 KiB CHR + 16-byte header) and
+`$readmemh("roms/probe.hex", INES)` in `src/game_data.v`. The probe's 59,561-cycle superframe (two
+NTSC frames) phase-locks in nestang; the full 32-phase sweep needs 64 frames (`NFRAMES = 64`), so the
+run used 70 frames. A headless exit (`NESTANG_HEADLESS=1`, `NESTANG_MAX_FRAMES=70`) was added to
+`verilator/sim_main.cpp`; no display or SDL driver is initialised. The ROM boots, takes the first NMI
+(the handler disables NMI at `(241,57)`, the probe's anchor) and produces all 64 probe reads.
+
+### Dot-level trace
+
+The top level does not export the PPU dot, so a local `$display` monitor was added inside `src/ppu.v`
+next to the `set_nmi`/`clear_nmi` logic. It prints `(scanline, cycle)` at `entering_vblank`,
+`exiting_vblank`, the `nmi` wire edges, and every `$2002` read with the flag bit the CPU receives.
+`cycle` is the dot; the internal pre-render scanline is `-1`/511, which maps to frame line 261. The
+probe's own read grid independently brackets the same events.
+
+| event | nestang RTL | ares (patched) | Mesen |
+|---|---|---|---|
+| vblank flag latch set (`nmi_occured`/`is_in_vblank`) | **(241,0)** | (241,0) logged | - |
+| first `$2002` read returning `0x80` | **(241,1)** | (241,0) | (241,1) |
+| NMI line assert | **(241,1)** | (241,2) | not exposed |
+| vblank flag latch clear | **(261,0)** | (261,0) logged | - |
+| first `$2002` read returning `0x00` after clear | **(261,1)** | (261,0) | (261,1) |
+| `$2002` read at the set dot | `0x00` at (241,0), `0x80` at (241,1) | `0x80` at (241,0) | first `0x80` at (241,1) |
+
+The probe agrees with the trace on both edges. Set: last `0x00` at (241,0), first `0x80` at (241,1),
+adjacent dots, so the probe pins the CPU-visible copy to **(241,1)** (a 1-dot bracket). Clear: last
+`0x80` at (261,0), first sampled `0x00` at (261,2) with (261,1) not sampled by the grid; the RTL
+resolves it to **(261,1)**. The NMI release is not measured cleanly because the probe disables NMI in
+its handler; `nmi = nmi_occured && vbl_enable` means the wire drops whenever NMI is disabled or the
+flag is cleared.
+
+### Verdict
+
+- nestang's CPU-visible `$2002` flag copies at **(241,1)**: **Mesen's dot**, not ares's dot 0. unko
+  also copies at (241,1) today, so on this question unko, Mesen and nestang agree against ares.
+- nestang asserts NMI at **(241,1)**, one dot before ares's (241,2), and on the same dot as its own
+  flag. Its `nmi` output is literally `nmi_occured && vbl_enable`: one latch serves both the flag and
+  the NMI, so this core **cannot** express ares's 2-dot flag/NMI split. That structural fact is the
+  useful result - it is a design choice of nestang, not a chip measurement.
+- The clear is at (261,0) internally and visible at (261,1): Mesen's timing, one dot after ares's log.
+- Caveats: nestang is an FPGA implementation with its own simplifications (one flag/NMI latch, its own
+  cycle-counter alignment, NMI sampled by a T65 core), not the 2C02. It cannot settle the flag-vs-NMI
+  dot question on its own; it adds a third implementation that sides with Mesen. Hardware (Route B)
+  is still the arbiter.
+
+### Reproduction
+
+```sh
+# toolchain (host: Bazzite/Fedora atomic; SDL2 already from brew)
+brew install verilator            # 5.054
+
+# external oracle (GPL-3.0; keep outside unko)
+git clone https://github.com/nand2mario/nestang.git /tmp/opencode/nestang
+cd /tmp/opencode/nestang && git checkout 5b24a71
+
+# probe ROMs
+python3 /path/to/unko/tools/snes-oracle/gen-vblank-probe-tight-rom.py /tmp/vblank-tight-set.nes
+python3 /path/to/unko/tools/snes-oracle/gen-vblank-probe-tight-rom.py /tmp/vblank-tight-clear.nes
+hexdump -ve '1/1 "%02x\n"' /tmp/vblank-tight-set.nes   > src/roms/vblank-tight-set.hex
+hexdump -ve '1/1 "%02x\n"' /tmp/vblank-tight-clear.nes > src/roms/vblank-tight-clear.hex
+# src/game_data.v: INES_SIZE = 24592; $readmemh("roms/vblank-tight-set.hex", INES)
+# src/ppu.v: local $display on entering_vblank / exiting_vblank / nmi edges / $2002 reads
+# verilator/sim_main.cpp: NESTANG_HEADLESS / NESTANG_MAX_FRAMES exit path
+
+cd verilator
+CPLUS_INCLUDE_PATH=$(brew --prefix)/include make build
+cd obj_dir
+NESTANG_HEADLESS=1 NESTANG_MAX_FRAMES=70 ./Vnestang_top -c 0 > /tmp/nestang-set.log
+# rebuild with vblank-tight-clear.hex and repeat for the clear window
+```
+
