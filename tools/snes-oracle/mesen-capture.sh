@@ -6,13 +6,14 @@
 #                                   tools/snes-oracle/ares-capture.sh)
 #        <outdir>/frame.raw.idx     the last captured frame
 #        <outdir>/trace.txt         per-frame FNV-1a of the u16 index bytes
-#        <outdir>/info.txt          region, absolute frame range, unmatched count
+#        <outdir>/info.txt          region, absolute frame range, emphasised
+#                                   frame count, unmatched/ambiguous pixel counts
 #
-# Mechanism: Mesen's Lua sandbox has no I/O, so mesen-capture.lua (prepended
-# with mesen-palette.lua) prints each frame to stdout.  This script runs Mesen
-# under cage with a headless Wayland backend, waits for the end marker, kills
-# the process group, and mesen_capture.py turns the stdout log into the binary
-# dumps.
+# Mechanism: Mesen's Lua sandbox has no I/O, so mesen-capture.lua prints each
+# frame to stdout.  This script runs Mesen under cage with a headless Wayland
+# backend, waits for the end marker, kills the process group, and
+# mesen_capture.py turns the stdout log into the binary dumps, inverting the
+# emphasis-aware palette table (mesen-palette.txt) to the PPU's 9-bit index.
 #
 # Mesen's Lua host attaches a few frames after boot, so the capture starts at
 # an absolute frame > 0 (recorded in trace.txt).  Compare against another
@@ -42,8 +43,7 @@ test -d "$dotnet_root" || { echo "mesen: DOTNET_ROOT not found: $dotnet_root" >&
 command -v "$cage" >/dev/null 2>&1 || { echo "mesen: cage not found: $cage" >&2; exit 1; }
 
 run=$out/capture.lua
-cat "$here/mesen-palette.lua" > "$run"
-sed "s/@FRAMES@/$frames/" "$here/mesen-capture.lua" >> "$run"
+sed "s/@FRAMES@/$frames/" "$here/mesen-capture.lua" > "$run"
 
 log=$out/raw.log
 rm -f "$log" "$out/mesen.err" "$out/trace.txt" "$out/info.txt" \

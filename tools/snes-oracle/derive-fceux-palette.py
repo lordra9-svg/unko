@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Derive tools/snes-oracle/fceux-palette.txt by running FCEUX, not by
-reading its source.
+"""Derive tools/snes-oracle/fceux-palette.txt by running FCEUX, not by reading
+its source.
 
-FCEUX exposes no Lua call that returns its RGB palette, so this helper builds a
-first-party 16 KiB NROM that paints the backdrop ($3F00) with each of the 64 NES
-colours in turn, runs it under FCEUX with a probe script, and records the
-framebuffer pixel at (0, 0) for every palette byte.  The resulting table is what
-fceux_capture.py inverts to recover palette indices.
-
-The ROM is the shared first-party fixture in nes_palette_fixture.py.
+FCEUX exposes no Lua call that returns its RGB palette, so this helper runs the
+first-party fixture in nes_palette_fixture.py under FCEUX with a probe script.
+The fixture paints the backdrop ($3F00) with all 512 (emphasis, colour) pairs -
+one per frame - and the probe records the framebuffer pixel at (0, 0) plus the
+two counters the fixture keeps in $10 (emphasis) and $11 (colour).  The
+resulting 512-row table is what fceux_capture.py inverts to recover 9-bit NES
+indices (emphasis << 6 | colour).
 
 Usage: derive-fceux-palette.py [--out PATH] [--fceux PATH] [--timeout SECONDS]
 """
@@ -23,24 +23,28 @@ import sys
 import tempfile
 import time
 
-from nes_palette_fixture import palette_rom
+import nes_emphasis
+from nes_palette_fixture import emphasis_rom
 
 DEFAULT_FCEUX = '/home/linuxbrew/.linuxbrew/bin/fceux'
 
+FRAMES = 600
+HEADER = 12
+
 PROBE = r"""
 local OUT = "@OUT@"
-local HEADER = 12
 local log = io.open(OUT .. "/probe.log", "w")
 local count = 0
 
 local function emit()
   local shot = gui.gdscreenshot()
-  local o = HEADER + 1            -- pixel (0, 0), 32-bit little-endian RGBx
+  local o = @HEADER@ + 1            -- pixel (0, 0), 32-bit little-endian RGBx
   local r, g, b = string.byte(shot, o, o + 2)
-  local value = memory.readbyte(0x10)   -- the fixture keeps the colour in $10
+  local emphasis = memory.readbyte(0x10)
+  local colour = memory.readbyte(0x11)
   count = count + 1
-  log:write(string.format("P %d %02X %02X%02X%02X\n", count, value, r, g, b))
-  if count >= 90 then
+  log:write(string.format("P %d %d %d %02X%02X%02X\n", count, emphasis, colour, r, g, b))
+  if count >= @FRAMES@ then
     log:close()
     local done = io.open(OUT .. "/done.txt", "w")
     done:write("done\n")
@@ -51,13 +55,16 @@ end
 emu.registerafter(emit)
 """
 
+
 def run_probe(fceux, cage, workdir, timeout):
     rom = os.path.join(workdir, 'palette.nes')
     probe = os.path.join(workdir, 'probe.lua')
     with open(rom, 'wb') as handle:
-        handle.write(palette_rom())
+        handle.write(emphasis_rom())
     with open(probe, 'w', encoding='ascii') as handle:
-        handle.write(PROBE.replace('@OUT@', workdir))
+        handle.write(PROBE.replace('@OUT@', workdir)
+                     .replace('@HEADER@', str(HEADER))
+                     .replace('@FRAMES@', str(FRAMES)))
 
     env = os.environ.copy()
     env.update({
@@ -99,32 +106,15 @@ def run_probe(fceux, cage, workdir, timeout):
     if not os.path.exists(done):
         raise RuntimeError('palette probe did not finish (see %s)' % log)
 
-    records = []
+    samples = []
     with open(os.path.join(workdir, 'probe.log'), encoding='ascii') as handle:
         for line in handle:
-            match = re.match(r'P [0-9]+ ([0-9A-F]{2}) ([0-9A-F]{6})$', line.strip())
+            match = re.match(r'P [0-9]+ (\d) (\d+) ([0-9A-F]{6})$', line.strip())
             if not match:
                 continue
-            records.append((int(match.group(1), 16), int(match.group(2), 16)))
-
-    # The fixture writes $3F00 during vblank; FCEUX's end-of-frame callback
-    # then reads the new byte while the framebuffer still holds the previous
-    # frame, so the pixel for value N appears one record later.  Try both
-    # alignments and keep the one that is complete and self-consistent rather
-    # than hard-coding the observed offset.
-    for shift in (1, 0):
-        table, conflict = {}, None
-        for i in range(len(records) - shift):
-            value = records[i][0]
-            rgb = records[i + shift][1]
-            if value in table and table[value] != rgb:
-                conflict = value
-                break
-            table[value] = rgb
-        if conflict is None and len(table) == 64:
-            return table
-    raise RuntimeError('no frame alignment yielded a complete palette '
-                       '(%d records)' % len(records))
+            samples.append((int(match.group(1)), int(match.group(2)),
+                            int(match.group(3), 16)))
+    return samples
 
 
 def main(argv=None):
@@ -134,24 +124,30 @@ def main(argv=None):
     parser.add_argument('--out', default=os.path.join(here, 'fceux-palette.txt'))
     parser.add_argument('--fceux', default=os.environ.get('FCEUX', DEFAULT_FCEUX))
     parser.add_argument('--cage', default=os.environ.get('CAGE', 'cage'))
-    parser.add_argument('--timeout', type=float, default=120.0)
+    parser.add_argument('--timeout', type=float, default=300.0)
     args = parser.parse_args(argv)
 
     workdir = tempfile.mkdtemp(prefix='fceux-palette-')
     try:
-        table = run_probe(args.fceux, args.cage, workdir, args.timeout)
+        samples = run_probe(args.fceux, args.cage, workdir, args.timeout)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
-    with open(args.out, 'w', encoding='ascii') as handle:
-        handle.write('# FCEUX NES RGB palette, derived from the emulator itself by\n')
-        handle.write('# derive-fceux-palette.py (a first-party ROM paints the backdrop\n')
-        handle.write('# with each colour).  Columns: value R G B, hex.\n')
-        for value in range(64):
-            rgb = table[value]
-            handle.write('%02X %02X %02X %02X\n'
-                         % (value, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF))
-    print('wrote %s (%d colours)' % (args.out, len(table)))
+    base = None
+    if os.path.exists(args.out):
+        try:
+            base = nes_emphasis.load_table(args.out)[:64]
+        except ValueError:
+            base = None
+    rgb = nes_emphasis.table_from_samples(samples, base)
+    nes_emphasis.write_table(args.out, rgb, [
+        'FCEUX NES RGB palette, 512 entries: index = emphasis << 6 | colour.',
+        'Derived from the emulator itself by derive-fceux-palette.py (a',
+        'first-party ROM paints the backdrop with each pair).',
+        'fceux_capture.py inverts this table back to the 9-bit PPU index.',
+    ])
+    print('wrote %s (%d entries, %d distinct RGB)'
+          % (args.out, len(rgb), len(set(rgb))))
     return 0
 
 

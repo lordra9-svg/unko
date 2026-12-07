@@ -615,10 +615,12 @@ writes the same index layout:
 
 ```sh
 tools/snes-oracle/mesen-capture.sh ROM.nes 124 /tmp/mesen-cap
-# frame.raw.idxseq  all frames, u16 LE NES palette indices, 256x240 each
+# frame.raw.idxseq  all frames, u16 LE 9-bit NES indices
+#                   (emphasis << 6 | colour), 256x240 each
 # frame.raw.idx       last captured frame
 # trace.txt           frame <absolute Mesen frame> <fnv1a of the u16 bytes>
-# info.txt            region, absolute frame range, unmatched-pixel count
+# info.txt            region, absolute frame range, emphasised frame count,
+#                     unmatched- and ambiguous-pixel counts
 ```
 
 **Mechanism.** Mesen's Lua sandbox disables `io`/`os`/`dofile`, so a script
@@ -630,13 +632,26 @@ Mesen's Lua host attaches a few frames after boot, so the capture starts at an
 absolute frame of 1-5 rather than 0; `trace.txt` records the real number and
 `mesen_compare.py` aligns on it.
 
-The frame is Mesen's RGB screen buffer, inverted back to NES palette bytes with
-`mesen-palette.lua`. That table is derived from the emulator itself, not from
-its source: `derive-mesen-palette.py` builds a first-party NROM that paints the
-backdrop with each colour and records `emu.getPixel(0, 0)`. Regenerating it
-reproduces the committed file byte for byte. Pixels with no palette entry
-(emphasis or greyscale) are written as `0xFF` and counted in `info.txt`; none of
-the titles below produced any.
+The frame is Mesen's RGB screen buffer, inverted back to the PPU's 9-bit index
+(`emphasis << 6 | colour`) with `mesen-palette.txt`. That 512-entry table
+(8 emphasis states x 64 colours) is derived from the emulator itself, not from
+its source: `derive-mesen-palette.py` runs the first-party
+`emphasis_rom()` from `nes_palette_fixture.py`, which paints the backdrop with
+each (emphasis, colour) pair in turn, and records `emu.getPixel(0, 0)`. The
+table's emphasis-0 slice is byte-identical to the old 64-entry palette, and
+`nes_emphasis.py` is the single decoder the Mesen and FCEUX converters share.
+
+Mesen shades the RGB for emphasis, and the shading is not invertible on its
+own: black stays black under every emphasis state, and a colour with a zero
+channel can render identically under two states. `mesen-capture.lua` therefore
+also logs every `$2001` write with its scanline (it watches $2000-$3FFF because
+PPU registers mirror, and Mesen's callback range filter misses a single
+address), so each scanline is decoded with the state the PPU used. Pixels no
+live palette entry explains are written as `0xFFFF` and counted in `info.txt`;
+the shared decoder also counts pixels reassigned from another emphasis state.
+The Lua script emits, per frame, the 32 live palette bytes, one emphasis value
+per scanline, a dictionary of the frame's unique RGB values and one dictionary
+index per pixel, so the stdout stream stays about the size of the old dump.
 
 ```sh
 tools/snes-oracle/mesen_compare.py --mesen /tmp/mesen-cap --mask pal \
@@ -720,9 +735,9 @@ NESTOPIA_CAPTURE=1 NESTOPIA_CORE=/tmp/opencode/nestopia-src/libretro/nestopia_li
 channels carry the PPU's raw chroma (0..15), level (0..3) and emphasis
 (0..7), so R=chroma*255/15, G=level*255/3, B=emphasis*255/7. Decoding recovers
 the native 9-bit index `emphasis << 6 | colour` exactly. That is the same value
-`unko trace --indices-seq` and `ares-capture.sh` write, so emphasis is
-preserved rather than being turned into `0xFF` (Mesen/FCEUX) or collapsed
-through a base palette (Mednafen). The core negotiates
+`unko trace --indices-seq`, `ares-capture.sh` and the emphasis-aware
+Mesen/FCEUX captures write, so emphasis is preserved rather than collapsed
+through a base palette (Mednafen still does that). The core negotiates
 `RETRO_PIXEL_FORMAT_XRGB8888`; the driver converts to RGB24 in `frames.raw`.
 
 **Configuration.** `nestopia_blargg_ntsc_filter=disabled` (the core's default is
