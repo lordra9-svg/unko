@@ -596,6 +596,24 @@ models this deliberately instead of reproducing ares' convention.
   measurements (Minna 100.000, Mickey 100.000, T2 99.99–100, Super Pitfall
   41.5) are recorded in the CNROM section above, not claimed as a fix here.
 
+## `01.len_ctr` — CHR-RAM fill, not a renderer bug (2026-12-08)
+
+The blargg APU length-counter test `01.len_ctr.nes` is the test-ROM instance of
+the same undefined-power-on class, surfaced by the AccuNES oracle. Its screen
+is a `$01` status built from tiles 36/48/49 plus tile 0 filling every other
+background cell; the ROM never writes CHR `$0000-$01FF` (the lowest CHR
+address it stores to is `$0200`), so **tile 0 is whatever power-on fill the
+emulator chose**.
+Unko and ares seed CHR RAM `$FF`, so tile 0 is colour 3 and the screen is
+white; AccuNES and MesenCE seed `$00`, so tile 0 is blank, falls through to
+the `$3F00` backdrop (colour 15) and the `$01` is the intended white-on-black.
+Palette RAM is identical in all four (`$3F00-$3F03` = `[15,48,48,48]`) and the
+written tiles are byte-identical, so the split is the fill byte alone. The
+shipped CHR-RAM fill is `$FF` (2026-12-01 fix above, which took Super Pitfall
+41.49 -> 99.96); do not lower it for this ROM. Four-way evidence and the
+AccuNES/MesenCE oracle caveat are in `docs/emulator-tooling.md`. No source
+change.
+
 ## Castelian (Europe) and the Zelda PAL rows — oracle under suspicion (2026-11-28)
 
 `Castelian (Europe)` measures **79.63%** and the three `Legend of Zelda, The
