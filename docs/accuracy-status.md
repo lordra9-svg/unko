@@ -3732,3 +3732,24 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   ROM are committed for it.
 - Real fixes enabled in this stretch: mapper-33 CHR window, LZ93D50 IRQ reload; earlier: Dendy `outputOffset 16`,
   GxROM mid-frame CHR window, ±8 alignment. The default emulator behaviour is unchanged by the phase work.
+
+### 2026-12-08 — Nestopia 2.0.0 confirmed on the capture core; arbitration re-checked (no verdict changes)
+
+- The capture core was already 2.0.0. The 0ldsk00l `2.0.0` tag is the win32-only legacy release with no
+  `libretro/` directory, and the 1.53.2 tag has none either; `nestopia-capture.sh` has always dlopened the
+  libretro fork (`github.com/libretro/nestopia`), whose untagged HEAD `d613c2c` defines `NST_VERSION "2.0.0"`.
+  Rebuilding it from a clean clone is bit-identical (`sha256 00b8fc17…`), so the 2026-12-07 arbitration already
+  ran on 2.0.0.
+- Re-measured the 11 rows carrying `arbitration.nestopia` at the arbitration settings (frames 30–119, global ±8,
+  PAL mask x 2..253/y 1..239, 9-bit index). Ten reproduce the ledger exactly (seven PAL `unko-wins` rows
+  100.0000; Kick Off 100.0000; Felix the Cat 100.0000; Racket Attack 98.9560). Star Trek - 25th Anniversary
+  re-measures 99.8405, matching this log's 2026-12-07 value, not the ledger's `nestopia: 99.8489`.
+- No verdict changes: every `unko-wins` row still has two engines ≥ 99.9, Racket Attack stays `unresolved`, and
+  Star Trek stays `unko-wins` on ares + Mednafen. The ledger is not edited; the only proposed change is
+  Star Trek's `nestopia` value (99.8489 -> 99.8405).
+- Version dependence: the last 1.53.2-reporting libretro core (`843360d`) and `d613c2c` agree byte-for-byte on
+  City Connection, Racket Attack and Super Mario Bros. (World). They differ on Ice Hockey frames 6–119, so
+  unko/Nestopia is 92.7281 on 1.53.2 versus 100.0000 on 2.0.0; Ice Hockey's reclassification therefore depends on
+  2.0.0. Felix/Kick Off differ only before frame 30 and Wrath only outside the mask, so their scores are unchanged.
+- Tooling: `nestopia-capture.sh` now defaults to the 2.0.0 core (`refs/nestopia-libretro`) and no longer
+  references the lost `/tmp/opencode` path. Recipe and ABI diff: `docs/emulator-tooling.md`.

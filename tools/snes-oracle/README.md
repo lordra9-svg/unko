@@ -620,7 +620,7 @@ shipped manuals.
 |---|---|---|---|
 | FCEUX 2.8.0 (current; upstream `v2.8.0`, 2026-11-21) | `brew install fceux` (bottle, Qt6 + SDL2) | `--loadlua`; the Lua sandbox has `io` and `gui.gdscreenshot()` returns the raw 256x240 framebuffer | **built** |
 | Mednafen 1.32.1 (current; upstream 1.32.1, 2024-04-05) | `brew install mednafen` (bottle, SDL2) | `-qtrecord` with `qtrecord.vcodec png` records every rendered frame losslessly; `ffmpeg` extracts it | **built** (bonus, not in the original list) |
-| Nestopia UE 1.53.2 (upstream `2.0.0`, 2026-09-13; Homebrew stable is still 1.53.2 — see the 2026-12-08 note in `docs/emulator-tooling.md`) | `brew install nestopia-ue` (bottle, FLTK), or build the libretro core from `libretro/nestopia` | the GUI has no frame dump, but the libretro core exposes `retro_run`/`video_refresh`; `nestopia-capture.sh` drives it through `dlopen` and records the raw framebuffer | **built** (libretro core) |
+| Nestopia UE libretro core `d613c2c` (`2.0.0`) | build the libretro core from `github.com/libretro/nestopia` (0ldsk00l's `2.0.0` tag is win32-only and has no `libretro/`) | the libretro core exposes `retro_run`/`video_refresh`; `nestopia-capture.sh` drives it through `dlopen` and records the raw framebuffer | **built** (libretro core); Homebrew GUI bottle 1.53.2 has no frame dump |
 | puNES 0.111 | `flatpak install flathub io.github.punesemu.puNES` | Qt GUI, no CLI output (`--help` prints nothing), no window appeared under `cage`, screenshots are GUI-only | not built |
 | NintendulatorNRS | Windows only; no host binary and no host Wine (a Fedora container has wine 11.0 in its repos) | GUI-only; would need Wine plus input injection | not built |
 
@@ -740,12 +740,14 @@ framebuffer into `frames.raw`; `nestopia_capture.py` converts that to the same
 u16 index sequence the other NES oracles write.
 
 ```sh
-# build the core once (no GTK/SDL needed):
-git clone --depth 1 https://github.com/libretro/nestopia.git /tmp/opencode/nestopia-src
-make -C /tmp/opencode/nestopia-src/libretro -j"$(nproc)"
-# -> /tmp/opencode/nestopia-src/libretro/nestopia_libretro.so
+# build the core once (no GTK/SDL needed). HEAD is d613c2c / NST_VERSION 2.0.0;
+# the fork has no release tags, so the commit is the version.
+git clone https://github.com/libretro/nestopia.git /var/home/Lordra/ai/refs/nestopia-libretro
+make -C /var/home/Lordra/ai/refs/nestopia-libretro/libretro -j"$(nproc)"
+# -> /var/home/Lordra/ai/refs/nestopia-libretro/libretro/nestopia_libretro.so
 
-NESTOPIA_CAPTURE=1 NESTOPIA_CORE=/tmp/opencode/nestopia-src/libretro/nestopia_libretro.so tools/snes-oracle/nestopia-capture.sh ROM.nes 120 /tmp/nestopia-cap
+# The script defaults to that core; NESTOPIA_CORE=<path> overrides it.
+NESTOPIA_CAPTURE=1 tools/snes-oracle/nestopia-capture.sh ROM.nes 120 /tmp/nestopia-cap
 # frame.raw.idxseq  all frames, u16 LE native NES indices, 256x240
 # trace.txt         frame <n> <fnv1a of the u16 bytes>
 # info.txt          region, geometry, source
@@ -767,7 +769,8 @@ through a base palette (Mednafen still does that). The core negotiates
 bottom) are required for a 1:1 256x240 picture. Region comes from the core
 (`retro_get_region`), which reads the ROM header/database, so PAL dumps run at
 50 Hz without an override. The capture is env-gated with `NESTOPIA_CAPTURE=1`
-and `NESTOPIA_CORE` names the core.
+and `NESTOPIA_CORE` names the core (it defaults to the local 2.0.0 build from
+the recipe above).
 
 **Validation (Super Mario Bros. (World), 120 frames).** The screen-change
 sequence is identical to ares and Mesen at their content offsets:
@@ -781,6 +784,17 @@ Nestopia vs ares is 100.0000% over frames 30..119 (and 1..59); Nestopia vs
 Mesen is 99.9999% (six pixels in 90 frames); unko vs Nestopia is 100.0000% at
 the constant +1 offset. That is the control that licenses using Nestopia as a
 fifth renderer.
+
+**Version and the 2026-12-08 re-check.** The capture path runs the **libretro
+fork**, not 0ldsk00l: the 0ldsk00l `2.0.0` tag is the win32-only legacy release
+and has no `libretro/` directory (neither did 1.53.2). The fork's HEAD
+`d613c2c` reports `2.0.0`; rebuilding it is bit-identical, so the 2026-12-07
+arbitration already used 2.0.0. Re-measured on 2026-12-08, ten of the eleven
+`arbitration.nestopia` rows reproduce exactly and no verdict changes. Ice
+Hockey is the one title whose verdict depends on the version: the last
+1.53.2-reporting core (`843360d`) scores unko/Nestopia **92.7281** there,
+against **100.0000** on 2.0.0. Full recipe, ABI diff and per-title numbers:
+`docs/emulator-tooling.md`, "Oracle refresh 2026-12-08".
 
 NES ares captures use the same `ares-capture.sh` with `ARES_SYSTEM=Famicom`;
 see `tools/ares-nes-accuracy/README.md` for the ledger and scoring tooling.

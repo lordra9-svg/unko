@@ -513,7 +513,7 @@ arbitration against a third renderer before either side is called wrong.
 | RustySNES | `9f7a1d7` | `c58065e` | one commit, CI/reviewer scripts only; no crate change |
 | FCEUX | 2.8.0 | 2.8.0 | already current: upstream `v2.8.0` released 2026-11-21 |
 | Mednafen | 1.32.1 | 1.32.1 | already current: upstream 1.32.1 released 2024-04-05 |
-| Nestopia UE | 1.53.2 | 1.53.2 | not upgraded; upstream `2.0.0` (2026-09-13) is newer but Homebrew stable is still 1.53.2 (see below) |
+| Nestopia UE (capture core) | libretro `d613c2c` = `2.0.0` | libretro `d613c2c` = `2.0.0`, rebuilt bit-identical | the capture path is the **libretro core**, which was already 2.0.0; only the Homebrew GUI bottle is 1.53.2. The 0ldsk00l `2.0.0` tag is win32-only with no `libretro/` (see below) |
 
 **ares hook reconciliation.** The 61-file local capture/telemetry patch (2,734
 added lines) was re-applied onto `99a40a4` with a three-way apply. Only
@@ -567,13 +567,59 @@ now sit between them unchanged.
   the Lua script is 256x240, so a SNES image (224 lines) aborts the callback.
 - **RustySNES.** `vram_dump`/`port_clock` rebuilt; VRAM/ARAM/WRAM/CGRAM/
   framebuffer/DSP dumps and the port trace are produced.
-- **Nestopia UE is not upgraded.** Upstream `2.0.0` (2026-09-13) is newer than
-  the installed 1.53.2, but Homebrew's stable formula is still 1.53.2
-  (`brew outdated` reports nothing) and `nestopia-capture.sh` dlopens a
-  libretro core built from 1.53.2 source; a 2.0.0 core is a different capture
-  ABI and would need its own re-measure. The core
-  (`/tmp/opencode/nestopia-src/libretro/nestopia_libretro.so`) was lost with
-  the tmpfs, so the Nestopia capture was not re-run.
+- **Nestopia UE: the capture core was already 2.0.0 (2026-12-08).** The
+  premise that the harness runs a 1.53.2 core is wrong. The 0ldsk00l/nestopia
+  `2.0.0` tag (`7b5c87d8`, 2026-09-13) is the **legacy win32 release**: it has
+  no `libretro/` directory, and its README says the core moved to
+  `gitlab.com/jgemu/nestopia` and is no longer maintained there. The 1.53.2 tag
+  has no `libretro/` either (`b997300 Remove unmaintained codepaths` deleted
+  it). The harness has never used 0ldsk00l: `nestopia-capture.sh` dlopens the
+  **libretro fork** `github.com/libretro/nestopia`, which has no release tags.
+  Its HEAD `d613c2c` (2026-11-30) defines `NST_VERSION "2.0.0"` (bumped at
+  `224713b`), so `retro_get_system_info` reports `2.0.0 d613c2c`; only the
+  Homebrew GUI bottle is 1.53.2, and the GUI has no frame dump. Rebuilding
+  `d613c2c` from a clean clone produced a **bit-identical** core
+  (`sha256 00b8fc17…`), so the 2026-12-07 arbitration already ran on 2.0.0.
+- **Build recipe (2.0.0 and the 1.53.2 comparison core).** `git clone
+  https://github.com/libretro/nestopia /var/home/Lordra/ai/refs/nestopia-libretro`
+  then `TMPDIR=/var/tmp make -C …/nestopia-libretro/libretro -j2` →
+  `…/libretro/nestopia_libretro.so`. The last commit that reports 1.53.2 is
+  `843360d` (parent of `53775a1`, which bumped to 1.54.0); it is built the same
+  way in a worktree at `refs/nestopia-libretro-1.53.2`. `nestopia-capture.sh`
+  now defaults to the 2.0.0 core and honours `NESTOPIA_CORE`; the `/tmp/opencode`
+  path is gone.
+- **libretro ABI 1.53.2 → 2.0.0: no driver change needed.** Three
+  `GET_VARIABLE` keys were added (`nestopia_audio_filter`,
+  `nestopia_dmc_pop_reducer`, `nestopia_force_system` — all audio/system) and
+  none removed; all eight keys the driver sets remain (raw palette, no NTSC
+  filter, zero overscan, uncorrected aspect, no crosshair). The pixel format is
+  still `RETRO_PIXEL_FORMAT_XRGB8888` and `retro_run` still emits one frame per
+  call. The only other change is savestate-footer parsing, which the driver
+  never exercises. `frame.raw.idxseq` is still 14,745,600 B for 120 frames
+  (120 × 256 × 240 × 2) and `trace.txt` keeps its 3-line header, so the existing
+  index scoring applies unchanged.
+- **Capture delta 1.53.2 vs 2.0.0 (120 frames).** Three-title control —
+  City Connection (PAL), Racket Attack (PAL) and Super Mario Bros. (World) —
+  is byte-identical (0/120 differing frames each). Over the full 11-row
+  arbitration set six titles are identical and five differ: Felix the Cat
+  frames 20–22, Kick Off frames 4/9/11, Wrath of the Black Manta 16 frames
+  (4,5,26,27,30,31,34,35,38,39,40,41,89,90,106,107), Star Trek 95 frames
+  (25–119) and **Ice Hockey 114 frames (6–119)**. The score moves only where
+  the difference is inside the scored window and the PAL mask: Ice Hockey
+  unko/Nestopia **92.7281 → 100.0000**. Felix/Kick Off differ only before
+  frame 30 and Wrath only outside the mask, so they stay 100.0000.
+- **Arbitration re-check on 2.0.0 (2026-12-08).** Re-measured the 11 rows that
+  carry `arbitration.nestopia` with the same metric (frames 30–119, global ±8,
+  PAL mask x 2..253/y 1..239, 9-bit index). Ten reproduce the ledger exactly
+  (seven PAL `unko-wins` rows 100.0000; Kick Off 100.0000; Felix 100.0000;
+  Racket Attack 98.9560). Star Trek re-measures **99.8405**, matching the
+  2026-12-07 prose, not the ledger's `nestopia: 99.8489`. **No verdict
+  changes:** every `unko-wins` row still has two engines ≥ 99.9, Racket Attack
+  stays `unresolved` (98.9560), and Star Trek stays `unko-wins` on ares +
+  Mednafen. The ledger is not edited; the only proposed change is Star Trek's
+  `nestopia` value (99.8489 → 99.8405). Note that Ice Hockey's `unko-wins`
+  verdict depends on 2.0.0: on the 1.53.2 core it would score 92.7281 and the
+  row would stay below 100.
 
 
 ## ROM metadata and provenance

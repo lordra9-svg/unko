@@ -17,10 +17,11 @@
 # carry chroma/level/emphasis and decode exactly to the PPU's 9-bit index
 # (see nestopia_capture.py).  No window, audio device, or network is used.
 #
-# Set NESTOPIA_CORE to the built core (the documented local build is
-# /tmp/opencode/nestopia-src/libretro/nestopia_libretro.so).  The capture is
-# env-gated: set NESTOPIA_CAPTURE=1 to run, so the tool cannot fire by
-# accident from a routine script.
+# NESTOPIA_CORE selects the core.  It defaults to the local 2.0.0 build at
+# /var/home/Lordra/ai/refs/nestopia-libretro/libretro/nestopia_libretro.so
+# (see README.md for the build recipe); export NESTOPIA_CORE=<path> to use a
+# different one.  The capture is env-gated: set NESTOPIA_CAPTURE=1 to run, so
+# the tool cannot fire by accident from a routine script.
 set -eo pipefail
 
 if [ $# -ne 3 ]; then
@@ -47,17 +48,18 @@ out=$(cd "$out" && pwd)
 rom=$(cd "$(dirname "$rom")" && pwd)/$(basename "$rom")
 
 here=$(cd "$(dirname "$0")" && pwd)
-core=$NESTOPIA_CORE
+core=${NESTOPIA_CORE:-/var/home/Lordra/ai/refs/nestopia-libretro/libretro/nestopia_libretro.so}
 cc=$CC
 if [ -z "$cc" ]; then cc=cc; fi
 timeout_s=$NESTOPIA_TIMEOUT
 if [ -z "$timeout_s" ]; then timeout_s=600; fi
 
-if [ -z "$core" ]; then
-  echo "nestopia: set NESTOPIA_CORE to the built nestopia_libretro.so" >&2
+test -f "$core" || {
+  echo "nestopia: core not found: $core" >&2
+  echo "nestopia: build it with the recipe in tools/snes-oracle/README.md," >&2
+  echo "nestopia: or set NESTOPIA_CORE to an existing core" >&2
   exit 1
-fi
-test -f "$core" || { echo "nestopia: core not found: $core" >&2; exit 1; }
+}
 command -v "$cc" >/dev/null 2>&1 || { echo "nestopia: C compiler not found: $cc" >&2; exit 1; }
 
 # Build line for the dlopen driver (kept here so there is one place to run it).

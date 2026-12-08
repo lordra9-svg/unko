@@ -130,5 +130,25 @@ class ConvertTests(unittest.TestCase):
             self.assertEqual(dirty, N.PIXELS)
 
 
+class ScriptTests(unittest.TestCase):
+    """The shell front-end must default to a real core, not a lost tmp path."""
+
+    def read_script(self):
+        with open(os.path.join(HERE, 'nestopia-capture.sh'), encoding='utf-8') as handle:
+            return handle.read()
+
+    def test_default_core_is_the_local_2_0_0_build(self):
+        script = self.read_script()
+        self.assertIn('NESTOPIA_CORE:-', script)
+        self.assertIn('refs/nestopia-libretro', script)
+
+    def test_no_dependency_on_the_old_tmp_path(self):
+        self.assertNotIn('/tmp/opencode', self.read_script())
+
+    def test_core_can_be_overridden(self):
+        # The env override must still win over the built-in default.
+        self.assertIn('${NESTOPIA_CORE:-', self.read_script())
+
+
 if __name__ == '__main__':
     unittest.main()
