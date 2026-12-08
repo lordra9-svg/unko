@@ -51,21 +51,38 @@ pid=$!
 # Give up (and clean up) rather than waiting forever on a stalled capture.
 deadline=$((SECONDS + ${ARES_TIMEOUT:-600}))
 prev=0
+previdx=0
+stable=0
+seen_last=0
 stalled=0
 while :; do
-  if grep -q "^frame $last " "$trace" 2>/dev/null; then
-    cur=$(stat -c %s "$frame" 2>/dev/null || echo 0)
-    # captureFinish writes the RGBA frame first and the index dumps after it;
-    # wait for both so a stop between the writes cannot leave an empty sequence.
-    curidx=$(stat -c %s "$frame.idxseq" 2>/dev/null || echo 0)
-    if [ "$cur" -gt 0 ] && [ "$cur" -eq "$prev" ] && [ "$curidx" -gt 0 ]; then break; fi
-    prev=$cur
+  if [ "$seen_last" = 0 ] && grep -q "^frame $last " "$trace" 2>/dev/null; then
+    seen_last=1
   fi
+  # The patched build calls captureFinish() and then _Exit(0), so a clean exit
+  # is the authoritative "all files are written" signal. Waiting for it also
+  # avoids killing the process while captureFinish is still streaming the
+  # index sequence: at 400 frames that file is ~77 MB and takes longer to
+  # write than the old 0.2 s grace, which truncated audio.f32 entirely.
   if ! kill -0 "$pid" 2>/dev/null; then break; fi
+  if [ "$seen_last" = 1 ]; then
+    cur=$(stat -c %s "$frame" 2>/dev/null || echo 0)
+    # captureFinish writes the RGBA frame first, then the index dumps, then
+    # audio. Require stable sizes as a fallback for builds that do not exit.
+    curidx=$(stat -c %s "$frame.idxseq" 2>/dev/null || echo 0)
+    if [ "$cur" -gt 0 ] && [ "$cur" -eq "$prev" ] &&
+       [ "$curidx" -gt 0 ] && [ "$curidx" -eq "$previdx" ]; then
+      stable=$((stable + 1))
+      if [ "$stable" -ge 4 ]; then break; fi
+    else
+      stable=0
+    fi
+    prev=$cur
+    previdx=$curidx
+  fi
   if [ "$SECONDS" -ge "$deadline" ]; then stalled=1; break; fi
   sleep 0.05
 done
-[ "$stalled" = 0 ] && sleep 0.2
 
 # Terminate the whole group, escalating to KILL if it does not go away.
 kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true

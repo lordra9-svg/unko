@@ -1,4 +1,6 @@
 import json, os, shutil, subprocess, sys, tempfile, zipfile, hashlib, time, re, glob
+
+from frame_metric import parse_uniform, video_fields
 ROOT=os.getcwd()
 INFO=os.path.join(ROOT,'target/release/examples/snes-info')
 CAPTURE=os.path.join(ROOT,'tools/snes-oracle/ares-capture.sh')
@@ -9,6 +11,30 @@ DEFAULT_DIR=os.environ.get('UNKO_SNES_DIR','/var/home/Lordra/ai/refs/Minerva_Myr
 IPL=os.environ.get('UNKO_SNES_IPL','/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/ipl.rom')
 LEDGER=os.environ.get('UNKO_ACC_LEDGER',os.path.join(ROOT,'compatibility/accuracy-snes.jsonl'))
 FRAMES=int(os.environ.get('UNKO_ACC_FRAMES','120'))
+
+def input_env():
+    """Controller script passed to both engines (opt-in; off by default).
+
+    UNKO_ACC_PRESS_START=<frame> is the minimal schedule: hold Start on port 1
+    from that completed frame, which is enough to leave most boot/title screens.
+    UNKO_ACC_JOYPAD0=<0x mask> / _FROM give any button and frame, and
+    UNKO_ACC_JOYPAD_SEGMENTS="frame:mask,..." gives a timed sequence. Masks are
+    written with a 0x prefix so both parsers (ours: hex, ares: base 0) agree.
+    """
+    mask=os.environ.get('UNKO_ACC_JOYPAD0')
+    start=os.environ.get('UNKO_ACC_JOYPAD0_FROM','0')
+    press=os.environ.get('UNKO_ACC_PRESS_START')
+    segments=os.environ.get('UNKO_ACC_JOYPAD_SEGMENTS')
+    env={}
+    if mask is None and press is not None:
+        mask='0x1000'  # Start
+        start=press
+    if mask is not None:
+        env.update({'JOYPAD0':mask,'JOYPAD0_FROM':start,
+                    'ARES_JOYPAD0':mask,'ARES_JOYPAD0_FROM':start})
+    if segments:
+        env.update({'JOYPAD0_SEGMENTS':segments,'ARES_JOYPAD_SEGMENTS':segments})
+    return env
 TMP_ROOT=os.environ.get('UNKO_ACC_TMP','/var/home/Lordra/.cache/unko-snes-acc')
 os.makedirs(TMP_ROOT,exist_ok=True)
 TMP=tempfile.mkdtemp(prefix='run-',dir=TMP_ROOT)
@@ -56,6 +82,7 @@ def main(limit=None):
     rows.sort(key=lambda r:r['title'].casefold())
     done, done_shas=done_keys(); ledger=open(LEDGER,'a')
     started=time.time(); processed=0; ok=0; failed=0
+    extra_env=input_env()
     for r in rows:
         if limit is not None and processed>=limit: break
         if r['path'] in done: continue
@@ -70,6 +97,7 @@ def main(limit=None):
             work=os.path.join(TMP,'run'); os.makedirs(work,exist_ok=True)
             ours_frame=os.path.join(work,'ours.raw'); ours_audio=os.path.join(work,'ours.f32')
             env=os.environ.copy(); env.update({'FRAMES':str(FRAMES),'FRAME_OUT':ours_frame,'AUDIO_OUT':ours_audio,'TMPDIR':TMP})
+            env.update(extra_env)
             p=subprocess.run([INFO,rom,IPL],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ours: '+(p.stderr or p.stdout).strip()[:250])
             m=re.search(r'region:\s+(.+)', p.stdout)
@@ -81,6 +109,7 @@ def main(limit=None):
             ares_dir=os.path.join(work,'ares'); os.makedirs(ares_dir,exist_ok=True)
             env=os.environ.copy(); env['ARES_RAW_AUDIO']=os.path.join(ares_dir,'raw.i16'); env['TMPDIR']=TMP
             if region=='PAL': env['ARES_REGION']='PAL'
+            env.update(extra_env)
             # Capture the SAME frame index from ares. unko@N and ares@N are the
             # same emulated frame (measured 2026-12-04: FRAMES=122 vs ares 122 and
             # FRAMES=120 vs ares 120 both score 100.000%; 118..121 vs ares 122 all
@@ -116,7 +145,9 @@ def main(limit=None):
             if video is None: raise RuntimeError('frame diff: '+(f.stdout+f.stderr).strip()[:250])
             a=subprocess.run(['python3',AUDIO_DIFF,ours_audio,env['ARES_RAW_AUDIO']],capture_output=True,text=True)
             audio=parse_pct(a.stdout,r'([0-9.]+)% identical')
-            rec.update({'video_pct':video,'audio_pct':audio,'status':'ok'}); ok+=1
+            uniform=parse_uniform(f.stdout)
+            rec.update(video_fields(video,uniform))
+            rec.update({'audio_pct':audio,'status':'ok'}); ok+=1
         except Exception as e:
             rec['status']='error'; rec['error']=re.sub(r'/tmp/[^: ]+','<tmp>',str(e))[:300]; failed+=1
         ledger.write(json.dumps(rec)+'\n'); ledger.flush(); os.fsync(ledger.fileno())

@@ -349,6 +349,14 @@ request that never arrives under `cage`, so ares wrote its files and then
 lingered until something killed it, and a stalled capture could linger for the
 whole wait loop.
 
+`ares-capture.sh` waits for that clean exit (or for the frame and index-sequence
+sizes to stop growing, for builds without the exit hook) before signalling
+anything. This matters for long captures: `captureFinish()` writes trace ->
+frame -> idx -> idxseq -> audio, so killing it shortly after `frame.raw`
+appears can truncate `audio.f32`. At 400 frames the idx sequence is ~77 MB and
+the old fixed grace period lost the audio entirely; 120/400/600-frame captures
+are now verified to produce complete audio.
+
 `ares-capture.sh` also runs the job under `setsid`, signals the whole process
 group, escalates TERM to KILL, and gives up after `ARES_TIMEOUT` seconds
 (default 600) instead of waiting forever. After a capture there should be no

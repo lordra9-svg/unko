@@ -150,3 +150,98 @@ The 36 still-zero rows are genuine rendering differences (3x3 Eyes sampled: unko
 **Not done, deliberately:** the remaining 4,341 rows were measured under the old two-frame offset and are still
 suspect. Re-measuring them is a ~9.6-hour run; it is prepared (`/tmp/opencode/snes-remaining-manifest.jsonl`,
 4,342 entries, no missing ROMs) but has **not** been launched.
+
+
+## SNES 0.000 settled: what the metric means, and 120 frames is too short (2026-12-08)
+
+### What `video_pct = 0.0` denoted
+
+`tools/snes-oracle/diff-frame.py` scores `exact / compared_pixels`, where a pixel is exact when its RGB
+delta is zero. It had no notion of a blank/uniform frame, so:
+
+- two engines rendering the **same** uniform colour already scored **100.000%** (verified again:
+  `Aerobiz (USA)` at 60 frames is `uniform: equal`, video 100.0);
+- two engines rendering a uniform frame with **different** colours scored **0.000%**, even though neither
+  had rendered content (the actual 0.000 class: grey 0x9f vs 0x8f, black vs grey, etc.);
+- one blank against rendered content scored 0.000% (a real miss).
+
+So the runner did **not** exclude uniform frames (the NES runner does), and the ledger's 0.000 tail was a
+mixture of differing-blank artefacts and real differences, not one defect class.
+
+### Decision: classify the compared region, exclude and flag differing blanks
+
+`diff-frame.py` now classifies exactly the compared region (after crop) as `equal` (both blank, same
+colour), `differing` (both blank, different colours), `mixed` (one blank, one rendering) or `no`. The
+runner maps that to:
+
+| classification | ledger | reasoning |
+| --- | --- | --- |
+| `equal` | `video_pct` stays 100.000, `uniform: "equal"` | nothing to render, both agree |
+| `differing` | `video_pct: null`, `uniform: "excluded"`, `uniform_note` | no content and no hardware-defined blank colour |
+| `mixed` | `video_pct` kept (a miss), `uniform: "mixed"` | one engine rendered, the other did not |
+| `no` | `video_pct` kept, `uniform: "no"` | normal content comparison |
+
+`differing` is **not** rewritten to 100: a terminal solid-colour screen cannot be distinguished from a
+genuinely wrong solid-colour screen in a single frame, so the row is excluded and flagged rather than
+hidden as a pass. This is the single-frame analogue of the NES leading-warm-up exclusion. A null
+`video_pct` means "unscored", never "0"; any below-100 count must treat it that way.
+
+Tests: `tools/snes-oracle/test_diff_frame.py` (identical uniform -> 100.000, differing uniform ->
+`differing`, one blank vs content -> `mixed`, content -> `no`) and
+`tools/snes-accuracy/test_frame_metric.py` (the runner mapping above).
+
+### Input and capture length
+
+Both engines already supported scripted input (`snes-info`: `JOYPAD0`/`JOYPAD0_FROM`/
+`JOYPAD0_SEGMENTS`; ares: `ARES_JOYPAD0`/`_FROM`/`_SEGMENTS`); the runner never passed it. It now
+accepts `UNKO_ACC_PRESS_START=<frame>` (hold Start on port 1 from that frame),
+`UNKO_ACC_JOYPAD0=<0x mask>` / `UNKO_ACC_JOYPAD0_FROM`, and `UNKO_ACC_JOYPAD_SEGMENTS`. All are
+opt-in, so existing ledger comparisons are unchanged by default.
+
+A 400-frame capture was also blocked by a harness race: `ares-capture.sh` killed ares 0.2 s after
+`frame.raw.idxseq` became non-zero, but `captureFinish()` writes trace -> frame -> idx -> idxseq -> audio.
+At 400 frames the ~77 MB idxseq was still streaming, so `audio.f32` was never written (the runner failed
+with "ares: ... audio.f32: No such file"). The wrapper now waits for the patched build's clean `_Exit(0)`,
+with stable-size fallback for builds that do not exit. Verified at 120/400/600 frames (audio
+512,000 / 1,705,928 / 2,559,216 B).
+
+### Sample re-measurement (10 of the 36 remaining 0.000 rows)
+
+Temp ledger, committed rows untouched. `400+Start` = 400 frames, Start from frame 150; `400` = same
+length without input.
+
+| title | 120 | 400 | 400+Start | class |
+| --- | --- | --- | --- | --- |
+| 3x3 Eyes - Juuma Houkan (Japan) | 0.000 no | 0.000 no | 0.000 no | real difference |
+| Bill Walsh College Football (USA) | excluded (differing) | **100.000** | 96.366 no | 120-frame/boot artefact |
+| Deae Tonosama Appare Ichiban (Japan) | 0.000 mixed | 40.846 mixed | 22.457 mixed | real difference (ours blank at 120) |
+| EarthBound (USA) | 0.000 no | 0.000 no | 0.000 no | real difference |
+| Jissen Pachi-Slot Hisshouhou! Twin (Japan) | 0.000 no | 63.785 no | **100.000** | length + input artefact |
+| John Madden NFL Pro Football '94 (Japan) | excluded (differing) | **100.000** | **100.000** | 120-frame/boot artefact |
+| Mario Paint (Japan, USA) (En) (Beta) | 0.000 no | 84.267 no | 84.267 no | real difference |
+| NHL 97 (USA) | 0.000 mixed | 1.376 mixed | 87.545 mixed | real difference (state-dependent) |
+| Pipe Dream (Japan) | 0.000 no | **100.000** | **100.000** | 120-frame/boot artefact |
+| Zero4 Champ RR-Z (Japan) | 0.000 no | **100.000** | **100.000** | 120-frame/boot artefact |
+
+Tally: **4 pure capture-length artefacts** (Bill Walsh, John Madden, Pipe Dream, Zero4 all reach 100 at
+400 frames with no input), **1 length+input artefact** (Jissen needs Start), **5 real differences**
+(3x3 Eyes, EarthBound, Deae Tonosama, Mario Paint, NHL 97). Bill Walsh is 96.366 with Start and 100 without:
+the input changed the game state, so the input-less 400-frame row is the clean measurement. The two
+`excluded` rows at 120 are exactly the differing-blank class the new metric flags; both resolve to content
+at 400.
+
+Caveat: these 10 were the extreme zero rows, the population most likely to be boot screens. The recovery
+rate among the wider below-100 set is unknown.
+
+### Implication for the 1,108-row backlog
+
+- The metric change itself only reclassifies `differing` uniform rows; it does not raise content scores.
+  Its value is that null/excluded rows stop masquerading as 0% rendering failures and become reviewable.
+- The larger effect is capture length. Four of ten sampled zeros reach 100% at 400 frames with no input,
+  so the ledger's default `FRAMES=120` is too short for slow-boot titles, and the same may hold across
+  much of the 1,108 below-100 rows.
+- Do **not** bulk-rewrite the ledger from this sample. The next step is a deliberate 400-600 frame pass
+  (with an optional documented Start schedule for titles that need it), recorded with its own `frames`
+  field, before any of the below-100 rows are treated as rendering defects. The existing 4,432 rows all
+  carry `frames: 120`; the 400-frame pass is roughly 3.3x the earlier ~9.6 h estimate (~32 h) and has not
+  been launched.

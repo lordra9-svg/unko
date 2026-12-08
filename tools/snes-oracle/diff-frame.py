@@ -5,6 +5,11 @@ Default geometry is NTSC non-hires: ares renders 564x242 and contains the
 256x224 visible frame at (26, 9) with horizontal scale 2 (each of our pixels is
 two ares columns). Override with --x0/--y0/--sx if a demo uses another mode.
 
+The final `uniform:` line classifies the compared region as `equal` (both
+sides blank with the same colour), `differing` (both blank, different
+colours), `mixed` (one blank, one rendering) or `no`. The raw `exact`
+percentage is unchanged; callers decide how to score a `differing` blank.
+
 Exit status: 0 if every compared pixel is identical, 1 otherwise.
 """
 from __future__ import annotations
@@ -41,6 +46,16 @@ def main() -> int:
     error = 0
     worst = 0
     diff = bytearray(args.ours_w * args.ours_h * 3)
+    # Uniformity is measured over exactly the pixels that are compared, so the
+    # crop/window geometry above cannot hide a blank screen behind a border.
+    # A uniform frame carries no content: palette RAM is unspecified for a
+    # blank screen, so two blank frames whose colours differ are agreement on
+    # "nothing rendered", not a pixel mismatch. Track each side separately so
+    # one blank against rendered content is still a scored miss.
+    ours_uniform = True
+    ours_colour = None
+    ares_uniform = True
+    ares_colour = None
     for y in range(args.ours_h):
         for x in range(args.ours_w):
             oi = (y * args.ours_w + x) * 4
@@ -55,15 +70,37 @@ def main() -> int:
             worst = max(worst, d)
             if d == 0:
                 exact += 1
+            if ours_uniform:
+                pixel = ours[oi:oi + 3]
+                if ours_colour is None:
+                    ours_colour = pixel
+                elif pixel != ours_colour:
+                    ours_uniform = False
+            if ares_uniform:
+                pixel = ares[ai:ai + 3]
+                if ares_colour is None:
+                    ares_colour = pixel
+                elif pixel != ares_colour:
+                    ares_uniform = False
             di = (y * args.ours_w + x) * 3
             diff[di] = min(255, d)
             diff[di + 1] = min(255, d)
             diff[di + 2] = min(255, d)
 
+    if ours_uniform and ares_uniform:
+        uniform = "equal" if ours_colour == ares_colour else "differing"
+    elif ours_uniform or ares_uniform:
+        uniform = "mixed"
+    else:
+        uniform = "no"
+
     print(f"pixels:      {total}")
     print(f"exact:       {exact} ({100.0 * exact / total:.3f}%)")
     print(f"mean |d|:    {error / total:.4f} (sum of R,G,B abs deltas)")
     print(f"worst |d|:   {worst}")
+    print(f"ours uniform: {'yes' if ours_uniform else 'no'}")
+    print(f"ares uniform: {'yes' if ares_uniform else 'no'}")
+    print(f"uniform:     {uniform}")
 
     if args.diff:
         with open(args.diff, "wb") as f:
