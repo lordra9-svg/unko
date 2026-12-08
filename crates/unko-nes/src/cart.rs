@@ -2166,6 +2166,27 @@ fn nes2_size(low: u8, high: u8, unit_kib: usize) -> usize {
     }
 }
 
+/// Reads a byte from a board's `$6000-$7FFF` work-RAM window.
+///
+/// An image that declares no PRG-RAM leaves the buffer empty; the window is
+/// then unbacked, so it reads as zero instead of dividing by a zero length.
+fn wram_byte(prg_ram: &[u8], offset: usize) -> u8 {
+    if prg_ram.is_empty() {
+        0
+    } else {
+        prg_ram[offset % prg_ram.len()]
+    }
+}
+
+/// Writes to a board's `$6000-$7FFF` work-RAM window, ignoring the write when
+/// the image declares no PRG-RAM (the window floats).
+fn wram_write(prg_ram: &mut [u8], offset: usize, value: u8) {
+    if !prg_ram.is_empty() {
+        let index = offset % prg_ram.len();
+        prg_ram[index] = value;
+    }
+}
+
 /// NROM (mapper 0).
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Nrom {
@@ -27491,7 +27512,7 @@ impl Mapper for Namco163 {
             0x5800..=0x5FFF => {
                 ((self.irq_counter >> 8) as u8 & 0x7F) | if self.irq_enabled { 0x80 } else { 0 }
             }
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0x9FFF => {
                 let banks = self.prg_bank_count();
                 let bank = usize::from(self.prg_banks[0]) % banks;
@@ -27535,8 +27556,7 @@ impl Mapper for Namco163 {
             }
             0x6000..=0x7FFF => {
                 if self.ram_write_enabled(address) {
-                    let index = usize::from(address - 0x6000) % self.prg_ram.len();
-                    self.prg_ram[index] = value;
+                    wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
                 }
             }
             0x8000..=0xBFFF => {
@@ -27903,7 +27923,7 @@ impl Mapper for JyAsic {
                     let bank = self.rom_at_6000() % banks;
                     self.prg[bank * 0x2000 + usize::from(address & 0x1FFF)]
                 } else {
-                    self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()]
+                    wram_byte(&self.prg_ram, usize::from(address - 0x6000))
                 }
             }
             0x8000..=0xFFFF => {
@@ -27935,8 +27955,7 @@ impl Mapper for JyAsic {
                 }
             }
             0x6000..=0x7FFF => {
-                let index = usize::from(address - 0x6000) % self.prg_ram.len();
-                self.prg_ram[index] = value;
+                wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
             // The ASIC ignores A3-A11, so each register block mirrors across
             // its whole $x000-$xFFF page (games use e.g. $D500 for mode).
@@ -29888,7 +29907,7 @@ impl BxRomWram {
 impl Mapper for BxRomWram {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0xFFFF => {
                 let banks = (self.prg.len() / 0x8000).max(1);
                 let bank = usize::from(self.bank) % banks;
@@ -29901,8 +29920,7 @@ impl Mapper for BxRomWram {
     fn prg_write(&mut self, address: u16, value: u8) {
         match address {
             0x6000..=0x7FFF => {
-                let index = usize::from(address - 0x6000) % self.prg_ram.len();
-                self.prg_ram[index] = value;
+                wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
             0x4800..=0x5FFF | 0x8000..=0xFFFF => self.bank = value & 0x3F,
             _ => {}
@@ -30166,7 +30184,7 @@ impl Mapper for Hengge177 {
         match address {
             0x6000..=0x7FFF => {
                 let offset = usize::from(self.ram_bank) * 0x2000 + usize::from(address - 0x6000);
-                self.prg_ram[offset % self.prg_ram.len()]
+                wram_byte(&self.prg_ram, offset)
             }
             0x8000..=0xFFFF => {
                 let banks = (self.prg.len() / 0x8000).max(1);
@@ -30181,8 +30199,7 @@ impl Mapper for Hengge177 {
         match address {
             0x6000..=0x7FFF => {
                 let offset = usize::from(self.ram_bank) * 0x2000 + usize::from(address - 0x6000);
-                let len = self.prg_ram.len();
-                self.prg_ram[offset % len] = value;
+                wram_write(&mut self.prg_ram, offset, value);
             }
             0x8000..=0xFFFF => {
                 self.bank = value & 0x1F;
@@ -30812,7 +30829,7 @@ impl Mapper for Coolboy {
 
     fn prg_read(&self, address: u16) -> u8 {
         match address {
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0xFFFF => {
                 let slot = usize::from((address - 0x8000) / 0x2000);
                 let bank = self.prg_slot(slot);
@@ -30837,8 +30854,7 @@ impl Mapper for Coolboy {
             return;
         }
         if address < 0x8000 {
-            let index = usize::from(address - 0x6000) % self.prg_ram.len();
-            self.prg_ram[index] = value;
+            wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             return;
         }
         match address & 0xE001 {
@@ -31567,7 +31583,7 @@ impl Mapper for Mmc3_215 {
 
     fn prg_read(&self, address: u16) -> u8 {
         match address {
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0xFFFF => {
                 let banks = (self.prg.len() / 0x2000).max(1);
                 let bank = self.prg_bank(address) % banks;
@@ -31590,8 +31606,7 @@ impl Mapper for Mmc3_215 {
                 }
             }
             0x6000..=0x7FFF => {
-                let index = usize::from(address - 0x6000) % self.prg_ram.len();
-                self.prg_ram[index] = value;
+                wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
             0x8000..=0xFFFF => {
                 let real = self.real_address(address);
@@ -32094,7 +32109,7 @@ impl Namco210 {
 impl Mapper for Namco210 {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0x9FFF => {
                 let banks = self.prg_bank_count();
                 let bank = usize::from(self.prg_banks[0]) % banks;
@@ -32121,8 +32136,7 @@ impl Mapper for Namco210 {
     fn prg_write(&mut self, address: u16, value: u8) {
         match address {
             0x6000..=0x7FFF => {
-                let index = usize::from(address - 0x6000) % self.prg_ram.len();
-                self.prg_ram[index] = value;
+                wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
             0x8000..=0xBFFF => {
                 let slot = usize::from((address - 0x8000) / 0x800) & 0x07;
@@ -32583,7 +32597,7 @@ impl Mapper for Cony83 {
                     let bank = (self.high_bits() | usize::from(self.regs8k[3])) % banks;
                     self.prg[bank * 0x2000 + usize::from(address & 0x1FFF)]
                 } else {
-                    self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()]
+                    wram_byte(&self.prg_ram, usize::from(address - 0x6000))
                 }
             }
             0x8000..=0xFFFF => {
@@ -35213,7 +35227,7 @@ impl Mapper for Vrc7 {
 
     fn prg_read(&self, address: u16) -> u8 {
         match address {
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0x9FFF => {
                 let banks = (self.prg.len() / 0x2000).max(1);
                 self.prg[(usize::from(self.prg_banks[0]) % banks) * 0x2000
@@ -35241,8 +35255,7 @@ impl Mapper for Vrc7 {
         match address {
             0x6000..=0x7FFF => {
                 if self.wram_enabled {
-                    let index = usize::from(address - 0x6000) % self.prg_ram.len();
-                    self.prg_ram[index] = value;
+                    wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
                 }
             }
             0x8000 => self.prg_banks[0] = value & 0x3F,
@@ -35655,7 +35668,7 @@ impl Mapper for Vrc6 {
         let outer8 = self.prg_outer;
         let mask8 = self.prg_mask;
         match address {
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0xBFFF => {
                 let banks = (self.prg.len() / 0x4000).max(1);
                 let bank = ((usize::from(self.prg16) & (mask8 >> 1)) | (outer8 >> 1)) % banks;
@@ -35677,8 +35690,7 @@ impl Mapper for Vrc6 {
 
     fn prg_write(&mut self, address: u16, value: u8) {
         if (0x6000..=0x7FFF).contains(&address) {
-            let index = usize::from(address - 0x6000) % self.prg_ram.len();
-            self.prg_ram[index] = value;
+            wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             return;
         }
         // Mapper 26 (VRC6b) swaps A0/A1 on writes to the mapper registers in
@@ -37038,7 +37050,7 @@ impl Fs304 {
 impl Mapper for Fs304 {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0xFFFF => {
                 let banks = (self.prg.len() / 0x8000).max(1);
                 let bank = self.prg_bank() % banks;
@@ -37055,8 +37067,7 @@ impl Mapper for Fs304 {
             0x5200..=0x52FF => self.high = value,
             0x5300..=0x53FF => self.mode = value,
             0x6000..=0x7FFF => {
-                let index = usize::from(address - 0x6000) % self.prg_ram.len();
-                self.prg_ram[index] = value;
+                wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
             _ => {}
         }
@@ -37605,7 +37616,7 @@ impl Gnrom240 {
 impl Mapper for Gnrom240 {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
-            0x6000..=0x7FFF => self.prg_ram[usize::from(address - 0x6000) % self.prg_ram.len()],
+            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
             0x8000..=0xFFFF => {
                 let banks = (self.prg.len() / 0x8000).max(1);
                 let bank = usize::from(self.prg_bank) % banks;
@@ -37622,8 +37633,7 @@ impl Mapper for Gnrom240 {
             return;
         }
         if (0x6000..=0x7FFF).contains(&address) {
-            let index = usize::from(address - 0x6000) % self.prg_ram.len();
-            self.prg_ram[index] = value;
+            wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
         }
     }
 
@@ -38969,6 +38979,86 @@ pub(crate) mod tests {
         let rom = nes2_image(4, 0, 0);
         let cart = Cartridge::from_ines(&rom).expect("cart");
         assert_eq!(cart.work_ram(), WorkRam::None);
+    }
+
+    /// Mapper 215 (Sugar Softec MMC3 clone) with no declared PRG-RAM:
+    /// 2-in-1 - Shuang Wang Ji and Mortal Kombat 3 - Extra 60 are NES 2.0
+    /// images with byte 10 = 0, so the `$6000-$7FFF` buffer is empty. A write
+    /// there used to divide by its zero length.
+    #[test]
+    fn mmc3_215_zero_prg_ram_image_ignores_wram_writes() {
+        let rom = nes2_image(215, 0, 0);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 215);
+        assert_eq!(cart.work_ram(), WorkRam::None);
+        assert!(cart.prg_ram().is_empty());
+        cart.cpu_write(0x6000, 0x5A);
+        cart.cpu_write(0x7FFF, 0xA5);
+        assert_eq!(cart.cpu_read(0x6000), 0);
+        assert_eq!(cart.cpu_read(0x7FFF), 0);
+    }
+
+    /// Mapper 26 (VRC6b) with no declared PRG-RAM: the Sand Emperor demos are
+    /// NES 2.0 images with byte 10 = 0.
+    #[test]
+    fn vrc6_zero_prg_ram_image_ignores_wram_writes() {
+        for mapper in [24u16, 26] {
+            let rom = nes2_image(mapper, 0, 0);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.mapper(), mapper);
+            assert_eq!(cart.work_ram(), WorkRam::None);
+            assert!(cart.prg_ram().is_empty());
+            cart.cpu_write(0x6000, 0x5A);
+            cart.cpu_write(0x7FFF, 0xA5);
+            assert_eq!(cart.cpu_read(0x6000), 0, "mapper {mapper}");
+            assert_eq!(cart.cpu_read(0x7FFF), 0, "mapper {mapper}");
+        }
+    }
+
+    /// JY ASIC (mapper 90) with no declared PRG-RAM: Super Aladdin - The
+    /// Return of Jafar is a NES 2.0 image with byte 10 = 0.
+    #[test]
+    fn jy_asic_zero_prg_ram_image_ignores_wram_writes() {
+        for mapper in [35u16, 90, 209, 211] {
+            let rom = nes2_image(mapper, 0, 0);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.mapper(), mapper);
+            assert_eq!(cart.work_ram(), WorkRam::None);
+            assert!(cart.prg_ram().is_empty());
+            cart.cpu_write(0x6000, 0x5A);
+            cart.cpu_write(0x7FFF, 0xA5);
+            assert_eq!(cart.cpu_read(0x6000), 0, "mapper {mapper}");
+            assert_eq!(cart.cpu_read(0x7FFF), 0, "mapper {mapper}");
+        }
+    }
+
+    /// Every mapper whose `prg_write` indexed `prg_ram` without checking its
+    /// length. A NES 2.0 image that declares no PRG-RAM leaves the buffer
+    /// empty; the window must float (writes ignored, reads zero) instead of
+    /// panicking on the remainder. Mapper 272 is omitted: its J2012 write
+    /// path has a separate debug-only subtraction underflow, not a zero
+    /// divisor, and is tracked on its own.
+    #[test]
+    fn zero_prg_ram_nes2_images_never_divide_by_zero() {
+        let mappers: &[u16] = &[
+            19, 24, 26, 35, 83, 85, 90, 162, 177, 209, 210, 211, 215, 224, 240, 241,
+        ];
+        for &mapper in mappers {
+            let rom = nes2_image(mapper, 0, 0);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.work_ram(), WorkRam::None, "mapper {mapper}");
+            assert!(cart.prg_ram().is_empty(), "mapper {mapper}");
+            for address in [0x6000u16, 0x6007, 0x7000, 0x7FFF] {
+                cart.cpu_write(address, 0x5A);
+            }
+            for address in [0x6000u16, 0x6007, 0x7000, 0x7FFF] {
+                assert_eq!(
+                    cart.cpu_read(address),
+                    0,
+                    "mapper {mapper} at {address:04X}"
+                );
+            }
+        }
     }
 
     #[test]
