@@ -347,6 +347,148 @@ boot/render checks, frame counts and the oracle-blind mappers, not as a
 replacement for the RustyNES parity gate. The hosts live outside the
 repository with the reference trees and take ROM paths only at runtime.
 
+## AccuNES - sixth NES oracle (2026-12-08)
+
+[AccuNES](https://github.com/ammaroussema/accunes) is a GPL-3.0 Rust NES
+emulator (~200k lines) with **no `#[test]` in the repository**; its CI only
+builds. It is pinned at tag `release1.8.3`, commit
+`4ea351a2746cd122f4f27c6c07a35adc1eb646e4` (2026-12-08). Do not track
+`master`: it and the release tags move daily. It joins ares, MesenCE,
+Mednafen, RustyNES and Nestopia as the sixth NES oracle.
+
+### Licence boundary
+
+AccuNES is **GPL-3.0**; Unko is MIT. No AccuNES code, and no crate that links
+it, may enter the Unko tree. The differential host lives outside the
+repository at `~/ai/refs/accunes-trace-host`, the same arrangement as
+`~/ai/refs/rustynes-trace-host`: a GPL-3.0-or-later crate with a path
+dependency on `accunes` and `default-features = false`. The Unko side carries
+only `tools/ares-nes-accuracy/accunes_compare.py`, which shells out to the
+external binary and skips cleanly when it is absent. No GPL source, binary or
+vendored copy is committed.
+
+### Build
+
+```sh
+cd ~/ai/refs/accunes
+git checkout release1.8.3
+cargo build --release --lib --no-default-features   # 43 s here
+
+cd ~/ai/refs/accunes-trace-host
+cargo build --release                                # 52 s here
+```
+
+The library does **not** need the desktop stack. `winit`, `wgpu`, `gtk3`,
+`cpal`, `gilrs`, `rfd`, `arboard` and the rest are behind the `desktop`
+feature, used only by `src/main.rs`/`gpu.rs`/`debugger.rs`; the library modules
+compile with `--no-default-features`. `build.rs` compiles the vendored
+`rcheevos` C sources with `cc`, which is expected. No GUI toolkit was
+installed.
+
+### Trace host
+
+```
+accunes-trace-host <rom> --frames N --out <path> \
+    [--region ntsc|pal|dendy] [--press-start N] \
+    [--geometry native|sorted-rgb] [--indices-seq PATH] \
+    [--frame-out PATH] [--palette-out PATH]
+```
+
+It emits the `# unko trace v1` contract (`docs/emulator-tooling.md:211`):
+
+```
+# unko trace v1
+core accunes@4ea351a2746cd122f4f27c6c07a35adc1eb646e4
+frames <N>
+frame <index> <video:016x> <audio:016x> <geometry:016x>
+```
+
+- **video** is FNV-1a-64 over the 256x240 RGBA8 framebuffer. AccuNES stores
+  `screen` as `0xAARRGGBB`, so each word is expanded to `[R, G, B, A]`, the
+  same byte order as Unko's `video()`.
+- **audio** is a real `f32` stream, not a sentinel. AccuNES's
+  `AudioRingBuffer` is fed at 44.1 kHz from its blip mixer; the host sets the
+  output, discards the 30 ms priming silence after reset, and hashes the
+  samples drained at each frame boundary. The emitted stream is AccuNES's own
+  drain phase and mixer, so audio hashes are not expected to be byte-identical
+  to Unko's. (The emulator computes 14 kHz/440 Hz/90 Hz coefficients but does
+  not apply them in `flush_audio_frame`.)
+- **geometry** is FNV-1a-64 over AccuNES's native 9-bit NES colour indices
+  (`emphasis << 6 | colour`, `u16` little-endian) from `ppu_out`. This is the
+  hash Unko's NES trace actually emits (`hash_indices`, fed by
+  `video_indices()`) and the one the RustyNES host emits. The brief's
+  `hash_geometry` (sorted-RGB index remap over RGBA8) is implemented as
+  `--geometry sorted-rgb` for producers that expose no native indices; it is
+  not the default because it is not what Unko emits for an NES core.
+- `--press-start N` holds Start for frames `N..N+12`, matching Unko's
+  `press_start` semantics. AccuNES's joypad byte maps Start to bit 4 (`0x10`);
+  A=0x80, B=0x40, Select=0x20, Up=0x08, Down=0x04, Left=0x02, Right=0x01.
+
+The host drives the emulator only through the library (`Cartridge::from_bytes`,
+`Emulator::new`, `set_audio_output`, `load_cartridge`, `reset`,
+`core_frame_advance`, `screen`, `ppu_out`). There is no window, audio device or
+network access.
+
+### Claim verification (our run, not the README)
+
+The README claims 147/147 AccuracyCoin and all blargg tests. On this checkout
+we measured:
+
+- **AccuracyCoin**: **146/151 catalog rows pass, 0 fail, 5 skipped, 0 unrun.**
+  The five skips are the `Power On State` DRAW rows (catalog addresses below
+  `$0400`), the same rows Unko's catalog reports as skipped; all 146
+  non-DRAW rows pass. This matches Unko's own 146/146 non-DRAW result. It is
+  *not* the README's 147/147 figure: that number is not reproduced by our
+  catalog/ROM.
+- **blargg** (70 `.nes` in `test-roms/`, 1200-frame budget): **39 pass, 1
+  fail, 30 no machine-readable verdict.**
+  - The failure is `vbl_nmi_even_odd_timing.nes`:
+    `Clock is skipped too late, relative to enabling BG` / `Failed #3`.
+  - Passes include `dmc_basics`, `dmc_rates`, `instr_basics`, `instr_timing`,
+    every `int_*` single, `oam_read`, every `spr_hit_*` and `spr_overflow_*`,
+    `timing_test`, and the `vbl_nmi_*`/`vbl_timing` suite except the failure
+    above.
+  - The 30 without a verdict are mostly numeric/audio singles that show only
+    `$01` and never write ASCII `Passed`/`Failed` (`01.len_ctr`..`11.*`,
+    `len_ctr`, `len_table`, `lin_ctr`, `irq_flag`, `irq_timing`, `sprite_ram`),
+    the DMC latency/pitch/status singles, the noise/square/sweep pitch tests,
+    `oam_stress`, plus `nestest` and `AccuracyCoin` (not blargg verdicts).
+
+The self-reported claims are therefore **not** taken on trust. AccuNES is a
+useful sixth opinion, but its vote is that of an emulator that fails at least
+one authoritative blargg timing test.
+
+### Adapter
+
+```
+python3 tools/ares-nes-accuracy/accunes_compare.py ROM [--frames N] \
+    [--region ntsc|pal|dendy] [--press-start N] [--host PATH] [--unko PATH]
+```
+
+The host is found through `UNKO_ACCUNES_HOST` (default
+`~/ai/refs/accunes-trace-host/target/release/accunes-trace-host`). The script
+runs `unko trace` and the host at the same frame count and scores the two
+traces with the existing `rerun_index.frame_sequence_pct` helper (geometry
+frame-sequence agreement over frames 30+); video and audio hash equality are
+reported as supporting evidence. When the host is absent it prints a skip
+notice and exits 0, like the Rust tests that skip when `test-roms/` is absent;
+`--require-host` turns that into exit 2.
+
+On three local ROMs at 120 frames:
+
+| ROM | geometry frame-sequence | video | audio |
+|---|---:|---:|---:|
+| `instr_basics.nes` | 100.0000% | 0/90 | 0/90 |
+| `vbl_nmi_basics.nes` | 100.0000% | 90/90 | 0/90 |
+| `01.len_ctr.nes` | 0.0000% | 0/90 | 0/90 |
+
+The first two confirm the host emits the same colour-index geometry as Unko
+(`vbl_nmi_basics` matches RGB too, i.e. the palettes coincide for that frame).
+`01.len_ctr` is a real divergence, not a host bug: both engines have identical
+palette RAM (`$3F00` bits `[15,48,48,48]` for the background), but Unko renders
+the test's frame as black-on-white and AccuNES as white-on-black. That is
+exactly the kind of signal the sixth oracle exists to surface; it needs
+arbitration against a third renderer before either side is called wrong.
 ## Build status summary
 
 | Emulator | Revision | Status | Binary |
@@ -357,6 +499,7 @@ repository with the reference trees and take ROM paths only at runtime.
 | Mednafen | 1.32.1 | built | `refs/mednafen-1.32.1/src/mednafen` |
 | MesenCE | `7756516` | built | `refs/mesence/bin/linux-x64/Release/linux-x64/publish/Mesen` |
 | RustyNES | `b150717` | built | `refs/rustynes/target/release/librustynes.so` |
+| AccuNES | `4ea351a2` | built (library; desktop features off) | `refs/accunes-trace-host/target/release/accunes-trace-host` |
 | RustySNES | `c58065e` | built | `refs/RustySNES/target/release` |
 | TriCNES | `c4f13fc` | source only (C#/.NET Framework) | `refs/tricnes` |
 
