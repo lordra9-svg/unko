@@ -46,3 +46,36 @@ archives but only 4,432 unique ROM contents (210 are byte-identical dated
 re-releases, skipped by the SHA resume key); the ledger holds one row per unique
 content. PAL carts set `ARES_REGION=PAL` and use the 288-line crop. A future
 600-frame pass can deepen the same ledger.
+
+## Stratified re-measurement (not a ledger rewrite)
+
+`stratified.py` samples the committed below-100 rows and re-measures them at a
+longer frame count without touching the committed ledger. It selects by score
+band x region, runs `run.py` in shards with a temporary ledger per shard, and
+classifies each title as recovered, excluded/agree (matching blanks), excluded
+(differing blank), real, or error.
+
+```sh
+# 1. deterministic sample/manifest (JSONL)
+python3 tools/snes-accuracy/stratified.py select \
+  --ledger compatibility/accuracy-snes.jsonl --out "$WORK/sample.jsonl" --per-band 12
+
+# 2. 400 frames with Start@150 and with no input, plus a 120-frame
+#    same-frame control to separate the old frame-offset fix from length
+python3 tools/snes-accuracy/stratified.py run \
+  --sample "$WORK/sample.jsonl" --workdir "$WORK/campaign" \
+  --workers 8 --frames 400 --press-start 150 \
+  --schedules start,plain,control --control-frames 120
+
+# 3. per-stratum table and per-title detail
+python3 tools/snes-accuracy/stratified.py summary \
+  --sample "$WORK/sample.jsonl" --workdir "$WORK/campaign" --detail
+```
+
+Put `$WORK` on `/var/home` or `/var/tmp`, not `/tmp`. The sample is deduped by
+SHA-256 (a pathed row wins, then the smallest path); 4,341 of the 4,432 ledger
+rows have no path, so title-only rows are resolved from the No-Intro filename.
+The 2026-12-08 run measured 60 titles (1,044 unique contents after dedupe) and is
+recorded in `docs/plans/snes-zero-triage.md`. Most committed rows predate the
+same-frame pairing fix, so the 120-frame control is what separates a frame-offset
+recovery from one that needed 400 frames; the summary prints that split.
