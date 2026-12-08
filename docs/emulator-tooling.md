@@ -484,11 +484,49 @@ On three local ROMs at 120 frames:
 
 The first two confirm the host emits the same colour-index geometry as Unko
 (`vbl_nmi_basics` matches RGB too, i.e. the palettes coincide for that frame).
-`01.len_ctr` is a real divergence, not a host bug: both engines have identical
-palette RAM (`$3F00` bits `[15,48,48,48]` for the background), but Unko renders
-the test's frame as black-on-white and AccuNES as white-on-black. That is
-exactly the kind of signal the sixth oracle exists to surface; it needs
-arbitration against a third renderer before either side is called wrong.
+
+### `01.len_ctr` arbitrated four ways (2026-12-08): not a renderer defect
+
+At absolute frame 30 (the first frame the comparison scores; the picture is
+identical from frame 29 through 119) the palette RAM is identical in every producer that exposes
+it (`$3F00-$3F0F` = `[15,48,48,48]` in all four background palettes), yet
+the frames split 2-2:
+
+| producer | 256x240 colour-index agreement | background block (100..103,100..103) | CHR tile 0 |
+|---|---:|---:|---:|
+| Unko | — | 48 (white) | `$0000-$000F` = `$FF` |
+| ares | 100.0000% with Unko | 48 (white) | `$FF` |
+| AccuNES | 3.5417% with Unko | 15 (black) | `$00` |
+| MesenCE | 100.0000% with AccuNES | 15 (black) | `$00` |
+
+The tiles the ROM actually writes are byte-identical in all four engines
+(tiles 32/$0200 and 36/48/49 at $0240/$0300/$0310), so the glyph row and the
+left-8 backdrop columns agree pixel for pixel (block `(16..19,40..43)` is the
+same in all four). The only used tile that differs is **tile 0**, and the ROM
+never writes it: the lowest CHR address it stores to is `$0200` (tile 32),
+so `$0000-$01FF` is never touched (verified from `UNKO_PPU_WRITE_LOG`). Tile 0 fills every
+background cell outside the status row, so the power-on fill byte alone picks
+the background colour:
+
+- **Unko** (`crates/unko-nes/src/cart.rs`) and **ares**
+  (`Interface::load` -> `Memory::allocate(..., 0xff)`) seed CHR RAM `$FF`;
+  tile 0 is colour 3 and renders white.
+- **AccuNES** (`chr_ram: vec![0u8; ...]`) and **MesenCE** seed it `$00`; tile
+  0 is blank and falls through to the `$3F00` backdrop, colour 15, black.
+
+CHR RAM has no hardware-defined power-on contents, so **neither fill is a PPU
+defect**; the two conventions are simply different. Unko's `$FF` is the
+deliberate, measured choice that fixes the Super Pitfall CHR-RAM dependency
+(41.49 -> 99.96, `docs/accuracy-status.md`); switching it to `$00` to make this
+one ROM agree would regress that class. A zeroed loader, and therefore both
+`$00` oracles, produce the test's intended white-on-black `$01`.
+
+**Oracle caveat.** On any ROM whose picture depends on undefined power-on
+CHR-RAM (a displayed tile the ROM never writes), AccuNES's geometry vote is
+not evidence of an Unko defect: it implements the `$00` convention while Unko
+and ares implement `$FF`. MesenCE carries the same caveat. Discount the
+geometry column for that class instead of changing Unko's fill.
+
 ## Build status summary
 
 | Emulator | Revision | Status | Binary |
