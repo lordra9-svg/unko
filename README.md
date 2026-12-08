@@ -40,10 +40,54 @@ The three cores are independent crates: `unko-nes`, `unko-snes` and
 - N64: scaffold status and validation limits in
   [`docs/n64-validation.md`](docs/n64-validation.md)
 
-Accuracy milestone **A5** is complete. **A6/A7** NES breadth and capture work is
-frozen as done for now (2026-11-16); VS. System and PlayChoice-10 remain paused
-by the owner pending a 2C05 title, a good DualSystem dump and PC10 images. The
-SNES track: the isolated `unko-snes` crate has ROM parsing and checksum
+Accuracy milestone **A5** is complete. The **A6/A7** NES breadth and capture
+work was frozen on 2026-11-16 and reopened by the December accuracy campaign;
+its measured state is the NES section below. VS. System and PlayChoice-10
+remain paused by the owner pending a 2C05 title, a good DualSystem dump and
+PC10 images.
+
+### NES compatibility and accuracy
+
+Measured against the calibrated ares oracle (120 frames, palette-index, ±8
+alignment; five independent renderers for arbitration). Generated report and
+CSV: [`docs/nes-accuracy-not-100.md`](docs/nes-accuracy-not-100.md) and
+[`.csv`](docs/nes-accuracy-not-100.csv); per-game page: the
+[compatibility tracker](https://lordra9-svg.github.io/unko/).
+
+- 2,644 unique measured ROM contents (2,853 policy-eligible rows deduplicated
+  by SHA-256)
+- 2,547 at 100.000% (96.33%); mean 99.9884%
+- 97 below 100: 2 below 95, 5 at 95-99, 18 at 99-99.9, 72 at 99.9-100
+- 36 unmeasurable: 20 boards ares cannot run, 7 malformed images, 7
+  uniform-frame captures, 1 header/board mismatch, 1 mapper ares lacks
+- 119 rows arbitrated: 88 ares-outlier + 31 unko-wins across five renderers
+  (ares primary; Mesen, FCEUX, Mednafen, Nestopia)
+
+#### What is left to 100%
+
+- **Phase class** — Dynamite Bowl x2, Iron Tank x2, Back to the Future II &
+  III, Mito Koumon, Snake Rattle n Roll, Street Fighter 2010, and Bakushou's
+  2 px residual: a CPU/PPU timing offset against ares. The opt-in phase model
+  is gate-green but rejected as a default (it fixes some rows and loses
+  others); the last one-dot question needs the logic-analyser capture in
+  [`docs/plans/logic-analyser-capture.md`](docs/plans/logic-analyser-capture.md).
+- **Genuine small differences** — Side Pocket (OAM content), Super Spy
+  Hunter x2, Bayou Billy x2, Racket Attack (title-screen boot pose): sub-0.5%
+  rendering/state differences, not mapper decoding.
+- **The 72 at 99.9-100** — one- or two-pixel residuals, mostly the phase
+  class.
+- **The 36 unmeasurable** — external: oracle boards, malformed dumps, uniform
+  captures. They are not unko defects.
+- **Already fixed on the way** — mapper-33 mid-frame CHR switches (Bakushou
+  95.10 -> 99.999), Bandai LZ93D50 IRQ reload (Famicom Jump II -> 100), plus
+  the earlier Dendy output offset, GxROM CHR window and ±8 alignment.
+
+Every remaining row is classified in
+[`docs/plans/nes-below-100-triage.md`](docs/plans/nes-below-100-triage.md);
+the phase-class route is in
+[`docs/plans/phase-class-fix-plan.md`](docs/plans/phase-class-fix-plan.md).
+
+The SNES track: the isolated `unko-snes` crate has ROM parsing and checksum
 validation, LoROM/HiROM/ExLoROM/ExHiROM mapping, a cycle-stepped 65C816, the
 full SPC700, an APU wrapper with IPL/ports, the S-DSP voice pipeline with
 bit-exact pre-resampler PCM on the blargg oracle, a dot/scanline PPU with modes
@@ -155,6 +199,7 @@ and run-ahead. The legacy input-framing session remains for tests and
 | First-party Rust lines | ~129,200 |
 | Workspace tests | 1,175 pass, 0 failed |
 | AccuracyCoin non-DRAW rows | 146 / 146 |
+| NES contents below 100% (2026-12-08) | 97 of 2,644 |
 | Licensed library images | 7,101 |
 
 Measured on the local checkout, 2026-11-22. Test/accuracy figures are re-run in
