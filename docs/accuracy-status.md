@@ -10,6 +10,20 @@ Measured on the reference-parity core (`unko-nes`, MIT with
 documented ISC adaptations from ares). These are local runs
 against public test ROMs placed in `test-roms/` (gitignored).
 
+## Current state (2026-12-08)
+
+The generated report is the source of truth: [`docs/nes-accuracy-not-100.md`](nes-accuracy-not-100.md) and
+[`docs/nes-accuracy-not-100.csv`](nes-accuracy-not-100.csv). The dated sections below are the historical log;
+this block is the current headline.
+
+- **97** unique measured contents are below 100.000, of **2,644** measured (2,547 at 100.000, 96.33%; mean 99.9884).
+- 2,853 policy-eligible rows collapse to 2,644 unique SHA-256 contents (209 duplicate re-releases, lowest score kept).
+- **36** contents are unmeasurable: boards ares cannot run (20), malformed images (7), uniform-frame captures (7),
+  one header/board mismatch and one mapper ares lacks.
+- Arbitration: **88** `ares-outlier` + **31** `unko-wins` = **119** rows (117 unique). Five independent renderers:
+  ares (primary), Mesen, FCEUX, Mednafen, Nestopia.
+- Every remaining row is classified in `docs/plans/nes-below-100-triage.md`; the phase class is closed with its
+  hardware plan in `docs/plans/phase-class-fix-plan.md` and `docs/plans/logic-analyser-capture.md`.
 ## Current summary (2026-11-15)
 
 | Gate | Result |
@@ -3687,3 +3701,33 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   100 -> 98.** Mednafen still collapses (0.2856 / 31.4225) and ares stays
   97.8581 / 99.3162; `video_pct` is unchanged in every row.
 - Only each row's `arbitration` object changed. No emulator code changed.
+
+### 2026-12-06..08 — campaign consolidation: 133 -> 97 below 100
+
+- **2026-12-06 — ±8 alignment adopted.** The index score now searches ±8 frames (the arbitration standard) instead
+  of ±3. Sixteen rows cross to 100.000 and none drop (the search takes a maximum over a superset): below 125 -> 109.
+- **2026-12-06 — arbitration.** Dragon Ball Z - Kyoushuu! Saiya Jin reclassified on ares/Mesen/FCEUX 99.987
+  (126 -> 125); NTF2 reclassified on FCEUX 100.000 and Mednafen 100.000 at the ±16 boundary, where frames
+  108/113-119 match at shift -9 (109 -> 108).
+- **2026-12-06 — mapper-33 mid-frame CHR switch fixed.** `Taito33::chr_mapping_write` now refreshes the PPU
+  pattern window on `$8002/$8003/$A000-$A003`; Bakushou!! Jinsei Gekijou 2 goes 95.1033 -> 99.9989 (the 80-row
+  band is gone). The remaining 2 px is the closed CPU/PPU poll-phase class, not the mapper.
+- **2026-12-06 — Bandai LZ93D50 IRQ reload fixed.** `$800B/$800C` set `irq_latch` only; `$800A` reloads the counter,
+  as ares does. Famicom Jump II - Saikyou no 7 Nin goes 96.8084 -> 100.000 (its split had fired 5,595 cycles late);
+  below 108 -> 107. Fail-before: `bandai_irq.rs`.
+- **2026-12-07 — Nestopia as a fifth oracle.** The libretro core decodes the raw 9-bit palette exactly; SMB control
+  100.0000. Seven PAL rows confirmed by Mednafen + Nestopia: City Connection, Jetsons, Adventure Island Classic,
+  Goal!, Athletic World, Wrath of the Black Manta, Ice Hockey (107 -> 100).
+- **2026-12-07 — emphasis-aware Mesen/FCEUX captures.** A shared 512-entry palette (`emphasis << 6 | colour`)
+  replaces the 64-entry inversion; Kick Off and Felix the Cat reach 100.000 on Mesen and FCEUX alongside Nestopia
+  (100 -> 98).
+- **2026-12-07 — PAL sprite-aware convention finished.** Only ares carries the PAL sprite artefact (86.4% recovered
+  at +2 vs ~10% for the other engines), so Star Trek - 25th Anniversary is confirmed by ares + Mednafen and
+  reclassified (98 -> 97); Racket Attack stays (its residual is the title-screen boot pose, not the artefact).
+- **Phase class closed.** The opt-in model (flag ordering, whole-cycle origin, field parity, read/write split,
+  event phase, read tick, per-dot ownership) is gate-green but rejected as a default: Great Tank and Iron Tank are
+  instruction-identical to ares, while Dynamite Bowl and Snake remain, and no lever holds both. The last dot is an
+  implementation question (ares 0/2 vs Mesen/nestang 1/1); a logic-analyser capture plan and an APU-anchored probe
+  ROM are committed for it.
+- Real fixes enabled in this stretch: mapper-33 CHR window, LZ93D50 IRQ reload; earlier: Dendy `outputOffset 16`,
+  GxROM mid-frame CHR window, ±8 alignment. The default emulator behaviour is unchanged by the phase work.
