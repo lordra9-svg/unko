@@ -79,3 +79,31 @@ The 2026-12-08 run measured 60 titles (1,044 unique contents after dedupe) and i
 recorded in `docs/plans/snes-zero-triage.md`. Most committed rows predate the
 same-frame pairing fix, so the 120-frame control is what separates a frame-offset
 recovery from one that needed 400 frames; the summary prints that split.
+
+### Full-population same-frame pass
+
+The same runner can re-measure the whole below-100 population at 120 frames,
+with unko and ares on the same frame index and no scripted input:
+
+```sh
+python3 tools/snes-accuracy/stratified.py select \
+  --ledger compatibility/accuracy-snes.jsonl --out "$WORK/full.jsonl" --all
+python3 tools/snes-accuracy/stratified.py run \
+  --sample "$WORK/full.jsonl" --workdir "$WORK/campaign" \
+  --workers 8 --frames 120 --schedules plain [--resume]
+python3 tools/snes-accuracy/stratified.py merge \
+  --sample "$WORK/full.jsonl" --workdir "$WORK/campaign" --schedule plain \
+  --out "$WORK/merged.jsonl" [--detail]
+python3 tools/snes-accuracy/stratified.py apply \
+  --ledger compatibility/accuracy-snes.jsonl --results "$WORK/merged.jsonl" [--dry-run]
+```
+
+`select --all` uses the same SHA-256 dedupe and selection rule as the sample
+(`status == "ok"`, numeric `video_pct < 100`). `merge` classifies each
+measurement as `offset-fixed` (content at 100.000%), `excluded` (matching or
+differing blank, not a recovery), `real` (numeric score below 100) or `error`
+(no successful capture). `apply` writes only successful captures, to every
+ledger row sharing that SHA-256 (byte-identical duplicates are the same ROM
+content); rows without a result, and failed captures, are left untouched.
+`run --resume` keeps the shard ledgers and lets `run.py`'s done key skip rows
+already measured; it refuses a manifest that does not match the selection.

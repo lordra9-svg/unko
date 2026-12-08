@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stratified 400-frame re-measurement of the SNES below-100 ledger rows.
+"""Re-measurement of the SNES below-100 ledger rows.
 
 The committed ledger was measured at 120 frames, which is too short for slow
 boot/title sequences. This tool estimates how much of the 1,108-row below-100
@@ -11,10 +11,13 @@ Pipeline
 1. `select`: read `compatibility/accuracy-snes.jsonl`, keep rows with
    `status == "ok"` and a numeric `video_pct < 100` (null means unscored,
    never 0), dedupe by SHA-256, then sample deterministically per
-   score-band x region stratum.
+   score-band x region stratum (`--all` selects the whole population).
 2. `run`: split the sample into shards and run `run.py` in parallel with a
    temporary ledger per shard, so the runner cannot skip a done key.
 3. `summary`: classify every measured title and print the per-stratum table.
+4. `merge`: for a same-frame pass, classify each result as `offset-fixed`,
+   `excluded`, `real` or `error`, and write the joined results.
+5. `apply`: write the successful results back into the committed ledger.
 
 Dedupe rule: the population is filtered first, then rows sharing a SHA-256 are
 collapsed to the representative with a known `path` (most of the committed
@@ -195,6 +198,24 @@ def stratified_sample(rows, per_band=12, seed=DEFAULT_SEED):
     return sample
 
 
+def select_all(rows):
+    """The whole deduped below-100 population, in a deterministic order.
+
+    This is the full re-measurement population: every unique ROM content that
+    the committed ledger records as `status == "ok"` with a numeric
+    `video_pct < 100`. Sorting by title then SHA makes the manifest independent
+    of ledger line order.
+    """
+    population_rows = population(rows)
+    population_rows.sort(
+        key=lambda row: (
+            str(row.get("title") or "").casefold(),
+            str(row.get("sha256") or ""),
+        )
+    )
+    return population_rows
+
+
 def shard(rows, shards):
     """Round-robin the sample into at most ``shards`` balanced lists."""
     buckets = [[] for _ in range(max(1, shards))]
@@ -260,6 +281,138 @@ def control_matched(results):
     )
 
 
+def classify_same_frame(result):
+    """Classify one same-frame 120 re-measurement against the old ledger row.
+
+    The four classes are deliberately exclusive:
+
+    * `offset-fixed` - content matches at 100.000% (`uniform != equal`): the old
+      two-frame offset was the cause.
+    * `excluded` - matching blank (`uniform == "equal"`) or a flagged differing
+      blank (`video_pct is None`): there is no content to score, so this is not
+      a recovery and not a below-100 failure.
+    * `real` - a numeric `video_pct` below 100: still a content difference.
+    * `error` - no successful capture. A failed capture is never a recovery.
+    """
+    if result.get("status") != "ok":
+        return "error"
+    video = result.get("video_pct")
+    if isinstance(video, (int, float)):
+        if video >= 100:
+            return "excluded" if result.get("uniform") == "equal" else "offset-fixed"
+        return "real"
+    return "excluded"
+
+
+def merge_results(sample, results_dir, schedule=None):
+    """Join the re-measured rows back onto the sample.
+
+    Returns `(merged, missing, duplicates)`; `missing` is a sample row with no
+    result at all, which is an error, not a recovery. When `schedule` is given,
+    only that schedule's shard ledgers are read, so a stale control shard cannot
+    leak into a same-frame run.
+    """
+    results = load_results(results_dir)
+    merged = []
+    missing = []
+    duplicates = []
+    for row in sample:
+        key = row.get("sha256") or row.get("path")
+        rows = results.get(key, [])
+        if schedule is not None:
+            rows = [item for item in rows if item.get("schedule") == schedule]
+        if not rows:
+            missing.append(row)
+            continue
+        if len(rows) > 1:
+            duplicates.append((row, len(rows)))
+        result = rows[-1]
+        out = dict(row)
+        for field in (
+            "frames",
+            "tested",
+            "region",
+            "country",
+            "video_pct",
+            "audio_pct",
+            "status",
+            "uniform",
+            "uniform_note",
+            "error",
+        ):
+            if field in result:
+                out[field] = result[field]
+        out["class"] = classify_same_frame(result)
+        merged.append(out)
+    return merged, missing, duplicates
+
+
+def apply_result(row, result):
+    """Return the ledger row updated from one successful re-measurement.
+
+    Only the fields the frame metric defines are rewritten, plus the capture
+    metadata (`frames`, `tested`, `status`, `audio_pct`). A differing blank
+    carries `video_pct: null` and `uniform: "excluded"`; stale uniform fields
+    are removed when the new result has none. Returns `None` when the result is
+    not a successful capture of the same content.
+    """
+    if not result or result.get("status") != "ok":
+        return None
+    if not row.get("sha256") or row.get("sha256") != result.get("sha256"):
+        return None
+    updated = dict(row)
+    for field in ("video_pct", "audio_pct", "frames", "tested", "status"):
+        if field in result:
+            updated[field] = result[field]
+    for field in ("uniform", "uniform_note"):
+        if field in result:
+            updated[field] = result[field]
+        else:
+            updated.pop(field, None)
+    return updated
+
+
+def apply_ledger(rows, results, tested=None):
+    """Apply every successful result to all ledger rows of the same content.
+
+    Byte-identical duplicate lines share a SHA-256 and describe the same ROM
+    content, so one re-measurement updates all of them. Rows without a result
+    (not re-measured) and failed results are left exactly as they were.
+    """
+    ok = {}
+    errors = 0
+    for result in results:
+        if result.get("status") != "ok":
+            errors += 1
+            continue
+        sha = result.get("sha256")
+        if not sha:
+            continue
+        if tested:
+            result = dict(result, tested=tested)
+        ok[sha] = result
+    applied = set()
+    updated_rows = []
+    changed = 0
+    for row in rows:
+        result = ok.get(row.get("sha256"))
+        new = apply_result(row, result) if result is not None else None
+        if new is None:
+            updated_rows.append(row)
+        else:
+            applied.add(row["sha256"])
+            updated_rows.append(new)
+            changed += 1
+    stats = {
+        "rows": changed,
+        "contents": len(applied),
+        "results_ok": len(ok),
+        "results_unused": len(set(ok) - applied),
+        "errors": errors,
+    }
+    return updated_rows, stats
+
+
 def schedule_env(schedule, frames, press_start, tmp_root, control_frames=0):
     env = os.environ.copy()
     for key in (
@@ -284,17 +437,33 @@ def schedule_env(schedule, frames, press_start, tmp_root, control_frames=0):
 
 
 def run_campaign(
-    sample, workdir, workers, frames, press_start, tmp_root, schedules, control_frames=0
+    sample,
+    workdir,
+    workers,
+    frames,
+    press_start,
+    tmp_root,
+    schedules,
+    control_frames=0,
+    resume=False,
 ):
-    """Run every (schedule, shard) pair through run.py with a temp ledger."""
+    """Run every (schedule, shard) pair through run.py with a temp ledger.
+
+    `resume=True` keeps the shard ledgers from an interrupted run. `run.py`
+    treats the ledger as its done key, so it skips rows already measured and
+    appends only the remainder. The manifest is still checked against the
+    existing one: resuming with a different selection or shard count would
+    attach results to the wrong rows, so that is refused instead of guessed.
+    """
     results_dir = os.path.join(workdir, "results")
     os.makedirs(results_dir, exist_ok=True)
-    # A rerun with a different worker count must not merge a previous run's
-    # shards, so clear this run's result files first.
-    for stale in glob.glob(os.path.join(results_dir, "*.jsonl")) + glob.glob(
-        os.path.join(results_dir, "*.log")
-    ):
-        os.remove(stale)
+    if not resume:
+        # A rerun with a different worker count must not merge a previous run's
+        # shards, so clear this run's result files first.
+        for stale in glob.glob(os.path.join(results_dir, "*.jsonl")) + glob.glob(
+            os.path.join(results_dir, "*.log")
+        ):
+            os.remove(stale)
     root = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
@@ -310,9 +479,16 @@ def run_campaign(
                 results_dir, f"{schedule}-{index:02d}.manifest.jsonl"
             )
             ledger = os.path.join(results_dir, f"{schedule}-{index:02d}.jsonl")
-            if os.path.exists(ledger):
+            if resume and os.path.exists(manifest):
+                if load_ledger(manifest) != rows:
+                    raise SystemExit(
+                        f"resume mismatch: {manifest} does not match this "
+                        "selection; use a clean workdir"
+                    )
+            else:
+                write_jsonl(manifest, rows)
+            if os.path.exists(ledger) and not resume:
                 os.remove(ledger)
-            write_jsonl(manifest, rows)
             env = schedule_env(
                 schedule, frames, press_start, tmp_root, control_frames
             )
@@ -452,11 +628,15 @@ def print_detail(classified, stream=sys.stdout):
 def cmd_select(args):
     rows = load_ledger(args.ledger)
     pop = population(rows)
-    sample = stratified_sample(rows, per_band=args.per_band, seed=args.seed)
+    if args.all:
+        sample = select_all(rows)
+    else:
+        sample = stratified_sample(rows, per_band=args.per_band, seed=args.seed)
     sample, missing = resolve_paths(sample, args.rom_dir)
     for row in sample:
         row["band"] = band_of(row.get("video_pct"))
         row["ledger_video_pct"] = row.get("video_pct")
+        row["ledger_tested"] = row.get("tested")
     write_jsonl(args.out, sample)
     if missing:
         print(f"warning: {len(missing)} sampled titles have no ROM zip:")
@@ -476,6 +656,103 @@ def cmd_select(args):
     print(f"wrote {args.out}")
 
 
+def _excluded_subtype(row):
+    """Split the excluded class into matching and differing blanks."""
+    if row.get("class") != "excluded":
+        return ""
+    if row.get("uniform") == "equal":
+        return "u-equal"
+    if row.get("uniform") == "excluded" or row.get("video_pct") is None:
+        return "u-diff"
+    return "other"
+
+
+def cmd_merge(args):
+    sample = load_ledger(args.sample)
+    results_dir = os.path.join(args.workdir, "results")
+    merged, missing, duplicates = merge_results(sample, results_dir, args.schedule)
+    write_jsonl(args.out, merged)
+
+    table = collections.OrderedDict()
+    for row in merged:
+        band = row.get("band") or band_of(row.get("ledger_video_pct")) or "?"
+        table.setdefault(band, []).append(row)
+    header = (
+        f"{'band':<8}{'n':>4}{'offset':>7}{'u-eq':>6}{'u-diff':>7}"
+        f"{'real':>6}{'error':>6}"
+    )
+    print(header)
+    print("-" * len(header))
+    totals = collections.Counter()
+    for band in list(BANDS) + ["?"]:
+        entries = table.get(band)
+        if not entries:
+            continue
+        counts = collections.Counter(row["class"] for row in entries)
+        totals.update(counts)
+        subs = collections.Counter(
+            _excluded_subtype(row) for row in entries if row["class"] == "excluded"
+        )
+        print(
+            f"{band:<8}{len(entries):>4}{counts['offset-fixed']:>7}"
+            f"{subs['u-equal']:>6}{subs['u-diff']:>7}"
+            f"{counts['real']:>6}{counts['error']:>6}"
+        )
+    print("-" * len(header))
+    subs = collections.Counter(
+        _excluded_subtype(row) for row in merged if row["class"] == "excluded"
+    )
+    print(
+        f"{'total':<8}{len(merged):>4}{totals['offset-fixed']:>7}"
+        f"{subs['u-equal']:>6}{subs['u-diff']:>7}"
+        f"{totals['real']:>6}{totals['error']:>6}"
+    )
+    print(
+        f"sample {len(sample)}  measured {len(merged)}  "
+        f"missing (no capture, error) {len(missing)}"
+    )
+    if missing:
+        print("missing titles:")
+        for row in missing:
+            print(f"  {row.get('title')}")
+    if duplicates:
+        print(f"warning: {len(duplicates)} contents have more than one result row")
+    if args.detail:
+        print()
+        for row in merged:
+            old = row.get("ledger_video_pct")
+            old_text = "null" if old is None else f"{old:.3f}"
+            new = row.get("video_pct")
+            new_text = "null" if new is None else f"{new:.3f}"
+            print(
+                f"{old_text:>8} -> {new_text:>8}  {row['class']:<13}"
+                f"{row.get('uniform') or '-':<10}{row.get('title')}"
+            )
+    print(f"wrote {args.out}")
+
+
+def cmd_apply(args):
+    rows = load_ledger(args.ledger)
+    results = load_ledger(args.results)
+    updated, stats = apply_ledger(rows, results, tested=args.tested)
+    if len(updated) != len(rows):
+        raise SystemExit(
+            f"refusing to write: {len(rows)} rows in, {len(updated)} rows out"
+        )
+    print(
+        f"rows {len(rows)}  updated rows {stats['rows']}  "
+        f"contents {stats['contents']}  successful results {stats['results_ok']}  "
+        f"unused results {stats['results_unused']}  failed results {stats['errors']}"
+    )
+    if args.dry_run:
+        print("dry run: ledger not written")
+        return
+    tmp = args.ledger + ".tmp"
+    write_jsonl(tmp, updated)
+    os.replace(tmp, args.ledger)
+    print(f"wrote {args.ledger}")
+
+
 def cmd_run(args):
     sample = load_ledger(args.sample)
     schedules = [item.strip() for item in args.schedules.split(",") if item.strip()]
@@ -491,6 +768,7 @@ def cmd_run(args):
         args.tmp_root,
         schedules,
         args.control_frames,
+        args.resume,
     )
     print(f"results in {results}")
 
@@ -515,6 +793,11 @@ def build_parser():
     )
     select.add_argument("--out", required=True, help="sample/manifest JSONL to write")
     select.add_argument("--per-band", type=int, default=12)
+    select.add_argument(
+        "--all",
+        action="store_true",
+        help="select the whole deduped below-100 population, not a sample",
+    )
     select.add_argument("--seed", type=int, default=DEFAULT_SEED)
     select.add_argument(
         "--rom-dir",
@@ -545,7 +828,43 @@ def build_parser():
         default="/var/home/Lordra/.cache/unko-snes-acc",
         help="build/capture scratch (not /tmp)",
     )
+    run.add_argument(
+        "--resume",
+        action="store_true",
+        help="keep existing shard ledgers; run.py skips rows already measured",
+    )
     run.set_defaults(func=cmd_run)
+
+    merge = sub.add_parser(
+        "merge", help="join shard results onto the sample and classify them"
+    )
+    merge.add_argument("--sample", required=True)
+    merge.add_argument("--workdir", required=True)
+    merge.add_argument("--out", required=True, help="merged result JSONL to write")
+    merge.add_argument(
+        "--schedule",
+        default=None,
+        help="only read this schedule's shard ledgers (e.g. plain)",
+    )
+    merge.add_argument("--detail", action="store_true")
+    merge.set_defaults(func=cmd_merge)
+
+    apply_cmd = sub.add_parser(
+        "apply", help="write successful re-measurements into the committed ledger"
+    )
+    apply_cmd.add_argument(
+        "--ledger",
+        default="compatibility/accuracy-snes.jsonl",
+        help="ledger to update in place",
+    )
+    apply_cmd.add_argument("--results", required=True, help="merged result JSONL")
+    apply_cmd.add_argument(
+        "--tested",
+        default=None,
+        help="override the tested date recorded by the capture",
+    )
+    apply_cmd.add_argument("--dry-run", action="store_true")
+    apply_cmd.set_defaults(func=cmd_apply)
 
     summary = sub.add_parser("summary", help="classify the measured sample")
     summary.add_argument("--sample", required=True)

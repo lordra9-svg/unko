@@ -426,3 +426,103 @@ does all three schedules in one invocation.
 | 0.000 | 0.000 no | 100.000 equal | 100.000 no | length | Zenkoku Koukou Soccer 2 (Japan) |
 | 0.000 | 0.000 mixed | 1.376 mixed | 0.000 mixed | real | NHL 96 (Europe) |
 | 0.000 | 0.000 mixed | 1.376 mixed | 87.545 mixed | real | NHL 97 (Europe) |
+
+## SNES full same-frame 120 re-measure: 504 of 1,044 below-100 contents were the old frame offset (2026-12-08)
+
+The stratified pass estimated that about 37% of the below-100 backlog was the pre-`7816fe6a` two-frame
+offset. This pass measured **every** unique below-100 content at the same frame index, so the composition is a
+count rather than an estimate. It measures 120 frames only: it answers the frame-offset question, not the
+capture-length question the stratified 400-frame pass covers.
+
+### Population and selection rule
+
+Exactly the committed `compatibility/accuracy-snes.jsonl` at `b82962f1`, rows with
+
+    status == "ok"  and  isinstance(video_pct, (int, float))  and  video_pct < 100
+
+deduped by SHA-256 (a row with a `path` wins, then the smallest path): **1,044 unique contents** from
+**1,108 rows** (64 duplicate-content lines, all themselves below 100). `video_pct: null` is not 0 and was
+not selected; the 36 null rows in the ledger are all `status: "error"` from 2026-11-25 and were left alone.
+The population fingerprint (SHA-256 of the sorted content SHAs) is
+`3557ef25da654ed2304f38693eca6ffefb262cafd409b76f23a411f41aa8f9ea`; 1,000 contents were last measured
+2026-11-25 (pre-fix) and 44 on 2026-12-04.
+
+### Measurement
+
+- 8 shards, fresh temp ledger per shard (so `run.py`'s done key could not skip a title), 120 frames on
+  both engines at the **same** frame index, no scripted input, current `run.py` including the uniform-frame
+  classification.
+- The 8 shard manifests held 130-131 contents each; all ROM zips resolved from the No-Intro set.
+- 1,044 of 1,044 captures returned `status: "ok"`; 0 errors. No result is a recovery unless it
+  returned content at 100.000%.
+
+### Result
+
+| band | contents | offset-fixed | excluded (equal) | excluded (differing) | real | error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| zero | 36 | 0 | 0 | 4 | 32 | 0 |
+| 0-50 | 167 | 69 | 8 | 0 | 90 | 0 |
+| 50-90 | 240 | 126 | 10 | 0 | 104 | 0 |
+| 90-99 | 394 | 180 | 19 | 0 | 195 | 0 |
+| 99-100 | 207 | 129 | 4 | 0 | 74 | 0 |
+| **total** | **1,044** | **504** | **41** | **4** | **495** | **0** |
+
+Classes are exclusive: **offset-fixed** = numeric 100.000 with `uniform != equal`; **excluded** = two
+matching blank frames (`uniform: equal`) or a differing blank (`video_pct: null`,
+`uniform: excluded`), never counted as recovery; **real** = numeric below 100; **error** = no successful
+capture. Excluded and error rows are not counted as 0 or as below-100.
+
+Aggregate: **504 offset-fixed (48.3%)**, **45 excluded** (41 matching blank + 4 differing
+blank, 4.3%), **495 real** (47.4%), **0 error**. All 504 offset-fixed contents were last measured
+2026-11-25, before the pairing fix; none were 2026-12-04 same-frame rows, so no offset-fixed row needs a
+different explanation. The 44 contents last measured on 2026-12-04 did not reach 100 in this pass (they are
+among the 495 real and 45 excluded).
+
+### Ledger update
+
+Only the re-measured contents were written: **1,044 contents / 1,108 rows** (the 64
+duplicate-content rows share a SHA and receive the same measurement). Fields written: `video_pct`,
+`audio_pct`, `frames` (120), `tested` (2026-12-08), `status`, and the metric's `uniform` /
+`uniform_note`. 4 differing-blank rows became `video_pct: null` + `uniform: excluded` with the
+note; 41 matching-blank contents (43 rows) stay 100.000 with `uniform: equal`. Rows outside the population
+(3,324 rows, including the 36 pre-existing `status: error` null rows) are byte-identical.
+
+Video moves over the 1,108 rows: 574 rows moved to 100.000, 4 to null/excluded,
+168 changed to a different below-100 value, and 362 kept their old below-100
+value. Row counts per class (contents + duplicate-content rows): offset-fixed 531, matching blank 43,
+differing blank 4, real 530. Audio also moved because it was captured at the same, now-corrected frame
+index: 18 rows improved, 0 declined. `frames` and `status` are unchanged.
+
+**Below-100 unique contents: 1,044 before -> 495 after** (all re-measured `real` contents). The
+45 excluded contents are no longer below-100 and are not 0; they are unscored/blank. 0
+contents had no successful capture and keep their old below-100 rows.
+
+### What this does and does not prove
+
+- It replaces the stratified 37% estimate with a direct count over the whole population.
+- "offset-fixed" means "matches at frame 120 with no input". It does not prove gameplay parity through a
+  title, animation, or input state; the stratified pass already found rows that match at one frame and not
+  another.
+- The 44 contents last measured 2026-12-04 did not reach 100; no offset-fixed row was already a
+  same-frame measurement.
+- The ledger's `region` labels are still the old ones; `run.py` decoded the actual country but `apply`
+  deliberately does not rewrite `region`/add `path` in this change.
+- Excluded rows are a review list, not a pass: a terminal solid-colour frame cannot be distinguished from a
+  wrong solid-colour frame in one frame. Two of the four differing blanks (Bill Walsh College Football,
+  John Madden NFL Pro Football '94) reached content 100 at 400 frames in the earlier 10-row sample, so the
+  120-frame exclusion is not evidence of a permanent blank.
+
+### Reproduce
+
+```sh
+python3 tools/snes-accuracy/stratified.py select --ledger compatibility/accuracy-snes.jsonl \
+  --out "$WORK/full.jsonl" --all
+python3 tools/snes-accuracy/stratified.py run --sample "$WORK/full.jsonl" \
+  --workdir "$WORK/campaign" --workers 8 --frames 120 --schedules plain --resume
+python3 tools/snes-accuracy/stratified.py merge --sample "$WORK/full.jsonl" \
+  --workdir "$WORK/campaign" --schedule plain --out "$WORK/merged.jsonl" --detail
+python3 tools/snes-accuracy/stratified.py apply --ledger compatibility/accuracy-snes.jsonl \
+  --results "$WORK/merged.jsonl" --dry-run
+```
+
+`$WORK` on `/var/home` or `/var/tmp`, not `/tmp`.

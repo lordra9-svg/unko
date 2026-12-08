@@ -281,5 +281,210 @@ class ControlTests(unittest.TestCase):
         )
 
 
+class SelectAllTests(unittest.TestCase):
+    def test_returns_every_unique_below_100_content(self):
+        rows = [
+            row("z", 10.0, sha="dup", path="/roms/z.zip"),
+            row("a", 10.0, sha="dup", path="/roms/a.zip"),
+            row("done", 100.0, sha="done"),
+            row("unscored", None, sha="null"),
+            row("failed", 42.0, status="error", sha="err"),
+            row("zero", 0.0, sha="zero"),
+        ]
+        selected = stratified.select_all(rows)
+        self.assertEqual({r["sha256"] for r in selected}, {"dup", "zero"})
+        self.assertEqual([r["title"] for r in selected], ["a", "zero"])
+
+    def test_order_is_independent_of_ledger_order(self):
+        rows = [row("b", 5.0, sha="b"), row("a", 6.0, sha="a")]
+        self.assertEqual(
+            [r["title"] for r in stratified.select_all(rows)],
+            [r["title"] for r in stratified.select_all(list(reversed(rows)))],
+        )
+
+
+class SameFrameClassifyTests(unittest.TestCase):
+    def test_content_at_100_is_the_frame_offset_fix(self):
+        self.assertEqual(
+            stratified.classify_same_frame(
+                {"status": "ok", "video_pct": 100.0, "uniform": "no"}
+            ),
+            "offset-fixed",
+        )
+
+    def test_matching_blank_is_excluded_not_recovered(self):
+        self.assertEqual(
+            stratified.classify_same_frame(
+                {"status": "ok", "video_pct": 100.0, "uniform": "equal"}
+            ),
+            "excluded",
+        )
+
+    def test_differing_blank_is_excluded(self):
+        self.assertEqual(
+            stratified.classify_same_frame(
+                {"status": "ok", "video_pct": None, "uniform": "excluded"}
+            ),
+            "excluded",
+        )
+
+    def test_below_100_is_real(self):
+        self.assertEqual(
+            stratified.classify_same_frame(
+                {"status": "ok", "video_pct": 63.785, "uniform": "no"}
+            ),
+            "real",
+        )
+
+    def test_failed_capture_is_an_error_never_a_recovery(self):
+        self.assertEqual(
+            stratified.classify_same_frame(
+                {"status": "error", "video_pct": 100.0, "uniform": "no"}
+            ),
+            "error",
+        )
+
+
+class MergeResultsTests(unittest.TestCase):
+    def write_results(self, directory, rows, name="plain-00.jsonl"):
+        import json
+        import os
+
+        results = os.path.join(directory, "results")
+        os.makedirs(results, exist_ok=True)
+        with open(os.path.join(results, name), "w", encoding="utf-8") as handle:
+            for entry in rows:
+                handle.write(json.dumps(entry) + "\n")
+        return results
+
+    def test_classifies_and_reports_missing(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            results = self.write_results(
+                directory,
+                [
+                    {"sha256": "a", "status": "ok", "video_pct": 100.0, "uniform": "no"},
+                    {"sha256": "b", "status": "ok", "video_pct": 40.0, "uniform": "no"},
+                    {"sha256": "c", "status": "ok", "video_pct": 0.0, "uniform": "no"},
+                    {"sha256": "d", "status": "ok", "video_pct": 100.0, "uniform": "equal"},
+                    {"sha256": "e", "status": "error"},
+                    {"sha256": "f", "status": "ok", "video_pct": None, "uniform": "excluded"},
+                ],
+            )
+            sample = [row(name, 10.0, sha=name) for name in "abcdefg"]
+            merged, missing, duplicates = stratified.merge_results(
+                sample, results, "plain"
+            )
+            classes = {entry["sha256"]: entry["class"] for entry in merged}
+            self.assertEqual(classes["a"], "offset-fixed")
+            self.assertEqual(classes["b"], "real")
+            self.assertEqual(classes["d"], "excluded")
+            self.assertEqual(classes["e"], "error")
+            self.assertEqual(classes["f"], "excluded")
+            self.assertEqual([entry["title"] for entry in missing], ["g"])
+            self.assertEqual(duplicates, [])
+
+    def test_other_schedules_are_ignored(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            results = self.write_results(
+                directory,
+                [{"sha256": "a", "status": "ok", "video_pct": 10.0, "uniform": "no"}],
+                name="control-00.jsonl",
+            )
+            sample = [row("a", 10.0, sha="a")]
+            merged, missing, _duplicates = stratified.merge_results(
+                sample, results, "plain"
+            )
+            self.assertEqual(merged, [])
+            self.assertEqual(len(missing), 1)
+
+
+class ApplyTests(unittest.TestCase):
+    def result(self, sha="s", **fields):
+        base = {
+            "sha256": sha,
+            "status": "ok",
+            "video_pct": 100.0,
+            "audio_pct": 100.0,
+            "frames": 120,
+            "tested": "2026-12-08",
+            "uniform": "no",
+        }
+        base.update(fields)
+        return base
+
+    def test_updates_only_the_measurement_fields(self):
+        old = row("a", 12.0, sha="s")
+        old.update({"frames": 120, "tested": "2026-11-25", "audio_pct": 90.0})
+        new = stratified.apply_result(old, self.result())
+        self.assertEqual(new["video_pct"], 100.0)
+        self.assertEqual(new["audio_pct"], 100.0)
+        self.assertEqual(new["frames"], 120)
+        self.assertEqual(new["tested"], "2026-12-08")
+        self.assertEqual(new["status"], "ok")
+        self.assertEqual(new["uniform"], "no")
+        self.assertEqual(new["title"], "a")
+        self.assertEqual(old["video_pct"], 12.0)
+
+    def test_differing_blank_is_recorded_as_null_and_excluded(self):
+        import frame_metric
+
+        fields = frame_metric.video_fields(None, "differing")
+        new = stratified.apply_result(
+            row("a", 0.0, sha="s"),
+            self.result(
+                video_pct=None,
+                uniform="excluded",
+                uniform_note=fields["uniform_note"],
+            ),
+        )
+        self.assertIsNone(new["video_pct"])
+        self.assertEqual(new["uniform"], "excluded")
+        self.assertIn("excluded", new["uniform_note"])
+
+    def test_stale_uniform_fields_are_removed_when_absent(self):
+        old = row("a", 12.0, sha="s")
+        old.update({"uniform": "excluded", "uniform_note": "stale"})
+        result = self.result()
+        result.pop("uniform")
+        new = stratified.apply_result(old, result)
+        self.assertNotIn("uniform", new)
+        self.assertNotIn("uniform_note", new)
+
+    def test_error_result_is_not_applied(self):
+        old = row("a", 12.0, sha="s")
+        self.assertIsNone(
+            stratified.apply_result(old, self.result(status="error"))
+        )
+
+    def test_different_content_is_not_applied(self):
+        self.assertIsNone(
+            stratified.apply_result(row("a", 12.0, sha="a"), self.result(sha="b"))
+        )
+
+    def test_duplicate_rows_of_one_content_are_all_updated(self):
+        rows = [row("a", 12.0, sha="s"), row("b", 12.0, sha="s")]
+        updated, stats = stratified.apply_ledger(rows, [self.result()])
+        self.assertEqual([r["video_pct"] for r in updated], [100.0, 100.0])
+        self.assertEqual(stats["rows"], 2)
+        self.assertEqual(stats["contents"], 1)
+
+    def test_unmeasured_rows_are_left_untouched(self):
+        rows = [row("a", 12.0, sha="a"), row("b", 20.0, sha="b")]
+        updated, _stats = stratified.apply_ledger(rows, [self.result(sha="a")])
+        self.assertIs(updated[1], rows[1])
+        self.assertEqual(updated[0]["video_pct"], 100.0)
+
+    def test_tested_override_is_recorded(self):
+        rows = [row("a", 12.0, sha="s")]
+        updated, _stats = stratified.apply_ledger(
+            rows, [self.result()], tested="2026-12-09"
+        )
+        self.assertEqual(updated[0]["tested"], "2026-12-09")
+
+
 if __name__ == "__main__":
     unittest.main()
