@@ -237,7 +237,9 @@ Oracle hierarchy for SNES:
 
 1. **Real hardware capture** — authoritative.
 2. **ares `sfc/`** — primary implementation source and first behavioural
-   oracle.
+   oracle (pinned at `99a40a4`, 2026-12-02, plus the local capture-hook
+   commit `997e05c`; see `docs/emulator-tooling.md`, "Oracle refresh
+   2026-12-08").
 3. **MesenCE `Core/SNES`** — broad compatibility oracle, GPL-3.0. Run it
    black-box only; do not read or translate its source.
 4. **Mednafen 1.32.1** — multi-system black-box peer (GPL-2.0). Its primary

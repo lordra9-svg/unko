@@ -10,6 +10,11 @@ the locally built ares (patched for capture); RustySNES is the second oracle.
 | ares | `refs/ares/build_headless/desktop-ui/ares` | per-frame hash trace, last RGBA8 frame, full native-rate stereo PCM |
 | RustySNES | `refs/RustySNES/target/release/{vram_dump,port_clock}` | VRAM/ARAM/WRAM/CGRAM/framebuffer dump, S-SMP/port traces |
 
+Pinned revisions (2026-12-08): ares `99a40a4` plus the local capture-hook
+commit `997e05c` on branch `local/capture-hooks`; RustySNES `c58065e`. The
+reconciliation and the old-vs-new evidence are in
+`docs/emulator-tooling.md`, "Oracle refresh 2026-12-08".
+
 ### FPGA / hardware references (behavioural only)
 
 The MiSTer SNES core and its Analogue Pocket port are **cycle-level hardware
@@ -53,6 +58,15 @@ cd refs/ares/build_headless && ninja desktop-ui
 If CMake regeneration fails after a Homebrew upgrade, the cache references
 deleted `Cellar/<pkg>/<version>` paths. Re-point them at the current versions
 (a symlink such as `Cellar/dbus/1.16.2_1 -> Cellar/dbus/1.16.4` is enough).
+On 2026-12-08 the only stale path was `Cellar/libxkbcommon/1.13.2`;
+`1.13.2 -> 1.13.3` was enough to regenerate and rebuild.
+
+The hooks are no longer an uncommitted working tree. Since 2026-12-08 they are
+commit `997e05c` on branch `local/capture-hooks`, whose parent is upstream
+`99a40a4`. Updating ares is now `git fetch && git rebase origin/HEAD` on that
+branch; `git rebase --skip`-style hook loss is the thing to watch, so re-run
+the evidence in `docs/emulator-tooling.md` ("Oracle refresh 2026-12-08") after
+any future upstream move.
 
 ## Capture
 
@@ -604,9 +618,9 @@ shipped manuals.
 
 | Emulator | Install on this host | Headless capture path | Verdict |
 |---|---|---|---|
-| FCEUX 2.8.0 | `brew install fceux` (bottle, Qt6 + SDL2) | `--loadlua`; the Lua sandbox has `io` and `gui.gdscreenshot()` returns the raw 256x240 framebuffer | **built** |
-| Mednafen 1.32.1 | `brew install mednafen` (bottle, SDL2) | `-qtrecord` with `qtrecord.vcodec png` records every rendered frame losslessly; `ffmpeg` extracts it | **built** (bonus, not in the original list) |
-| Nestopia UE 1.53.2 | `brew install nestopia-ue` (bottle, FLTK), or build the libretro core from `libretro/nestopia` | the GUI has no frame dump, but the libretro core exposes `retro_run`/`video_refresh`; `nestopia-capture.sh` drives it through `dlopen` and records the raw framebuffer | **built** (libretro core) |
+| FCEUX 2.8.0 (current; upstream `v2.8.0`, 2026-11-21) | `brew install fceux` (bottle, Qt6 + SDL2) | `--loadlua`; the Lua sandbox has `io` and `gui.gdscreenshot()` returns the raw 256x240 framebuffer | **built** |
+| Mednafen 1.32.1 (current; upstream 1.32.1, 2024-04-05) | `brew install mednafen` (bottle, SDL2) | `-qtrecord` with `qtrecord.vcodec png` records every rendered frame losslessly; `ffmpeg` extracts it | **built** (bonus, not in the original list) |
+| Nestopia UE 1.53.2 (upstream `2.0.0`, 2026-09-13; Homebrew stable is still 1.53.2 — see the 2026-12-08 note in `docs/emulator-tooling.md`) | `brew install nestopia-ue` (bottle, FLTK), or build the libretro core from `libretro/nestopia` | the GUI has no frame dump, but the libretro core exposes `retro_run`/`video_refresh`; `nestopia-capture.sh` drives it through `dlopen` and records the raw framebuffer | **built** (libretro core) |
 | puNES 0.111 | `flatpak install flathub io.github.punesemu.puNES` | Qt GUI, no CLI output (`--help` prints nothing), no window appeared under `cage`, screenshots are GUI-only | not built |
 | NintendulatorNRS | Windows only; no host binary and no host Wine (a Fedora container has wine 11.0 in its repos) | GUI-only; would need Wine plus input injection | not built |
 
