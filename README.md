@@ -46,47 +46,6 @@ its measured state is the NES section below. VS. System and PlayChoice-10
 remain paused by the owner pending a 2C05 title, a good DualSystem dump and
 PC10 images.
 
-### NES compatibility and accuracy
-
-Measured against the calibrated ares oracle (120 frames, palette-index, ±8
-alignment; five independent renderers for arbitration). Generated report and
-CSV: [`docs/nes-accuracy-not-100.md`](docs/nes-accuracy-not-100.md) and
-[`.csv`](docs/nes-accuracy-not-100.csv); per-game page: the
-[compatibility tracker](https://lordra9-svg.github.io/unko/).
-
-- 2,644 unique measured ROM contents (2,853 policy-eligible rows deduplicated
-  by SHA-256)
-- 2,547 at 100.000% (96.33%); mean 99.9884%
-- 97 below 100: 2 below 95, 5 at 95-99, 18 at 99-99.9, 72 at 99.9-100
-- 36 unmeasurable: 20 boards ares cannot run, 7 malformed images, 7
-  uniform-frame captures, 1 header/board mismatch, 1 mapper ares lacks
-- 119 rows arbitrated: 88 ares-outlier + 31 unko-wins across five renderers
-  (ares primary; Mesen, FCEUX, Mednafen, Nestopia)
-
-#### What is left to 100%
-
-- **Phase class** — Dynamite Bowl x2, Iron Tank x2, Back to the Future II &
-  III, Mito Koumon, Snake Rattle n Roll, Street Fighter 2010, and Bakushou's
-  2 px residual: a CPU/PPU timing offset against ares. The opt-in phase model
-  is gate-green but rejected as a default (it fixes some rows and loses
-  others); the last one-dot question needs the logic-analyser capture in
-  [`docs/plans/logic-analyser-capture.md`](docs/plans/logic-analyser-capture.md).
-- **Genuine small differences** — Side Pocket (OAM content), Super Spy
-  Hunter x2, Bayou Billy x2, Racket Attack (title-screen boot pose): sub-0.5%
-  rendering/state differences, not mapper decoding.
-- **The 72 at 99.9-100** — one- or two-pixel residuals, mostly the phase
-  class.
-- **The 36 unmeasurable** — external: oracle boards, malformed dumps, uniform
-  captures. They are not unko defects.
-- **Already fixed on the way** — mapper-33 mid-frame CHR switches (Bakushou
-  95.10 -> 99.999), Bandai LZ93D50 IRQ reload (Famicom Jump II -> 100), plus
-  the earlier Dendy output offset, GxROM CHR window and ±8 alignment.
-
-Every remaining row is classified in
-[`docs/plans/nes-below-100-triage.md`](docs/plans/nes-below-100-triage.md);
-the phase-class route is in
-[`docs/plans/phase-class-fix-plan.md`](docs/plans/phase-class-fix-plan.md).
-
 The SNES track: the isolated `unko-snes` crate has ROM parsing and checksum
 validation, LoROM/HiROM/ExLoROM/ExHiROM mapping, a cycle-stepped 65C816, the
 full SPC700, an APU wrapper with IPL/ports, the S-DSP voice pipeline with
@@ -153,10 +112,12 @@ cross-check. Re-runs now compare the PPU's native **NES palette indices** over
 frames 30+ (`video_pct`), which removes per-emulator RGB palette differences;
 records not yet revisited keep their historical steady-geometry values. The
 A-Z walk-through re-measured 893 games: 669 are at >=99% index agreement (324
-exactly 100%), and the actionable below-100 list fell from 2,699 to 529. The
-first full ares NES pass (7,101 headered images) measured 7,069 with 32 errors
-and 61.8% at 100% on the older metric. The RustyNES pass measured 6,726 / 7,101
-with 72.7% steady-state; Argus exposed a RustyNES mapper-87 rendering defect
+exactly 100%), and the actionable below-100 list fell from 2,699 to 529 (that
+walk-through's figure; the current count is 97 - see NES compatibility and
+accuracy). The first full ares NES pass (7,101 headered images) measured 7,069
+with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
+6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
+rendering defect
 while ares matched Unko. Full SNES stage (4,642 ROMs, 120 frames, ares):
 **4,606 measured / 36 errors**, **73.4%** final-frame exact, **93.7%**
 raw-audio exact, **71.0%** both exact. Details:
@@ -177,6 +138,47 @@ Details: [`docs/accuracy-status.md`](docs/accuracy-status.md),
 [`docs/oracle-feature-matrix.md`](docs/oracle-feature-matrix.md),
 [`docs/emulator-tooling.md`](docs/emulator-tooling.md),
 [`docs/systems.md`](docs/systems.md).
+
+## NES compatibility and accuracy
+
+Measured against the calibrated ares oracle (120 frames, palette-index, ±8
+alignment; five independent renderers for arbitration). Generated report and
+CSV: [`docs/nes-accuracy-not-100.md`](docs/nes-accuracy-not-100.md) and
+[`.csv`](docs/nes-accuracy-not-100.csv); per-game page: the
+[compatibility tracker](https://lordra9-svg.github.io/unko/).
+
+- 2,644 unique measured ROM contents (2,853 policy-eligible rows deduplicated
+  by SHA-256)
+- 2,547 at 100.000% (96.33%); mean 99.9884%
+- 97 below 100: 2 below 95, 5 at 95-99, 18 at 99-99.9, 72 at 99.9-100
+- 36 unmeasurable: 20 boards ares cannot run, 7 malformed images, 7
+  uniform-frame captures, 1 header/board mismatch, 1 mapper ares lacks
+- 119 rows arbitrated: 88 ares-outlier + 31 unko-wins across five renderers
+  (ares primary; Mesen, FCEUX, Mednafen, Nestopia)
+
+### What is left to 100%
+
+- **Phase class** — Dynamite Bowl x2, Iron Tank x2, Back to the Future II &
+  III, Mito Koumon, Snake Rattle n Roll, Street Fighter 2010, and Bakushou's
+  2 px residual: a CPU/PPU timing offset against ares. The opt-in phase model
+  is gate-green but rejected as a default (it fixes some rows and loses
+  others); the last one-dot question needs the logic-analyser capture in
+  [`docs/plans/logic-analyser-capture.md`](docs/plans/logic-analyser-capture.md).
+- **Genuine small differences** — Side Pocket (OAM content), Super Spy
+  Hunter x2, Bayou Billy x2, Racket Attack (title-screen boot pose): sub-0.5%
+  rendering/state differences, not mapper decoding.
+- **The 72 at 99.9-100** — one- or two-pixel residuals, mostly the phase
+  class.
+- **The 36 unmeasurable** — external: oracle boards, malformed dumps, uniform
+  captures. They are not unko defects.
+- **Already fixed on the way** — mapper-33 mid-frame CHR switches (Bakushou
+  95.10 -> 99.999), Bandai LZ93D50 IRQ reload (Famicom Jump II -> 100), plus
+  the earlier Dendy output offset, GxROM CHR window and ±8 alignment.
+
+Every remaining row is classified in
+[`docs/plans/nes-below-100-triage.md`](docs/plans/nes-below-100-triage.md);
+the phase-class route is in
+[`docs/plans/phase-class-fix-plan.md`](docs/plans/phase-class-fix-plan.md).
 
 ## NetPlay
 
