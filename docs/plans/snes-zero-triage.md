@@ -245,3 +245,184 @@ rate among the wider below-100 set is unknown.
   field, before any of the below-100 rows are treated as rendering defects. The existing 4,432 rows all
   carry `frames: 120`; the 400-frame pass is roughly 3.3x the earlier ~9.6 h estimate (~32 h) and has not
   been launched.
+## SNES stratified 400-frame pass: about 40% is a real difference; most of the "recovery" is the frame-offset fix, not capture length (2026-12-08)
+
+This pass estimates what the 1,108 below-100 rows actually contain. The committed ledger is **not** rewritten:
+the measurement uses a sample manifest and per-shard temp ledgers, and the 4,432 committed rows are untouched.
+
+### Method
+
+- **Population.** Committed rows with `status == "ok"` and a numeric `video_pct < 100`: **1,108 rows**.
+  Collapsing byte-identical SHA-256 duplicates (keep the row with a known path, then the smallest path)
+  leaves **1,044 unique ROM contents**; 64 of the 1,108 are duplicate-content lines and are not double-counted.
+  Null `video_pct` (unscored) was already 0 rows at the time of selection.
+- **Strata.** Score band (zero, 0-50, 50-90, 90-99, 99-100) x region (NTSC/PAL); 12 per band allocated by
+  region population, giving 10 NTSC + 2 PAL per band, so **60 titles**. Selection is deterministic
+  (seed 20261208) and reproducible with `stratified.py select`.
+- **Measurement.** 400 frames on both engines at the same frame index. Every title was measured twice at 400:
+  `plain` (no input) and `start` (`UNKO_ACC_PRESS_START=150`, Start held on port 1
+  from completed frame 150). 8 sharded workers; **180/180 captures returned `status: ok`, 0 errors**
+  (two 400-frame schedules plus the control below).
+- **120-frame same-frame control.** **1,000 of the 1,044 population rows were measured on 2026-11-25**, before
+  `7816fe6a` fixed the two-frame offset; only 44 were re-measured on 2026-12-04. A 400-frame recovery
+  therefore conflates the pairing fix with capture length. Every title was also run at **120 frames, no input,
+  with the current same-frame runner** (`control`). A recovery that already matches the control is the
+  frame-offset fix; one that only matches at 400 is length/input. This is the decomposition the table reports.
+- **Mapper/board spread was not possible from the data.** The committed ledger has no mapper/board field, and
+  4,341 of 4,432 rows have no `path`; the sample is spread by band, region, and title/SHA only. Paths for
+  title-only rows were resolved from the No-Intro filename.
+- **Classification.** `offset-fixed` = 400-frame content 100 and the 120 control also 100;
+  `length-fixed` = 400-frame content 100 but the 120 control below 100 (capture length or input);
+  `excluded` = only matching blank frames (`uniform_equal`) or a flagged differing blank
+  (`uniform_differing`); `real` = content below 100 at 400 on both `plain` and
+  `start` (best score shown); `error` = no successful capture. Blank-equal frames are excluded,
+  not counted as recovery, even though the metric would score them 100.
+- **Region labels are stale in the old ledger.** 106 of the 1,044 population rows are labelled NTSC but carry
+  PAL-looking names (for example `MechWarrior (France)`), and the old rows have no `country`.
+  The re-measure itself decodes the country in the core and uses the PAL crop when appropriate; only the sample
+  weights use the old region label, so the NTSC/PAL split is approximate.
+
+### Per-stratum result
+
+| band | region | population | sampled | offset-fixed | length-fixed | excluded | real | error |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| zero | NTSC | 29 | 10 | 0 | 4 | 0 | 6 | 0 |
+| zero | PAL | 7 | 2 | 0 | 0 | 0 | 2 | 0 |
+| 0-50 | NTSC | 144 | 10 | 3 | 2 | 0 | 5 | 0 |
+| 0-50 | PAL | 23 | 2 | 0 | 0 | 1 | 1 | 0 |
+| 50-90 | NTSC | 199 | 10 | 5 | 0 | 1 | 4 | 0 |
+| 50-90 | PAL | 41 | 2 | 1 | 0 | 0 | 1 | 0 |
+| 90-99 | NTSC | 344 | 10 | 4 | 2 | 0 | 4 | 0 |
+| 90-99 | PAL | 50 | 2 | 0 | 0 | 2 | 0 | 0 |
+| 99-100 | NTSC | 181 | 10 | 4 | 3 | 0 | 3 | 0 |
+| 99-100 | PAL | 26 | 2 | 1 | 0 | 0 | 1 | 0 |
+
+Aggregate over the 60 sampled titles: **18 offset-fixed**, **11 length-fixed**, **4 excluded**, **27 real**, **0 error**. Unweighted that is 30.0% offset, 18.3% length, 6.7% excluded, 45.0% real.
+
+### Estimate for the full 1,044-row population
+
+The sample is stratified, so the point estimate is the population-weighted rate, not the unweighted one.
+Weights are the per-stratum population counts from the deduped ledger; intervals are normal-approximation
+stratified-proportion intervals.
+
+- **Frame-offset fix only: 37.0%** (95% CI 23.3 to 50.7), about **386 rows** [243, 530] of 1,044.
+- **Capture length/input: 15.7%** (95% CI 5.5 to 25.8), about **164 rows** [57, 270].
+- **Excluded (matching/differing blanks): 7.8%** (95% CI 3.9 to 11.7), about **81 rows** [41, 122].
+- **Still a real content difference at 400: 39.5%** (95% CI 25.8 to 53.3), about **413 rows** [269, 557].
+- **Capture errors: 0.0%** (0 observed in 180 captures).
+
+The offset and length estimates are a partition of the same 29 recoveries, so their marginal intervals are
+indicative and not independent; the total recovered rate (52.7%, 95% CI 38.9 to 66.4) is the firmer number.
+
+So the 52.7% "recovered to 100" figure splits into **37.0% already fixed by same-frame pairing** and only
+**15.7% that needed 400 frames** (or input). The real-difference estimate is **39.5%**, not 45%, and the
+dominant artefact in this ledger is the old two-frame offset, not capture length. An unweighted band-only
+cross-check gives the same shape (offset 30.0%, length 18.3%, real 45.0%).
+
+### What this pass does and does not prove
+
+- **It says the 120-frame ledger is not a clean defect list.** About half of the sampled below-100 rows
+  match at 120 or 400 under the current runner. The biggest single cause is the two-frame offset that
+  `7816fe6a` fixed after 1,000 of these rows were recorded; capture length is the smaller effect.
+- **It does not say those titles are correct throughout.** A 400-frame snapshot can land on a static title/menu
+  that happens to match. "Recovered" means "matches at frame 400 on this schedule", not "gameplay is
+  pixel-identical". Two concrete cases: `Monopoly (Japan)` is 100.000 plain but 83.923 with Start, and
+  `3-jigen Kakutou Ballz` is 100.000 plain but 15.163 with Start. A fixed row still needs state
+  coverage before any accuracy claim is raised.
+- **400 frames is not monotonically better.** Four rows match at the 120 control but are not content-100 at 400:
+  `Iron Commando` (control 100, 400 92.679) and `Krusty's Super Fun House` (control 100,
+  400 99.913) are `real` at 400; `PGA European Tour` and `Brett Hull Hockey 95`
+  are content-100 at the control but end at 400 as two matching blank frames (excluded). The 400-frame snapshot
+  can be worse or blank, so neither frame count alone ranks how real a difference is.
+- **Matching blanks are excluded, not recovered.** `Brett Hull Hockey 95` was 88.647 at 120 and 100 at
+  the control, but at 400 both engines render the same blank; that is not evidence of correct rendering. The
+  four blank cases are excluded from the recovered rate.
+- **Sample size and precision.** 60 titles, 12 per band, only 2 PAL per band. The intervals do not capture the
+  deterministic-hash selection model, input-schedule choice, or the stale region labels. Treat the point
+  estimate as an order-of-magnitude composition, not a precise count.
+- **No full 1,108-row pass was run.** This measured 60 titles. A full 400-frame pass is roughly 32 h if run
+  sequentially; `stratified.py run` can shard it, but it was not launched here and no ledger rows
+  were rewritten.
+- **Overlap with the earlier 10-row sample.** The zero band contains six of those titles; they reproduce exactly
+  (Bill Walsh 100.000 plain, Deae 40.846, EarthBound 0.000, John Madden 100.000, Mario Paint 84.267, NHL 97
+  87.545), which is a harness cross-check, not independent evidence.
+- One sampled row is `[BIOS] Super NES CD-ROM - Boot ROM`, not a game. It is in the ledger population
+  and is scored `real` at 75.696 on both schedules; it is not a rendering target.
+
+### Reproduce
+
+```sh
+python3 tools/snes-accuracy/stratified.py select --ledger compatibility/accuracy-snes.jsonl --out "$WORK/sample.jsonl" --per-band 12
+python3 tools/snes-accuracy/stratified.py run --sample "$WORK/sample.jsonl" --workdir "$WORK/campaign" --workers 8 --frames 400 --press-start 150 --schedules start,plain,control --control-frames 120
+python3 tools/snes-accuracy/stratified.py summary --sample "$WORK/sample.jsonl" --workdir "$WORK/campaign" --detail
+```
+
+`$WORK` must be on `/var/home` or `/var/tmp`, not `/tmp` (a 13/16 GB tmpfs).
+The summary re-reads the shard ledgers; it never writes the committed ledger. The 2026-12-08 run above
+executed the control into a second workdir and copied its ledgers next to the 400-frame shards; a fresh run
+does all three schedules in one invocation.
+
+### Full per-title sample
+
+| ledger 120 (old) | control 120 | plain 400 | start 400 | class | title |
+| ---: | ---: | ---: | ---: | --- | --- |
+| 32.031 | 100.000 no | 100.000 no | 100.000 no | offset | DinoCity (USA) |
+| 40.880 | 100.000 no | 92.679 no | 92.679 no | real | Iron Commando (World) (v1.1) (Steam) (NTSC) |
+| 7.445 | 15.330 no | 0.000 no | 0.000 no | real | Mick & Mack as the Global Gladiators (USA) (Proto) [b] |
+| 5.505 | 5.505 no | 100.000 no | 83.923 no | length | Monopoly (Japan) |
+| 31.131 | 100.000 no | 100.000 no | 100.000 no | offset | SM Choukyoushi Hitomi Vol. 1 (Japan) (Unl) |
+| 2.253 | 83.214 no | 86.033 no | 100.000 no | length | Skipp and Friends - Unexpected Journey (World) (Aftermarket) (Unl) |
+| 0.249 | 0.249 no | 0.000 mixed | 0.000 mixed | real | Super Kyuukyoku Harikiri Stadium 2 (Japan) |
+| 0.249 | 100.000 no | 100.000 no | 100.000 no | offset | Tecmo Secret of the Stars (USA) |
+| 40.465 | 40.465 no | 40.465 no | 40.465 no | real | Teenage Queen (World) (v1.4) (PAL) (Aftermarket) (Unl) |
+| 20.424 | 20.424 mixed | 20.424 mixed | 20.424 mixed | real | Wolfenstein 3D (USA) (Beta 1) |
+| 1.454 | 100.000 no | 99.913 no | 99.913 no | real | Krusty's Super Fun House (Europe) (Rev 1) |
+| 1.655 | 100.000 no | 100.000 equal | 100.000 equal | excluded | PGA European Tour (Europe) |
+| 88.647 | 100.000 no | 100.000 equal | 100.000 equal | excluded | Brett Hull Hockey 95 (USA) |
+| 64.200 | 100.000 no | 100.000 no | 100.000 no | offset | Cliffhanger (USA) |
+| 68.867 | 68.867 mixed | 68.185 mixed | 66.879 mixed | real | Derby Stallion 96 (Japan) |
+| 86.033 | 88.041 no | 55.654 no | 95.231 no | real | Hayazashi Nidan Morita Shougi (Japan) |
+| 88.088 | 88.088 mixed | 88.088 mixed | 88.088 mixed | real | Killer Instinct (USA) (Beta) |
+| 69.240 | 100.000 no | 100.000 no | 100.000 no | offset | MechWarrior (France) |
+| 87.083 | 100.000 no | 100.000 no | 100.000 no | offset | Pinkie (World) (Aftermarket) (Unl) |
+| 68.741 | 100.000 no | 100.000 no | 100.000 no | offset | St. Andrews - Eikou to Rekishi no Old Course (Japan) |
+| 89.739 | 100.000 no | 100.000 no | 100.000 no | offset | Tiny Toon Adventures - Dotabata Daiundoukai (Japan) |
+| 75.696 | 75.696 no | 75.696 no | 75.696 no | real | [BIOS] Super NES CD-ROM - Boot ROM (Japan) (En) (Proto) |
+| 85.761 | 100.000 no | 100.000 no | 100.000 no | offset | 90 Minutes - European Prime Goal (Europe) (Beta) |
+| 89.453 | 89.453 no | 41.799 no | 100.000 equal | real | Pagemaster, The (Europe) |
+| 96.723 | 100.000 no | 100.000 no | 100.000 no | offset | Air Management II - Koukuu Ou o Mezase (Japan) |
+| 95.865 | 100.000 no | 100.000 no | 100.000 no | offset | Ken Griffey Jr.'s Winning Run (USA) |
+| 95.082 | 100.000 no | 100.000 no | 100.000 no | offset | Lothar Matthaeus Super Soccer (Germany) |
+| 92.086 | 100.000 no | 100.000 no | 100.000 no | offset | Magical Quest Starring Mickey Mouse, The (Germany) (Rev 1) |
+| 98.950 | 100.000 equal | 100.000 no | 100.000 no | length | Pop'n TwinBee (Japan) |
+| 96.600 | 96.600 mixed | 98.314 mixed | 95.811 no | real | Romance of the Three Kingdoms II (USA) |
+| 98.717 | 98.717 mixed | 45.278 no | 45.278 no | real | Special Tee Shot (USA) (Proto) |
+| 98.879 | 98.879 no | 100.000 no | 100.000 no | length | Super Mahjong Taikai (Japan) (Rev 4) |
+| 94.535 | 96.058 no | 97.918 no | 97.918 no | real | Super Nobunaga no Yabou - Bushou Fuuunroku (Japan) |
+| 96.466 | 96.466 no | 58.730 no | 57.196 no | real | Ultra Baseball Jitsumei Ban 2 (Japan) (Beta) |
+| 91.989 | 94.142 no | 100.000 equal | 100.000 equal | excluded | Side Pocket (Europe) |
+| 92.416 | 92.416 no | 100.000 equal | 100.000 equal | excluded | Smurfs Travel the World, The (Europe) (En,Fr,De,Es) |
+| 99.956 | 99.956 no | 100.000 no | 15.163 no | length | 3-jigen Kakutou Ballz (Japan) (En) (Sample) |
+| 99.721 | 79.081 no | 99.721 no | 99.128 no | real | Emmitt Smith Football (USA) |
+| 99.700 | 100.000 no | 100.000 no | 100.000 no | offset | Gouketsuji Ichizoku (Japan) |
+| 99.641 | 100.000 no | 100.000 no | 99.717 no | offset | Jeff's Shoot'Em Up (USA) (Proto) |
+| 99.280 | 99.541 mixed | 82.495 mixed | 82.495 mixed | real | Jet Pilot Rising (World) (De) (v1.1) (Aftermarket) (Unl) |
+| 99.651 | 100.000 no | 100.000 no | 100.000 no | offset | NFL Football (Japan) (En) |
+| 99.970 | 99.974 no | 97.552 no | 100.000 no | length | Sonic Blast Man II (USA) |
+| 99.167 | 99.167 no | 94.219 no | 94.219 no | real | Super Chinese World 2 - Uchuuichi Butou Taikai (Japan) |
+| 99.677 | 99.557 no | 100.000 no | 100.000 no | length | Sydney Hunter and the Caverns of Death (USA) (Aftermarket) (Unl) |
+| 99.644 | 100.000 no | 100.000 no | 100.000 no | offset | Tsuyoshi Shikkari Shinasai - Taisen Puzzle Dama (Japan) |
+| 99.157 | 99.157 no | 46.839 no | 43.302 no | real | Super Mario World (Europe) (Rev 1) |
+| 99.407 | 100.000 no | 100.000 no | 100.000 no | offset | Teenage Mutant Ninja Turtles - Tournament Fighters (Australia) |
+| 0.000 | excluded | 100.000 no | 96.366 no | length | Bill Walsh College Football (USA) |
+| 0.000 | 0.000 mixed | 40.846 mixed | 22.457 mixed | real | Deae Tonosama Appare Ichiban (Japan) |
+| 0.000 | excluded | 100.000 no | 100.000 no | length | Dun Quest - Majin Fuuin no Densetsu (Japan) |
+| 0.000 | 0.000 no | 0.000 no | 0.000 no | real | EarthBound (USA) |
+| 0.000 | excluded | 100.000 no | 100.000 no | length | John Madden NFL Pro Football '94 (Japan) |
+| 0.000 | 0.000 no | 84.267 no | 84.267 no | real | Mario Paint (Japan, USA) (En) (Beta) |
+| 0.000 | 0.000 mixed | 1.357 mixed | 85.822 mixed | real | NHL 95 (USA) |
+| 0.000 | 0.000 no | 0.000 no | 0.000 no | real | Sure Instinct (World) (v1.0) (NTSC) (Aftermarket) (Unl) |
+| 0.000 | 0.000 no | 0.000 no | 0.000 no | real | Sure Instinct (World) (v1.0.1) (NTSC) (Aftermarket) (Unl) |
+| 0.000 | 0.000 no | 100.000 equal | 100.000 no | length | Zenkoku Koukou Soccer 2 (Japan) |
+| 0.000 | 0.000 mixed | 1.376 mixed | 0.000 mixed | real | NHL 96 (Europe) |
+| 0.000 | 0.000 mixed | 1.376 mixed | 87.545 mixed | real | NHL 97 (Europe) |
