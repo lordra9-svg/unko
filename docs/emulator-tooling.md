@@ -513,7 +513,7 @@ arbitration against a third renderer before either side is called wrong.
 | RustySNES | `9f7a1d7` | `c58065e` | one commit, CI/reviewer scripts only; no crate change |
 | FCEUX | 2.8.0 | 2.8.0 | already current: upstream `v2.8.0` released 2026-11-21 |
 | Mednafen | 1.32.1 | 1.32.1 | already current: upstream 1.32.1 released 2024-04-05 |
-| Nestopia UE (capture core) | libretro `d613c2c` = `2.0.0` | libretro `d613c2c` = `2.0.0`, rebuilt bit-identical | the capture path is the **libretro core**, which was already 2.0.0; only the Homebrew GUI bottle is 1.53.2. The 0ldsk00l `2.0.0` tag is win32-only with no `libretro/` (see below) |
+| Nestopia UE (oracle = libretro core) | libretro `d613c2c` = `2.0.0` | libretro `d613c2c` = `2.0.0`, rebuilt bit-identical | The Homebrew `nestopia` GUI (1.53.2) is **not the oracle** and cannot produce a frame dump. The oracle is the libretro core at `refs/nestopia-libretro`, commit `d613c2c`, `NST_VERSION "2.0.0"`; the fork has no tags and tracks HEAD, so the pinned commit is the reproducibility anchor (see below) |
 
 **ares hook reconciliation.** The 61-file local capture/telemetry patch (2,734
 added lines) was re-applied onto `99a40a4` with a three-way apply. Only
@@ -576,10 +576,14 @@ now sit between them unchanged.
   it). The harness has never used 0ldsk00l: `nestopia-capture.sh` dlopens the
   **libretro fork** `github.com/libretro/nestopia`, which has no release tags.
   Its HEAD `d613c2c` (2026-11-30) defines `NST_VERSION "2.0.0"` (bumped at
-  `224713b`), so `retro_get_system_info` reports `2.0.0 d613c2c`; only the
-  Homebrew GUI bottle is 1.53.2, and the GUI has no frame dump. Rebuilding
-  `d613c2c` from a clean clone produced a **bit-identical** core
-  (`sha256 00b8fc17…`), so the 2026-12-07 arbitration already ran on 2.0.0.
+  `224713b`), so `retro_get_system_info` reports `2.0.0 d613c2c`. The Homebrew
+  `nestopia` GUI bottle is 1.53.2 and is **not the oracle**: it has no
+  frame-dump interface, so the harness never runs it. The fork publishes **no
+  release tags** and tracks HEAD, so the pinned commit `d613c2c` is the
+  reproducibility anchor — a later `git pull && make` moves the core and must be
+  re-pinned and re-checked. Rebuilding `d613c2c` from a clean clone produced a
+  **bit-identical** core (`sha256 00b8fc17…`), so the 2026-12-07 arbitration
+  already ran on 2.0.0.
 - **Build recipe (2.0.0 and the 1.53.2 comparison core).** `git clone
   https://github.com/libretro/nestopia /var/home/Lordra/ai/refs/nestopia-libretro`
   then `TMPDIR=/var/tmp make -C …/nestopia-libretro/libretro -j2` →

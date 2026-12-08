@@ -620,7 +620,7 @@ shipped manuals.
 |---|---|---|---|
 | FCEUX 2.8.0 (current; upstream `v2.8.0`, 2026-11-21) | `brew install fceux` (bottle, Qt6 + SDL2) | `--loadlua`; the Lua sandbox has `io` and `gui.gdscreenshot()` returns the raw 256x240 framebuffer | **built** |
 | Mednafen 1.32.1 (current; upstream 1.32.1, 2024-04-05) | `brew install mednafen` (bottle, SDL2) | `-qtrecord` with `qtrecord.vcodec png` records every rendered frame losslessly; `ffmpeg` extracts it | **built** (bonus, not in the original list) |
-| Nestopia UE libretro core `d613c2c` (`2.0.0`) | build the libretro core from `github.com/libretro/nestopia` (0ldsk00l's `2.0.0` tag is win32-only and has no `libretro/`) | the libretro core exposes `retro_run`/`video_refresh`; `nestopia-capture.sh` drives it through `dlopen` and records the raw framebuffer | **built** (libretro core); Homebrew GUI bottle 1.53.2 has no frame dump |
+| Nestopia UE — **oracle is the libretro core** at `refs/nestopia-libretro`, `d613c2c` (`NST_VERSION "2.0.0"`) | build the libretro core from `github.com/libretro/nestopia` (0ldsk00l's `2.0.0` tag is win32-only and has no `libretro/`; the Homebrew `nestopia` GUI 1.53.2 is **not** the oracle and cannot dump a frame) | the libretro core exposes `retro_run`/`video_refresh`; `nestopia-capture.sh` drives it through `dlopen` and records the raw framebuffer | **built** (libretro core) |
 | puNES 0.111 | `flatpak install flathub io.github.punesemu.puNES` | Qt GUI, no CLI output (`--help` prints nothing), no window appeared under `cage`, screenshots are GUI-only | not built |
 | NintendulatorNRS | Windows only; no host binary and no host Wine (a Fedora container has wine 11.0 in its repos) | GUI-only; would need Wine plus input injection | not built |
 
@@ -787,9 +787,12 @@ fifth renderer.
 
 **Version and the 2026-12-08 re-check.** The capture path runs the **libretro
 fork**, not 0ldsk00l: the 0ldsk00l `2.0.0` tag is the win32-only legacy release
-and has no `libretro/` directory (neither did 1.53.2). The fork's HEAD
-`d613c2c` reports `2.0.0`; rebuilding it is bit-identical, so the 2026-12-07
-arbitration already used 2.0.0. Re-measured on 2026-12-08, ten of the eleven
+and has no `libretro/` directory (neither did 1.53.2). The Homebrew `nestopia`
+GUI bottle (1.53.2) is **not the oracle**: it has no frame dump and is never run
+by the harness. The oracle is the libretro core; the fork publishes **no release
+tags** and tracks HEAD, so the pinned commit `d613c2c` (`NST_VERSION "2.0.0"`)
+is the reproducibility anchor and a later `make` will drift. Rebuilding it is
+bit-identical, so the 2026-12-07 arbitration already used 2.0.0. Re-measured on 2026-12-08, ten of the eleven
 `arbitration.nestopia` rows reproduce exactly and no verdict changes. Ice
 Hockey is the one title whose verdict depends on the version: the last
 1.53.2-reporting core (`843360d`) scores unko/Nestopia **92.7281** there,
