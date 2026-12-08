@@ -1,7 +1,9 @@
 # ares NES accuracy host
 
-Second NES oracle for the compatibility catalog. It uses the local patched ares
-build (`refs/ares/build_headless/desktop-ui/ares`) with:
+Second NES oracle for the compatibility catalog. The binary is built from
+upstream ares `99a40a4` plus the local capture hooks committed as `997e05c`
+on branch `local/capture-hooks` (see `docs/emulator-tooling.md`, "Oracle
+refresh 2026-12-08"). It uses `refs/ares/build_headless/desktop-ui/ares` with:
 
 - `ARES_SYSTEM=Famicom`
 - `ARES_AUDIO_RATE=44100`

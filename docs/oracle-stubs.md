@@ -28,11 +28,11 @@ must not be added to the repository.
 
 | Project | System | Upstream | Licence | Refs path / file | Role | Status |
 |---|---|---|---|---|---|---|
-| ares | NES, SNES (and other systems) | https://github.com/ares-emulator/ares | ISC (MAME-derived ROM helpers are BSD-3-Clause) | `ares/` | oracle | wired |
-| MesenCE | NES | https://github.com/nesdev-org/MesenCE | GPL-3.0 | `mesence/` | oracle | wired (external process only) |
+| ares | NES, SNES (and other systems) | https://github.com/ares-emulator/ares | ISC (MAME-derived ROM helpers are BSD-3-Clause) | `ares/` (`99a40a4` + capture hooks `997e05c`) | oracle | wired |
+| MesenCE | NES | https://github.com/nesdev-org/MesenCE | GPL-3.0 | `mesence/` (`7756516`) | oracle | wired (external process only) |
 | Mednafen 1.32.1 | NES, SNES, PS1, and others | mednafen.github.io (tarball) | GPL-2.0 | `mednafen-1.32.1/` | oracle | wired |
 | RustyNES | NES | https://github.com/doublegate/RustyNES | GPL-3.0-or-later | `rustynes/` | oracle | wired (differential trace host, external only) |
-| RustySNES | SNES | https://github.com/doublegate/RustySNES | MIT OR Apache-2.0 | `RustySNES/` | oracle | wired |
+| RustySNES | SNES | https://github.com/doublegate/RustySNES | MIT OR Apache-2.0 | `RustySNES/` (`c58065e`) | oracle | wired |
 | MiSTer NES | NES (RTL) | https://github.com/MiSTer-devel/NES_MiSTer | GPL-3.0 | `mister-nes/` | hardware reference | wired |
 | MiSTer SNES | SNES (RTL) | https://github.com/MiSTer-devel/SNES_MiSTer | GPL-3.0 | `mister-snes/` | hardware reference | wired |
 | MiSTer SNES (srg320) | SNES (RTL) | https://github.com/srg320/SNES_MiSTer | GPL-3.0 | `mister-snes-dev/` | hardware reference | wired |

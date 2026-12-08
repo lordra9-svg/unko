@@ -72,6 +72,14 @@ SDK in `UI/global.json`; install it with `brew install dotnet@10` and build with
 `DOTNET_ROOT=$(brew --prefix dotnet@10)/libexec` and that keg's `bin` first in
 `PATH`.
 
+The 2026-12-08 rebuild used Homebrew clang (the makefile default) instead:
+`make STATICLINK=false CXX=clang++ CC=clang LINKOPTIONS="-fuse-ld=lld"`.
+`-fuse-ld=lld` is needed because the default `/usr/bin/ld` cannot read
+clang's ThinLTO objects; `STATICLINK=false` because the 64-bit
+`libstdc++.a` is absent (only the 32-bit one ships with GCC 16). The binary is
+otherwise identical in shape (same Homebrew `ld.so`, now with a dynamic
+`libstdc++`).
+
 ## Mednafen
 
 Mednafen 1.32.1 is unpacked at `refs/mednafen-1.32.1` (upstream tarball kept
@@ -343,18 +351,87 @@ repository with the reference trees and take ROM paths only at runtime.
 
 | Emulator | Revision | Status | Binary |
 |---|---|---|---|
-| ares | `5c989a5` | built | `refs/ares/build_headless/desktop-ui/ares` |
+| ares | `99a40a4` + local hooks `997e05c` | built | `refs/ares/build_headless/desktop-ui/ares` |
 | Dolphin | `66df2b4e18` | built | `build_headless/Binaries/dolphin-emu` |
 | gopher64 | `5c6aacc` | built | `refs/gopher64/target/release/gopher64` |
 | Mednafen | 1.32.1 | built | `refs/mednafen-1.32.1/src/mednafen` |
-| MesenCE | `a8e5d02` | built | `refs/mesence/bin/linux-x64/Release/linux-x64/publish/Mesen` |
+| MesenCE | `7756516` | built | `refs/mesence/bin/linux-x64/Release/linux-x64/publish/Mesen` |
 | RustyNES | `b150717` | built | `refs/rustynes/target/release/librustynes.so` |
-| RustySNES | `9f7a1d7` | built | `refs/RustySNES/target/release` |
+| RustySNES | `c58065e` | built | `refs/RustySNES/target/release` |
 | TriCNES | `c4f13fc` | source only (C#/.NET Framework) | `refs/tricnes` |
 
-Checked 2026-11-22. The ares checkout carries the local oracle capture hooks
-(CPU/SMP/DSP/PPU tracing, SA-1/SuperFX/Cx4/ST018 hooks); they were rebased onto
-current ares, whose new commits are PS1-only.
+### Oracle refresh 2026-12-08
+
+| Oracle | Before | After | What moved |
+|---|---|---|---|
+| ares | `5c989a5` (2026-11-22) | `99a40a4` (2026-12-02) | 16 upstream commits. One SNES change: `99a40a4 sfc: IRQ and HDMA request timing corrections`. The rest are PS1, arcade (Konami GV) and macOS. `git log 5c989a5..99a40a4 -- ares/fc/` is empty; the `ares/component/` changes are Konami GV SCSI/flash/eeprom only. |
+| ares local hooks | 61 modified files, uncommitted | commit `997e05c` on branch `local/capture-hooks`, parent `99a40a4` | working tree clean; the next upstream update is a rebase |
+| MesenCE | `a8e5d02` | `7756516` | one commit, Linux Alpine/musl build fix (`Lua/usocket.c`, `Utilities/CRC32.cpp`); no emulation change |
+| RustySNES | `9f7a1d7` | `c58065e` | one commit, CI/reviewer scripts only; no crate change |
+| FCEUX | 2.8.0 | 2.8.0 | already current: upstream `v2.8.0` released 2026-11-21 |
+| Mednafen | 1.32.1 | 1.32.1 | already current: upstream 1.32.1 released 2024-04-05 |
+| Nestopia UE | 1.53.2 | 1.53.2 | not upgraded; upstream `2.0.0` (2026-09-13) is newer but Homebrew stable is still 1.53.2 (see below) |
+
+**ares hook reconciliation.** The 61-file local capture/telemetry patch (2,734
+added lines) was re-applied onto `99a40a4` with a three-way apply. Only
+`ares/sfc/cpu/timing.cpp` conflicted; `cpu.hpp`, `dma.cpp`, `irq.cpp` and
+`desktop-ui/program/program.cpp` merged because the hooks sit in different
+functions from upstream's edits. The added-line multiset before and after is
+identical (2,734 lines both, no line only in the old or only in the new), and
+every upstream line is still present: `hdmaRequested()`, the
+`status.dmaTransferring` window in `dmaRun()`, the `else step(8 - dmaCounter())`
+and `else if(!dmaEnable()) status.dmaActive = 0` branches, and the rewritten
+`irqPoll()` V/H windows plus the removal of the old last-dot guard. **No hook
+was dropped and no timing line was reverted.** In `timing.cpp` the HDMA-cost
+capture (`hc0`/`hv`/`hm`/`hph`/`hwait`) still opens the `if(hdmaEnable())` block and
+the `ARES_HDMA_COST` write still follows the post-step; upstream's new branches
+now sit between them unchanged.
+
+**Evidence.**
+
+- **NES is bit-identical.** Kirby's Adventure (USA), Castlevania III -
+  Dracula's Curse (USA) and Mega Man 2 (USA) (Virtual Console) — all ledger
+  rows — at 120 frames: the per-frame video hash and geometry (index-pixel)
+  hash are equal for all 120 frames, and `frame.raw.idxseq` (all frames) and
+  the last `frame.raw` are byte-identical between `ares-pre-update` and the
+  new binary. The trace's audio column is **not** comparable: it hashes the
+  host-resampled stream, which differs between two runs of the same binary
+  (measured three times), so it is not evidence either way. `run_nes.py`
+  scores the geometry column, not the audio column.
+- **SNES capture contract.** NTSC `test_hdma.smc`, 120 frames:
+  `frame.raw` 545,952 B = 564x242x4, `audio.f32` 511,856 B (120 frames at
+  32,040 Hz stereo f32 is 511,797 B; the difference is the final partial
+  buffer), 120 trace lines, `frame.raw.idx`/`.idxseq` written, exit 0.
+  `ARES_RAW_AUDIO` writes a byte-identical `i16` stream on repeat runs. PAL
+  (`90 Minutes - European Prime Goal`, `ARES_REGION=PAL`): `frame.raw`
+  649,728 B = 564x288x4, `audio.f32` 614,320 B. `ARES_REGION` changes every
+  frame hash (NTSC vs forced PAL control: 120/120).
+- **SNES delta is one frame in 1,800.** 11 commercial titles spanning the score
+  bands (100.000 down to 61.422, plus one PAL) and 4 HDMA/IRQ test ROMs at 120
+  frames: **0** video-hash and **0** geometry-hash changes, and
+  `ARES_RAW_AUDIO` byte-identical on all 15. Extended to 600 frames on 7
+  HDMA/DMA/IRQ test ROMs: one frame moved, `test_mdrhdma.sfc` frame 5,
+  reproducible on repeat runs of each binary; 0 frames elsewhere and raw DSP
+  audio identical. No measured title moved, so the 4432-row SNES ledger does
+  not need a forced re-measure; a re-measure is warranted only for a title
+  that reaches concurrent-DMA/HDMA behaviour inside its 120-frame window.
+- **MesenCE.** Rebuilt (clang, `STATICLINK=false`, `-fuse-ld=lld` — the
+  64-bit static `libstdc++.a` is not installed on this host). The capture
+  shape is unchanged: `frame.raw.idxseq` 20 x 122,880 B, `frame.raw.idx`,
+  `trace.txt`, `info.txt`. Old and new binaries agree on 18 of 19 aligned
+  absolute frames; the one (frame 6) also differs between two runs of the new
+  binary, i.e. boot nondeterminism, not the commit. Only NES images capture:
+  the Lua script is 256x240, so a SNES image (224 lines) aborts the callback.
+- **RustySNES.** `vram_dump`/`port_clock` rebuilt; VRAM/ARAM/WRAM/CGRAM/
+  framebuffer/DSP dumps and the port trace are produced.
+- **Nestopia UE is not upgraded.** Upstream `2.0.0` (2026-09-13) is newer than
+  the installed 1.53.2, but Homebrew's stable formula is still 1.53.2
+  (`brew outdated` reports nothing) and `nestopia-capture.sh` dlopens a
+  libretro core built from 1.53.2 source; a 2.0.0 core is a different capture
+  ABI and would need its own re-measure. The core
+  (`/tmp/opencode/nestopia-src/libretro/nestopia_libretro.so`) was lost with
+  the tmpfs, so the Nestopia capture was not re-run.
+
 
 ## ROM metadata and provenance
 
