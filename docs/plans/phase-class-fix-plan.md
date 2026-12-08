@@ -483,3 +483,120 @@ Snake behaviour.
       --kind ares-writes --summary /tmp/conf/writes.txt
     # generator/decoder tests (no emulator)
     (cd tools/snes-oracle && python3 -m unittest test_scheduler_conformance_rom)
+
+
+## Route C read-tick pin (2026-12-07): APU-anchored read, dot-0 vs dot-1
+
+The poll-loop probes above cannot settle the flag dot because the read's dot
+depends on the game/loop's own branches. This ROM removes the instruction
+stream from the measured interval: the APU frame-counter IRQ anchors a
+compile-time exact delay, then exactly one `LDA $2002` observes the flag. The
+value is stored and nothing branches on it.
+
+### Design
+
+- **Reference.** The APU frame-counter IRQ (4-step mode, `$4017 = 0`) fires
+  every 29,830 CPU cycles. It is independent of the PPU and of `$2002`. The
+  APU counter is started just after a vblank, so the first IRQ targets the next
+  vblank and the phase does not wrap during the run.
+- **Deterministic read dot.** The main loop is a five-cycle `NOP`/`JMP` loop.
+  The IRQ handler rewrites the saved return address to the loop head, so every
+  APU IRQ is taken at the same main-loop phase. The handler duration mod 5 is
+  constant because the per-frame delay step is a multiple of five. The NMI
+  handler is 18 cycles plus the 7-cycle interrupt sequence = 25 cycles (a
+  multiple of five) and preserves A.
+- **Sweep.** 128 frames. The APU reference drifts 49.33 CPU cycles (148 PPU
+  dots) later relative to vblank each APU frame. The delay is reduced by 50
+  cycles per frame, so the scheduled read moves 1.5 dots *earlier* relative to
+  vblank each frame (two dots on an even frame, one on an odd frame). The union
+  of that drift with the 3-dot CPU read grid gives a 1- or 2-dot bracket.
+- **Two variants.** `read` disables NMI for the whole run and stores the
+  `$2002` bit 7. `nmi` makes no `$2002` read; it enables NMI and samples the
+  NMI handler's flag at the same scheduled dots. The read's own flag clear
+  makes a same-frame NMI-edge read ambiguous, so the NMI edge uses this second
+  reference (the brief's "disable NMI around the measured window or use a
+  second reference").
+- Results are stored in `$0300..$037F` and painted as a 16x8 solid-tile grid.
+  No third-party code is used; the 6502 is hand-assembled by
+  `tools/snes-oracle/gen-read-tick-pin-rom.py`.
+
+### Resolution
+
+The read variant's transition is in the stable part of the run (the first few
+APU IRQs have a startup transient). ares and Mesen bracket the flag in **2
+dots**; nestang's RTL monitor samples the adjacent dots and brackets it in
+**1 dot**. A CPU read only exists on the 3-dot grid, so one dot is the best a
+software read can do; the APU drift supplies the missing residues.
+
+### Per-engine read variant
+
+`dot` is `scanline * 341 + dot`; `(241,0)` is 82,181. "Last `0x00`" is the
+last read with bit 7 clear in frame order; "first `0x80`" is the first with
+bit 7 set.
+
+| engine | last read `0x00` | first read `0x80` | bracket | note |
+|---|---|---|---:|---|
+| ares (patched) | `(240,339)` 82,179 | **`(241,0)` 82,181** | **2 dots** | reads `0x80` on the logged `vblank_set` dot |
+| Mesen | `(240,340)` 82,180 | `(241,1)` 82,182 | **2 dots** | does not sample `(241,0)` |
+| nestang RTL | **`(241,0)` 82,181** | `(241,1)` 82,182 | **1 dot** | `(241,0)` reads `0x00` |
+| FCEUX 2.8 | not run | - | - | no dot readout; not inferred |
+| Nestopia UE | not run | - | - | no dot readout; not inferred |
+| Mednafen 1.32 | blocked | - | - | prior probe's frame/loop model did not reproduce the table |
+
+### NMI variant
+
+| engine | NMI edge | fired flag | note |
+|---|---|---|---|
+| ares (patched) | **`(241,2)`** | 1 after the edge, 0 before; table transition 21->22 | `nmi_assert` event log; the 25-cycle handler delay makes the fired table a qualitative ordering check, not a dot ruler |
+| Mesen | not exposed | clean transition 26->27, **2 samples** | `NMI` Lua event reports CPU handler entry `(241,26..30)`, not the PPU assert |
+| nestang RTL | **`(241,1)`** | monitor `nmi_wire_rise` every frame | flag latch at `(241,0)`, wire rises at `(241,1)` |
+| FCEUX / Nestopia / Mednafen | not run / blocked | - | no NMI dot exposed |
+
+### Verdict
+
+- **ares: the flag is visible at dot 0.** The scheduled read at `(241,0)`
+  returns `0x80`; the previous sample at `(240,339)` returns `0x00`. ares'
+  logged `vblank_set` is also `(241,0)`.
+- **nestang: the flag is visible at dot 1.** Its read at `(241,0)` returns
+  `0x00` and `(241,1)` returns `0x80`. This is a direct contradiction of
+  ares on the sampled dot, not a poll-loop artifact.
+- **Mesen cannot choose dot 0 or dot 1.** Its first `0x80` is `(241,1)`, but
+  its grid never samples `(241,0)`; a copy at either dot is consistent with its
+  data.
+- **NMI edge: ares dot 2, nestang dot 1.** Mesen's Lua event is a CPU handler
+  entry and is not dot-pinned, so it is not evidence for either edge.
+- The remaining disagreement is a genuine implementation split. Hardware
+  (Route B) still owns the absolute dot; a software read cannot place a sample
+  between two CPU cycles.
+
+### Reproduction
+
+    python3 tools/snes-oracle/gen-read-tick-pin-rom.py /tmp/read-tick-pin-read.nes
+    python3 tools/snes-oracle/gen-read-tick-pin-rom.py /tmp/read-tick-pin-nmi.nes
+
+    # ares: per-read dots, NMI/vblank events, and the WRAM table via frame-state
+    ARES_SYSTEM=Famicom ARES_PPU_READ_LOG=/tmp/ares-read.txt \
+      ARES_PPU_EVENT_LOG=/tmp/ares-events.txt \
+      ARES_FRAME_STATE=/tmp/ares-state.bin \
+      tools/snes-oracle/ares-capture.sh /tmp/read-tick-pin-read.nes 170 /tmp/ares-read
+    ARES_SYSTEM=Famicom ARES_PPU_EVENT_LOG=/tmp/ares-nmi-events.txt \
+      ARES_FRAME_STATE=/tmp/ares-nmi-state.bin \
+      tools/snes-oracle/ares-capture.sh /tmp/read-tick-pin-nmi.nes 170 /tmp/ares-nmi
+
+    # Mesen: reads/NMI entries and the RESULT table, then stops at frame 150
+    # (same headless env as mesen-capture.sh)
+    Mesen --lua tools/snes-oracle/nes_read_tick_log.lua /tmp/read-tick-pin-read.nes
+
+    # nestang (external GPL-3.0 RTL oracle, /tmp only):
+    hexdump -ve '1/1 "%02x\n"' /tmp/read-tick-pin-read.nes > src/roms/pin-read.hex
+    # src/game_data.v: INES_SIZE = 24592; $readmemh("roms/pin-read.hex", INES)
+    cd verilator && make build
+    cd obj_dir && NESTANG_HEADLESS=1 NESTANG_MAX_FRAMES=170 ./Vnestang_top -c 0 \
+      > /tmp/nestang-read.log
+
+    # generator tests (no emulator, no ROM committed)
+    (cd tools/snes-oracle && python3 -m unittest test_read_tick_pin_rom)
+
+The ROMs are generated into `/tmp`; no `.nes` is committed. The frame-state
+record is 2,112 bytes per frame and the CPU RAM image starts at byte 8, so
+`RESULT` is `frame_state[-2112+8+0x300 : ... +0x380]`.
