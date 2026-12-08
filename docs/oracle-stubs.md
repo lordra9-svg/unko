@@ -32,6 +32,7 @@ must not be added to the repository.
 | MesenCE | NES | https://github.com/nesdev-org/MesenCE | GPL-3.0 | `mesence/` | oracle | wired (external process only) |
 | Mednafen 1.32.1 | NES, SNES, PS1, and others | mednafen.github.io (tarball) | GPL-2.0 | `mednafen-1.32.1/` | oracle | wired |
 | RustyNES | NES | https://github.com/doublegate/RustyNES | GPL-3.0-or-later | `rustynes/` | oracle | wired (differential trace host, external only) |
+| AccuNES | NES | https://github.com/ammaroussema/accunes | GPL-3.0 | `accunes/` (tag `release1.8.3`, `4ea351a2`) | oracle | wired (differential trace host, external only) |
 | RustySNES | SNES | https://github.com/doublegate/RustySNES | MIT OR Apache-2.0 | `RustySNES/` | oracle | wired |
 | MiSTer NES | NES (RTL) | https://github.com/MiSTer-devel/NES_MiSTer | GPL-3.0 | `mister-nes/` | hardware reference | wired |
 | MiSTer SNES | SNES (RTL) | https://github.com/MiSTer-devel/SNES_MiSTer | GPL-3.0 | `mister-snes/` | hardware reference | wired |
@@ -88,9 +89,10 @@ These restate the repository contract in `AGENTS.md` and `CONTRIBUTING.md`; the
 contract there is authoritative if the two ever disagree.
 
 1. **GPL projects are behaviour/timing oracles only.** MesenCE, mednafen,
-   Dolphin, gopher64, MiSTer, openfpga, Cxbx-Reloaded, decaf-emu, KytyPS5, MAME
-   and RustyNES are GPL (or GPL-compatible only through copyleft). Their source
-   must never be read, copied, translated, vendored or linked into Unko. They
+   Dolphin, gopher64, MiSTer, openfpga, Cxbx-Reloaded, decaf-emu, KytyPS5, MAME,
+   RustyNES and AccuNES are GPL (or GPL-compatible only through copyleft).
+   Their source must never be read, copied, translated, vendored or linked into
+   Unko. They
    may be run as separate processes and compared black-box.
 2. **ares (ISC) may be adapted with attribution.** Any adapted code must be
    recorded in `crates/unko-nes/PROVENANCE.md`, with notices kept in `NOTICE` and
@@ -120,7 +122,8 @@ game data and tooling. These are **not** part of this register: for example
 `nesdev/` holds NESdev Wiki mapper documentation, not an emulator or a test-ROM
 suite.
 
-`refcap/`, `ares-trace-host/` and `rustynes-trace-host/` are Unko-side oracle
-harnesses, not reference implementations. They are not listed above; note that
-`rustynes-trace-host` links `rustynes-core` by path and must stay outside the
-repository.
+`refcap/`, `ares-trace-host/`, `rustynes-trace-host/` and
+`accunes-trace-host/` are Unko-side oracle harnesses, not reference
+implementations. They are not listed above; note that `rustynes-trace-host`
+links `rustynes-core` and `accunes-trace-host` links `accunes` by path, and both
+must stay outside the repository.
