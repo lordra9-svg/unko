@@ -6,6 +6,10 @@ low oracle match.
 
 ## NES stage — RustyNES historical pass (2026-11-25)
 
+**Superseded (2026-12-08):** the numbers in this section use the retired
+exact-frame hash metric. The current palette-index re-measure is in the 2026-12-08 section below;
+this history is kept for provenance.
+
 **Primary NES oracle is now ares.** A full 7,101-ROM ares pass is running;
 this section records the earlier RustyNES pass and remains as secondary
 evidence.
@@ -176,6 +180,145 @@ The headless performance benchmark now waits for vblank before enabling
 rendering, so it measures the real background renderer. (Previously the PPU
 warm-up window swallowed the single `$2001` write, making the benchmark a
 backdrop-only fast path.) The CI budget is 200 fps accordingly.
+
+## NES stage — palette-index re-measure against RustyNES (2026-12-08)
+
+**This section supersedes the 2026-11-25 RustyNES numbers above.** The old
+pass used an exact-frame RGBA/geometry hash with a +/-5 alignment. That is not
+the metric the campaign uses now, and its 0-at-100 result is an artefact of
+comparing exact frame hashes across two RGB palettes, not an accuracy
+measurement. The history is kept for provenance.
+
+Oracle: upstream RustyNES at commit **`e4401b7`** (branch `main`, 2026-11-23).
+The local GPL trace host was rebuilt against that checkout and the
+`fix/mapper-224` branch was deliberately **not** measured: our mapper-224 PR is
+a contribution to RustyNES, not a fact about the oracle. Every row in
+`compatibility/accuracy.jsonl` now carries `oracle: rustynes`,
+`oracle_commit: e4401b7`, `tested: 2026-12-08` and `metric: nes-index`.
+
+### Metric
+
+`video_pct` is the mean per-pixel agreement on the PPU's native 9-bit palette
+index, `(emphasis << 6) | colour` (greyscale included), over **frames 30-119**
+with the best alignment searched over **+/-8 frames**. Leading warm-up frames
+are excluded only while both engines render a uniform frame of different
+colours; the exclusion stops at the first frame where either engine renders
+content. This is the same rule as
+`tools/ares-nes-accuracy/rerun_index.py`, the scorer behind the ares ledger.
+RustyNES exposes its native index framebuffer, and the trace host writes the
+whole sequence (`--indices-seq`), so the score is computed from indices rather
+than inferred from RGB. Harness:
+`tools/ares-nes-accuracy/run_rustynes.py`; its fast scorer is pinned to
+`rerun_index.index_metrics` by unit tests.
+
+Secondary fields kept from the old schema:
+
+- `geometry_pct` is now **exact native-index frame-hash agreement** on the same
+  frame; `steady_geometry_pct` is the same over frames 30+, and
+  `best_geometry_pct` uses the +/-8 window (`geometry_shift` records its
+  alignment). It is **not** the old unique-RGB "geometry" hash.
+- `audio_pct` is exact per-frame audio-hash agreement. It remains a diagnostic,
+  not an audio-accuracy score: RustyNES exposes a DC-blocked frontend stream,
+  not its mixer's raw samples.
+- PAL rows are **not** ares-masked with the `x=2..253, y=1..239` crop.
+  RustyNES renders the full 256x240 canvas, so that mask would discard pixels
+  both cores render. `region` is recorded for PAL and Dendy rows.
+
+### Before / after
+
+| Metric | 2026-11-25 exact-frame hash | 2026-12-08 palette-index +/-8 |
+|---|---:|---:|
+| Ledger rows | 7,101 | 7,101 |
+| Measured | 6,726 | 6,497 |
+| Errors | 375 | 604 |
+| Exactly 100.0% | 0 | 4,997 |
+| At or above 99.9999% | 0 | 5,188 |
+| Mean | 85.5704 | 96.5376 |
+| Median | 98.3333 | 100.0 |
+
+Score bands (measured rows):
+
+| Band | 2026-11-25 | 2026-12-08 |
+|---|---:|---:|
+| 0-50% | 895 | 191 |
+| 50-90% | 424 | 183 |
+| 90-99% | 4,086 | 282 |
+| 99-100% (not 100) | 1,321 | 844 |
+| 100.0% | 0 | 4,997 |
+
+`best_shift` distribution: the old geometry search (0..+/-5) was
+`0:5,436, +/-1:695, +/-2:120, +/-3:65, +/-4:54, +/-5:356`; the new index
+search (0..+/-8) is `0:5,569, +/-1:554, +/-2:92, +/-3:88, +/-4:18, +/-5:21,
++/-6..+/-8:155`. Both are centred on 0; the old ledger's problem was the
+exact-frame hash, not a global frame offset. The new search prefers the
+smallest absolute shift when several shifts score identically (the ares scorer
+takes the first, `-8`, on a tie); the score itself is unchanged.
+
+### Movement and oracle disagreements
+
+All **5,188** rows at or above 99.9999% are new at that level because the old
+metric had no row at 100. No row fell from 100 for the same reason. The 229
+rows that were measured on 2026-11-25 and are now errors are captures that
+cannot be scored honestly: 136 RustyNES final frames are uniform blank, 86 had
+no scorable steady-window frame (both engines uniform with different colours
+throughout), and 7 are new unko panics (`cart.rs` division by zero). A ROM
+over the 64 MiB limit was already an error in both passes and is not part of
+that 229. A failed capture is an error, never a score of 0 or 100.
+
+Biggest score increases (old metric -> new):
+
+- `Virus (USA) (Proto 3) (PC10) [b]`: 0.00 -> 100.00
+- `Seicross (Japan) (En)` / `(Rev 1)`: 0.83 -> 100.00
+- `Nightman vs. Justice Incarnate (World) (Proto)`: 0.83 -> 100.00
+- `Wheel of Fortune Featuring Vanna White (USA)` / `(Beta)`: 1.67 -> 100.00
+- `Untouchables, The (USA)`: 1.67 -> 100.00
+- `IronSword - Wizards & Warriors II (USA)` / `(Europe)`: 1.67 -> 100.00
+- `Mighty Bomb Jack (Japan) (En) (Rev 1)`: 2.50 -> 100.00
+
+Biggest score decreases are **RustyNES divergences exposed by the index
+metric, not unko regressions**. For example, `Adventures of Dr. Franken, The
+(USA) (Proto)` and `Fester's Quest (USA) (Demo)` fall from 99.17/97.50 to 0.00
+against RustyNES, while ares scores both at 100.00 with unko. `Hudson Hawk
+(Europe)` and `Mickey's Adventure in Numberland (USA)` likewise score 100.00
+against ares and 0.00 against RustyNES: RustyNES's index frame omits the PPU
+emphasis bits (unko = RustyNES + 64 for Hudson Hawk, +448 for Mickey). The
+remaining large drops are prototype/pirate/homebrew titles (Addams Family
+Pugsley's Scavenger Hunt Beta 1 99.17 -> 0; Dancing Blocks 99.17 -> 0;
+9999999-in-1 Novel Diamond 98.33 -> 0; Sokoban Proto 98.33 -> 0; Quan Ba 4
+96.67 -> 0; NESert Golfing v1.0-v1.5 98.33-99.17 -> 2.85). Only 6 of the 191
+rows below 50% are not tagged prototype/beta/pirate/homebrew. Hudson Hawk and
+Mickey's Adventure are the ares-confirmed emphasis divergences above; Bionic
+Commando (Capcom Classics Mini Mix) has no ares score because the ares capture
+is also blank, and Super Pitfall is 39.87%. None of the six is evidence of a
+harness fault.
+
+### Error breakdown and mapper priorities
+
+604 errors: **337 UnsupportedMapper**, **136** RustyNES final frame uniform
+blank, **86** no scorable frames, **36** unko capture failures (28 truncated
+images, 7 divisor-zero panics, 1 ROM over the 64 MiB limit), and **9** RustyNES
+`InvalidConfig` load failures. The `UnsupportedMapper` count is 337, not the
+336 in the 2026-11-25 prose; the eight mappers below account for 115 of them.
+
+Upstream `e4401b7` still lacks these mappers, so the rows remain errors:
+
+| Mapper | Rows blocked | Status |
+|---|---:|---|
+| 224 | 40 | Covered by PR #687; clears when that merges |
+| 319 | 17 | Next priority |
+| 59 | 13 | |
+| 196 | 12 | |
+| 108 | 11 | |
+| 558 | 10 | |
+| 216 | 6 | |
+| 199 | 6 | |
+| 222 / 27 / 168 | 6 each | |
+| 256 / 332 / 515 / 551 / 187 | 5 each | |
+| remaining mappers | 179 across 97 ids | 1-4 rows each |
+
+PR #687 (mapper 224) is the largest single win; after it, 319, 59, 196, 108 and
+558 are the next-largest groups. No mapper from the eight is present in
+upstream `e4401b7`, so none of these rows was silently promoted.
 
 ## Primary NES oracle: ares
 
