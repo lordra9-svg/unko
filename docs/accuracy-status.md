@@ -24,6 +24,7 @@ this block is the current headline.
   ares (primary), Mesen, FCEUX, Mednafen, Nestopia.
 - Every remaining row is classified in `docs/plans/nes-below-100-triage.md`; the phase class is closed with its
   hardware plan in `docs/plans/phase-class-fix-plan.md` and `docs/plans/logic-analyser-capture.md`.
+
 ## Current summary (2026-11-15)
 
 | Gate | Result |
