@@ -360,6 +360,30 @@ pass would panic identically on the pre-fix code, so this is a fixed
 regression, not a harness-specific repro. The ares rows were not re-run here
 and stay stale until a separate ares re-measure.
 
+### ares rows refreshed for the same divide-by-zero provenance (2026-12-09)
+
+The ares rows for the same seven SHA-256s were re-measured with the fixed
+release binary (md5 `fb2c23a9908d8a5eae17f050dce16ef6`, built from `c0a915eb`;
+`check_run.py binary` reported it newer than the sources) because their
+`tested` dates (six NTSC rows 2026-11-26, the PAL row 2026-12-02) predate
+`fa17575c` and the divide-by-zero fix. Only those seven rows changed; the other
+7,094 ledger lines are byte-identical.
+
+| Title | before | after |
+|---|---|---|
+| 2-in-1 - Shuang Wang Ji (Asia) (Pirate) | steady 0.0 | error: ares uniform blank (mapper 215) |
+| Mortal Kombat 3 - Extra 60 (Asia) (En) (Pirate) | steady 13.7931 | error: ares uniform blank (mapper 215) |
+| Mortal Kombat 3 - Extra 60 (Taiwan) (En) (Pirate) | steady 13.7931 | error: ares uniform blank (mapper 215) |
+| Sand Emperor (World) (Demo 5c) (NTSC) (Aftermarket) (Unl) | steady 100.0 | index 100.0 |
+| Sand Emperor (World) (Demo 5c) (PAL) (Aftermarket) (Unl) | index 100.0 | index 100.0 |
+| Sand Emperor (World) (Demo 5d9) (Aftermarket) (Unl) | steady 100.0 | index 100.0 |
+| Super Aladdin - The Return of Jafar (Asia) (Ja) (Pirate) | steady 0.0 | index 99.6746 |
+
+The three mapper-215 rows now record the ares oracle's uniform-blank error
+instead of a stale geometry score; ares cannot render that board. All seven
+titles are policy-ignored dumps, so the headline is unchanged:
+`below 97 errors 36 measured 2644 index 2644` before and after.
+
 ## Primary NES oracle: ares
 
 The local ares capture build now emits a fourth trace field:
