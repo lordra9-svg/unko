@@ -39045,31 +39045,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every mapper whose `prg_write` indexed `prg_ram` without checking its
-    /// length. A NES 2.0 image that declares no PRG-RAM leaves the buffer
-    /// empty; the window must float (writes ignored, reads zero) instead of
-    /// panicking on the remainder. Mapper 272 has no PRG-RAM divisor; its
-    /// separate write-decode underflow is covered by
+    /// Every mapper whose zero-PRG-RAM window indexing divided by the empty
+    /// buffer length: the sixteen boards fixed on the write path in the earlier
+    /// pass, plus MMC1 (1) and its variant (155) on the read path when the
+    /// battery bit is set. A NES 2.0 image that declares no PRG-RAM leaves the
+    /// buffer empty; the window must float (writes ignored, reads zero in both
+    /// battery states) instead of panicking on the remainder. Mapper 272 has no
+    /// PRG-RAM divisor; its separate write-decode underflow is covered by
     /// `j2012_272_ignores_writes_below_the_prg_window`.
     #[test]
     fn zero_prg_ram_nes2_images_never_divide_by_zero() {
         let mappers: &[u16] = &[
-            19, 24, 26, 35, 83, 85, 90, 162, 177, 209, 210, 211, 215, 224, 240, 241,
+            1, 19, 24, 26, 35, 83, 85, 90, 155, 162, 177, 209, 210, 211, 215, 224, 240, 241,
         ];
-        for &mapper in mappers {
-            let rom = nes2_image(mapper, 0, 0);
-            let mut cart = Cartridge::from_ines(&rom).expect("cart");
-            assert_eq!(cart.work_ram(), WorkRam::None, "mapper {mapper}");
-            assert!(cart.prg_ram().is_empty(), "mapper {mapper}");
-            for address in [0x6000u16, 0x6007, 0x7000, 0x7FFF] {
-                cart.cpu_write(address, 0x5A);
-            }
-            for address in [0x6000u16, 0x6007, 0x7000, 0x7FFF] {
-                assert_eq!(
-                    cart.cpu_read(address),
-                    0,
-                    "mapper {mapper} at {address:04X}"
-                );
+        for &battery in &[false, true] {
+            for &mapper in mappers {
+                assert_zero_prg_ram_window_is_unbacked(mapper, battery);
             }
         }
     }
@@ -39118,6 +39109,13 @@ pub(crate) mod tests {
     #[test]
     fn mmc1_battery_zero_prg_ram_reads_zero() {
         assert_zero_prg_ram_window_is_unbacked(1, true);
+    }
+
+    /// Mapper 155 (MMC1 variant) delegates its PRG reads to the MMC1 path, so
+    /// it had the same empty-buffer divisor when the battery bit was set.
+    #[test]
+    fn mmc1_155_battery_zero_prg_ram_reads_zero() {
+        assert_zero_prg_ram_window_is_unbacked(155, true);
     }
 
     /// A header that declares no PRG-ROM is malformed: `parse_header` rejects
