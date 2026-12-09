@@ -77,10 +77,42 @@ The 2026-12-09 alignment applied that scan. `compatibility/snes-rename-manifest.
 is the rollback record: all 240 pairs with the archive member's SHA-256. 33 had a
 free DAT name and were renamed; the other 207 were byte-identical duplicates of an
 already `exact` archive, so they were retired to quarantine instead of overwritten.
-`apply_renames.py` reads the manifest, re-checks each member hash and is idempotent.
+`apply_renames.py` reads the manifest, re-checks each member hash and is
+idempotent. The set directory resolves from `--set`, then `UNKO_SNES_SET`, and
+otherwise the tool exits with a message naming both and the path recorded in the
+manifest. That recorded `set` is provenance, not authority: a resolved directory
+that differs from it is refused unless `--allow-set-mismatch` is passed, so a
+manifest cannot land on the wrong set by accident.
+
 The post-change scan is 3,624 exact / 0 renamed / 811 not_in_dat / 122 missing over
 4,435 archives; the 207 retired duplicates are why exact is 3,624 rather than
 3,831 (3,624 + 207), since they never added distinct exact names.
+
+### Restoring the renames
+
+`--restore` selects the inverse operation and, like the forward path, is a dry
+run unless `--apply` is given (`--restore` cannot be combined with `--check`):
+
+```sh
+python3 tools/snes-accuracy/apply_renames.py --set "$SET" --restore          # report
+python3 tools/snes-accuracy/apply_renames.py --set "$SET" --restore --apply  # do it
+```
+
+For a `rename` entry it moves `<new>.zip` back to the old name after checking
+the member SHA-256. For a `retire` entry it rebuilds the old archive as a
+one-member ZIP around the member of the correctly named archive (that member's
+SHA-256 is checked first) and writes it atomically in the set directory. Both
+refuse rather than overwrite an old name that holds different content, and a
+pair that is already restored reports `already`. Restore never reads or writes
+the quarantine.
+
+Restore guarantees the member bytes and their SHA-256, not the container bytes:
+the rebuilt ZIP will not be byte-identical to the archive that was retired (its
+compression, member metadata and central directory are not reproducible). The
+quarantine from the original apply is the fallback if a rebuild is ever wrong -
+it still holds the original container. `test_apply_renames.py` proves the round
+trip: apply then restore on a synthetic set returns the original names and
+member hashes.
 
 ## Release-region partition
 
