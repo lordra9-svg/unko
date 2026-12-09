@@ -18,9 +18,9 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Reclassified by unko-wins arbitration: **31**
 - Measured contents with the palette-index metric: **2644**
 - Below 100% by the relevant ares metric (unique contents): **97**
-- Ignored tagged dump rows below 100%: **1809**
+- Ignored tagged dump rows below 100%: **1806**
 - No measurement / oracle error: **36**
-- Ignored tagged dumps with errors: **29**
+- Ignored tagged dumps with errors: **32**
 - Total needing attention: **133**
 
 | Band | Games |
