@@ -57,6 +57,7 @@ must not be added to the repository.
 | xemu | Xbox | xemu-project/xemu | unverified | `xemu-0.8.139-x86_64.AppImage` | oracle | stub |
 | xenia-canary | Xbox 360 | xenia-canary/xenia-canary | unverified | `xenia_canary_linux.AppImage` | oracle | stub |
 | Cxbx-Reloaded | Xbox | Cxbx-Reloaded/Cxbx-Reloaded | GPL-2.0 | `Cxbx-Reloaded-CI-585c49a.zip` | oracle | stub |
+| xbased | Xbox | https://github.com/crazyriddler/xbased | GPL-3.0-or-later (LGPL-2.1+/BSD-3-Clause parts) | `xbased/` (tag `v1.3.1`, `726d76e0`) | oracle | stub |
 | melonDS | Nintendo DS | melonDS-emu/melonDS | unverified | `melonDS-x86_64.AppImage.zip` | oracle | stub |
 | mGBA | Game Boy Advance | mgba-emu/mgba | unverified | `mGBA-build-2026-11-18-appimage-x64-9186-9fcaa882f25de40258f9578480854e590db12699.appimage` | oracle | stub |
 | SameBoy | Game Boy, Game Boy Color | LIJI32/SameBoy | Expat (MIT) | `SameBoy-1.0.5.zip` | oracle | stub |
@@ -65,6 +66,17 @@ must not be added to the repository.
 | RyuSAK | Nintendo Switch | RyuSAK (Ryujinx-derived fork; upstream URL unverified) | unverified | `RyuSAK-linux-x64-1.6.2.zip` | oracle | stub |
 | MAME 0.289 | Arcade, multi-system | mamedev/mame | GPL-2.0-or-later | `mame-mame0289.zip` | peer | stub |
 | Shocora | Wii U | https://github.com/Thoughts-with-friends/shocora/ | unknown — verify upstream before use | not present locally | oracle (stub) | stub |
+
+### Xbox
+
+The Xbox rows are stubs. `xbased` is the one with a pinned checkout, and it is
+a behaviour reference for a future Xbox core only: it has **no headless capture
+path today**, so it cannot score frames until a capture harness is written. Its
+`frame` subcommand is Windows-only and opens the game's child window rather
+than dumping frames, `NC_PAD_SCRIPT` scripts input for "headless runs" but
+nothing writes their frames out, and the GUI's screenshots are JPEGs. It also
+needs an Xbox BIOS/MCPX image and game data, which the exclusion rule in the
+header above already covers.
 
 ### Shocora
 
@@ -89,8 +101,9 @@ These restate the repository contract in `AGENTS.md` and `CONTRIBUTING.md`; the
 contract there is authoritative if the two ever disagree.
 
 1. **GPL projects are behaviour/timing oracles only.** MesenCE, mednafen,
-   Dolphin, gopher64, MiSTer, openfpga, Cxbx-Reloaded, decaf-emu, KytyPS5, MAME,
-   RustyNES and AccuNES are GPL (or GPL-compatible only through copyleft).
+   Dolphin, gopher64, MiSTer, openfpga, Cxbx-Reloaded, xbased, decaf-emu,
+   KytyPS5, MAME, RustyNES and AccuNES are GPL (or GPL-compatible only through
+   copyleft).
    Their source must never be read, copied, translated, vendored or linked into
    Unko. They
    may be run as separate processes and compared black-box.
