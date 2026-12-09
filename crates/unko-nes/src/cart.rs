@@ -2120,6 +2120,16 @@ pub fn parse_header(bytes: &[u8]) -> Result<Header, CartError> {
         prg_ram_size = (ram_shift(bytes[10] & 0x0F) + ram_shift(bytes[10] >> 4)).max(0x2000);
         prg_nvram_size = ram_shift(bytes[10] >> 4);
     }
+    // A cartridge with no PRG-ROM is malformed, not runnable. Reject it here
+    // before any mapper is built: several boards index PRG with
+    // `% self.prg.len()` unguarded, and an empty buffer would divide by zero.
+    // This covers both the iNES `byte 4 = 0` form and a NES 2.0 size field
+    // (ordinary or exponent-multiplier) that resolves to zero.
+    if prg_size == 0 {
+        return Err(CartError::InvalidHeader {
+            reason: "no PRG-ROM",
+        });
+    }
     Ok(Header {
         mapper,
         submapper,
@@ -26983,6 +26993,11 @@ pub enum CartError {
     },
     /// Mapper not implemented yet.
     UnsupportedMapper(u16),
+    /// A header field failed a sanity check.
+    InvalidHeader {
+        /// Why the header was rejected.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for CartError {
@@ -26996,6 +27011,7 @@ impl fmt::Display for CartError {
                 )
             }
             Self::UnsupportedMapper(mapper) => write!(f, "mapper {mapper} is not implemented"),
+            Self::InvalidHeader { reason } => write!(f, "invalid ROM header: {reason}"),
         }
     }
 }
@@ -39058,6 +39074,63 @@ pub(crate) mod tests {
                     "mapper {mapper} at {address:04X}"
                 );
             }
+        }
+    }
+
+    /// A header that declares no PRG-ROM is malformed: `parse_header` rejects
+    /// it with `InvalidHeader` instead of building a cartridge with an empty
+    /// PRG buffer, which unguarded `% self.prg.len()` sites would divide by.
+    #[test]
+    fn zero_prg_rom_ines_header_is_rejected() {
+        let mut rom = vec![0u8; 16];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 0; // 0 * 16 KiB PRG-ROM.
+        rom[5] = 0;
+        let err = Cartridge::from_ines(&rom).unwrap_err();
+        assert!(matches!(&err, CartError::InvalidHeader { .. }), "{err:?}");
+        assert_eq!(err.to_string(), "invalid ROM header: no PRG-ROM");
+    }
+
+    /// The NES 2.0 size field is validated too. Byte 4 low nibble 0 with byte
+    /// 9 low nibble 0 resolves to zero through `nes2_size`, and takes the same
+    /// error rather than reaching a mapper.
+    #[test]
+    fn zero_prg_rom_nes2_header_is_rejected() {
+        let mut rom = vec![0u8; 16];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 0; // PRG-ROM count low 8 bits.
+        rom[5] = 0;
+        rom[6] = 0x10; // Mapper low nibble 1.
+        rom[7] = 0x08; // NES 2.0, no trainer, no battery.
+        rom[8] = 0x00; // Mapper high nibble 0, submapper 0.
+        rom[9] = 0x00; // PRG high nibble 0, CHR high nibble 0.
+        let err = Cartridge::from_ines(&rom).unwrap_err();
+        assert!(matches!(&err, CartError::InvalidHeader { .. }), "{err:?}");
+        assert_eq!(err.to_string(), "invalid ROM header: no PRG-ROM");
+    }
+
+    /// The guard lives in `parse_header`, ahead of the mapper dispatch: every
+    /// one of the 4,096 mapper IDs a NES 2.0 header can encode is rejected
+    /// with `InvalidHeader`, so no mapper constructor sees an empty PRG buffer.
+    /// This sweeps every arm the loader dispatches plus the unsupported
+    /// fallback; the mapper field cannot change the outcome because the guard
+    /// runs first. (The `high == 0x0F` exponent-multiplier form cannot produce
+    /// zero: its smallest result is one unit.)
+    #[test]
+    fn zero_prg_rom_is_rejected_for_every_mapper_id() {
+        for mapper in 0u16..=0x0FFF {
+            let mut rom = vec![0u8; 16];
+            rom[0..4].copy_from_slice(b"NES\x1a");
+            rom[4] = 0; // No PRG-ROM in the low count byte...
+            rom[6] = ((mapper & 0x000F) as u8) << 4;
+            rom[7] = 0x08 | (mapper & 0x00F0) as u8;
+            rom[8] = ((mapper >> 8) & 0x0F) as u8;
+            rom[9] = 0; // ...nor in the NES 2.0 high nibble.
+            let err = Cartridge::from_ines(&rom).unwrap_err();
+            assert!(
+                matches!(&err, CartError::InvalidHeader { .. }),
+                "mapper {mapper}: {err:?}"
+            );
         }
     }
 
