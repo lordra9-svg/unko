@@ -320,6 +320,46 @@ PR #687 (mapper 224) is the largest single win; after it, 319, 59, 196, 108 and
 558 are the next-largest groups. No mapper from the eight is present in
 upstream `e4401b7`, so none of these rows was silently promoted.
 
+### Cart divide-by-zero re-measure (2026-12-08)
+
+Commit **`729ae75b`** (on `main` `b439fac4`) fixes the zero-PRG-RAM divide by
+zero: a NES 2.0 image that declares no PRG-RAM leaves the `$6000-$7FFF` buffer
+empty, and 16 mapper arms indexed that empty buffer. The window now floats
+(reads 0, writes ignored) through `wram_byte()`/`wram_write()`. Mapper ids:
+19, 24, 26, 35, 83, 85, 90, 162, 177, 209, 210, 211, 215, 224, 240, 241.
+
+The seven rows in the pass above that recorded `error` with
+`attempt to calculate the remainder with a divisor of zero` were re-measured
+with the fixed release binary (md5 `36b60e83e1aca4affa8e6a5cb96fc4d1`, built
+from `b439fac4`; `check_run.py binary` reported it newer than the sources).
+They are six unique titles; Mortal Kombat 3 has two identical rows.
+
+| Title | video_pct | audio_pct | best_shift | geometry_pct | steady | best_geometry | geo_shift |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 2-in-1 - Shuang Wang Ji (Asia) (Pirate) | 100.0 | 66.6667 | -1 | 26.6667 | 14.4444 | 93.2773 | -1 |
+| Mortal Kombat 3 - Extra 60 (Taiwan) (En) (Pirate) (x2) | 100.0 | 68.3333 | 0 | 94.1667 | 100.0 | 94.1667 | 0 |
+| Sand Emperor (World) (Demo 5c) (NTSC) (Aftermarket) (Unl) | 100.0 | 23.3333 | +1 | 36.6667 | 23.3333 | 94.958 | +1 |
+| Sand Emperor (World) (Demo 5c) (PAL) (Aftermarket) (Unl) | 100.0 | 22.5 | 0 | 95.0 | 100.0 | 95.0 | 0 |
+| Sand Emperor (World) (Demo 5d9) (Aftermarket) (Unl) | 100.0 | 20.0 | 0 | 95.0 | 100.0 | 95.0 | 0 |
+| Super Aladdin - The Return of Jafar (Asia) (Ja) (Pirate) | 100.0 | 7.5 | -1 | 84.1667 | 87.7778 | 93.2773 | -1 |
+
+Every row scores `video_pct: 100.0`. The totals move from 604 errors / 6,497
+measured / 4,997 at exactly 100.0 / mean 96.5376 to **597 / 6,504 / 5,004 /
+96.5413**. The unko capture-failure bucket falls from 36 to 29 (28 truncated
+images plus 1 ROM over the 64 MiB limit), so the "7 divisor-zero panics" above
+are resolved.
+
+**The ares ledger does not contradict this.** `compatibility/accuracy-ares.jsonl`
+already lists the same seven SHA-256s as `status: ok`, but those rows are
+stale: the six NTSC rows carry `tested: 2026-11-26`, and the PAL row was
+re-measured at `tested: 2026-12-02` (commit `652a863f`, 00:23) - all before
+`fa17575c` (2026-12-02, 15:55) added `work_ram_for_image()`, which left the
+buffer empty. Both harnesses invoke the same `unko trace ... --no-state`;
+`rerun_index.py` only adds `--region pal|dendy` for non-NTSC rows. The ares
+pass would panic identically on the pre-fix code, so this is a fixed
+regression, not a harness-specific repro. The ares rows were not re-run here
+and stay stale until a separate ares re-measure.
+
 ## Primary NES oracle: ares
 
 The local ares capture build now emits a fourth trace field:
