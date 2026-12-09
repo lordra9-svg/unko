@@ -6,6 +6,11 @@ SNES counterpart to `docs/accuracy-divergences.md` and follows the charter in
 `docs/accuracy.md`.
 
 Current snapshot: **2026-11-25**, 65C816 + SPC700 + APU + S-DSP + PPU + DMA/HDMA + SuperFX + SA-1 + SDD1 + SPC7110 + CX4 + DSP-1/2/3/4 + OBC1 + MSU1.
+**Ledger correction 2026-12-09.** The 120-frame ledger had 254 contents (292 rows) measured on a canvas
+that did not match the claimed region: ares chose PAL from its mia fallback for 119 NTSC
+betas/protos/aftermarket images, 128 rows carried a stale `region` label, and 7 contents were interlaced
+and never scorable. The correction (no 100 -> below-100 regressions; 43 content / 10 blank-equal flips) is
+recorded in [`plans/snes-zero-triage.md`](plans/snes-zero-triage.md).
 
 ## Library sweep 2026-11-25
 
