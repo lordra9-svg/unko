@@ -2575,12 +2575,9 @@ impl Mapper for Mmc1 {
             if self.prg_ram_disabled() {
                 return 0xFF;
             }
-            let offset = usize::from(address - 0x6000);
-            return if self.battery || !self.prg_ram.is_empty() {
-                self.prg_ram[offset % self.prg_ram.len()]
-            } else {
-                0
-            };
+            // An unbacked window (the image declares no PRG-RAM, even with the
+            // battery bit set) reads 0; it must not divide by the empty buffer.
+            return wram_byte(&self.prg_ram, usize::from(address - 0x6000));
         }
         self.prg[self.prg_offset(address)]
     }
@@ -39075,6 +39072,52 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// The zero-PRG-RAM window is unbacked: a read returns 0 and a write is
+    /// ignored, with no divide-by-zero, for a NES 2.0 image that declares no
+    /// PRG-RAM (byte 10 = 0), with or without the battery bit.
+    fn assert_zero_prg_ram_window_is_unbacked(mapper: u16, battery: bool) {
+        let mut rom = nes2_image(mapper, 0, 0);
+        if battery {
+            rom[6] |= 0x02; // Battery set; byte 10 still declares no PRG-RAM.
+        }
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(
+            cart.work_ram(),
+            WorkRam::None,
+            "mapper {mapper} battery {battery}"
+        );
+        assert!(
+            cart.prg_ram().is_empty(),
+            "mapper {mapper} battery {battery}"
+        );
+        for address in [0x6000u16, 0x6007, 0x7000, 0x7FFF] {
+            assert_eq!(
+                cart.cpu_read(address),
+                0,
+                "mapper {mapper} battery {battery} at {address:04X}"
+            );
+            cart.cpu_write(address, 0x5A);
+            assert_eq!(
+                cart.cpu_read(address),
+                0,
+                "mapper {mapper} battery {battery} at {address:04X} after write"
+            );
+        }
+        assert!(
+            cart.prg_ram().is_empty(),
+            "mapper {mapper} battery {battery} after writes"
+        );
+    }
+
+    /// MMC1 (mapper 1) with the battery bit set but no declared PRG-RAM: the
+    /// window is unbacked, so a read of `$6000-$7FFF` is 0. The
+    /// `battery` flag used to take the indexing branch over an empty
+    /// `prg_ram` buffer and divide by zero.
+    #[test]
+    fn mmc1_battery_zero_prg_ram_reads_zero() {
+        assert_zero_prg_ram_window_is_unbacked(1, true);
     }
 
     /// A header that declares no PRG-ROM is malformed: `parse_header` rejects
