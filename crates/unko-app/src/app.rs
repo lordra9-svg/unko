@@ -1123,20 +1123,20 @@ impl App {
 
     fn menu(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("menu-bar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open ROM...").clicked() {
                         self.open_rom_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui.button("Set ROM folder...").clicked() {
                         self.tab = Tab::Paths;
                         self.settings_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui.button("Rescan library").clicked() {
                         self.scan();
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     ui.separator();
                     if ui.button("Exit").clicked() {
@@ -1152,14 +1152,14 @@ impl App {
                         if let Some(player) = &mut self.player {
                             player.toggle_pause();
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
                         self.stop_game();
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Reset"))
@@ -1168,7 +1168,7 @@ impl App {
                         if let Some(player) = &mut self.player {
                             player.reset();
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Frame advance (.)"))
@@ -1178,7 +1178,7 @@ impl App {
                             player.paused = true;
                             player.advance_frame(ctx);
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Rewind (Backspace)"))
@@ -1188,7 +1188,7 @@ impl App {
                             player.paused = true;
                             player.rewind_step(ctx);
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     ui.menu_button("Rewind buffer", |ui| {
                         for budget in [64, 128, 256] {
@@ -1252,7 +1252,7 @@ impl App {
                                     if let Some(player) = &mut self.player {
                                         player.insert_disk_side(Some(side));
                                     }
-                                    ui.close_menu();
+                                    ui.close_kind(egui::UiKind::Menu);
                                 }
                             }
                         });
@@ -1280,7 +1280,7 @@ impl App {
                                     Err(err) => self.set_status(format!("Movie: {err}")),
                                 }
                             }
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                         if ui
                             .add_enabled(recording, egui::Button::new("Stop recording"))
@@ -1301,7 +1301,7 @@ impl App {
                                     Err(err) => self.set_status(format!("Movie: {err}")),
                                 }
                             }
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                         ui.separator();
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1340,7 +1340,7 @@ impl App {
                                     Err(err) => self.set_status(format!("Movie: {err}")),
                                 }
                             }
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                         if ui
                             .add_enabled(playing, egui::Button::new("Stop playback"))
@@ -1349,7 +1349,7 @@ impl App {
                             if let Some(player) = &mut self.player {
                                 player.stop_movie_playback();
                             }
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                     });
                     ui.menu_button("Speed", |ui| {
@@ -1380,7 +1380,7 @@ impl App {
                             let slot = player.slot;
                             player.save_state(slot);
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Load state (F8)"))
@@ -1390,7 +1390,7 @@ impl App {
                             let slot = player.slot;
                             player.load_state(slot);
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     let thumbs: Vec<Option<Vec<u8>>> = (0..10u8)
                         .map(|slot| self.player.as_ref().and_then(|p| p.thumbnail(slot)))
@@ -1429,7 +1429,7 @@ impl App {
                                     if let Some(player) = &mut self.player {
                                         player.slot = slot;
                                     }
-                                    ui.close_menu();
+                                    ui.close_kind(egui::UiKind::Menu);
                                 }
                             });
                         }
@@ -1439,7 +1439,7 @@ impl App {
                         .clicked()
                     {
                         self.slot_manager_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     ui.separator();
                     if ui
@@ -1449,7 +1449,7 @@ impl App {
                         if let Some(player) = &mut self.player {
                             player.debug.open = true;
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Step instruction (F10)"))
@@ -1458,7 +1458,7 @@ impl App {
                         if let Some(player) = &mut self.player {
                             player.apply_debug(Action::StepInstruction, ctx);
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Step frame (F9)"))
@@ -1467,7 +1467,7 @@ impl App {
                         if let Some(player) = &mut self.player {
                             player.apply_debug(Action::StepFrame, ctx);
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     ui.separator();
                     if ui
@@ -1477,12 +1477,12 @@ impl App {
                         if let Some(player) = &mut self.player {
                             player.screenshot();
                         }
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui.button("Fullscreen (F11)").clicked() {
                         self.fullscreen = !self.fullscreen;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                 });
                 ui.menu_button("View", |ui| {
@@ -1491,14 +1491,14 @@ impl App {
                         .clicked()
                     {
                         self.settings.grid_view = false;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .selectable_label(self.settings.grid_view, "Grid")
                         .clicked()
                     {
                         self.settings.grid_view = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     ui.separator();
                     if ui
@@ -1510,7 +1510,7 @@ impl App {
                     if ui.button("Fullscreen (F11)").clicked() {
                         self.fullscreen = !self.fullscreen;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                 });
                 ui.menu_button("Tools", |ui| {
@@ -1524,30 +1524,30 @@ impl App {
                         if ui.button(tab.label()).clicked() {
                             self.tab = tab;
                             self.settings_open = true;
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                     }
                     if ui.button("Devices").clicked() {
                         self.devices_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui.button("ROM Manager…").clicked() {
                         self.rom_manager.request_focus();
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(self.player.is_some(), egui::Button::new("NetPlay…"))
                         .clicked()
                     {
                         self.netplay_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(self.player.is_some(), egui::Button::new("Cheats"))
                         .clicked()
                     {
                         self.cheats_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
                         .add_enabled(
@@ -1557,7 +1557,7 @@ impl App {
                         .clicked()
                     {
                         self.game_props_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     ui.separator();
                     ui.menu_button("Recording", |ui| {
@@ -1572,7 +1572,7 @@ impl App {
                                 png: false,
                                 gif: false,
                             });
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                         if ui
                             .add_enabled(
@@ -1586,7 +1586,7 @@ impl App {
                                 png: true,
                                 gif: false,
                             });
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                         if ui
                             .add_enabled(has_game && !recording, egui::Button::new("Record GIF"))
@@ -1597,7 +1597,7 @@ impl App {
                                 png: false,
                                 gif: true,
                             });
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                         if ui
                             .add_enabled(
@@ -1611,7 +1611,7 @@ impl App {
                                 png: true,
                                 gif: true,
                             });
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                         ui.separator();
                         if ui
@@ -1623,19 +1623,19 @@ impl App {
                                 player.stop_recording();
                                 self.set_status(format!("Recording stopped after {frames} frames"));
                             }
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                     });
                     ui.separator();
                     if ui.button("Settings...").clicked() {
                         self.settings_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About Unko").clicked() {
                         self.about_open = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1967,11 +1967,11 @@ impl App {
                     response.context_menu(|ui| {
                         if ui.button("Play").clicked() {
                             self.pending_play = Some(entry.clone());
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                         if ui.button("Copy path").clicked() {
                             ui.ctx().copy_text(entry.source.display_path());
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                     });
 
@@ -2045,7 +2045,7 @@ impl App {
                         response.context_menu(|ui| {
                             if ui.button("Play").clicked() {
                                 self.pending_play = Some(entry.clone());
-                                ui.close_menu();
+                                ui.close_kind(egui::UiKind::Menu);
                             }
                         });
                         let bg = if selected {

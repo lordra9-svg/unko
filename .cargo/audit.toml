@@ -22,7 +22,7 @@ ignore = [
     # wgpu/metal on macOS; cannot be dropped until those crates move off it.
     "RUSTSEC-2024-0436",
     # ttf-parser is unmaintained (RUSTSEC-2026-0192). Reachable through
-    # egui 0.31.1 -> ab_glyph; it clears only with an egui/eframe upgrade,
-    # which is tracked separately.
+    # egui 0.33.3 -> epaint -> ab_glyph; it clears only when egui moves off
+    # ab_glyph (tracked with the remaining eframe bumps).
     "RUSTSEC-2026-0192",
 ]
