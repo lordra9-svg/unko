@@ -612,3 +612,280 @@ UNKO_MANIFEST="$WORK/mismatch.jsonl" UNKO_ACC_LEDGER="$WORK/corrected.jsonl" \
 Only the 292 mismatched rows were rewritten. All 4,140 rows outside the population are byte-identical
 (`git diff --numstat`: 292 insertions / 292 deletions; 0 stale score changes; 0 100 -> below-100
 regressions).
+
+
+## SNES region partition + USA pass: 10 content agreements, 15 blank-equal, 54 still below 100 (2026-12-09)
+
+The SNES below-100 backlog was partitioned by release region so the same pass
+can be repeated per region. **USA was worked first**; Japan, Europe, World,
+Germany, France, Spain and Australia are untouched in this change.
+
+### Partition
+
+`tools/snes-accuracy/regions.py` is the reusable partition step. It reads the
+committed ledger, keeps `status: "ok"` rows with a numeric `video_pct < 100`,
+collapses byte-identical SHA-256 rows to one content (an eligible row wins, then
+the lowest score), and applies the NES scan's `IGNORED` policy from
+`tools/ares-nes-accuracy/build_shortfall.py` (unlicensed, pirate, beta, BIOS,
+aftermarket, prototype, demo). `test_regions.py` asserts the copied regex is
+identical to `build_shortfall.py`, so the two scans cannot drift silently.
+
+The partition key is the **No-Intro release tag** in the title, not the header
+country. The header country is a video-timing field with no "World"; of the 106
+measured below-100 contents that carry a recorded country it disagrees with the
+release tag on 15, and 69 of the 80 USA eligible contents have no header country
+in the ledger at all. The table below is exactly the owner's 2026-12-09 count,
+which only the title tag reproduces. The header country is still decoded by
+`region.py` (reused, not reimplemented) for the **video** region and the ares
+pin; the title tag is its fallback only when the header is missing or
+"Unknown". All 80 USA contents are NTSC.
+
+| region | below 100 (unique) | eligible | ignored |
+| --- | ---: | ---: | ---: |
+| Japan | 174 | 163 | 11 |
+| USA | 131 | 80 | 51 |
+| Europe | 71 | 52 | 19 |
+| World | 50 | 14 | 36 |
+| Australia | 1 | 1 | 0 |
+| Germany | 3 | 3 | 0 |
+| France | 3 | 3 | 0 |
+| Spain | 2 | 2 | 0 |
+| **total** | **435** | **318** | **117** |
+
+### Method
+
+- 80 USA eligible contents, one ledger row each, all resolved from the No-Intro
+  set with no missing ROM.
+- 400 frames on both engines at the same frame index, no scripted input, with
+  `ARES_REGION` pinned from the header and the 564x242 canvas guard active.
+- 8 sharded workers; **80/80 captures `status: "ok"`, 0 errors**.
+- Only those 80 ledger rows were rewritten (`video_pct`, `audio_pct`, `frames`,
+  `tested`, `status`, `uniform`/`uniform_note`). A pre/post JSON row diff shows
+  **80 changed rows, all and only the USA eligible set; 4,352 rows byte-identical;
+  0 rows regressed from 100; 0 new errors**. Other regions' below-100 counts are
+  unchanged.
+
+### Classification at 400 frames
+
+| class | definition | contents |
+| --- | --- | ---: |
+| content-agreement | 100.000, `uniform: no` | **10** |
+| blank-equal | 100.000, `uniform: equal` | **15** |
+| blank-differing | `video_pct: null`, `uniform: excluded` | 1 |
+| real-difference | numeric below 100, both sides rendering (`uniform: no`) | 34 |
+| one-side-blank | numeric below 100, one side blank (`uniform: mixed`) | 20 |
+| error | no successful capture | 0 |
+
+**The number that actually recovered is 10; 15 more merely became blank-equal.**
+The blank-differing row is unscored, not recovered. Below-100 USA contents:
+**131 -> 105** (the 26 that left are 10 + 15 + 1); eligible **80 -> 54**.
+Whole-ledger below-100 unique contents: **435 -> 409**.
+
+Content agreement, all 10:
+
+| 120 (old) | 400 | title |
+| ---: | ---: | --- |
+| 99.956 | 100.000 | Ballz 3D - Fighting at Its Ballziest (USA) |
+| 98.717 | 100.000 | Operation Logic Bomb - The Ultimate Search & Destroy (USA) |
+| 98.669 | 100.000 | Tecmo Super NBA Basketball (USA) (SNS-NA) |
+| 98.669 | 100.000 | Tecmo Super NBA Basketball (USA) (SNS-XM) |
+| 90.726 | 100.000 | NBA Showdown (USA) |
+| 46.350 | 100.000 | Stone Protectors (USA) |
+| 8.613 | 100.000 | Irem Skins Game, The (USA) |
+| 8.613 | 100.000 | Irem Skins Game, The (USA) (Arcade) |
+| 3.054 | 100.000 | Rocketeer, The (USA) |
+| 1.454 | 100.000 | Krusty's Super Fun House (USA) |
+
+### The 36 rows still blank at 400
+
+Uniformity was re-checked per side over exactly the pixels `run.py` compares
+(unko 256x224; ares crop x0=26, y0=9, sx=2). For unko, "first render" is the
+first frame on a 10-frame grid (then 2-frame) whose RGB values are not all
+equal; ares' window is exact from `frame.raw.idxseq`. Sampling at 10-frame
+intervals cannot rule out a sub-100 ms flash, but it does rule out a permanent
+blank.
+
+| title | 120 (old) | 400 | class | unko first render | ares render window | at 400 |
+| --- | ---: | ---: | --- | --- | --- | --- |
+| Natsume Championship Wrestling (USA) | 92.557 | null | blank-differing | 70 | 67-306 | unko blank, ares blank |
+| Brain Lord (USA) | 99.702 | 100.000 | blank-equal | 105 | 105-285 | unko blank, ares blank |
+| Combatribes, The (USA) | 96.271 | 100.000 | blank-equal | 70 | 65-298 | unko blank, ares blank |
+| Earth Defense Force (USA) | 6.046 | 100.000 | blank-equal | none (10f grid) | 117-334 | unko blank, ares blank |
+| Earth Defense Force (USA, Europe) (Switch Online) | 6.046 | 100.000 | blank-equal | none (10f grid) | 117-334 | unko blank, ares blank |
+| Head-On Soccer (USA) | 96.739 | 100.000 | blank-equal | 20 | 17-382 | unko blank, ares blank |
+| Michael Andretti's Indy Car Challenge (USA) | 0.000 | 100.000 | blank-equal | none (10f grid) | 101-384 | unko blank, ares blank |
+| Michael Andretti's Indy Car Challenge (USA) (Sample) | 0.000 | 100.000 | blank-equal | none (10f grid) | 101-384 | unko blank, ares blank |
+| Nosferatu (USA) | 99.503 | 100.000 | blank-equal | none (10f grid) | 98-366 | unko blank, ares blank |
+| Secret of Evermore (USA) | 95.864 | 100.000 | blank-equal | 70 | 70-321 | unko blank, ares blank |
+| Sterling Sharpe - End 2 End (USA) | 98.330 | 100.000 | blank-equal | 110 | 106-327 | unko blank, ares blank |
+| Super Bases Loaded (USA) | 98.333 | 100.000 | blank-equal | 105 | 100-387 | unko blank, ares blank |
+| Tetris Attack (USA) (En,Ja) | 99.402 | 100.000 | blank-equal | 100 | 100-337 | unko blank, ares blank |
+| Top Gear 3000 (USA) | 84.056 | 100.000 | blank-equal | none (10f grid) | 62-296 | unko blank, ares blank |
+| True Golf Classics - Wicked 18 (USA) | 1.597 | 100.000 | blank-equal | 100 | 99-382 | unko blank, ares blank |
+| Ultima - The False Prophet (USA) | 96.570 | 100.000 | blank-equal | none (10f grid) | 112-381 | unko blank, ares blank |
+| Doom (USA) | 89.172 | 91.912 | one-side-blank | none (10f grid) | 5-399 | unko blank, ares content |
+| Jungle Book, The (USA) | 90.309 | 90.309 | one-side-blank | none (10f grid) | 51-399 | unko blank, ares content |
+| Madden NFL 96 (USA) | 87.558 | 84.576 | one-side-blank | 85 | 98-399 | unko blank, ares content |
+| Madden NFL 96 (USA) (Sample) | 87.558 | 84.576 | one-side-blank | 85 | 98-399 | unko blank, ares content |
+| Mighty Max (USA) (Auto Demo) | 5.333 | 5.397 | one-side-blank | none (10f grid) | 76-399 | unko blank, ares content |
+| NHL 95 (USA) | 0.000 | 1.357 | one-side-blank | none (10f grid) | 111-399 | unko blank, ares content |
+| NHL 96 (USA) | 0.000 | 1.376 | one-side-blank | none (10f grid) | 113-399 | unko blank, ares content |
+| NHL 97 (USA) | 0.000 | 1.376 | one-side-blank | none (10f grid) | 113-399 | unko blank, ares content |
+| NHL 97 (USA) (Rev 1) | 0.000 | 1.376 | one-side-blank | none (10f grid) | 113-399 | unko blank, ares content |
+| PowerFest 94 (USA) (Competition Cart, 10k points) | 72.189 | 71.402 | one-side-blank | none (10f grid) | 99-399 | unko blank, ares content |
+| PowerFest 94 (USA) (Competition Cart, 1m points) | 72.189 | 71.402 | one-side-blank | none (10f grid) | 99-399 | unko blank, ares content |
+| Romance of the Three Kingdoms II (USA) | 96.600 | 98.314 | one-side-blank | none (10f grid) | 94-399 | unko blank, ares content |
+| Secret of Mana (USA) | 99.135 | 99.135 | one-side-blank | none (10f grid) | 25-399 | unko blank, ares content |
+| Secret of Mana (USA) (Virtual Console) | 99.135 | 99.135 | one-side-blank | none (10f grid) | 25-399 | unko blank, ares content |
+| Spider-Man (USA) | 67.336 | 68.438 | one-side-blank | none (10f grid) | 47-399 | unko blank, ares content |
+| Stunt Race FX (USA) (Rev 1) | 99.091 | 0.673 | one-side-blank | none (10f grid) | 75-399 | unko blank, ares content |
+| Super Goal! 2 (USA) | 0.417 | 0.417 | one-side-blank | renders at 400 | 15-359 | unko content, ares blank |
+| Super Mario World 2 - Yoshi's Island (USA) | 99.475 | 50.164 | one-side-blank | none (10f grid) | 77-399 | unko blank, ares content |
+| Super Mario World 2 - Yoshi's Island (USA) (Rev 1) | 99.475 | 50.164 | one-side-blank | none (10f grid) | 77-399 | unko blank, ares content |
+| Young Merlin (USA) | 69.252 | 22.020 | one-side-blank | none (10f grid) | 101-399 | unko blank, ares content |
+
+**Blank-equal is not the same as parity.** Seven of the 15 blank-equal rows are
+blank *only because 400 frames lands after both engines' or ares' render
+window*: unko never produced a non-blank frame at any 10-frame sample, while
+ares rendered at frames 62-384 (Earth Defense Force x2, Michael Andretti x2,
+Nosferatu, Top Gear 3000, Ultima). Their old scores (0.000, 6.046, 84.056,
+96.570, 99.503) were measuring that one-side blank. Eight more blank-equal rows
+(unko first render 20-110) rendered on both sides and then returned to black.
+The one blank-differing row rendered on both sides, then showed the same blank
+with different colours at 400.
+
+For the 19 unko-blank rows, 17 never showed content on unko at a 10-frame
+sample while ares was still rendering at 399; Madden NFL 96 (and its Sample
+duplicate) rendered at frame 85 and then went blank. Super Goal! 2 is the
+opposite: unko renders at 400 while ares rendered 15-359 and then went blank.
+
+### Rows whose score got worse
+
+None regressed **from 100** (none of the 80 was at 100 before). Of the 79
+scored rows, 45 improved, 25 declined, 9 kept the same value, and 1 became null.
+The declines are single-frame snapshot effects: the 120-frame row compared an
+earlier, often static screen; the 400-frame row lands on a different state, and
+for 10 of the 25 one side is blank at 400. The largest declines are Stunt Race
+FX 99.091 -> 0.673 (unko blank), Pocky & Rocky 93.379 -> 0.893 (both render, the
+animated scene differs), Rampart 99.167 -> 39.777, Nigel Mansell 91.510 ->
+40.653 and Yoshi's Island 99.475 -> 50.164 (unko blank). The full 25 are below.
+
+| 120 (old) | 400 | class | title |
+| ---: | ---: | --- | --- |
+| 99.091 | 0.673 | one-side-blank | Stunt Race FX (USA) (Rev 1) |
+| 93.379 | 0.893 | real-difference | Pocky & Rocky (USA) |
+| 99.167 | 39.777 | real-difference | Rampart (USA) |
+| 91.510 | 40.653 | real-difference | Nigel Mansell's World Championship Racing (USA) |
+| 99.475 | 50.164 | one-side-blank | Super Mario World 2 - Yoshi's Island (USA) |
+| 99.475 | 50.164 | one-side-blank | Super Mario World 2 - Yoshi's Island (USA) (Rev 1) |
+| 69.252 | 22.020 | one-side-blank | Young Merlin (USA) |
+| 96.029 | 52.656 | real-difference | Tetris & Dr. Mario (USA) |
+| 96.309 | 65.542 | real-difference | Pagemaster, The (USA) |
+| 97.393 | 76.842 | real-difference | Power Rangers Zeo - Battle Racers (USA) |
+| 63.049 | 54.241 | real-difference | Super Tennis (USA) |
+| 63.049 | 54.241 | real-difference | Super Tennis (USA) (Arcade) |
+| 98.013 | 93.729 | real-difference | Rendering Ranger R2 (USA) (Limited Run Games) |
+| 98.441 | 94.639 | real-difference | BlaZeon - The Bio-Cyborg Challenge (USA) |
+| 99.618 | 95.888 | real-difference | Mighty Morphin Power Rangers - The Fighting Edition (USA) |
+| 87.558 | 84.576 | one-side-blank | Madden NFL 96 (USA) |
+| 87.558 | 84.576 | one-side-blank | Madden NFL 96 (USA) (Sample) |
+| 95.729 | 92.839 | real-difference | Hunt for Red October, The (USA) |
+| 95.729 | 92.839 | real-difference | Tom and Jerry (USA) |
+| 99.974 | 97.552 | real-difference | Sonic Blast Man II (USA) |
+| 99.969 | 97.552 | real-difference | Sonic Blast Man (USA) |
+| 91.652 | 89.805 | real-difference | Pitfall - The Mayan Adventure (USA) |
+| 72.189 | 71.402 | one-side-blank | PowerFest 94 (USA) (Competition Cart, 10k points) |
+| 72.189 | 71.402 | one-side-blank | PowerFest 94 (USA) (Competition Cart, 1m points) |
+| 94.700 | 94.575 | real-difference | Chessmaster, The (USA) |
+
+`audio_pct` also declined for 29 of the 80. `diff-audio-raw.py` compares the
+whole captured stream, so a 400-frame run is 3.3x longer and any DSP phase
+difference accumulates; this is a capture-length property, not evidence of an
+audio regression. Audio improved for 16 rows and was unchanged for 35.
+
+### USA rows still below 100 (next-pass worklist, 54)
+
+All 54 are eligible; 34 render on both sides (`uniform: no`), 20 are
+one-side-blank (`uniform: mixed`).
+
+| score | title |
+| ---: | --- |
+| 99.721 | Emmitt Smith Football (USA) |
+| 99.677 | True Golf Classics - Waialae Country Club (USA) |
+| 99.167 | Goal! (USA) |
+| 99.135 | Secret of Mana (USA) |
+| 99.135 | Secret of Mana (USA) (Virtual Console) |
+| 98.622 | Peace Keepers, The (USA) |
+| 98.314 | Romance of the Three Kingdoms II (USA) |
+| 97.552 | Sonic Blast Man (USA) |
+| 97.552 | Sonic Blast Man II (USA) |
+| 97.271 | Uncharted Waters (USA) |
+| 97.257 | Lord of Darkness (USA) |
+| 97.064 | Ys III - Wanderers from Ys (USA) |
+| 96.654 | Mecarobot Golf (USA) |
+| 95.888 | Mighty Morphin Power Rangers - The Fighting Edition (USA) |
+| 94.639 | BlaZeon - The Bio-Cyborg Challenge (USA) |
+| 94.575 | Chessmaster, The (USA) |
+| 93.729 | Rendering Ranger R2 (USA) (Limited Run Games) |
+| 92.839 | Hunt for Red October, The (USA) |
+| 92.839 | Tom and Jerry (USA) |
+| 91.912 | Doom (USA) |
+| 91.229 | NTF 2.5 Test Cartridge (USA) (Rev A) |
+| 90.309 | Jungle Book, The (USA) |
+| 89.997 | Mega Man X2 (USA) |
+| 89.997 | Mega Man X3 (USA) |
+| 89.805 | Pitfall - The Mayan Adventure (USA) |
+| 84.576 | Madden NFL 96 (USA) |
+| 84.576 | Madden NFL 96 (USA) (Sample) |
+| 78.782 | Taz-Mania (USA) |
+| 78.782 | Taz-Mania (USA) (Rev 1) |
+| 77.651 | Football Fury (USA) |
+| 76.842 | Power Rangers Zeo - Battle Racers (USA) |
+| 71.402 | PowerFest 94 (USA) (Competition Cart, 10k points) |
+| 71.402 | PowerFest 94 (USA) (Competition Cart, 1m points) |
+| 68.438 | Spider-Man (USA) |
+| 65.542 | Pagemaster, The (USA) |
+| 63.396 | Metal Marines (USA) |
+| 54.241 | Super Tennis (USA) |
+| 54.241 | Super Tennis (USA) (Arcade) |
+| 52.656 | Tetris & Dr. Mario (USA) |
+| 50.164 | Super Mario World 2 - Yoshi's Island (USA) |
+| 50.164 | Super Mario World 2 - Yoshi's Island (USA) (Rev 1) |
+| 42.320 | Noughts & Crosses (USA) (Possible Proto) (Nintendo Gateway System) |
+| 40.653 | Nigel Mansell's World Championship Racing (USA) |
+| 39.777 | Rampart (USA) |
+| 22.020 | Young Merlin (USA) |
+| 5.397 | Mighty Max (USA) (Auto Demo) |
+| 1.376 | NHL 96 (USA) |
+| 1.376 | NHL 97 (USA) |
+| 1.376 | NHL 97 (USA) (Rev 1) |
+| 1.357 | NHL 95 (USA) |
+| 0.893 | Pocky & Rocky (USA) |
+| 0.673 | Stunt Race FX (USA) (Rev 1) |
+| 0.417 | Super Goal! 2 (USA) |
+| 0.000 | EarthBound (USA) |
+
+Separately, the 7 blank-equal rows whose unko side never rendered while ares
+did (Earth Defense Force x2, Michael Andretti x2, Nosferatu, Top Gear 3000,
+Ultima) are no longer below 100 but are still unko rendering failures. Do not
+treat them as fixed.
+
+### Reproduce
+
+```sh
+# partition table + the USA worklist
+python3 tools/snes-accuracy/regions.py --report
+python3 tools/snes-accuracy/regions.py --region USA --write-worklist "$WORK/usa.jsonl"
+
+# 400-frame pass (8 shards, no input, region pinned by run.py)
+python3 tools/snes-accuracy/stratified.py run \
+  --sample "$WORK/usa.jsonl" --workdir "$WORK/campaign" \
+  --workers 8 --frames 400 --schedules plain
+python3 tools/snes-accuracy/stratified.py merge \
+  --sample "$WORK/usa.jsonl" --workdir "$WORK/campaign" --schedule plain \
+  --out "$WORK/usa-merged.jsonl" --detail
+python3 tools/snes-accuracy/stratified.py apply \
+  --ledger compatibility/accuracy-snes.jsonl --results "$WORK/usa-merged.jsonl" --dry-run
+```
+
+`$WORK` on `/var/home` or `/var/tmp`, not `/tmp`.
