@@ -90,6 +90,13 @@ RELEASE_REGIONS = (
     "Hong Kong",
     "Taiwan",
     "Russia",
+    # Added 2026-12-09 from the DAT scan: Peru is a tag in the 2026.11.14 DAT
+    # (nine Peruvian pirate dumps); Scandinavia and Latin America are No-Intro
+    # tags the ledger has used. Without these, a correctly named archive lands
+    # in Unknown.
+    "Peru",
+    "Scandinavia",
+    "Latin America",
 )
 UNKNOWN_REGION = "Unknown"
 
@@ -112,6 +119,8 @@ PAL_TITLE_REGIONS = frozenset(
         "Norway",
         "China",
         "Russia",
+        # Scandinavia is PAL; Peru and Latin America are NTSC.
+        "Scandinavia",
     }
 )
 

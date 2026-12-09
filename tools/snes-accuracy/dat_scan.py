@@ -400,10 +400,9 @@ def classify_records(records, index: DatIndex):
 def region_label(tag_region: str, dat_region: str) -> str:
     """Render a region, naming the DAT's region field when the tag has none.
 
-    ``regions.RELEASE_REGIONS`` is the campaign's partition key and has no
-    entry for Peru, Scandinavia or Latin America, so a correctly named archive
-    can still land in ``Unknown``. Printing the DAT field next to it keeps the
-    truth visible without pretending the partition knows the region.
+    ``regions.RELEASE_REGIONS`` is the campaign's partition key. A DAT tag it
+    does not know still lands in ``Unknown``; printing the DAT field next to it
+    keeps the truth visible without pretending the partition knows the region.
     """
     if tag_region != "Unknown" or not dat_region:
         return tag_region

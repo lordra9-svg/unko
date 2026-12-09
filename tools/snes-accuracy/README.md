@@ -73,6 +73,15 @@ the set. The DAT path, version and SHA-256 are recorded in the report so a later
 scan can tell whether the DAT moved. The 2026-12-09 scan is in
 `docs/plans/snes-zero-triage.md`.
 
+The 2026-12-09 alignment applied that scan. `compatibility/snes-rename-manifest.json`
+is the rollback record: all 240 pairs with the archive member's SHA-256. 33 had a
+free DAT name and were renamed; the other 207 were byte-identical duplicates of an
+already `exact` archive, so they were retired to quarantine instead of overwritten.
+`apply_renames.py` reads the manifest, re-checks each member hash and is idempotent.
+The post-change scan is 3,624 exact / 0 renamed / 811 not_in_dat / 122 missing over
+4,435 archives; the 207 retired duplicates are why exact is 3,624 rather than
+3,831 (3,624 + 207), since they never added distinct exact names.
+
 ## Release-region partition
 
 `regions.py` partitions the committed below-100 population by No-Intro release
