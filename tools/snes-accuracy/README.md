@@ -51,6 +51,28 @@ NTSC header. After the capture the harness checks `frame.raw` is exactly
 564x242 (NTSC) or 564x288 (PAL) and refuses to score a mismatched canvas. A
 future 600-frame pass can deepen the same ledger.
 
+## DAT validation
+
+The set and the ledger are checked against the No-Intro DAT (clrmamepro text, not
+XML) by `dat_scan.py`. It hashes every archive's single member once (size, CRC32,
+MD5, SHA1, SHA256), classifies each against the DAT's `rom ( name ... )` identity,
+and cross-checks the ledger's `sha256` and `title`.
+
+```sh
+python3 tools/snes-accuracy/dat_scan.py scan --out "$WORK/scan.json" --shard 0/4  # 1/4..3/4 too
+python3 tools/snes-accuracy/dat_scan.py report --results "$WORK"/scan-*.json \
+  --json-out "$WORK/report.json" --ledger compatibility/accuracy-snes.jsonl
+```
+
+`exact` means the SHA1 matches and the ZIP name is the DAT ROM name; `renamed`
+means the content is in the DAT under a different name (a mislabelled archive,
+which can move a game between release regions); `not_in_dat` means no SHA1
+match. The report lists renamed archives with their region implication, DAT
+entries with no local ZIP, and ledger rows whose SHA-256 or title does not match
+the set. The DAT path, version and SHA-256 are recorded in the report so a later
+scan can tell whether the DAT moved. The 2026-12-09 scan is in
+`docs/plans/snes-zero-triage.md`.
+
 ## Release-region partition
 
 `regions.py` partitions the committed below-100 population by No-Intro release

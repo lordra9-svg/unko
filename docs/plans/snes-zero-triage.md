@@ -889,3 +889,599 @@ python3 tools/snes-accuracy/stratified.py apply \
 ```
 
 `$WORK` on `/var/home` or `/var/tmp`, not `/tmp`.
+
+## SNES DAT scan: the set and the ledger, checked against No-Intro 2026.11.14 (2026-12-09)
+
+The campaign partitions games by the No-Intro region tag in the title, and every ledger
+row's SHA-256 came from a ZIP member, but neither had been checked against the
+authoritative DAT. A mislabelled archive would silently move a game into the wrong
+region. `tools/snes-accuracy/dat_scan.py` now hashes every archive once and classifies
+it; this note records what the first full scan found.
+
+**DAT provenance.** `/var/home/Lordra/.cache/no-intro/snes-metadat.dat`, extracted from
+`https://github.com/libretro/libretro-database` `metadat/no-intro/`.
+
+```
+name      Nintendo - Super Nintendo Entertainment System
+version   2026.11.14
+sha256    c46a41df05343c66c0a4d40cb13570ea9806a8539318667656fcbc835ae1c568
+bytes     880732
+entries   3746 rom entries (3,746 distinct SHA-1)
+```
+
+The SHA-256 above is the pin: a later scan that sees a different one is looking at a
+different DAT and its counts are not comparable.
+
+**Method.** The DAT is clrmamepro text, not XML, so it is tokenized and parsed directly
+(`parse_dat`; quoted strings, parentheses and decimal/hex numbers all handled). Every
+ZIP's single member is read once and hashed for size, CRC32, MD5, SHA1 and SHA256; the
+SHA1 is looked up in the DAT. `exact` means the SHA1 matches and the ZIP stem equals the
+DAT *ROM* name stem (the per-file identity - the `game` name is not unique and drops
+tags), `renamed` means the SHA1 matches under a different name, `not_in_dat` means no
+SHA1 match. Hashing and classification are separate: the scan writes JSON, the report
+classifies from it, so the set is read exactly once.
+
+```sh
+# 8 shards, ~10 GB of reads; $WORK on /var, never /tmp
+mkdir -p "$WORK/datscan"
+for i in 0 1 2 3 4 5 6 7; do
+  nice -n 19 env TMPDIR=/var/tmp python3 tools/snes-accuracy/dat_scan.py scan \
+    --out "$WORK/datscan/scan-$i.json" --shard $i/8 &
+done; wait
+python3 tools/snes-accuracy/dat_scan.py report \
+  --results "$WORK"/datscan/scan-*.json --json-out "$WORK/datscan/report.json"
+
+# tests
+python3 -m unittest discover -s tools/snes-accuracy -p 'test_*.py'
+```
+
+## Counts
+
+| class | archives |
+|---|---:|
+| scanned (all 4,642 ZIPs, 0 unreadable) | 4642 |
+| `exact` | 3591 |
+| `renamed` | 240 (5 case-only, 46 change region) |
+| `not_in_dat` | 811 |
+| DAT entries with no local ZIP | 122 |
+
+3,831 archives match 3,624 distinct DAT entries by SHA1 (the extra 207 share content
+with another archive); those 3,624 plus the 122 missing account for all 3,746 entries.
+The set itself holds 4221 unique contents under 4,642 names. The 240 renamed
+archives are the defect this scan was for, but 194 only change non-region tags
+(`(Proto)` date dropped, `(Wii)` -> `(Virtual Console)`, name respelling). **46 move
+region** and are listed first below.
+
+## Region moves among the renamed archives (46)
+
+| archive name (wrong tag) | DAT name (true tag) | region |
+|---|---|---|
+| Bananas de Pijamas (USA) (Pirate).zip | Bananas de Pijamas (Peru) (En) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Cool World (Spain) (En).zip | Cool World (Europe) | Spain -> Europe |
+| Copa Libertadores 3 (USA) (Es) (Pirate).zip | Copa Libertadores 3 (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| DSP1 Tech Demo (USA) (Tech Demo).zip | DSP1 Tech Demo (World) (Tech Demo) | USA -> World |
+| Descentralizado 1993 (USA) (Pirate).zip | Descentralizado 1993 (Peru) (Ja) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Firemen, The (Europe) (Beta).zip | Firemen, The (USA) (Proto) | Europe -> USA |
+| Fork Parker's Crunch Out (World) (Aftermarket) (Unl).zip | Fork Parker's Crunch Out (USA) (Aftermarket) (Unl) | World -> USA |
+| Futbol Excitante (USA) (Es) (Pirate).zip | Futbol Excitante (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Futebol Brasileiro 96 (USA) (Pt) (Pirate).zip | Futebol Brasileiro 96 (Brazil) (Pirate) | USA -> Brazil |
+| Gourmet Warriors (World) (Aftermarket) (Unl).zip | Gourmet Warriors (USA) (Piko Interactive) | World -> USA |
+| Iron Commando (World) (Piko Interactive).zip | Iron Commando (Europe) (Piko Interactive) | World -> Europe |
+| Moto-X (World) (Aftermarket) (Unl).zip | Moto-X (USA) (Aftermarket) (Unl) | World -> USA |
+| Mr. Bloppy Saves the World (World) (Aftermarket) (Unl).zip | Mr. Bloppy Saves the World (USA) (Piko Interactive) | World -> USA |
+| Nightmare Busters (USA, Europe) (Unl).zip | Nightmare Busters (World) (Super Fighter Team) (Unl) | USA -> World |
+| Putty Squad (Europe) (Beta).zip | Putty Squad (USA) (Proto) | Europe -> USA |
+| Rayman (USA) (Proto).zip | Rayman (Europe) (Proto) | USA -> Europe |
+| River City Girls Zero (USA) (De) (Switch).zip | River City Girls Zero (World) (De) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Es) (Switch).zip | River City Girls Zero (World) (Es) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Fr) (Switch).zip | River City Girls Zero (World) (Fr) (Switch) | USA -> World |
+| River City Girls Zero (USA) (It) (Switch).zip | River City Girls Zero (World) (It) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Ja) (Switch).zip | River City Girls Zero (World) (Ja) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Ko) (Switch).zip | River City Girls Zero (World) (Ko) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Original Translation, Switch).zip | River City Girls Zero (World) (Switch) (Original Translation) | USA -> World |
+| River City Girls Zero (USA) (RCG Translation, Switch).zip | River City Girls Zero (World) (Switch) (RCG Translation) | USA -> World |
+| River City Girls Zero (USA) (Zh-Hans) (Steam).zip | River City Girls Zero (World) (Zh-Hans) (Steam) | USA -> World |
+| River City Girls Zero (USA) (Zh-Hans) (Switch).zip | River City Girls Zero (World) (Zh-Hans) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Zh-Hant) (Steam).zip | River City Girls Zero (World) (Zh-Hant) (Steam) | USA -> World |
+| River City Girls Zero (USA) (Zh-Hant) (Switch).zip | River City Girls Zero (World) (Zh-Hant) (Switch) | USA -> World |
+| Ronaldinho Soccer 97 (USA) (Pt) (Pirate).zip | Ronaldinho Soccer 97 (Brazil) (Pirate) | USA -> Brazil |
+| SA1 Demonstration Program (Unknown).zip | SA1 Demonstration Program (World) (Tech Demo) | Unknown -> World |
+| Sextris (USA) (Pirate).zip | Sextris (Peru) (En) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Socks the Cat Rocks the Hill (World) (Unl).zip | Socks the Cat Rocks the Hill (USA, Europe) (Second Dimension) (Unl) | World -> USA |
+| Sonic Blast Man (Spain) (En).zip | Sonic Blast Man (Europe) | Spain -> Europe |
+| Soul Blazer (Scandinavia) (En).zip | Soul Blazer (Europe) | Unknown -> Europe |
+| Stone Protectors (USA) (Steam) (Unl).zip | Stone Protectors (World) (Steam) | USA -> World |
+| Street Fighter V (World) (Pirate).zip | Street Fighter V (USA) (Pirate) | World -> USA |
+| Super 3D Noah's Ark (World) (Aftermarket) (Unl).zip | Super Noah's Ark 3D (USA) (Piko Interactive) (Unl) | World -> USA |
+| Super Campeones (USA) (Es) (Pirate).zip | Super Campeones (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Super Campeones 4 (USA) (Es) (Pirate).zip | Super Campeones 4 (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Super Copa (Latin America) (Es,Pt).zip | Super Copa (USA) (Es,Pt) | Unknown -> USA |
+| Super Descentralizado 1995 (USA) (Es) (Pirate).zip | Super Descentralizado 1995 (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Super Descentralizado II (USA) (Es) (Pirate).zip | Super Descentralizado II (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Super Puyo Puyo 2 (USA, Europe) (Ja) (Switch Online).zip | Super Puyo Puyo 2 (World) (Ja) (Switch Online) | USA -> World |
+| Super Thor Quest (World) (Aftermarket) (Unl).zip | Super Thor Quest (USA) (Aftermarket) (Unl) | World -> USA |
+| Tom & Jerry (USA) (Proto) (1994-07-11).zip | Tom vs Jerry - The Chase Is On! (Europe) (Proto 1) | USA -> Europe |
+| Tom vs Jerry - The Chase Is On! (USA) (Proto) (1995-04-28).zip | Tom vs Jerry - The Chase Is On! (Europe) (Proto 2) | USA -> Europe |
+
+### Renamed archives whose region tag is unchanged (194)
+
+```
+3-jigen Kakutou Ballz (Japan) (Sample).zip  ->  3-jigen Kakutou Ballz (Japan) (En) (Sample)  [Japan]
+3-jigen Kakutou Ballz (Japan).zip  ->  3-jigen Kakutou Ballz (Japan) (En)  [Japan]
+Akagawa Jirou - Majotachi no Nemuri (Japan) (Rev 1).zip  ->  Akagawa Jirou - Majo-tachi no Nemuri (Japan) (Rev 1)  [Japan]
+Akagawa Jirou - Majotachi no Nemuri (Japan).zip  ->  Akagawa Jirou - Majo-tachi no Nemuri (Japan)  [Japan]
+Angelique (Japan) (Premium Box).zip  ->  Angelique - Premium Box (Japan)  [Japan]
+Apocalypse II (Europe) (Proto 2) (1997-10-28).zip  ->  Apocalypse II (Europe) (Proto 2)  [Europe]
+Armored Police - Metal Jack (USA) (Proto 2) (1992-07-30).zip  ->  Armored Police - Metal Jack (USA) (Proto 2)  [USA]
+Aryol (Japan).zip  ->  Ugoku E Ver. 2.0 - Aryol (Japan) (En,Ja)  [Japan]
+Assault Suits Valken (World) (Switch).zip  ->  Assault Suits Valken (World) (En) (Switch)  [World]
+Atlas, The - Renaissance Voyager (Japan) (Rev 1) (NP).zip  ->  Atlas, The - Renaissance Voyager (Japan) (Rev 1)  [Japan]
+Atmosfear (USA) (Proto) (1994-07-12).zip  ->  Atmosfear (USA) (Proto)  [USA]
+Barbie Super Model (USA).zip  ->  Barbie - Super Model (USA)  [USA]
+Barbie Vacation Adventure (USA) (Proto).zip  ->  Barbie - Vacation Adventure (USA) (Proto)  [USA]
+Bishoujo Senshi Sailor Moon S - Kondo wa Puzzle de Oshioki yo! (Japan).zip  ->  Bishoujo Senshi Sailor Moon S - Kondo wa Puzzle de Oshioki yo!! (Japan)  [Japan]
+Blue Crystalrod, The (Japan).zip  ->  Blue Crystal Rod, The (Japan)  [Japan]
+Blues Brothers, The (Japan).zip  ->  Blues Brothers, The (Japan) (En)  [Japan]
+Brunswick World Tournament of Champions (USA).zip  ->  Brunswick World - Tournament of Champions (USA)  [USA]
+California Games II (Japan).zip  ->  California Games II (Japan) (En,Ja)  [Japan]
+Chaos Drop (Europe) (Proto 1) (1993-03-03).zip  ->  Chaos Drop (Europe) (Proto 1)  [Europe]
+Chaos Drop (Europe) (Proto 2) (1993-03-10).zip  ->  Chaos Drop (Europe) (Proto 2)  [Europe]
+Chou Gojira - Super Godzilla (Japan) (Rev 1).zip  ->  Chou Gojira (Japan) (Rev 1)  [Japan]
+Chou Gojira - Super Godzilla (Japan).zip  ->  Chou Gojira (Japan)  [Japan]
+Clay Fighter (World) (Evercade).zip  ->  Clay Fighter (World) (Evercade) (Fixed)  [World]
+Clay Fighter 2 - Judgment Clay (World) (Evercade).zip  ->  Clay Fighter 2 - Judgment Clay (World) (Evercade) (Fixed)  [World]
+Clockwerx (Japan).zip  ->  ClockWerx (Japan)  [Japan] [case only]
+Contra Spirits (Japan) (En).zip  ->  Contra Spirits (Japan)  [Japan]
+Controller Test Cassette (Japan).zip  ->  Controller Test Cassette (Japan) (En)  [Japan]
+Crash Dummy - Dr. Zabu o Sukuidase (Japan).zip  ->  Crash Dummy - Dr. Zabu o Sukuidase (Japan) (En)  [Japan]
+Creepy Bird (World) (v1.02) (Digital Release) (Aftermarket) (Unl).zip  ->  Creepy Bird (World) (v1.02) (Digital) (Aftermarket) (Unl)  [World]
+Creepy Bird (World) (v1.02) (Retro-Bit Generations) (Aftermarket) (Unl).zip  ->  Creepy Bird (World) (v1.02) (Digital) (Retro-Bit Generations) (Aftermarket) (Unl)  [World]
+Darius Twin (World) (Darius Cozmic Collection).zip  ->  Darius Twin (World) (En) (Darius Cozmic Collection)  [World]
+David Crane's Amazing Tennis (Japan).zip  ->  Amazing Tennis (Japan) (En)  [Japan]
+Down the World - Mervil's Ambition (Japan) (Demo).zip  ->  Down the World - Mervil's Ambition (Japan) (Auto Demo)  [Japan]
+DuckTales (World) (REV-A) (Aftermarket) (Unl).zip  ->  DuckTales (World) (REV-A) (NES Conversion) (Aftermarket) (Unl)  [World]
+DuckTales (World) (REV-B) (Aftermarket) (Unl).zip  ->  DuckTales (World) (REV-B) (NES Conversion) (Aftermarket) (Unl)  [World]
+DuckTales (World) (REV-C) (Aftermarket) (Unl).zip  ->  DuckTales (World) (REV-C) (NES Conversion) (Aftermarket) (Unl)  [World]
+DuckTales (World) (REV-F) (Aftermarket) (Unl).zip  ->  DuckTales (World) (REV-F) (NES Conversion) (Aftermarket) (Unl)  [World]
+Earthworm Jim 2 (World) (Evercade).zip  ->  Earthworm Jim 2 (World) (Evercade) (Fixed)  [World]
+Elfaria - The Isle of the Blest (Japan).zip  ->  Elfaria - A Fantastic Theater (Japan)  [Japan]
+Eurit (USA) (Proto) (1995-05-24).zip  ->  Eurit (USA) (Proto)  [USA]
+Eyra - The Crow Maiden (World) (Demo) (2021-09-10) (Aftermarket) (Unl).zip  ->  Eyra - The Crow Maiden (World) (Demo 1) (Aftermarket) (Unl)  [World]
+Eyra - The Crow Maiden (World) (Demo) (2022-06-07) (Aftermarket) (Unl).zip  ->  Eyra - The Crow Maiden (World) (Demo 2) (Aftermarket) (Unl)  [World]
+Finalset (Japan).zip  ->  Finalset (Japan) (En)  [Japan]
+Firearm (USA) (Proto) (1993-12-17).zip  ->  Firearm (USA) (Proto)  [USA]
+Fireteam Rogue (USA) (Proto 2) (1995-01-16).zip  ->  Fireteam Rogue (USA) (Proto 2)  [USA]
+Frank Thomas Big Hurt Baseball (Japan) (En).zip  ->  Frank Thomas Big Hurt (Japan) (En)  [Japan]
+Ganbare Goemon 2 - Kiteretsu Shougun Magginesu (Japan) (Virtual Console).zip  ->  Ganbare Goemon 2 - Kiteretsu Shougun McGuiness (Japan) (Virtual Console)  [Japan]
+Ganbare Goemon 2 - Kiteretsu Shougun Magginesu (Japan).zip  ->  Ganbare Goemon 2 - Kiteretsu Shougun McGuiness (Japan)  [Japan]
+Gargoyles (USA) (Proto) (1994-07-19).zip  ->  Gargoyles (USA) (Proto)  [USA]
+Garry Kitchen's Super Battletank (Europe).zip  ->  Super Battletank (Europe)  [Europe]
+Genocide 2 (Japan).zip  ->  Genocide 2 (Japan) (En)  [Japan]
+Ghoul Patrol (Europe) (Beta).zip  ->  Ghoul Patrol (Europe) (Sample)  [Europe]
+GunForce - Battle Fire Engulfed Terror Island (Europe) (Proto).zip  ->  GunForce (Europe) (Proto)  [Europe]
+Hammer Lock Wrestling (USA).zip  ->  Hammerlock Wrestling (USA)  [USA]
+Hind Strike (USA) (Unl).zip  ->  Hind Strike (USA) (Aftermarket) (Unl)  [USA]
+Horizontal Shooter (World) (Demo) (Aftermarket) (Unl).zip  ->  Horizontal Shooter (World) (Demo 1) (Aftermarket) (Unl)  [World]
+Horizontal Shooter (World) (v1.1) (Demo) (Aftermarket) (Unl).zip  ->  Horizontal Shooter (World) (Demo 2) (Aftermarket) (Unl)  [World]
+Iron Commando (World) (QUByte Classics).zip  ->  Iron Commando (World) (QUByte Classics) (PAL)  [World]
+Jaleco Rally Big Run - The Supreme 4WD Challenge (Japan) (En) (Rev 1).zip  ->  Jaleco Rally - Big Run - The Supreme 4WD Challenge (Japan) (En) (Rev 1)  [Japan]
+Jaleco Rally Big Run - The Supreme 4WD Challenge (Japan) (En).zip  ->  Jaleco Rally - Big Run - The Supreme 4WD Challenge (Japan) (En)  [Japan]
+Jikkyou Powerful Pro Yakyuu - Basic Ban '98 (Japan).zip  ->  Jikkyou Powerful Pro Yakyuu - Basic '98 (Japan)  [Japan]
+Jimmy Connors Pro Tennis Tour (Japan).zip  ->  Jimmy Connors Pro Tennis Tour (Japan) (En)  [Japan]
+Kachou Shima Kousaku (Japan).zip  ->  Kachou Shima Kousaku - Super Business Adventure (Japan)  [Japan]
+Kaite Tsukutte Asoberu Dezaemon (Japan).zip  ->  Dezaemon (Japan)  [Japan]
+Kaizou Choujin Shubibinman Zero (Japan).zip  ->  Kaizou Choujin Shubibinman Zero (Japan) (Columbus Circle)  [Japan]
+Kamai-tachi no Yoru (Japan).zip  ->  Kamaitachi no Yoru (Japan)  [Japan]
+Kevin Keegan's Player Manager (Europe) (Auto Demo) (1993-10-20).zip  ->  Kevin Keegan's Player Manager (Europe) (Auto Demo)  [Europe]
+Kevin Keegan's Player Manager (Europe) (Demo 2) (1993-06-18).zip  ->  Kevin Keegan's Player Manager (Europe) (Demo 2)  [Europe]
+Kevin Keegan's Player Manager (Europe) (Sample).zip  ->  Kevin Keegan's Player Manager (Europe) (Demo 1)  [Europe]
+Kikou Keisatsu Metal Jack (Japan).zip  ->  Armored Police - Metal Jack (Japan)  [Japan]
+Krusty World (Japan).zip  ->  Krusty World (Japan) (En)  [Japan]
+Kuusou Kagaku Sekai Gulliver Boy (Japan).zip  ->  Kuusou Kagaku Sekai - Gulliver Boy (Japan)  [Japan]
+Legend (World) (Aftermarket) (Unl).zip  ->  Legend (World) (Piko Interactive)  [World]
+Legend of Zelda, The (World) (Digital) (REV-F) (Aftermarket) (Pirate).zip  ->  Legend of Zelda, The (World) (REV-F) (Digital) (NES Conversion) (Aftermarket) (Pirate)  [World]
+Legend of Zelda, The (World) (Digital) (REV-G) (Aftermarket) (Pirate).zip  ->  Legend of Zelda, The (World) (REV-G) (Digital) (NES Conversion) (Aftermarket) (Pirate)  [World]
+Lion King, The (World) (Disney Classic Games).zip  ->  Lion King, The (World) (En) (Disney Classic Games)  [World]
+Maerchen Adventure Cotton 100% (Japan) (Columbus Circle) (Reprint).zip  ->  Maerchen Adventure Cotton 100% (Japan) (Columbus Circle)  [Japan]
+Magical Drop 2 (Japan) (Bunka Housou Special Version).zip  ->  Magical Drop 2 - Bunka Housou Special Version (Japan)  [Japan]
+Major Title (Japan).zip  ->  Major Title (Japan) (En)  [Japan]
+Mask (Japan).zip  ->  Mask (Japan) (En)  [Japan]
+Masters - Harukanaru Augusta 2 (Japan).zip  ->  Harukanaru Augusta 2 - Masters (Japan)  [Japan]
+Masters New - Harukanaru Augusta 3 (Japan) (Rev 1).zip  ->  Harukanaru Augusta 3 - Masters New (Japan) (Rev 1)  [Japan]
+Masters New - Harukanaru Augusta 3 (Japan).zip  ->  Harukanaru Augusta 3 - Masters New (Japan)  [Japan]
+MazezaM (World) (v0.95) (Proto) (Aftermarket) (Unl).zip  ->  MazezaM (World) (Proto 1) (Aftermarket) (Unl)  [World]
+MazezaM (World) (v0.97) (Proto) (Aftermarket) (Unl).zip  ->  MazezaM (World) (Proto 2) (Aftermarket) (Unl)  [World]
+Mega Man II (World) (REV-B) (Aftermarket) (Pirate).zip  ->  Mega Man II (World) (REV-B) (NES Conversion) (Aftermarket) (Unl)  [World]
+Mega Man II (World) (REV-C) (Aftermarket) (Pirate).zip  ->  Mega Man II (World) (REV-C) (NES Conversion) (Aftermarket) (Unl)  [World]
+Mega Man IV (World) (REV-A) (Aftermarket) (Pirate).zip  ->  Mega Man IV (World) (REV-A) (NES Conversion) (Aftermarket) (Unl)  [World]
+Mega Man IV (World) (REV-D) (Aftermarket) (Pirate).zip  ->  Mega Man IV (World) (REV-D) (NES Conversion) (Aftermarket) (Unl)  [World]
+Mega Man IV (World) (REV-E) (Aftermarket) (Pirate).zip  ->  Mega Man IV (World) (REV-E) (NES Conversion) (Aftermarket) (Unl)  [World]
+Mer Wars (USA) (Proto) (1993-12-15).zip  ->  Mer Wars (USA) (Proto)  [USA]
+Metal Jack (USA) (Proto) (1992-07-30).zip  ->  Armored Police - Metal Jack (USA) (Proto 2)  [USA]
+Metal Jack (USA) (Proto) (Earlier).zip  ->  Armored Police - Metal Jack (USA) (Proto 1)  [USA]
+Metroid (World) (REV-E) (Aftermarket) (Pirate).zip  ->  Metroid (World) (REV-E) (NES Conversion) (Aftermarket) (Unl)  [World]
+Miracle Girls (Japan).zip  ->  Miracle Girls - Tomomi to Mikage no Fushigi Sekai no Daibouken (Japan)  [Japan]
+Mr. Bloopy - Saves the World (USA) (Demo) (1994-06-21) (Level 11-G).zip  ->  Mr. Bloopy Saves the World (USA) (Proto 1) (Level 11-G)  [USA]
+Mr. Bloopy - Saves the World (USA) (Demo) (1994-06-22) (Levels-B).zip  ->  Mr. Bloopy Saves the World (USA) (Proto 1) (Levels-B)  [USA]
+Mr. Bloopy - Saves the World (USA) (Proto) (1995-02-16).zip  ->  Mr. Bloopy Saves the World (USA) (Proto 2)  [USA]
+Mr. Bloopy Saves the World (USA) (Demo) (1994-06-21) (Level 11-G).zip  ->  Mr. Bloopy Saves the World (USA) (Proto 1) (Level 11-G)  [USA]
+Mr. Bloopy Saves the World (USA) (Demo) (1994-06-22) (Levels-B).zip  ->  Mr. Bloopy Saves the World (USA) (Proto 1) (Levels-B)  [USA]
+Mr. Bloopy Saves the World (USA) (Proto) (1995-02-16).zip  ->  Mr. Bloopy Saves the World (USA) (Proto 2)  [USA]
+Mr. Do! (Japan).zip  ->  Mr. Do! (Japan) (En)  [Japan]
+Mr. Tuff (Europe) (En,Fr,De) (Proto) (1994-06-21).zip  ->  Mr. Tuff (Europe) (En,Fr,De) (Proto 1)  [Europe]
+Mr. Tuff (Europe) (En,Fr,De) (Proto) (1994-07-12).zip  ->  Mr. Tuff (Europe) (En,Fr,De) (Proto 2)  [Europe]
+Mr. Tuff (Europe) (En,Fr,De,Es,It) (Proto) (1994-12-05).zip  ->  Mr. Tuff (Europe) (En,Fr,De,Es,It) (Proto 3)  [Europe]
+NBA Jam (USA) (Beta).zip  ->  NBA Jam (USA) (Sample)  [USA]
+NFL Football (USA) (Proto).zip  ->  NFL Football Game (USA) (Proto)  [USA]
+NFL Pro Football '94 (Japan).zip  ->  John Madden NFL Pro Football '94 (Japan)  [Japan]
+NFL Quarterback Club 96 (Europe) (Beta).zip  ->  NFL Quarterback Club 96 (Europe) (Sample)  [Europe]
+Naki no Ryuu - Mahjong Hishouden (Japan).zip  ->  Mahjong Hishouden - Naki no Ryuu (Japan)  [Japan]
+Nightmare Busters (Europe) (Proto 1).zip  ->  Nightmare Busters (Europe) (Proto 2) (1994-09-04)  [Europe]
+Nightmare Busters (World) (Unl).zip  ->  Nightmare Busters (World) (Super Fighter Team) (Unl)  [World]
+Pink Panther (Japan) (En).zip  ->  Pink Panther, The (Japan) (En)  [Japan]
+Power Slide (Europe) (Proto) (1994-04-12).zip  ->  Power Slide (Europe) (Proto)  [Europe]
+PowerFest 94 (USA) (Competition Cart).zip  ->  PowerFest 94 (USA) (Competition Cart, 10k points)  [USA]
+Q-bert 3 (Japan).zip  ->  Q-bert 3 (Japan) (En)  [Japan]
+Rap Jam - Volume One (USA) (En,Fr,Es).zip  ->  RapJam - Volume One (USA) (En,Fr,Es)  [USA]
+Red October (Japan).zip  ->  Red October (Japan) (En)  [Japan]
+Revolution X (Germany).zip  ->  Revolution X (Germany) (En)  [Germany]
+RoboCop versus The Terminator (Europe).zip  ->  RoboCop Versus The Terminator (Europe)  [Europe] [case only]
+RoboCop versus The Terminator (USA).zip  ->  RoboCop Versus The Terminator (USA)  [USA] [case only]
+Rrodas Cross (World) (v1.01) (Demo) (Aftermarket) (Unl).zip  ->  Rrodas Cross (World) (Demo 1) (Aftermarket) (Unl)  [World]
+Rrodas Cross (World) (v1.02) (Demo) (Aftermarket) (Unl).zip  ->  Rrodas Cross (World) (Demo 2) (Aftermarket) (Unl)  [World]
+Rrodas Cross (World) (v1.03) (Demo) (Aftermarket) (Unl).zip  ->  Rrodas Cross (World) (Demo 3) (Aftermarket) (Unl)  [World]
+SM Choukyoushi Hitomi (Japan) (Unl).zip  ->  SM Choukyoushi Hitomi Vol. 1 (Japan) (Unl)  [Japan]
+Sankyo Fever! Fever! (Japan).zip  ->  Sankyo Fever! Fever! - Pachinko Jikki Simulation Game (Japan)  [Japan]
+Shadowrun (Japan) (En,Ja).zip  ->  Shadowrun (Japan)  [Japan]
+Shichuusuimeigaku Nyuumon - Shin Tougenkyou (Japan).zip  ->  Shichuusuimei-gaku Nyuumon - Shin Tougenkyou (Japan)  [Japan]
+Shougi Club (Japan).zip  ->  Honkakuha Taikyoku Shougi - Shougi Club (Japan)  [Japan]
+Skipp and Friends - Unexpected Journey (World) (Aftermarket) (Unl).zip  ->  Skipp and Friends - Unexpected Journey (World) (v1.1) (Aftermarket) (Unl)  [World]
+Sleep (Japan) (Proto).zip  ->  Sleep (Japan) (En) (Proto)  [Japan]
+Sound Factory (Japan) (En) (Proto) (1993-08-22).zip  ->  Sound Factory (Japan) (En) (Proto)  [Japan]
+Speedy Gonzales in Los Gatos Bandidos (Europe) (Proto) (1995-03-02) (No. 04).zip  ->  Speedy Gonzales in Los Gatos Bandidos (Europe) (Proto) (No. 04)  [Europe]
+Speedy Gonzales in Los Gatos Bandidos (Europe) (Proto) (1995-03-02) (No. 14).zip  ->  Speedy Gonzales in Los Gatos Bandidos (Europe) (Proto) (No. 14)  [Europe]
+Sporting News Baseball, The (USA).zip  ->  Sporting News, The - Baseball (USA)  [USA]
+Spot Goes to Hollywood (USA) (Proto) (1995-03-07).zip  ->  Spot Goes to Hollywood (USA) (Proto 1)  [USA]
+Spot Goes to Hollywood (USA) (Proto) (1995-08-05).zip  ->  Spot Goes to Hollywood (USA) (Proto 2)  [USA]
+Squaresoft Mode 7 Demo (USA) (Demo).zip  ->  Squaresoft Mode 7 Demo (USA) (Tech Demo)  [USA]
+Street Racer (World) (Aftermarket) (Unl).zip  ->  Street Racer (World) (GOG)  [World]
+Sufami Turbo (Japan).zip  ->  SuFami Turbo (Japan)  [Japan] [case only]
+Super 3D Noah's Ark (USA) (Unl).zip  ->  Super Noah's Ark 3D (USA) (Unl)  [USA]
+Super Bomberman (Japan).zip  ->  Super Bomberman (Japan) (En)  [Japan]
+Super Bomberman - Panic Bomber W (Japan).zip  ->  Super Bomberman - Panic Bomber World (Japan)  [Japan]
+Super Bomberman 2 (Japan) (Caravan You Taikenban).zip  ->  Super Bomberman 2 - Caravan You Taikenban (Japan)  [Japan]
+Super Bomberman 5 (Japan) (Caravan Event Ban).zip  ->  Super Bomberman 5 - Caravan Event Ban (Japan)  [Japan]
+Super Donkey (Japan) (En) (Proto 1) (Zelda no Densetsu - Kamigami no Triforce leftover data).zip  ->  Super Donkey (Japan) (En) (Proto 1)  [Japan]
+Super Drift Out - World Rally Championships (Japan) (En).zip  ->  Super Drift Out (Japan) (En)  [Japan]
+Super Drift Out - World Rally Championships (USA) (Proto) (1995-05-18).zip  ->  Super Drift Out - World Rally Championships (USA) (Proto)  [USA]
+Super Fire Pro Wrestling 3 (Japan) (Demo).zip  ->  Super Fire Pro Wrestling 3 (Japan) (Auto Demo)  [Japan]
+Super Fishing Big Fight (Japan).zip  ->  Super Fishing Bigfight (Japan)  [Japan]
+Super Formation Soccer 95 - della Serie A (Japan) (UCC Xaqua Version).zip  ->  Super Formation Soccer 95 - della Serie A - UCC Xaqua Version (Japan)  [Japan]
+Super Linearball (Japan).zip  ->  Super Linearball (Japan) (En)  [Japan]
+Super Loopz (Japan).zip  ->  Super Loopz (Japan) (En)  [Japan]
+Super Mario - Yoshi Island (Japan) (Rev 1) (Beta) (1995-08-21).zip  ->  Super Mario - Yoshi Island (Japan) (Rev 1) (Sample)  [Japan]
+Super Mario - Yoshi Island (Japan) (Rev 2) (Beta) (1995-10-02).zip  ->  Super Mario - Yoshi Island (Japan) (Rev 2) (Sample)  [Japan]
+Super Mario All-Stars (Europe) (Wii).zip  ->  Super Mario All-Stars (Europe) (Virtual Console)  [Europe]
+Super Mario All-Stars (USA) (Wii).zip  ->  Super Mario All-Stars (USA) (Virtual Console)  [USA]
+Super Mario Collection (Japan) (Rev 1) (Wii).zip  ->  Super Mario Collection (Japan) (Rev 1) (Virtual Console)  [Japan]
+Super Mario Collection (Japan) (Rev 1).zip  ->  Super Mario Collection (Japan) (Rev 1) (NP)  [Japan]
+Super Mario World (Japan) (En) (Arcade) [b].zip  ->  Super Mario World (Japan) (En) (Arcade)  [Japan]
+Super Nintendo Campus Challenge 1992 (Japan) (En) (Competition Cart).zip  ->  Nintendo Challenge (Japan) (En) (Competition Cart)  [Japan]
+Super Pinball - Behind the Mask (Japan).zip  ->  Super Pinball - Behind the Mask (Japan) (En)  [Japan]
+Super Tetris 2 + Bombliss Genteiban (Japan) (En).zip  ->  Super Tetris 2 + Bombliss Gentei Ban (Japan) (En)  [Japan]
+Superman (USA) (Auto Demo) (1992-05-25).zip  ->  Superman (USA) (Auto Demo)  [USA]
+Superman (USA) (Demo) (1992-05-25).zip  ->  Superman (USA) (Auto Demo)  [USA]
+Supplication (World) (v0.83) (Proto) (Aftermarket) (Unl).zip  ->  Supplication (World) (Proto) (Aftermarket) (Unl)  [World]
+Suzuki Aguri no F-1 Super Driving (Japan) (En).zip  ->  Suzuki Aguri no F-1 Super Driving (Japan)  [Japan]
+Sylvester and Tweety (USA) (Proto) (1993-10-11).zip  ->  Sylvester and Tweety (USA) (Proto 1)  [USA]
+Sylvester and Tweety (USA) (Proto) (1993-12-15).zip  ->  Sylvester and Tweety (USA) (Proto 2)  [USA]
+TKO Super Championship Boxing (USA) (Sample) (1992-08-xx).zip  ->  TKO Super Championship Boxing (USA) (Sample)  [USA]
+Taiwan 16 Mahjong II - Horoscope Girls Edition (Hong Kong) (Unl).zip  ->  16 Zhang Mahjong II - Xingzuo Nulang Pian (Hong Kong) (Unl)  [Hong Kong]
+Tchou (World) (Aftermarket) (Unl).zip  ->  Tchou (World) (v1.1) (Aftermarket) (Unl)  [World]
+Tengai Makyou Zero (Japan) (Shounen Jump no Shou).zip  ->  Tengai Makyou Zero - Shounen Jump no Shou (Japan)  [Japan]
+Tinhead (World) (QUByte Classics).zip  ->  Tinhead (World) (Piko Interactive)  [World]
+Tom & Jerry (Europe) (Proto) (1994-07-11).zip  ->  Tom vs Jerry - The Chase Is On! (Europe) (Proto 1)  [Europe]
+Tom to Jerry (Japan).zip  ->  Tom to Jerry (Japan) (En)  [Japan]
+Tom vs Jerry - The Chase Is On! (Europe) (Proto) (1995-04-28).zip  ->  Tom vs Jerry - The Chase Is On! (Europe) (Proto 2)  [Europe]
+Total Football (Europe) (Proto).zip  ->  Total Football (Europe) (En,Fr,De) (Proto)  [Europe]
+Trials of Mana (World) (Collection of Mana).zip  ->  Trials of Mana (World) (En) (Collection of Mana)  [World]
+Trials of Mana (World) (Rev 1) (Collection of Mana).zip  ->  Trials of Mana (World) (En) (Rev 1) (Collection of Mana)  [World]
+Troddlers (Japan) (En) (Proto) (1993-02-10).zip  ->  Troddlers (Japan) (En) (Proto)  [Japan]
+Ugoku E Ver. 2.0 - Aryol (Japan).zip  ->  Ugoku E Ver. 2.0 - Aryol (Japan) (En,Ja)  [Japan]
+Ultima - Kyouryuu Teikoku (Japan).zip  ->  Ultima - Kyouryuu Teikoku - The Savage Empire (Japan)  [Japan]
+Undercover Cops (USA) (Aftermarket) (Unl).zip  ->  Undercover Cops (USA) (Retro-Bit)  [USA]
+Vortex (Japan) (En,Ja).zip  ->  Vortex - The FX Robot Battle (Japan) (En,Ja)  [Japan]
+Vs. Collection (Japan).zip  ->  VS. Collection (Japan)  [Japan] [case only]
+Wild Snake (USA).zip  ->  WildSnake (USA)  [USA]
+Wizardry I-II-III - Story of Llylgamyn (Japan) (NP).zip  ->  Wizardry I-II-III - Story of Llylgamyn (Japan) (En,Ja) (NP)  [Japan]
+Yadamon - Wonderland Dreams (Japan).zip  ->  Yadamon - Wonderland Dream (Japan)  [Japan]
+Yoshi no Cookie (Japan) (En).zip  ->  Yoshi no Cookie (Japan)  [Japan]
+Zen-Nihon GT Senshuken (Japan).zip  ->  Zen-Nihon GT Senshuken - Hyper Battle Game (Japan)  [Japan]
+Zero 4 Champ RR (Japan) (Rev 1).zip  ->  Zero4 Champ RR (Japan) (Rev 1)  [Japan]
+Zero 4 Champ RR (Japan).zip  ->  Zero4 Champ RR (Japan)  [Japan]
+Zero 4 Champ RR-Z (Japan).zip  ->  Zero4 Champ RR-Z (Japan)  [Japan]
+```
+
+## Ledger identity check
+
+4,432 rows: 4,421 carry a SHA-256 and 4,210 of those are distinct (211 rows
+duplicate another row's content); 11 rows carry no SHA-256.
+
+* **SHA-256 not in the set: 0.** Every ledger content is a member of this set.
+* **Title is not the matched archive's name: 0.** Every row's title equals the stem of
+  the archive with its SHA-256.
+* **Rows with no SHA-256: 11** - the enhancement-chip rows (`CX4`, `DSP1`, `DSP1 B`,
+  `DSP2`, `DSP3`, `DSP4`, `ST010`, `ST011`, `ST018`, `Super Game Boy`, `Super Game Boy 2`).
+  Their archives exist in the set and classify exact; the rows just record no hash, so
+  the identity check cannot run for them. A ledger-shape gap, not a set mismatch.
+* **Set contents with no ledger row keyed by hash: 11** - exactly those same
+  enhancement-chip archives (`4,221 - 4,210`).
+* **Rows backed by a renamed archive: 346**, of which **31 change region** (listed
+  below). The other 315 are measured rows whose title differs from the DAT only in
+  non-region tags.
+
+## Ledger rows whose region tag disagrees with the DAT (31)
+
+| ledger title | DAT name | region |
+|---|---|---|
+| Bananas de Pijamas (USA) (Pirate) | Bananas de Pijamas (Peru) (En) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Copa Libertadores 3 (USA) (Es) (Pirate) | Copa Libertadores 3 (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Descentralizado 1993 (USA) (Pirate) | Descentralizado 1993 (Peru) (Ja) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Fork Parker's Crunch Out (World) (Aftermarket) (Unl) | Fork Parker's Crunch Out (USA) (Aftermarket) (Unl) | World -> USA |
+| Futbol Excitante (USA) (Es) (Pirate) | Futbol Excitante (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Futebol Brasileiro 96 (USA) (Pt) (Pirate) | Futebol Brasileiro 96 (Brazil) (Pirate) | USA -> Brazil |
+| Gourmet Warriors (World) (Aftermarket) (Unl) | Gourmet Warriors (USA) (Piko Interactive) | World -> USA |
+| Iron Commando (World) (Piko Interactive) | Iron Commando (Europe) (Piko Interactive) | World -> Europe |
+| Moto-X (World) (Aftermarket) (Unl) | Moto-X (USA) (Aftermarket) (Unl) | World -> USA |
+| Mr. Bloppy Saves the World (World) (Aftermarket) (Unl) | Mr. Bloppy Saves the World (USA) (Piko Interactive) | World -> USA |
+| Rayman (USA) (Proto) | Rayman (Europe) (Proto) | USA -> Europe |
+| River City Girls Zero (USA) (It) (Switch) | River City Girls Zero (World) (It) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Ja) (Switch) | River City Girls Zero (World) (Ja) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Zh-Hans) (Switch) | River City Girls Zero (World) (Zh-Hans) (Switch) | USA -> World |
+| River City Girls Zero (USA) (Zh-Hant) (Steam) | River City Girls Zero (World) (Zh-Hant) (Steam) | USA -> World |
+| Ronaldinho Soccer 97 (USA) (Pt) (Pirate) | Ronaldinho Soccer 97 (Brazil) (Pirate) | USA -> Brazil |
+| Sextris (USA) (Pirate) | Sextris (Peru) (En) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Socks the Cat Rocks the Hill (World) (Unl) | Socks the Cat Rocks the Hill (USA, Europe) (Second Dimension) (Unl) | World -> USA |
+| Sonic Blast Man (Spain) (En) | Sonic Blast Man (Europe) | Spain -> Europe |
+| Soul Blazer (Scandinavia) (En) | Soul Blazer (Europe) | Unknown -> Europe |
+| Street Fighter V (World) (Pirate) | Street Fighter V (USA) (Pirate) | World -> USA |
+| Super 3D Noah's Ark (World) (Aftermarket) (Unl) | Super Noah's Ark 3D (USA) (Piko Interactive) (Unl) | World -> USA |
+| Super Campeones (USA) (Es) (Pirate) | Super Campeones (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Super Campeones 4 (USA) (Es) (Pirate) | Super Campeones 4 (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Super Copa (Latin America) (Es,Pt) | Super Copa (USA) (Es,Pt) | Unknown -> USA |
+| Super Descentralizado 1995 (USA) (Es) (Pirate) | Super Descentralizado 1995 (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Super Descentralizado II (USA) (Es) (Pirate) | Super Descentralizado II (Peru) (Es) (Pirate) | USA -> Unknown (DAT: Peru) |
+| Super Puyo Puyo 2 (USA, Europe) (Ja) (Switch Online) | Super Puyo Puyo 2 (World) (Ja) (Switch Online) | USA -> World |
+| Super Thor Quest (World) (Aftermarket) (Unl) | Super Thor Quest (USA) (Aftermarket) (Unl) | World -> USA |
+| Tom & Jerry (USA) (Proto) (1994-07-11) | Tom vs Jerry - The Chase Is On! (Europe) (Proto 1) | USA -> Europe |
+| Tom vs Jerry - The Chase Is On! (USA) (Proto) (1995-04-28) | Tom vs Jerry - The Chase Is On! (Europe) (Proto 2) | USA -> Europe |
+
+**Does the region partition move today?** No. All 31 rows score 100.0, and the current
+below-100 population is 409 unique contents with **zero** overlap with this list, so the
+2026-12-09 partition table is unchanged. The defect is latent: if any of these rows is
+re-measured below 100 it is scheduled under the wrong region.
+22 of the 31 are already outside campaign policy
+(Unl/Pirate/Aftermarket/Proto), leaving **9 eligible rows** that could be
+mis-scheduled:
+
+* Iron Commando (World) (Piko Interactive) -> Europe
+* River City Girls Zero (USA) (It) (Switch) -> World
+* River City Girls Zero (USA) (Ja) (Switch) -> World
+* River City Girls Zero (USA) (Zh-Hans) (Switch) -> World
+* River City Girls Zero (USA) (Zh-Hant) (Steam) -> World
+* Sonic Blast Man (Spain) (En) -> Europe
+* Soul Blazer (Scandinavia) (En) -> Europe
+* Super Copa (Latin America) (Es,Pt) -> USA
+* Super Puyo Puyo 2 (USA, Europe) (Ja) (Switch Online) -> World
+
+One policy gap surfaced and is the lead's to decide, not this scan's:
+`regions.RELEASE_REGIONS` has no `Peru`, `Scandinavia` or `Latin America`, so those
+correctly named archives land in `Unknown` even after correction. The tables print the
+DAT region field in those cells. `regions.IGNORED` does recognise the DAT's
+`(Peru) (Pirate)` tags, so the exclusion policy still applies.
+
+## not_in_dat (811)
+
+By the marker tags in the name (what the names say; no guessing at cause):
+
+| name markers | archives |
+|---|---:|
+| Beta | 501 |
+| Beta 1 | 84 |
+| Beta 2 | 78 |
+| Beta 3 | 22 |
+| Sample | 20 |
+| (no marker tag) | 16 |
+| Demo | 16 |
+| Aftermarket, Unl | 10 |
+| Unl | 10 |
+| Demo, Aftermarket, Unl | 8 |
+| Proto | 7 |
+| Beta, Aftermarket, Unl | 6 |
+| Beta 4 | 5 |
+| Demo, Unl | 5 |
+| Pirate | 4 |
+| Beta 5 | 3 |
+| Beta, Unl | 3 |
+| Beta 6 | 2 |
+| Beta, Aftermarket, Pirate | 2 |
+| Demo, Pirate | 2 |
+| Beta 10 | 1 |
+| Beta 11 | 1 |
+| Beta 12 | 1 |
+| Beta 13 | 1 |
+| Beta 7 | 1 |
+| Beta 8 | 1 |
+| Beta 9 | 1 |
+
+795 carry a beta/proto/demo/sample/aftermarket/unlicensed marker. The remaining 16 carry none:
+
+```
+BS-X - Sore wa Namae o Nusumareta Machi no Monogatari (Japan) (Rev 1).zip
+Burn-in - Test Cartridge (USA) (Rev D).zip
+Cassette Kensaki - NUS-you S Cassette (Japan) (En) (Program).zip
+Cassette Kensaki - NUS-you S Cassette (Japan) (En).zip
+Chrono Trigger (Japan) (Taikenban Sample ROM).zip
+George Foreman's KO Boxing (USA) (Doritos Promo).zip
+MACS Basic Rifle Marksmanship (USA) (v1.1e) [b].zip
+MACS Basic Rifle Marksmanship (USA) [b].zip
+Mega Man X (World) (Rev 1) (Mega Man X Legacy Collection).zip
+Mega Man X2 (World) (Mega Man X Legacy Collection).zip
+Mega Man X3 (World) (Mega Man X Legacy Collection).zip
+NTF 2.5 Test Cartridge (USA) (Rev A).zip
+Romancing Sa-Ga 3 (Japan) (Taikenban Sample ROM).zip
+Seiken Densetsu 3 (Japan) (Taikenban Sample ROM).zip
+Super Turrican 2 Special Edition (USA) (Strictly Limited Games).zip
+Super Turrican Collection (USA) (Strictly Limited Games) (Alt).zip
+```
+
+These are present in the local set but absent from this DAT version by SHA1 - a promo,
+compilation re-release, sample ROM, test cartridge, bad dump or BS-X image this DAT does
+not list. They are not evidence of a corrupted set, but they cannot be checked by name
+against this DAT either.
+
+## DAT entries with no local ZIP (122)
+
+By marker tag: Aftermarket 65, other 34, Proto 11, Demo 9, Sample 3.
+
+65 are aftermarket/homebrew, 34 are commercial compilation re-releases
+(`(Switch)`, `(Evercade)`, `(Capcom Town)`, `(Mega Man X Legacy Collection)`, the
+Kirby/Mario/Toy Story/Marvel collections, 2025 SNESDEV entries) and 23 are
+prototypes/demos/samples the set does not hold. The two directions agree with a set
+snapshot older than the 2026.11.14 DAT: the DAT has 2025 entries the set lacks, and the
+set holds images this DAT does not list. Neither direction is a renaming defect.
+
+```
+Aero the Acro-Bat 2 (Japan) (Switch)
+Aero the Acro-Bat 2 (USA) (Switch)
+Alien Cat 2 (World) (Evercade) (Aftermarket) (Unl)
+Alien Cat 2 (World) (v1.1) (Evercade) (Aftermarket) (Unl)
+Angelsong (World) (v1.1) (Aftermarket) (Unl)
+Angelsong (World) (v1.2) (SNESDEV 2025) (Aftermarket) (Unl)
+Angelsong (World) (v1.4) (Aftermarket) (Unl)
+Breath of Fire (USA) (Capcom Town)
+Bubsy II (World) (The Purrfect Collection)
+Bubsy in - Claws Encounters of the Furred Kind (World) (The Purrfect Collection)
+Carrot Man and The Great Garden Getaway (World) (Proto) (SNESDEV 2025) (NTSC) (Aftermarket) (Unl)
+Carrot Man and The Great Garden Getaway (World) (Proto) (SNESDEV 2025) (PAL) (Aftermarket) (Unl)
+Chips Challenge (World) (Itch.io) (Aftermarket) (Unl)
+Contra (World) (En) (REV-D) (NES Conversion) (Aftermarket) (Unl)
+Contra (World) (Ja) (REV-B) (NES Conversion) (Aftermarket) (Unl)
+Contra (World) (Ja) (REV-C) (NES Conversion) (Aftermarket) (Unl)
+Contra (World) (Ja) (REV-D) (NES Conversion) (Aftermarket) (Unl)
+Contra Force (World) (Proto 1) (NES Conversion) (Aftermarket) (Unl)
+Contra Force (World) (Proto 2) (NES Conversion) (Aftermarket) (Unl)
+Dangerous Dave (USA) (v0.1) (Aftermarket) (Unl)
+Desolate (World) (v1.1) (SNESDEV 2025) (Aftermarket) (Unl)
+Dottie Flowers (Japan) (v1.1) (Aftermarket) (Unl)
+Dream - Land of Giants (Europe) (Proto)
+DuckTales (World) (REV-G) (NES Conversion) (Aftermarket) (Unl)
+DuckTales (World) (REV-H) (NES Conversion) (Aftermarket) (Unl)
+Find Luigi (World) (Aftermarket) (Unl)
+Goomba BreakOut (World) (v1.3) (Aftermarket) (Unl)
+Goomba BreakOut (World) (v1.4) (Aftermarket) (Unl)
+Hori GameCube Controller Test (Japan) (En)
+Hoshi no Kirby 3 (Japan) (Hoshi no Kirby - 20 Shuunen Special Collection)
+Hoshi no Kirby Super Deluxe (Japan) (Rev 2) (Hoshi no Kirby - 20 Shuunen Special Collection)
+J.R.R. Tolkien's The Lord of the Rings - Volume One (Germany) (Sample)
+Jurl (World) (Proto) (Aftermarket) (Unl)
+Justice Ninja Casey (World) (Ratalaika Games)
+K-fet Invaders (World) (Aftermarket) (Unl)
+Kirby Super Star (USA) (Kirby's Dream Collection - Special Edition)
+Kirby's Dream Land 3 (USA) (Kirby's Dream Collection - Special Edition)
+Legend of Zelda, The (World) (REV-H) (Digital) (NES Conversion) (Aftermarket) (Pirate)
+Legend of Zelda, The (World) (REV-I) (Digital) (NES Conversion) (Aftermarket) (Pirate)
+Little Medusa (USA) (Aftermarket) (Unl)
+Magic Sword (USA) (Capcom Town)
+Mai Nurse (World) (v1.02) (Aftermarket) (Unl)
+Mega Man (World) (REV-B) (NES Conversion) (Aftermarket) (Unl)
+Mega Man (World) (REV-D) (NES Conversion) (Aftermarket) (Unl)
+Mega Man (World) (REV-E) (NES Conversion) (Aftermarket) (Unl)
+Mega Man II (World) (REV-A) (NES Conversion) (Aftermarket) (Unl)
+Mega Man II (World) (REV-E) (NES Conversion) (Aftermarket) (Unl)
+Mega Man III (World) (REV-B) (NES Conversion) (Aftermarket) (Unl)
+Mega Man III (World) (REV-C) (NES Conversion) (Aftermarket) (Unl)
+Mega Man IV (World) (REV-C) (NES Conversion) (Aftermarket) (Unl)
+Mega Man IV (World) (REV-G) (NES Conversion) (Aftermarket) (Unl)
+Mega Man V (World) (REV-C) (NES Conversion) (Aftermarket) (Unl)
+Mega Man V (World) (REV-E) (NES Conversion) (Aftermarket) (Unl)
+Mega Man VI (World) (REV-B) (NES Conversion) (Aftermarket) (Unl)
+Mega Man X (USA) (Mega Man X Collection)
+Mega Man X2 (USA) (Mega Man X Collection)
+Metroid (World) (REV-F) (NES Conversion) (Aftermarket) (Unl)
+Metroid (World) (REV-G) (NES Conversion) (Aftermarket) (Unl)
+Mike Tyson's Punch-Out!! (World) (2024) (REV-B) (NES Conversion) (Aftermarket) (Unl)
+Mike Tyson's Punch-Out!! (World) (2025) (REV-B) (NES Conversion) (Aftermarket) (Unl)
+Mike Tyson's Punch-Out!! (World) (2024) (REV-C) (NES Conversion) (Aftermarket) (Unl)
+Mr. Bloopy Saves the World (USA) (Proto 1) (Levels 000)
+NHL 96 (Europe) (Sample)
+Nightmare Busters (Europe) (Proto 1) (1994-06-21)
+Ninja Gaiden Trilogy (World) (REV-A) (NES Conversion) (Aftermarket) (Unl)
+Ninja Gaiden Trilogy (World) (REV-C) (NES Conversion) (Aftermarket) (Unl)
+Pinkie (USA) (Aftermarket) (Unl)
+Rendering Ranger R2 (World) (Limited Run Games)
+Return of Double Dragon (World) (v1.1) (Evercade)
+Ring Dash (World) (Aftermarket) (Unl)
+Ring Dash (World) (Demo 1) (Aftermarket) (Unl)
+Ring Dash (World) (Demo 2) (Aftermarket) (Unl)
+Ring Dash (World) (Demo 3) (Aftermarket) (Unl)
+Ring Dash (World) (Demo 4) (Aftermarket) (Unl)
+Ring Dash (World) (Demo 5) (Aftermarket) (Unl)
+Ring Dash (World) (Demo 6) (Aftermarket) (Unl)
+Ring Dash (World) (Demo 7) (Aftermarket) (Unl)
+Ring Dash (World) (v1.1) (Aftermarket) (Unl)
+SNES Christmas Game (World) (Aftermarket) (Unl)
+Soccer Kid (World) (En,Fr,De,Es,It) (GOG)
+Space Rescue Squad (World) (Demo 1) (SNESDEV 2025) (Aftermarket) (Unl)
+Space Rescue Squad (World) (Demo 2) (Aftermarket) (Unl)
+Spider-Man - Venom - Maximum Carnage (World) (Marvel MaXimum Collection)
+Spider-Man - X-Men - Arcade's Revenge (World) (Marvel MaXimum Collection)
+Star Trek - Starfleet Academy - Starship Bridge Simulator (Germany) (Sample)
+Supaplex (World) (v0.1) (Aftermarket) (Unl)
+Supaplex (World) (v0.2) (Aftermarket) (Unl)
+Supaplex (World) (v0.3) (Aftermarket) (Unl)
+Supaplex (World) (v0.4) (Aftermarket) (Unl)
+Super Block'em Sock'em (World) (Aftermarket) (Unl)
+Super Bug Hunters (World) (SNESDEV 2025) (Aftermarket) (Unl)
+Super Bug Hunters (World) (v1.1) (Aftermarket) (Unl)
+Super C (World) (REV-A) (NES Conversion) (Aftermarket) (Unl)
+Super C (World) (REV-B) (NES Conversion) (Aftermarket) (Unl)
+Super Excidium Event (USA) (Aftermarket) (Unl)
+Super Ghouls 'N Ghosts (USA) (Capcom Town)
+Super Mario All-Stars (Europe) (Super Mario All-Stars - 25th Anniversary)
+Super Mario All-Stars (USA) (Super Mario All-Stars - 25th Anniversary)
+Super Mario All-Stars (USA, Europe) (Wii U)
+Super Mario Bros. (World) (REV-A) (NES Conversion) (Aftermarket) (Unl)
+Super Mario Bros. (World) (REV-C) (NES Conversion) (Aftermarket) (Unl)
+Super Mario Bros. Maker (World) (Proto 1) (NES Conversion) (Aftermarket) (Unl)
+Super Mario Bros. Maker (World) (Proto 2) (NES Conversion) (Aftermarket) (Unl)
+Super Mario Collection (Japan) (Rev 1) (Super Mario Collection - 25th Anniversary)
+Sydney Hunter and the Caverns of Death (World) (v1.1) (Evercade) (Aftermarket) (Unl)
+Targa (World) (Proto) (Limited Run Games)
+Teenage Mutant Ninja Turtles (World) (REV-A) (NES Conversion) (Aftermarket) (Unl)
+Top Racer Crossroads (World) (QUByte Classics)
+Top Racer Crossroads (World) (v1.1) (QUByte Classics)
+Toy Story (Europe) (En,Fr,De) (Toy Story Retro Roundup!)
+Toy Story (Japan) (Toy Story Retro Roundup!)
+Toy Story (USA) (En,Fr,De) (Toy Story Retro Roundup!) (Definitive Edition)
+Toy Story (USA) (Toy Story Retro Roundup!)
+Unarmed (World) (SNESDEV 2025) (Aftermarket) (Unl)
+Venom - Spider-Man - Separation Anxiety (World) (Marvel MaXimum Collection)
+Wanderknecht, Der - Jesus ist mein Leben (World) (v1.1) (Aftermarket) (Unl)
+Xeno Crisis (World) (En,Ja,Fr,De,Es,It,Nl,Pt) (Bitmap Bureau) (Aftermarket) (Unl)_rp2040
+Yamaneko Bubsy no Daibouken (World) (The Purrfect Collection)
+Zelda II - The Adventure of Link (World) (REV-G) (NES Conversion) (Aftermarket) (Unl)
+Zelda II - The Adventure of Link (World) (REV-H) (NES Conversion) (Aftermarket) (Unl)
+Zero the Kamikaze Squirrel (Japan) (Switch)
+Zero the Kamikaze Squirrel (USA) (Switch)
+```
+
+## Consequence
+
+Every ledger row with a SHA-256 is backed by the archive it names, so the ledger was
+built from this set and no row is stale on identity. The filenames are not the current
+DAT names for 240 archives (5.2% of the set); 46 of those carry the wrong region tag and
+31 of those are measured. The campaign's region partition is not moved today because
+none of the 31 is below 100, but the mislabels are real and the titles are what the
+partition reads.
+The corrections are **not** applied here - the ledger is untouched, per the brief.
