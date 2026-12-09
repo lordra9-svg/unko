@@ -1,7 +1,8 @@
 # SNES oracle toolkit
 
 Headless capture and comparison helpers for `unko-snes`. The primary oracle is
-the locally built ares (patched for capture); RustySNES is the second oracle.
+the locally built ares (patched for capture); RustySNES is the second oracle,
+and Mednafen's accurate `snes` module is a third, RGB-only oracle.
 
 ## Oracles
 
@@ -9,6 +10,7 @@ the locally built ares (patched for capture); RustySNES is the second oracle.
 |---|---|---|
 | ares | `refs/ares/build_headless/desktop-ui/ares` | per-frame hash trace, last RGBA8 frame, full native-rate stereo PCM |
 | RustySNES | `refs/RustySNES/target/release/{vram_dump,port_clock}` | VRAM/ARAM/WRAM/CGRAM/framebuffer dump, S-SMP/port traces |
+| Mednafen (`snes` module) | `mednafen` 1.32.1 | lossless PNG recording of every rendered frame, recorded at **2x** the displayed picture; RGB only, no palette indices |
 
 Pinned revisions (2026-12-08): ares `99a40a4` plus the local capture-hook
 commit `997e05c` on branch `local/capture-hooks`; RustySNES `c58065e`. The
@@ -193,6 +195,75 @@ tools/snes-oracle/diff-audio-raw.py /tmp/ours-cap/audio.f32 /tmp/ares-cap/raw.i1
 
 Our f32 stream is `i16 / 32768.0`, so `diff-audio-raw.py` recovers the integers
 exactly; any non-zero count is a real DSP divergence, not a resampler artifact.
+
+### Mednafen `snes` module capture
+
+`mednafen-snes-capture.sh` is the third SNES oracle. It uses `-force_module
+snes` (Mednafen's fork of bsnes v0.059), **not** `snes_faust` (the approximate
+module). The mechanism is the one `mednafen-capture.sh` uses for the NES:
+`-qtrecord` writes a lossless PNG movie, `ffmpeg` extracts raw rgb24, and
+`mednafen_capture.py` splits it into frames. The NES script is untouched; the
+SNES path is a separate script so the NES arbitration cannot change.
+
+```sh
+tools/snes-oracle/mednafen-snes-capture.sh ROM.sfc 120 /tmp/med-cap
+# frame.raw.rgbseq  native picture, 3 bytes per pixel:
+#                   256x224 NTSC / 256x239 PAL
+# trace.txt         frame <n> <fnv1a of the RGB bytes>
+# info.txt          region, geometry, recorded_geometry, doubling, source
+```
+
+**Region.** Mednafen's SNES module takes PAL/NTSC from the cartridge header's
+country byte (`$00:FFD9` for LoROM/HiROM), not from a Mednafen flag. The
+script reads it with the same LoROM/HiROM/ExLoROM/ExHiROM scoring as
+`crates/unko-snes/src/rom.rs`. `MEDNAFEN_SNES_REGION=PAL|NTSC` overrides the
+header for a bad dump and also decides the reported region and run length.
+
+**Geometry: the recording is 2x the picture.** The SNES module's lcm size is
+512x448 (NTSC) / 512x478 (PAL), and qtrecord expands the 256x224/256x239
+DisplayRect by duplicating every pixel horizontally (`DecodeLine`) and every
+line vertically (`WriteFrame`). The script therefore asks `ffprobe` for the
+recorded geometry rather than assuming 256x224, and `mednafen_capture.py`
+halves it and verifies that every 2x2 block really is uniform. On every control
+title tested the answer was `doubling=exact`, so the decimation is lossless.
+`info.txt` records both `geometry=256x224` and `recorded_geometry=512x448`.
+
+**Measured crop against ares.** The offsets were measured from a first-party
+frame-counter ROM (a flat full-screen backdrop), not eyeballed: ares' non-black
+bounding box gives `x0=26, y0=9` for NTSC (564x242) and `x0=22, y0=29` for
+PAL (564x288), with horizontal scale 2 in both. Mednafen's native 256x224 /
+256x239 picture maps to ares with the existing `diff-frame.py` crop.
+
+**Comparison: 5-bit colour, not raw RGB.** Mednafen expands each SNES BGR555
+channel to 8 bits by shifting left three (31 -> 248); ares rounds (31 -> 255).
+That is an **output-format difference, not an emulation difference**, so the
+honest comparison is in the hardware's own 5-bit-per-channel colour space:
+`--quantize-bits 5`. The option compares the top 5 bits of each channel and is
+off by default; without it, a saturated white differs by 7 per channel even
+when the two engines drew the same pixel. Example (Super Mario World (USA),
+frame 119): **99.475% raw, 100.000% at 5 bits**, and every raw difference is a
+248-vs-255 style expansion. 5-bit comparison cannot detect a difference confined
+to the low 3 bits, which is no difference at all on real hardware: the SNES
+palette is 15-bit BGR555.
+
+**PAL visible height.** Mednafen's PAL picture is 256x239, while ares'
+non-overscan PAL dump has 224 visible rows at `y0=29` with black below. Compare
+the common visible area, not all 239 rows:
+
+```sh
+tools/snes-oracle/diff-frame.py /tmp/med-cap/frame-119.rgba /tmp/ares-cap/frame.raw \
+  --ours-h 224 --ares-h 288 --x0 22 --y0 29 --quantize-bits 5
+```
+
+Comparing all 239 rows counts Mednafen row 224 (one coloured line past ares'
+224-row window) against an ares border row: 99.582% on the flat fixture, versus
+100.000% over the shared 224 rows.
+
+**Hires limitation.** A real 512-wide hires mode makes the 2x2 test fail. The
+converter reports `doubling=nonuniform:N` in `info.txt` and currently keeps the
+top-left pixel of each block, i.e. it loses half the horizontal detail. That is
+not a faithful hires capture; treat `doubling=exact` as the precondition for
+using a Mednafen SNES capture in a pixel comparison.
 
 ## DSP-1 firmware
 

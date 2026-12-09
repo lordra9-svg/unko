@@ -10,6 +10,12 @@ sides blank with the same colour), `differing` (both blank, different
 colours), `mixed` (one blank, one rendering) or `no`. The raw `exact`
 percentage is unchanged; callers decide how to score a `differing` blank.
 
+Mednafen's SNES module expands each 5-bit SNES channel to 8 bits by shifting
+left three (31 -> 248), while ares rounds to 255.  That is an output-format
+difference, not emulation.  --quantize-bits 5 compares both sides in the
+hardware's 5-bit-per-channel space so the expansion cancels; the default 8
+compares the raw bytes and is what every existing caller uses.
+
 Exit status: 0 if every compared pixel is identical, 1 otherwise.
 """
 from __future__ import annotations
@@ -30,7 +36,11 @@ def main() -> int:
     ap.add_argument("--y0", type=int, default=9)
     ap.add_argument("--sx", type=int, default=2)
     ap.add_argument("--diff", help="write a PPM diff image here")
+    ap.add_argument("--quantize-bits", type=int, default=8, choices=range(1, 9),
+                    metavar="N",
+                    help="compare the top N bits of each channel (default 8)")
     args = ap.parse_args()
+    channel_mask = (0xFF << (8 - args.quantize_bits)) & 0xFF
 
     ours = open(args.ours, "rb").read()
     ares = open(args.ares, "rb").read()
@@ -62,25 +72,25 @@ def main() -> int:
             ax = args.x0 + x * args.sx
             ay = args.y0 + y
             ai = (ay * args.ares_w + ax) * 4
-            d = abs(ours[oi] - ares[ai]) + abs(ours[oi + 1] - ares[ai + 1]) + abs(
-                ours[oi + 2] - ares[ai + 2]
-            )
+            op = bytes((ours[oi] & channel_mask, ours[oi + 1] & channel_mask,
+                        ours[oi + 2] & channel_mask))
+            ap = bytes((ares[ai] & channel_mask, ares[ai + 1] & channel_mask,
+                        ares[ai + 2] & channel_mask))
+            d = abs(op[0] - ap[0]) + abs(op[1] - ap[1]) + abs(op[2] - ap[2])
             total += 1
             error += d
             worst = max(worst, d)
             if d == 0:
                 exact += 1
             if ours_uniform:
-                pixel = ours[oi:oi + 3]
                 if ours_colour is None:
-                    ours_colour = pixel
-                elif pixel != ours_colour:
+                    ours_colour = op
+                elif op != ours_colour:
                     ours_uniform = False
             if ares_uniform:
-                pixel = ares[ai:ai + 3]
                 if ares_colour is None:
-                    ares_colour = pixel
-                elif pixel != ares_colour:
+                    ares_colour = ap
+                elif ap != ares_colour:
                     ares_uniform = False
             di = (y * args.ours_w + x) * 3
             diff[di] = min(255, d)
@@ -95,6 +105,8 @@ def main() -> int:
         uniform = "no"
 
     print(f"pixels:      {total}")
+    if args.quantize_bits != 8:
+        print(f"quantized:   top {args.quantize_bits} bits per channel")
     print(f"exact:       {exact} ({100.0 * exact / total:.3f}%)")
     print(f"mean |d|:    {error / total:.4f} (sum of R,G,B abs deltas)")
     print(f"worst |d|:   {worst}")

@@ -44,9 +44,9 @@ def write_pair(directory, ours_pixel, ares_pixel, border=(0xFF, 0x00, 0xFF, 0xFF
     return ours, ares
 
 
-def run(ours, ares):
+def run(ours, ares, *extra):
     process = subprocess.run(
-        [sys.executable, DIFF, ours, ares], capture_output=True, text=True
+        [sys.executable, DIFF, ours, ares, *extra], capture_output=True, text=True
     )
     return process.returncode, process.stdout
 
@@ -114,6 +114,39 @@ class UniformClassificationTests(unittest.TestCase):
         code, out = run(ours, ares)
         self.assertEqual(code, 0)
         self.assertIn("uniform:     no", out)
+
+
+class QuantizeTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.directory = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_mednafen_expansion_difference_is_visible_by_default(self):
+        # Mednafen expands 5-bit 31 to 248, ares rounds to 255.
+        ours, ares = write_pair(
+            self.directory,
+            lambda x, y: (248, 248, 248, 0xFF),
+            lambda x, y: (255, 255, 255, 0xFF),
+        )
+        code, out = run(ours, ares)
+        self.assertEqual(code, 1)
+        self.assertIn("exact:       0 (0.000%)", out)
+        self.assertIn("uniform:     differing", out)
+
+    def test_quantize_bits_5_compares_the_native_channel(self):
+        ours, ares = write_pair(
+            self.directory,
+            lambda x, y: (248, 248, 248, 0xFF),
+            lambda x, y: (255, 255, 255, 0xFF),
+        )
+        code, out = run(ours, ares, "--quantize-bits", "5")
+        self.assertEqual(code, 0)
+        self.assertIn("quantized:   top 5 bits per channel", out)
+        self.assertIn("exact:       57344 (100.000%)", out)
+        self.assertIn("uniform:     equal", out)
 
 
 if __name__ == "__main__":
