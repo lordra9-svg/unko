@@ -526,3 +526,89 @@ python3 tools/snes-accuracy/stratified.py apply --ledger compatibility/accuracy-
 ```
 
 `$WORK` on `/var/home` or `/var/tmp`, not `/tmp`.
+
+## SNES ledger region correction: 254 contents / 292 rows were measured on the wrong region or canvas (2026-12-09)
+
+`tools/snes-accuracy/run.py` used to leave `ARES_REGION` unset. ares then chose the region for
+`--dump-frame` from its mia database. Betas, protos, aftermarket/unlicensed and homebrew images have no mia
+entry, so ares could fall back to PAL even when the cartridge header (and the recorder's `region` field)
+said NTSC. `run.py` still cropped 242 NTSC lines from the resulting 564x288 frame and recorded a number.
+The same population also contained rows whose ledger `region` label disagreed with the header even though
+the capture itself had been PAL and therefore scored correctly. `c43c99af` pins `ARES_REGION` to the
+header region and refuses any canvas that is not 564x242 (NTSC) or 564x288 (PAL).
+
+### Population scanned
+
+The canvas scan covered the 4,187 unique contents seen by `canvas_scan.py --all` (4,432 ledger rows, 4,396
+`status: "ok"`). **254 unique contents / 292 ledger rows** mismatched:
+
+| category | unique | rows | what it is |
+| --- | ---: | ---: | --- |
+| `mia_fallback_wrong_region` | 119 | 144 | header == ledger region; ares ignored it and dumped 564x288 |
+| `ledger_region_stale` | 128 | 140 | header != ledger `region`; the capture was already the header region |
+| interlaced (564x484 or 564x576) | 7 | 8 | ares dumped an interlaced canvas |
+| **total** | **254** | **292** | |
+
+### Re-measurement
+
+All 254 contents were re-run through the fixed harness at 120 frames, the same invocation as the ledger,
+with `ARES_REGION` pinned and the canvas guard active. 247 contents returned `status: "ok"`; the 7
+interlaced contents were rejected by the guard (8 rows). The pass reproduced the stored
+`corrected-results.jsonl` exactly on region, status, `video_pct`, `uniform` and `audio_pct`.
+
+- **Stale labels (128 contents / 140 rows):** every score reproduced exactly; only `region` was corrected
+  to the header region. 0 rows failed to reproduce.
+- **mia fallback (119 contents / 144 rows):** no 100 -> below-100 regression. 53 contents / 66 rows moved
+  from below 100 to 100.000. **43 contents / 54 rows are content agreement (`uniform: no`); 10 contents
+  / 12 rows are blank-equal (`uniform: equal`).** The blank-equal rows are a metric artefact, not a
+  rendering recovery. Another 15 contents (16 rows) moved to a different below-100 score, 3 contents (3
+  rows) kept the same below-100 score, and 48 contents (59 rows) were already 100.000 and are all
+  blank-equal.
+- **Interlaced (7 contents / 8 rows):** now `status: "error"` with the score fields removed and an error
+  saying the canvas is 564x484/564x576 and the harness has no vertical crop. A 1.296% measured against the
+  wrong crop is not a score; leaving it would be worse than admitting it is unscorable.
+
+### Totals
+
+| metric | before | after | change |
+| --- | ---: | ---: | ---: |
+| below-100 unique contents | 495 | 435 | -60 |
+| below-100 rows | 530 | 456 | -74 |
+| at-100 rows | 3,862 | 3,928 | +66 |
+| at-100 unique contents | 3,688 | 3,741 | +53 |
+| measured (`status: "ok"`) rows | 4,396 | 4,388 | -8 |
+| measured unique contents | 4,187 | 4,180 | -7 |
+| error rows | 36 | 44 | +8 |
+| error unique contents | 23 | 30 | +7 |
+
+**The previous below-100 count was inflated by harness error: 60 unique contents / 74 rows.** Of the 60
+unique contents, 43 are genuine content agreement, 10 are blank-equal artefacts, and 7 are interlaced rows
+that cannot be scored at all; the 74 rows split 54 / 12 / 8. The stale-label rows never inflated the
+totals because their scores were already correct. The at-100 count still includes blank-equal rows: the 48
+mia contents (59 rows) that were already 100.000 are `uniform: equal`, not content agreement.
+
+### Interlaced rows now marked error
+
+| title | old score | canvas |
+| --- | ---: | --- |
+| Super Family Tennis (Japan) | 4.640 | 564x484 |
+| Blues Brothers, The (Japan) | 1.296 | 564x484 |
+| Blues Brothers, The (Japan) (En) | 1.296 | 564x484 |
+| Blues Brothers, The (USA) | 1.262 | 564x484 |
+| Blues Brothers, The (Europe) | 1.175 | 564x576 |
+| Blues Brothers, The (Europe) (Beta) | 1.021 | 564x576 |
+| Smash Tennis (Europe) | 6.951 | 564x576 |
+| Smash Tennis (Europe) (Beta) | 7.258 | 564x576 |
+
+### Reproduce
+
+```sh
+python3 tools/snes-accuracy/canvas_scan.py --all --out "$WORK/canvas-scan"
+# join with the header probe, then re-run every mismatched content at 120 frames:
+UNKO_MANIFEST="$WORK/mismatch.jsonl" UNKO_ACC_LEDGER="$WORK/corrected.jsonl" \
+  UNKO_ACC_FRAMES=120 TMPDIR="$WORK" python3 tools/snes-accuracy/run.py
+```
+
+Only the 292 mismatched rows were rewritten. All 4,140 rows outside the population are byte-identical
+(`git diff --numstat`: 292 insertions / 292 deletions; 0 stale score changes; 0 100 -> below-100
+regressions).
