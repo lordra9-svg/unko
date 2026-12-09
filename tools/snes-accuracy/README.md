@@ -51,6 +51,33 @@ NTSC header. After the capture the harness checks `frame.raw` is exactly
 564x242 (NTSC) or 564x288 (PAL) and refuses to score a mismatched canvas. A
 future 600-frame pass can deepen the same ledger.
 
+## Release-region partition
+
+`regions.py` partitions the committed below-100 population by No-Intro release
+region (the title tag) and applies the same exclusion policy as the NES scan
+(`tools/ares-nes-accuracy/build_shortfall.py` `IGNORED`: unlicensed, pirate,
+beta, BIOS, aftermarket, prototype and demo dumps are reported but not worked).
+A multi-region tag such as `(USA, Europe)` is assigned to its first recognised
+region.
+
+```sh
+# per region: unique contents below 100, eligible, ignored, and the eligible list
+python3 tools/snes-accuracy/regions.py --report
+
+# one region's detail
+python3 tools/snes-accuracy/regions.py --report --region USA
+
+# a runner worklist (resolves title-only rows from the No-Intro set)
+python3 tools/snes-accuracy/regions.py --region USA --write-worklist "$WORK/usa.jsonl"
+```
+
+The release region is the title tag, not the cartridge header: the header
+country is a video-timing field with no "World", and it disagrees with the
+release tag on 15 of the 106 measured below-100 contents that carry one.
+`video_region()` still decodes the header country with `region.py` (the title
+tag is only a fallback when the header is missing or "Unknown") and is what the
+runner pins `ARES_REGION` to.
+
 ## Stratified re-measurement (not a ledger rewrite)
 
 `stratified.py` samples the committed below-100 rows and re-measures them at a
