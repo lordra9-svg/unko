@@ -11735,8 +11735,7 @@ impl Mapper for J2012 {
             }
             0x9 => self.mirr_hv = value & 0x01,
             0xA => self.prg1 = value,
-            0xF => {}
-            _ => {
+            0xB..=0xE => {
                 let reg = usize::from((((bank - 0x0B) << 1) | ((address >> 1) & 0x01)) & 0x07);
                 if address & 0x01 == 0 {
                     self.chr_banks[reg] = (self.chr_banks[reg] & 0xF0) | (value & 0x0F);
@@ -11744,6 +11743,7 @@ impl Mapper for J2012 {
                     self.chr_banks[reg] = (self.chr_banks[reg] & 0x0F) | ((value << 4) & 0xF0);
                 }
             }
+            _ => {}
         }
         // The IRQ control lives in the $C000-$DFFF mirror range.
         if bank & 0x0C == 0x0C {
@@ -39035,9 +39035,9 @@ pub(crate) mod tests {
     /// Every mapper whose `prg_write` indexed `prg_ram` without checking its
     /// length. A NES 2.0 image that declares no PRG-RAM leaves the buffer
     /// empty; the window must float (writes ignored, reads zero) instead of
-    /// panicking on the remainder. Mapper 272 is omitted: its J2012 write
-    /// path has a separate debug-only subtraction underflow, not a zero
-    /// divisor, and is tracked on its own.
+    /// panicking on the remainder. Mapper 272 has no PRG-RAM divisor; its
+    /// separate write-decode underflow is covered by
+    /// `j2012_272_ignores_writes_below_the_prg_window`.
     #[test]
     fn zero_prg_ram_nes2_images_never_divide_by_zero() {
         let mappers: &[u16] = &[
@@ -41036,6 +41036,23 @@ pub(crate) mod tests {
         cart.cpu_write(0xB000, 0x02);
         cart.cpu_write(0xB001, 0x01);
         let chr = 16 + 128 * 1024;
+        assert_eq!(cart.ppu_read(0x0000), rom[chr + 0x12 * 0x400]);
+    }
+
+    #[test]
+    fn j2012_272_ignores_writes_below_the_prg_window() {
+        // The cartridge forwards $4020-$7FFF to prg_write too. The register
+        // decode must range-check the bank before subtracting $B, or a debug
+        // build panics on a write no board register owns.
+        let rom = synth_banked(272, 128, 128);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        for address in [0x4020u16, 0x5FFF, 0x6000, 0x7FFF] {
+            cart.cpu_write(address, 0xFF);
+        }
+        let chr = 16 + 128 * 1024;
+        assert_eq!(cart.ppu_read(0x0000), rom[chr]);
+        cart.cpu_write(0xB000, 0x02);
+        cart.cpu_write(0xB001, 0x01);
         assert_eq!(cart.ppu_read(0x0000), rom[chr + 0x12 * 0x400]);
     }
 
