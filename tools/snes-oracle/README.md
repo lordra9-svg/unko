@@ -608,6 +608,115 @@ The manifest is a regression guard, not a pass/fail oracle: compare two runs of
 the same build inputs to detect changes, then use ares for the actual parity
 comparison.
 
+## SNES: MesenCE headless capture (third oracle, 2026-12-09)
+
+`mesen-snes-capture.sh` runs MesenCE's SNES core as a third SNES oracle. It is
+an external GPL-3.0 process (pinned at MesenCE `7756516`); no code from it
+enters the repo or is linked. Binary:
+`refs/mesence/bin/linux-x64/Release/linux-x64/publish/Mesen`.
+
+```sh
+tools/snes-oracle/mesen-snes-capture.sh ROM.sfc 120 /tmp/mesen-snes-cap
+# frame.raw  last captured frame, RGBA8 in ares canvas geometry
+#            (564x242 NTSC / 564x288 PAL)
+# trace.txt  frame <ares frame> <fnv1a over the same RGBA canvas ares hashes>
+# info.txt   region, Mesen label range, ares frame range, crop
+```
+
+**Mechanism.** MesenCE's built-in `--testRunner [lua script] [rom]` runs the
+script headlessly at maximum speed with no video/audio/input and exits when the
+script calls `emu.stop()`. No `cage` and no Wayland backend are needed (the NES
+Mesen capture uses `--lua` and needs both). The Lua sandbox has no file I/O, so
+`mesen-snes-capture.lua` prints each frame to stdout: region, overscan flag,
+buffer size, a dictionary of the frame's unique RGB values and one 4-hex-digit
+index per pixel. The index is 4 digits, not the NES script's 2, because
+mid-frame CGRAM changes can exceed 256 colours. The wrapper forces the raw path
+with `--video.videoFilter=None --snes.colorCorrection=None
+--snes.highResBlendMode=None --snes.forceFixedResolution=false`.
+
+**Frame offset.** The first `endFrame` callback reports `frameCount-1 == -1`,
+so a Mesen label `f` is ares/unko frame `f+1`. Running `<frames>` endFrame
+callbacks emits labels `-1 .. frames-2` and ends on the frame
+`ares-capture.sh <rom> <frames>` writes, so the two captures align with no
+manual offset. `info.txt` records both ranges.
+
+**Geometry.** `getScreenSize()` returns 256x239 for a non-hires frame. The
+224-line picture is centred at rows 7..230 (rows 0..6 and 231..238 are blank
+padding), and `getScreenBuffer()` is a raw BGR555->RGB888 conversion, not a
+filtered image. The converter rebuilds the ares canvas: NTSC visible at
+`(26,9)` with horizontal scale 2; PAL visible at `(22,29)` with scale 2. The
+border is opaque black, matching ares. There is no extra quantisation: the
+reconstructed bytes are the same BGR555 expansion ares writes.
+
+**Determinism.** Two settings are pinned in a fresh isolated
+`XDG_CONFIG_HOME` per capture, so the user's `settings.json` cannot filter the
+oracle and no save/battery state leaks between runs:
+
+- `Snes.RamPowerOnState=AllZeros` - the default `Random` is seeded from
+  `std::random_device`, so uninitialised VRAM/CGRAM differs run-to-run.
+- `Snes.DisableFrameSkipping=true` - `--testRunner` runs at MaximumSpeed and
+  skips frames, so `getScreenBuffer()` at `endFrame` otherwise returns a
+  different frame on different runs (measured on Frogger and Brain Lord).
+
+With both pinned, two captures of the same ROM are byte-identical.
+
+**Measured.** Super Mario World (USA): at 500 frames, Mesen label 498 is
+**byte-identical** to ares frame 499 (100.000% exact, mean |d| 0), and the FNV
+of the reconstructed canvas is ares' trace hash `353d0ffacc3f8121`. At 120
+frames the whole `frame.raw` is byte-identical to `ares-capture.sh`'s
+(`638e03c364fb708d`). Ballz 3D, Brain Lord, 2048, F-Zero, Adventures of the
+Rocketeer, ActRaiser, Donkey Kong Country and Secret of Mana are also
+byte-identical to ares at 120 frames. So the oracle is exact, not approximate,
+when the frame is aligned and the game does not expose a power-on-state or
+coprocessor difference.
+
+**Control set (2026-12-09, 120 frames, unko vs each engine through
+`diff-frame.py`).** The ledger column is the committed
+`compatibility/accuracy-snes.jsonl` score; `id` means the oracle's whole
+`frame.raw` is byte-identical to ares'.
+
+| Title | Region | Ledger | ares vs unko | Mesen vs unko | id | Mesen rank |
+|---|---|---|---|---|---|---|
+| Super Mario World (USA) | NTSC | 100.000 | 100.000 | 100.000 | yes | confirms |
+| Ballz 3D (USA) | NTSC | 99.956 | 99.956 | 99.956 | yes | confirms |
+| Brain Lord (USA) | NTSC | 99.702 | 99.702 | 99.702 | yes | confirms |
+| Ardy Lightfoot (Japan) | NTSC | 95.592 | 95.592 | **100.000** | no | **flips: unko is not the outlier** |
+| 2048 (World) | NTSC | 61.422 | 61.422 | 61.422 | yes | confirms |
+| F-Zero (USA) (Beta) | NTSC | 23.500 | 100.000 | 100.000 | yes | stale ledger row |
+| Adventures of the Rocketeer (Japan) | NTSC | 5.678 | 5.678 | 5.678 | yes | confirms |
+| ActRaiser (Europe) | PAL | 100.000 | 100.000 | 100.000 | yes | confirms |
+| Donkey Kong Country (Europe) | PAL | 99.885 | 99.885 | 99.885 | yes | confirms |
+| Secret of Mana (Europe) | PAL | 99.580 | 99.580 | 99.580 | yes | confirms |
+
+PAL rows use the ares 564x288 canvas with the visible picture at `(22,29)`,
+horizontal scale 2. The one verdict change is Ardy Lightfoot: unko and Mesen
+are pixel-identical, and ares alone renders a 105x37 region (x 72..176,
+y 79..115) black where unko and Mesen render white. That is a missing object,
+not a quantisation or blank-screen artefact, so the row should be inspected
+(against hardware/MiSTer) rather than assumed to be an unko bug. F-Zero's
+committed 23.500 is stale; both current engines say 100.000 on a uniform frame.
+
+**Limitations.**
+
+- Hi-res frames: `getScreenSize()` is 512x478 with the 448-line picture at
+  rows 14..461. The converter refuses them rather than emit a misaligned frame.
+- Overscan: when the game sets SETINI overscan, Mesen draws 239 lines at rows
+  0..238. The converter refuses those too; both need a separate crop measured
+  against ares. `Operation Logic Bomb (USA)` and `Super Mario World (Europe)`
+  hit this at 120 frames.
+- Power-on state: `AllZeros` is deterministic but is not ares/unko's
+  Deterministic Entropy seed, so frames that display uninitialised VRAM/CGRAM
+  (Frogger, Aerobiz) differ from ares by construction. Such rows are not a valid
+  oracle comparison.
+- Coprocessor firmware: MesenCE's DSP-1 path needs `dsp1.rom`; without it
+  `InitCoprocessor` returns null and the game renders blank. `Michael
+  Andretti's Indy Car Challenge` shows content in ares and black in both unko
+  (no `DSP1_ROM`) and Mesen, a firmware-availability difference rather than a
+  rendering disagreement.
+- Region: Mesen auto-detects NTSC/PAL from the ROM header; the converter reads
+  the region from `emu.getState()` and picks the matching ares canvas. There is
+  no override switch in the capture.
+
 ## NES oracles: what this machine can run (survey, 2026-12-04)
 
 Four further emulators were checked against the existing headless capture
