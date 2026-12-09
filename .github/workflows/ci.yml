@@ -60,6 +60,12 @@ jobs:
             exit 1
           fi
 
+      - name: Vulkan renderer feature
+        # The offscreen wgpu/Vulkan scaffold is an optional feature, so a plain
+        # workspace check never compiles it. Checking it here means a wgpu bump
+        # that breaks the feature fails CI instead of merging green.
+        run: cargo check -p unko-app --features vulkan
+
       - name: Test
         run: cargo test --workspace
 
