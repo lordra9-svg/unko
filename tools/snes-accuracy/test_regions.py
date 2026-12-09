@@ -25,6 +25,11 @@ class ReleaseRegionTests(unittest.TestCase):
             "Lothar Matthaeus Super Soccer (Germany)": "Germany",
             "MechWarrior (France)": "France",
             "Smurfs Travel the World, The (Europe) (En,Fr,De,Es)": "Europe",
+            # Added 2026-12-09: Peru is in the DAT; Scandinavia and Latin
+            # America are No-Intro tags the ledger has used.
+            "Bananas de Pijamas (Peru) (En) (Pirate)": "Peru",
+            "Soul Blazer (Scandinavia) (En)": "Scandinavia",
+            "Super Copa (Latin America) (Es,Pt)": "Latin America",
         }
         for title, expected in cases.items():
             self.assertEqual(regions.release_region(title), expected, title)
@@ -68,6 +73,10 @@ class VideoRegionTests(unittest.TestCase):
         self.assertEqual(regions.video_region("Game (Europe)", "Unknown"), "PAL")
         self.assertEqual(regions.video_region("Game (Australia)", None), "PAL")
         self.assertEqual(regions.video_region("Game (World)"), "NTSC")
+        # The new release tags: Scandinavia is PAL, Peru and Latin America NTSC.
+        self.assertEqual(regions.video_region("Game (Scandinavia)"), "PAL")
+        self.assertEqual(regions.video_region("Game (Peru)"), "NTSC")
+        self.assertEqual(regions.video_region("Game (Latin America)"), "NTSC")
 
     def test_undecidable_returns_none(self):
         self.assertIsNone(regions.video_region("No Tags Here", "Unknown"))
@@ -236,6 +245,16 @@ class PartitionAndReportTests(unittest.TestCase):
     def test_write_worklist_requires_a_region(self):
         with self.assertRaises(SystemExit):
             regions.main(["--write-worklist", "/var/tmp/unused.jsonl"])
+
+    def test_new_regions_partition_out_of_unknown(self):
+        rows = [
+            _row("Peru Game (Peru) (Es)", 50.0, sha="p"),
+            _row("Nordic Game (Scandinavia) (En)", 50.0, sha="s"),
+            _row("LatAm Game (Latin America) (Es,Pt)", 50.0, sha="l"),
+        ]
+        groups = regions.partition(rows)
+        self.assertEqual(set(groups), {"Peru", "Scandinavia", "Latin America"})
+        self.assertEqual(len(groups["Peru"]["below"]), 1)
 
 
 if __name__ == "__main__":

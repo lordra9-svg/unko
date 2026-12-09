@@ -1485,3 +1485,36 @@ DAT names for 240 archives (5.2% of the set); 46 of those carry the wrong region
 none of the 31 is below 100, but the mislabels are real and the titles are what the
 partition reads.
 The corrections are **not** applied here - the ledger is untouched, per the brief.
+
+## Alignment applied (2026-12-09)
+
+`compatibility/snes-rename-manifest.json` records all 240 pairs and the SHA-256 of
+the archive member each applies to (the rollback record). `apply_renames.py` applied
+it with a hash check and a collision check, and is idempotent (a second run reports
+240 `already`, 0 `apply`, 0 `refuse`).
+
+* **33 renamed.** These had a free DAT name. The ledger's 33 rows under the old
+  titles moved to the DAT names; 3 of them were region disagreements (Fork Parker's
+  Crunch Out, Moto-X, Super Thor Quest), all `World -> USA`.
+* **207 retired, not renamed.** Each target name already existed as an `exact`
+  archive holding the same ROM member (only the ZIP container bytes differed), so a
+  rename would have overwritten it. The stale duplicates moved to a quarantine
+  directory, not deleted. Their 115 ledger rows were merged into the already-present
+  DAT-named row with the same SHA-256; 28 of those were region disagreements, and the
+  surviving DAT-named rows carry the correct tag.
+* **11 hashes added.** The enhancement-chip rows now carry the member SHA-256 of
+  their `exact` archive, so the ledger has no hashless rows.
+
+Post-change DAT scan (4,435 archives, 0 unreadable): **exact 3,624, renamed 0,
+not_in_dat 811, DAT entries with no local archive 122**. The 240 are fully accounted
+for: 33 became exact and 207 were duplicates that shared content with an existing
+exact archive, so 3,591 + 33 = 3,624, and 3,624 + 207 = 3,831 is the archive count
+before the duplicates were retired, not a count of distinct exact names.
+
+Ledger: 4,432 -> 4,317 rows (115 duplicate rows merged), 4,221 distinct SHA-256
+unchanged, 0 duplicate titles, 0 hashless rows, 0 rows whose title is not the matched
+archive's name, 0 region disagreements. Below-100 unique contents stay 409 and the
+at-100 unique count stays 3,766; `regions.py --report` is byte-identical because
+every corrected or merged row scores 100.0. `regions.RELEASE_REGIONS` gained
+`Peru` (present in the DAT), `Scandinavia` and `Latin America` (No-Intro tags the
+ledger used), with `Scandinavia` also added to the PAL title fallback.
