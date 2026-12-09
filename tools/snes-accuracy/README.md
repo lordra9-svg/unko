@@ -44,8 +44,12 @@ than overwriting the 120-frame rows.
 The ledger is resumable by source path and SHA-256. The No-Intro set has 4,642
 archives but only 4,432 unique ROM contents (210 are byte-identical dated
 re-releases, skipped by the SHA resume key); the ledger holds one row per unique
-content. PAL carts set `ARES_REGION=PAL` and use the 288-line crop. A future
-600-frame pass can deepen the same ledger.
+content. `ARES_REGION` is always pinned to the header's region (`NTSC` or
+`PAL`); leaving it unset lets ares fall back to its mia database, which has no
+entry for betas/protos/unlicensed/homebrew images and can then pick PAL for an
+NTSC header. After the capture the harness checks `frame.raw` is exactly
+564x242 (NTSC) or 564x288 (PAL) and refuses to score a mismatched canvas. A
+future 600-frame pass can deepen the same ledger.
 
 ## Stratified re-measurement (not a ledger rewrite)
 

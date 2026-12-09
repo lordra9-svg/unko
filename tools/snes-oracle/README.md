@@ -48,6 +48,9 @@ The ares build in `refs/ares` carries local capture patches:
 - `ARES_REGION=PAL|NTSC` forces the console region. ares normally picks it from
   the mia game database, which has no entry for homebrew/test images; the forced
   name is `[Nintendo] Super Famicom (PAL)`. PAL capture dumps a 564x288 frame.
+  Callers that compare canvases must pin the region: `ares-capture.sh` is
+  shared with the NES harness and cannot infer a video region from the ROM, so
+  it only validates that a set value is `NTSC` or `PAL`.
 
 Rebuild it with:
 

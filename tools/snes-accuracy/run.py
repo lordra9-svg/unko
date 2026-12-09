@@ -1,6 +1,7 @@
 import json, os, shutil, subprocess, sys, tempfile, zipfile, hashlib, time, re, glob
 
 from frame_metric import parse_uniform, video_fields
+from region import check_capture_canvas, region_for_country
 ROOT=os.getcwd()
 INFO=os.path.join(ROOT,'target/release/examples/snes-info')
 CAPTURE=os.path.join(ROOT,'tools/snes-oracle/ares-capture.sh')
@@ -102,13 +103,16 @@ def main(limit=None):
             if p.returncode!=0: raise RuntimeError('ours: '+(p.stderr or p.stdout).strip()[:250])
             m=re.search(r'region:\s+(.+)', p.stdout)
             country=m.group(1).strip() if m else ''
-            PAL_COUNTRIES={'Europe','Sweden','Finland','Denmark','France','Netherlands','Norway','Germany','Italy','China','Australia','Spain','Russia'}
-            region='PAL' if country in PAL_COUNTRIES else 'NTSC'
+            region=region_for_country(country)
             rec['region']=region
             rec['country']=country
             ares_dir=os.path.join(work,'ares'); os.makedirs(ares_dir,exist_ok=True)
             env=os.environ.copy(); env['ARES_RAW_AUDIO']=os.path.join(ares_dir,'raw.i16'); env['TMPDIR']=TMP
-            if region=='PAL': env['ARES_REGION']='PAL'
+            # Pin the region unconditionally. Left unset, ares falls back to the
+            # mia database, which has no entry for betas/protos/unlicensed/
+            # homebrew and can then pick PAL for an NTSC header. That mismatch
+            # used to be scored as if the capture were 242 lines.
+            env['ARES_REGION']=region
             env.update(extra_env)
             # Capture the SAME frame index from ares. unko@N and ares@N are the
             # same emulated frame (measured 2026-12-04: FRAMES=122 vs ares 122 and
@@ -117,6 +121,8 @@ def main(limit=None):
             p=subprocess.run([CAPTURE,rom,str(FRAMES),ares_dir],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ares: '+(p.stderr or p.stdout).strip()[:250])
             ares_frame=os.path.join(ares_dir,'frame.raw')
+            # Refuse to score a canvas the chosen region did not produce.
+            check_capture_canvas(ares_frame, region)
             size=os.path.getsize(ours_frame)
             if region=='PAL':
                 if size==256*224*4:

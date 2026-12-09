@@ -23,6 +23,15 @@ mkdir -p "$out"
 ares=${ARES:-/var/home/Lordra/ai/refs/ares/build_headless/desktop-ui/ares}
 system=${ARES_SYSTEM:-Super Famicom}
 
+# The region is the caller's job: this script is shared with the NES harness
+# and cannot infer a video region from the ROM. Callers that compare canvases
+# must pin ARES_REGION (the SNES accuracy harness always does). Validate a set
+# value here so a typo cannot silently fall back to ares' own selection.
+case "${ARES_REGION:-}" in
+  ""|NTSC|PAL) ;;
+  *) echo "ares: ARES_REGION must be NTSC or PAL (got '$ARES_REGION')" >&2; exit 2 ;;
+esac
+
 # Reproducible power-on RAM. ares seeds its WRAM garbage pattern from the host
 # clock, so two runs of a game that reads uninitialised work RAM (Super Mario
 # RPG does) differ by several percent of pixels. ARES_DETERMINISTIC selects
