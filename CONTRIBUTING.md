@@ -29,6 +29,43 @@ cargo test --workspace
 `cargo test` and the AccuracyCoin example skip cleanly when `test-roms/` is not
 present.
 
+## Markdown style
+
+Documentation is linted with
+[markdownlint-cli](https://github.com/igorshubovych/markdownlint-cli) 0.50.1.
+CI installs exactly that version, so use the same one locally:
+
+```sh
+npm install --global markdownlint-cli@0.50.1
+```
+
+Lint the files you touched, or the whole tree:
+
+```sh
+markdownlint --config .markdownlint.json docs/accuracy.md
+markdownlint --config .markdownlint.json \
+  $(find . -name '*.md' -not -path './target/*' -not -path './.git/*')
+```
+
+`.markdownlint.json` is markdownlint's default rule set, with line length
+(MD013) off, duplicate headings checked only between siblings (MD024), and
+tables pinned to the `| a | b |` style the corpus already uses (MD060). The
+reason for each override is a comment in that file. `markdownlint --fix`
+repairs most findings.
+
+It cannot repair MD018 — a heading with no space after its `#` — and that is
+what this gate is for: a re-wrapped paragraph can leave a line that starts with
+`#3.` or `#11566`, which Markdown then reads as a broken heading. Nothing else
+in CI looks at prose.
+
+`.markdownlintignore` lists the documents that predate the gate. It is a
+**ratchet**: it may only shrink. Fix one of those files, delete its line in the
+same PR, and it is linted from then on. Do not add a file to it — a new document
+is expected to pass as written. CI lints only the `.md` files a change touches
+(see the "Markdown style (changed files)" step in
+`.github/workflows/ci.yml`); the full-tree run above is the belt-and-braces
+check.
+
 ## Accuracy workflow
 
 1. Pick a failure from `docs/accuracy-divergences.md`.

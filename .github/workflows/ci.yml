@@ -14,6 +14,102 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The markdown step below diffs two commits, so it needs the history
+          # around them rather than the default single-commit clone. The pack is
+          # ~20 MiB, which is noise next to the Rust build.
+          fetch-depth: 0
+
+      - name: Markdown style (changed files)
+        # markdownlint-cli is pinned to the version contributors run locally:
+        # the rule set and the fixes both drift between releases, and a floating
+        # install would silently change what this gate accepts.
+        #
+        # Only the .md files this change touches are linted. The documents that
+        # already fall below the bar are listed in .markdownlintignore, which is
+        # a ratchet that may only shrink -- so a new document has to be clean,
+        # and an existing one stops being exempt the moment its line is removed.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
+        run: |
+          npm install --global markdownlint-cli@0.50.1
+
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            # Three dots: the merge base. Comparing the two tips directly would
+            # also report files that only changed on the base branch since this
+            # branch forked, and fail the PR for changes it does not contain.
+            range="${PR_BASE}...${PR_HEAD}"
+          else
+            base="${PUSH_BEFORE}"
+            if [ -z "${base}" ] || [ "${base}" = "0000000000000000000000000000000000000000" ]; then
+              # New branch: `before` is all zeros, so compare with its parent.
+              base="HEAD~1"
+            fi
+            range="${base}..${PUSH_HEAD}"
+          fi
+
+          # --diff-filter=d drops deleted files: they have nothing to lint. A
+          # range git cannot resolve must fail the step, not pass it silently.
+          if ! list="$(git diff --name-only --diff-filter=d "${range}" -- '*.md')"; then
+            echo "git diff ${range} failed: the checkout step needs fetch-depth: 0" >&2
+            exit 1
+          fi
+          changed=()
+          while IFS= read -r file; do
+            [ -n "${file}" ] || continue
+            changed+=("${file}")
+          done <<< "${list}"
+
+          # Read the ratchet once, then match gitignore-style: the patterns are
+          # anchored to the repository root with a leading '/', and `git diff`
+          # already prints root-relative paths, so drop that slash rather than
+          # treat it as part of the path.
+          mapfile -t excused < <(sed -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' -e 's:^/::' .markdownlintignore)
+
+          is_excused() {
+            local file="$1" pattern
+            for pattern in "${excused[@]}"; do
+              case "${file}" in
+                "${pattern}") return 0 ;;
+              esac
+              case "${pattern}" in
+                */)
+                  case "${file}" in
+                    "${pattern}"*) return 0 ;;
+                  esac
+                  ;;
+              esac
+            done
+            return 1
+          }
+
+          lint=()
+          skipped=()
+          for file in "${changed[@]}"; do
+            if is_excused "${file}"; then
+              skipped+=("${file}")
+            else
+              lint+=("${file}")
+            fi
+          done
+
+          if [ "${#lint[@]}" -eq 0 ]; then
+            if [ "${#changed[@]}" -eq 0 ]; then
+              echo "No markdown files changed: nothing to lint."
+            else
+              echo "All changed markdown files are excused by .markdownlintignore:"
+              printf '  %s\n' "${skipped[@]}"
+            fi
+            exit 0
+          fi
+
+          echo "Linting ${#lint[@]} changed markdown file(s):"
+          printf '  %s\n' "${lint[@]}"
+          markdownlint --config .markdownlint.json "${lint[@]}"
 
       - name: Install system dependencies
         run: |
