@@ -25,6 +25,37 @@ with a `uniform_note`, because a blank screen has no hardware-defined colour;
 `mixed` (one blank, one rendering) and `no` are scored normally. A null
 `video_pct` means "unscored", not "0%".
 
+### Comparable-frame mode
+
+The default still scores one fixed frame (`--frame-rule last`). That index
+measures when the harness looked, not what the emulator drew: a slow-boot title
+is blank at 120 frames and a title that fades out is black at 400, which is why
+83 of 83 low rows were one-side-blank. `--frame-rule first-both-rendered`
+uses `comparable_frame.py` on the two all-frames index streams
+(`IDXSEQ_OUT` from `snes-info`, `frame.raw.idxseq` from ares) and selects
+the first frame at which neither side is uniform over exactly the pixels
+`diff-frame.py` compares. The selection is deterministic and not
+score-maximising.
+
+In this mode the row also carries `frame_rule`, `selected_frame`,
+`co_rendered_frames` and `content_class` (`both-rendered`, `no-content`,
+`ours-never-rendered`, `ares-never-rendered`, or `no-overlap`). Only
+`both-rendered` produces a score: `video_pct` is the native-colour index
+agreement at the selected frame (`video_metric: "index"`), never the RGBA
+agreement. The other classes record `video_pct: null`, so a blank-equal pair
+can never score 100.000.
+
+```sh
+UNKO_ACC_FRAMES=400 python3 tools/snes-accuracy/run.py --frame-rule first-both-rendered
+```
+
+Both sequence readers require a fixed per-frame geometry, the same assumption
+ares' `frame.raw.idxseq` makes. A title that toggles overscan, hi-res
+or interlace mid-run produces a variable-length unko stream and is recorded as an error
+(`... are not a whole number of WxH u16 frames`) rather than silently
+mis-parsed. Such rows need a per-frame geometry header before they can be
+scored with this rule.
+
 Controller input is opt-in and is passed to both engines unchanged:
 
 ```sh
