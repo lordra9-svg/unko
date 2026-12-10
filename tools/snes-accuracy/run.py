@@ -1,5 +1,6 @@
 import json, os, shutil, subprocess, sys, tempfile, zipfile, hashlib, time, re, glob
 
+from comparable_frame import analyse as analyse_frames
 from frame_metric import parse_uniform, video_fields
 from region import check_capture_canvas, region_for_country
 ROOT=os.getcwd()
@@ -36,6 +37,38 @@ def input_env():
     if segments:
         env.update({'JOYPAD0_SEGMENTS':segments,'ARES_JOYPAD_SEGMENTS':segments})
     return env
+def frame_crop(size, region):
+    """Ours geometry and the ares crop used by the RGBA comparator.
+
+    This mirrors the `diff-frame.py` flags chosen below: ares samples x0 + x*sx
+    and y0 + y, where hi-res output uses one ares column per ours column.
+    """
+    if size % 4:
+        raise RuntimeError(f'frame size {size} is not RGBA8888')
+    pixels = size // 4
+    if pixels in (256 * 224, 256 * 240):
+        width = 256
+    elif pixels in (512 * 224, 512 * 240):
+        width = 512
+    else:
+        raise RuntimeError(f'unsupported frame geometry {size} bytes')
+    height = pixels // width
+    if region == 'PAL':
+        ares_height, x0, y0 = 288, 22, 29
+    else:
+        ares_height, x0 = 242, 26
+        y0 = 1 if height == 240 else 9
+    return {
+        'ours_width': width,
+        'ours_height': height,
+        'ares_width': 564,
+        'ares_height': ares_height,
+        'x0': x0,
+        'y0': y0,
+        'sx': 1 if width == 512 else 2,
+    }
+
+
 TMP_ROOT=os.environ.get('UNKO_ACC_TMP','/var/home/Lordra/.cache/unko-snes-acc')
 os.makedirs(TMP_ROOT,exist_ok=True)
 TMP=tempfile.mkdtemp(prefix='run-',dir=TMP_ROOT)
@@ -78,7 +111,9 @@ def rows_from_manifest():
             out.append({'system':'snes','format':'SNES','title':os.path.splitext(name)[0],'path':os.path.join(DEFAULT_DIR,name)})
     return out
 
-def main(limit=None):
+def main(limit=None, frame_rule='last'):
+    if frame_rule not in ('last','first-both-rendered'):
+        raise ValueError(f'unknown frame rule {frame_rule!r}')
     rows=rows_from_manifest()
     rows.sort(key=lambda r:r['title'].casefold())
     done, done_shas=done_keys(); ledger=open(LEDGER,'a')
@@ -97,7 +132,10 @@ def main(limit=None):
             rec['sha256']=sha
             work=os.path.join(TMP,'run'); os.makedirs(work,exist_ok=True)
             ours_frame=os.path.join(work,'ours.raw'); ours_audio=os.path.join(work,'ours.f32')
+            ours_idxseq=os.path.join(work,'ours.idxseq')
             env=os.environ.copy(); env.update({'FRAMES':str(FRAMES),'FRAME_OUT':ours_frame,'AUDIO_OUT':ours_audio,'TMPDIR':TMP})
+            if frame_rule!='last':
+                env['IDXSEQ_OUT']=ours_idxseq
             env.update(extra_env)
             p=subprocess.run([INFO,rom,IPL],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ours: '+(p.stderr or p.stdout).strip()[:250])
@@ -124,35 +162,60 @@ def main(limit=None):
             # Refuse to score a canvas the chosen region did not produce.
             check_capture_canvas(ares_frame, region)
             size=os.path.getsize(ours_frame)
-            if region=='PAL':
-                if size==256*224*4:
-                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ares-h','288','--x0','22','--y0','29']
-                elif size==256*240*4:
-                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-h','240','--ares-h','288','--x0','22','--y0','29']
-                elif size==512*224*4:
-                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--sx','1','--ares-h','288','--x0','22','--y0','29']
-                elif size==512*240*4:
-                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--ours-h','240','--sx','1','--ares-h','288','--x0','22','--y0','29']
+            if frame_rule=='first-both-rendered':
+                # Select the first frame at which both sides rendered, then score
+                # the two native-colour index streams on the same crop the RGBA
+                # comparator uses. A blank pair cannot be selected, so it cannot
+                # score 100.
+                decision=analyse_frames(
+                    ours_idxseq,
+                    os.path.join(ares_dir,'frame.raw.idxseq'),
+                    **frame_crop(size, region),
+                )
+                rec.update({
+                    'frame_rule':decision['frame_rule'],
+                    'selected_frame':decision['selected_frame'],
+                    'co_rendered_frames':decision['co_rendered_frames'],
+                    'content_class':decision['content_class'],
+                    'ours_rendered_frames':decision['ours_rendered_frames'],
+                    'ares_rendered_frames':decision['ares_rendered_frames'],
+                })
+                if decision['content_class']=='both-rendered':
+                    rec.update({'video_pct':decision['video_pct'],'uniform':'no','video_metric':'index'})
                 else:
-                    raise RuntimeError(f'unsupported frame geometry {size} bytes')
+                    # A named finding is not a score; never record 100.000 for a
+                    # blank-equal or one-side-blank window.
+                    rec.update({'video_pct':None,'uniform':'excluded','video_metric':'index'})
             else:
-                if size==256*224*4:
-                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame]
-                elif size==256*240*4:
-                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-h','240','--ares-h','242','--y0','1']
-                elif size==512*224*4:
-                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--sx','1']
-                elif size==512*240*4:
-                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--ours-h','240','--ares-h','242','--y0','1','--sx','1']
+                if region=='PAL':
+                    if size==256*224*4:
+                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ares-h','288','--x0','22','--y0','29']
+                    elif size==256*240*4:
+                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-h','240','--ares-h','288','--x0','22','--y0','29']
+                    elif size==512*224*4:
+                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--sx','1','--ares-h','288','--x0','22','--y0','29']
+                    elif size==512*240*4:
+                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--ours-h','240','--sx','1','--ares-h','288','--x0','22','--y0','29']
+                    else:
+                        raise RuntimeError(f'unsupported frame geometry {size} bytes')
                 else:
-                    raise RuntimeError(f'unsupported frame geometry {size} bytes')
-            f=subprocess.run(fcmd,capture_output=True,text=True)
-            video=parse_pct(f.stdout,r'exact:\s+\d+\s+\(([0-9.]+)%\)')
-            if video is None: raise RuntimeError('frame diff: '+(f.stdout+f.stderr).strip()[:250])
+                    if size==256*224*4:
+                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame]
+                    elif size==256*240*4:
+                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-h','240','--ares-h','242','--y0','1']
+                    elif size==512*224*4:
+                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--sx','1']
+                    elif size==512*240*4:
+                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--ours-h','240','--ares-h','242','--y0','1','--sx','1']
+                    else:
+                        raise RuntimeError(f'unsupported frame geometry {size} bytes')
+                f=subprocess.run(fcmd,capture_output=True,text=True)
+                video=parse_pct(f.stdout,r'exact:\s+\d+\s+\(([0-9.]+)%\)')
+                if video is None: raise RuntimeError('frame diff: '+(f.stdout+f.stderr).strip()[:250])
+                uniform=parse_uniform(f.stdout)
+                rec.update(video_fields(video,uniform))
             a=subprocess.run(['python3',AUDIO_DIFF,ours_audio,env['ARES_RAW_AUDIO']],capture_output=True,text=True)
             audio=parse_pct(a.stdout,r'([0-9.]+)% identical')
-            uniform=parse_uniform(f.stdout)
-            rec.update(video_fields(video,uniform))
             rec.update({'audio_pct':audio,'status':'ok'}); ok+=1
         except Exception as e:
             rec['status']='error'; rec['error']=re.sub(r'/tmp/[^: ]+','<tmp>',str(e))[:300]; failed+=1
@@ -168,6 +231,18 @@ def main(limit=None):
             print(f'{processed} processed, {ok} ok, {failed} failed, {rate:.2f}/s', flush=True)
     print(f'done {processed} in {time.time()-started:.1f}s ({ok} ok, {failed} failed)', flush=True)
 
+def parse_args(argv=None):
+    import argparse
+    parser=argparse.ArgumentParser(description='Run the SNES accuracy sample.')
+    parser.add_argument('limit', nargs='?', type=int, default=None,
+                        help='process at most this many ROMs')
+    parser.add_argument('--frame-rule', choices=('last','first-both-rendered'),
+                        default=os.environ.get('UNKO_ACC_FRAME_RULE','last'),
+                        help="'last' keeps the fixed last-frame RGBA score (default); "
+                             "'first-both-rendered' selects the first frame where "
+                             "neither side is uniform and scores native indices there")
+    return parser.parse_args(argv)
+
 if __name__=='__main__':
-    limit=int(sys.argv[1]) if len(sys.argv)>1 else None
-    main(limit)
+    args=parse_args()
+    main(args.limit, frame_rule=args.frame_rule)
