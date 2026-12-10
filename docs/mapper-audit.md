@@ -16,7 +16,7 @@ Each image is loaded, run for 20 frames, and its final frame sampled:
 
 The scan is split into 2,000-entry batches, or filtered with `--mapper`:
 
-```
+```sh
 unko corpus <library-dir> --frames 20 --skip <n> --limit 2000
 unko corpus <library-dir> --mapper 136 --frames 600
 ```

@@ -2280,8 +2280,9 @@ everything" that is a net loss, so the five constants are being reverted; the ha
 (`13ebe96f`) and the event instrumentation are kept, because both improve what we can measure.
 
 Also corrected while measuring: with the corrected harness, `spr_overflow_emulator` fails at dot 1 as well,
-while production passes it - so its failure is a harness/production per-access difference at `$2002` read
-#11566 (3 dots), not a cost of the phase trade.
+while production passes it - so its failure is a harness/production per-access difference at `$2002`
+read (issue #11566, 3 dots), not a cost of the phase trade.
+
 ## The combined sampling+dots lever is refuted: the interleave fails on phase rotation (2026-12-03)
 
 Attempted `before = dots`, `end_dots = 0` (3 PPU dots before each CPU bus access) with every vblank event

@@ -10,7 +10,7 @@ resampled from the DAC rate to the requested host sample rate.
 
 A real-cartridge gate is included:
 
-```
+```sh
 UNKO_N64_ROM=/path/to/game.z64 UNKO_N64_FRAMES=60 \
 cargo test -p unko-n64-host --lib real_cartridge_validation_from_env -- --ignored --nocapture
 ```

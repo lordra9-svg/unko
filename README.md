@@ -209,7 +209,7 @@ CI; performance budgets are in [`docs/performance.md`](docs/performance.md).
 
 ## Layout
 
-```
+```text
 crates/
   unko-core/         # generic Core, SystemId, registry, frame/audio/state types
   unko-rom/          # discovery, .zip/.7z/.rar, iNES/NES 2.0/UNIF metadata

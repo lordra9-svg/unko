@@ -480,7 +480,7 @@ writes `$030D`** and draws at **frame 12**.
 The `$030D` sleep is a cartridge work-RAM power-on fill dependency. Frame-aligned PC traces from
 reset are identical through frame 2 and split at frame 5, instruction 5164, inside `$F97E`:
 
-```
+```text
 F988  B1 79   LDA ($79),Y     ; $79/$7A = $7FC0, scans $7FFF downward
 F98A  C9 FF   CMP #$FF
 F98C  D0 05   BNE -> $F993    ; non-$FF -> "corrupt save" wipe path
@@ -530,7 +530,6 @@ change.
 Linked correction: the earlier classification of Battle Stadium and Bikkuriman as *transition phase*
 is **withdrawn** — both are work-RAM-init dependencies, proven by this measurement. Dynamite Bowl
 remains genuine phase (mapper 3, never addresses the window).
-
 
 ## Dynamite Bowl — ~4-frame screen-transition phase (2026-11-28)
 

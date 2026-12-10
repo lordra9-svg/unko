@@ -36,9 +36,8 @@
 # a reviewer sees in the diff, unlike quietly weakening a rule below.
 /docs/archive/
 
-# --- Living docs still below the bar: 19 files, 680 findings ----------------
-# Real documents that predate the gate. The single-figure ones are the cheap
-# first shrink of this ratchet.
+# --- Living docs still below the bar: 10 files, 669 findings ----------------
+# Real documents that predate the gate.
 #   525 docs/snes-accuracy-divergences.md
 #    46 tools/ares-nes-accuracy/ares-probes/README.md
 #    20 docs/emulator-tooling.md
@@ -49,32 +48,18 @@
 #     6 tools/ares-nes-accuracy/README.md
 #     5 tools/snes-oracle/README.md
 #     4 docs/n64-validation.md
-#     2 docs/accuracy-divergences.md
-#     2 docs/security.md
-#     1 each: crates/unko-n64-host/README.md, docs/architecture.md,
-#       docs/frontend.md, docs/mapper-audit.md, docs/nes-core.md,
-#       docs/snes-core.md, README.md
-/crates/unko-n64-host/README.md
-/README.md
-/docs/accuracy-divergences.md
 /docs/accuracy-status.md
 /docs/accuracy.md
-/docs/architecture.md
 /docs/emulator-tooling.md
-/docs/frontend.md
-/docs/mapper-audit.md
 /docs/n64-validation.md
-/docs/nes-core.md
 /docs/oracle-feature-matrix.md
 /docs/oracle-stubs.md
-/docs/security.md
 /docs/snes-accuracy-divergences.md
-/docs/snes-core.md
 /tools/ares-nes-accuracy/ares-probes/README.md
 /tools/ares-nes-accuracy/README.md
 /tools/snes-oracle/README.md
 
-# --- Campaign records (docs/plans/): 14 files, 458 findings -----------------
+# --- Campaign records (docs/plans/): 12 files, 456 findings -----------------
 # Dated logs of measurement campaigns that are finished; their value is the
 # record, not the prose. Listed one by one rather than excluding docs/plans/ as
 # a directory, so that a *new* plan still has to be written cleanly.
@@ -90,16 +75,12 @@
 #     3 docs/plans/logic-analyser-capture.md
 #     3 docs/plans/ppu-dot-alignment.md
 #     2 docs/plans/prg-ram-bus-latch.md
-#     1 docs/plans/pal-only-below-100.md
-#     1 docs/plans/phase-baseline.md
 /docs/plans/cpu-ppu-interleave.md
 /docs/plans/kid-dracula-fix.md
 /docs/plans/logic-analyser-capture.md
 /docs/plans/nes-band-99-100.md
 /docs/plans/nes-below-100-campaign.md
 /docs/plans/nes-below-100-triage.md
-/docs/plans/pal-only-below-100.md
-/docs/plans/phase-baseline.md
 /docs/plans/phase-class-fix-plan.md
 /docs/plans/ppu-cpu-stepping.md
 /docs/plans/ppu-dot-alignment.md
