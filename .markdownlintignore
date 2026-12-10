@@ -1,0 +1,108 @@
+# .markdownlintignore -- documents exempt from the markdown gate.
+#
+# THIS LIST IS A RATCHET. It may only shrink: fix a document, delete its line.
+# Never add a file to it. New markdown is expected to be clean the first time,
+# and CI lints only the files a change touches, so excusing a file here is a
+# decision to stop linting its content forever. See CONTRIBUTING.md,
+# "Markdown style".
+#
+# Counts below are the findings measured when the gate landed
+# (main @ 566fe5d7) and only exist to size the backlog and to rank the work. A
+# file that now measures 0 is a line this list should have lost.
+#
+# Patterns follow gitignore syntax and are anchored with a leading '/': an
+# unanchored 'README.md' would excuse every README in the tree, which is exactly
+# the kind of silent widening this list must not do. A '#' only starts a comment
+# at the start of a line, so do not annotate a pattern on its own line.
+
+# --- Not ours to rewrite ---------------------------------------------------
+# Vendored upstream material: the public test ROMs ship their own READMEs,
+# which are kept byte-identical to the upstream release (see AGENTS.md).
+/test-roms/
+
+# Build output, and external checkouts kept for reference comparisons. Both are
+# gitignored, so they only matter when someone lints a local tree.
+/target/
+/refs/
+
+# --- Generated -------------------------------------------------------------
+# Written by tools/ares-nes-accuracy/build_shortfall.py (1 finding); edit the
+# generator or the JSONL it reads, never this file.
+/docs/nes-accuracy-not-100.md
+
+# --- Archived --------------------------------------------------------------
+# Nothing is archived here today. The entry is explicit so that moving a
+# finished document here is the documented way to stop linting it -- a decision
+# a reviewer sees in the diff, unlike quietly weakening a rule below.
+/docs/archive/
+
+# --- Living docs still below the bar: 19 files, 680 findings ----------------
+# Real documents that predate the gate. The single-figure ones are the cheap
+# first shrink of this ratchet.
+#   525 docs/snes-accuracy-divergences.md
+#    46 tools/ares-nes-accuracy/ares-probes/README.md
+#    20 docs/emulator-tooling.md
+#    19 docs/oracle-stubs.md
+#    17 docs/accuracy.md
+#    14 docs/oracle-feature-matrix.md
+#    13 docs/accuracy-status.md
+#     6 tools/ares-nes-accuracy/README.md
+#     5 tools/snes-oracle/README.md
+#     4 docs/n64-validation.md
+#     2 docs/accuracy-divergences.md
+#     2 docs/security.md
+#     1 each: crates/unko-n64-host/README.md, docs/architecture.md,
+#       docs/frontend.md, docs/mapper-audit.md, docs/nes-core.md,
+#       docs/snes-core.md, README.md
+/crates/unko-n64-host/README.md
+/README.md
+/docs/accuracy-divergences.md
+/docs/accuracy-status.md
+/docs/accuracy.md
+/docs/architecture.md
+/docs/emulator-tooling.md
+/docs/frontend.md
+/docs/mapper-audit.md
+/docs/n64-validation.md
+/docs/nes-core.md
+/docs/oracle-feature-matrix.md
+/docs/oracle-stubs.md
+/docs/security.md
+/docs/snes-accuracy-divergences.md
+/docs/snes-core.md
+/tools/ares-nes-accuracy/ares-probes/README.md
+/tools/ares-nes-accuracy/README.md
+/tools/snes-oracle/README.md
+
+# --- Campaign records (docs/plans/): 14 files, 458 findings -----------------
+# Dated logs of measurement campaigns that are finished; their value is the
+# record, not the prose. Listed one by one rather than excluding docs/plans/ as
+# a directory, so that a *new* plan still has to be written cleanly.
+#   268 docs/plans/nes-below-100-triage.md
+#    42 docs/plans/rustynes-mapper-campaign.md
+#    40 docs/plans/snes-zero-triage.md
+#    38 docs/plans/nes-below-100-campaign.md
+#    25 docs/plans/ppu-cpu-stepping.md
+#    16 docs/plans/phase-class-fix-plan.md
+#    12 docs/plans/kid-dracula-fix.md
+#     4 docs/plans/nes-band-99-100.md
+#     3 docs/plans/cpu-ppu-interleave.md
+#     3 docs/plans/logic-analyser-capture.md
+#     3 docs/plans/ppu-dot-alignment.md
+#     2 docs/plans/prg-ram-bus-latch.md
+#     1 docs/plans/pal-only-below-100.md
+#     1 docs/plans/phase-baseline.md
+/docs/plans/cpu-ppu-interleave.md
+/docs/plans/kid-dracula-fix.md
+/docs/plans/logic-analyser-capture.md
+/docs/plans/nes-band-99-100.md
+/docs/plans/nes-below-100-campaign.md
+/docs/plans/nes-below-100-triage.md
+/docs/plans/pal-only-below-100.md
+/docs/plans/phase-baseline.md
+/docs/plans/phase-class-fix-plan.md
+/docs/plans/ppu-cpu-stepping.md
+/docs/plans/ppu-dot-alignment.md
+/docs/plans/prg-ram-bus-latch.md
+/docs/plans/rustynes-mapper-campaign.md
+/docs/plans/snes-zero-triage.md

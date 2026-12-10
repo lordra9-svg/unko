@@ -1,0 +1,38 @@
+{
+  // Unko's markdown gate. Run it with markdownlint-cli@0.50.1 (pinned in
+  // .github/workflows/ci.yml); see CONTRIBUTING.md, "Markdown style".
+  //
+  // CI lints only the .md files a change touches. Files that already fall
+  // below this bar are listed in .markdownlintignore, which is a ratchet:
+  // it may only shrink, so a new document is expected to pass as written.
+  "default": true,
+
+  // MD013 line-length: off. At the default 80 columns it reports 5,242
+  // findings across this corpus, every one of them in narrow-wrapped prose and
+  // dense ledger tables that are deliberate. It has no correctness payoff, and
+  // it is the one rule that would have to excuse nearly every document rather
+  // than a file at a time, so it stays off.
+  "MD013": false,
+
+  // MD024 no-duplicate-heading: siblings only. The strict form reports 20
+  // findings across six of the ledgers and campaign records, where the same
+  // subsection name ("Result", "Evidence", ...) repeats under different
+  // parents on purpose. Within one parent the rule still applies.
+  "MD024": { "siblings_only": true },
+
+  // MD060 table-column-style is newer than the version RustyNES first pinned,
+  // and its inferred default reads this corpus as style 'compact' and then
+  // reports 2,452 findings across 49 files -- including files that are
+  // otherwise clean -- for tables that are already written the same way.
+  // Pinned to the style actually in use ('| a | b |'), which measures ZERO
+  // findings and rewrites nothing. Deliberately NOT 'consistent': that would
+  // accept a file whose tables are uniformly the other style, which is not the
+  // intent.
+  "MD060": { "style": "leading_and_trailing" }
+
+  // MD033 inline-html and MD041 first-line-heading are left ON, unlike the
+  // RustyNES config this file started from. They measure 0 and 2 findings
+  // here, and both MD041 findings are in documents already excused in
+  // .markdownlintignore, so keeping them strict costs nothing and guards new
+  // documents.
+}
