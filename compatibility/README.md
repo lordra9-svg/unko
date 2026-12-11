@@ -87,8 +87,15 @@ or edited by hand:
 
 `accuracy-ares.jsonl` (**primary** ares NES, full 7,101-ROM pass),
 `accuracy.jsonl` (secondary RustyNES NES) and `accuracy-snes.jsonl`
-(ares SNES, full 4,642-ROM/120-frame pass) are append-only, resumable per-ROM
-oracle ledgers. The page shows **A** first and sorts by the ares score when
+(ares SNES, full 4,642-ROM/120-frame pass) are resumable per-ROM oracle
+ledgers. A row is corrected in place when a measurement is re-taken or a
+harness defect is found: its measurement fields and `tested` date change,
+while its identity (`sha256`, `title`) does not. Git history is the audit
+trail for what a row said before and when it changed, and the page shows the
+latest measurement per ROM. An existing row therefore means "measured at
+`tested`", not "never touch again". A correction that changes a score must say
+why in the commit message, and a defect-driven re-score must quote the
+before/after. The page shows **A** first and sorts by the ares score when
 available. The NES geometry metric is palette-independent; the “steady”
 percentage starts at frame 30. Audio is not scored for NES because ares and
 RustyNES expose differently filtered host streams. Ares NES completed with

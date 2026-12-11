@@ -1518,3 +1518,56 @@ at-100 unique count stays 3,766; `regions.py --report` is byte-identical because
 every corrected or merged row scores 100.0. `regions.RELEASE_REGIONS` gained
 `Peru` (present in the DAT), `Scandinavia` and `Latin America` (No-Intro tags the
 ledger used), with `Scandinavia` also added to the PAL title fallback.
+
+## SNES overscan crop correction: the RGBA crop was one row off in NTSC and nine off in PAL (2026-12-10)
+
+`diff-frame.py`'s `--y0` is the ares row where the compared window starts. For a full 240-row RGBA
+frame `run.py` passed `--y0 1` (NTSC) and `--y0 29` (PAL) - the progressive offsets, which belong
+to the 224-line canonical window. A 240-row frame needs its own offset, so every overscan row was
+compared one row off in NTSC and nine rows off in PAL, which depressed every one of their scores.
+
+### How it was found
+
+Pagemaster and Rampart were measured at every valid `--y0`. The ledger's low score reproduced only
+at the offset the runner had used; at the correct offset Rampart (USA) is 100.000% and the score no
+longer depends on the crop. ares starts its 240-line field 9 rows above its 224-line picture, so a
+full 240-row comparison starts at ares row 0 (NTSC) and row 20 (PAL): the progressive 9 / 29 minus
+9, not the progressive offset itself. `frame_crop.py` now holds that table, so the size -> crop
+dispatch is testable without a ROM, and `diff-frame.py` rejects a crop that runs off the dump
+instead of raising `IndexError`.
+
+### Re-measurement
+
+105 unique contents / 107 rows (89 unique contents at 120 frames, 16 at 400) were re-scored at each
+row's own frame count. The old offset reproduces all 107 ledger values, so the crop was the only
+difference. 81 rows recover to 100.000, including Pagemaster, The (USA) 65.542, Rampart (USA)
+39.777 and Tetris & Dr. Mario (USA) 52.656. 26 rows / 25 unique contents stay below 100.
+
+| metric | before | after |
+| --- | ---: | ---: |
+| below-100 unique contents, scored | 409 | 329 |
+| below-100 rows, scored | 416 | 335 |
+| below-100 unique contents, counting the five `uniform: excluded` blanks | 414 | 334 |
+| below-100 rows, counting those five | 421 | 340 |
+
+### What remains below 100
+
+The 334 unique contents split by the last-frame geometry the crop chose: progressive 302,
+interlaced 4, hires 2, unclassified 1 (Doom, whose geometry scan failed), and 25 genuine overscan.
+The overscan defect accounts for 80 of the 414; the remaining 334 are rendering differences or
+frames the metric cannot score.
+
+### The one row that moved down
+
+Adventures of the Rocketeer, The (Japan) is 0.008 lower: 5.678 -> 5.670. It is hires+overscan, and
+the change is not alignment-limited. A sweep of every valid `y0` gives 5.670 (0), 5.678 (1) and
+5.682 (2) - all about 5.67 - with mean |d| around 287, so the row differs in the picture, not in
+the crop.
+
+### Reproduce
+
+    python3 tools/snes-accuracy/test_frame_crop.py
+    python3 tools/snes-oracle/test_diff_frame.py
+
+The rescores used `run.py` at each row's own frame count; the offset table is in
+`tools/snes-accuracy/frame_crop.py`.
