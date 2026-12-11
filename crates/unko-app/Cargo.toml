@@ -39,7 +39,16 @@ hound = "3.5.1"
 png = "0.18.0"
 gif = "0.14.2"
 directories = "6.0.0"
-wgpu = { version = "24", optional = true }
+# Must match the wgpu that eframe 0.33.3 depends on (27.x): two semver
+# majors make two packages, and the feature unification that used to give the
+# `eframe/wgpu` renderer a backend disappears. docs/vulkan.md promises Vulkan
+# on Linux, so enable only that backend (plus std/wgsl); wgpu 27's defaults
+# (dx12, metal, gles, webgpu) stay off.
+wgpu = { version = "27", optional = true, default-features = false, features = [
+    "std",
+    "vulkan",
+    "wgsl",
+] }
 pollster = { version = "1.0", optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
