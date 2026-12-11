@@ -44,7 +44,7 @@ directories = "6.0.0"
 # `eframe/wgpu` renderer a backend disappears. docs/vulkan.md promises Vulkan
 # on Linux, so enable only that backend (plus std/wgsl); wgpu 27's defaults
 # (dx12, metal, gles, webgpu) stay off.
-wgpu = { version = "27", optional = true, default-features = false, features = [
+wgpu = { version = "31", optional = true, default-features = false, features = [
     "std",
     "vulkan",
     "wgsl",
