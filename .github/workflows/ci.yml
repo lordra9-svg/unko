@@ -142,7 +142,11 @@ jobs:
       - name: Standalone core (no unko-core)
         run: |
           cargo check -p unko-nes --no-default-features
-          if cargo tree -p unko-nes | grep -q unko-core; then
+          # Read the tree through a process substitution. Under `set -o pipefail`
+          # (GitHub's default for run:), `grep -q` can close the pipe while
+          # `cargo tree` is still writing, which fails the pipeline and makes
+          # this guard pass when the dependency is present. See SC2337.
+          if grep -q unko-core < <(cargo tree -p unko-nes); then
             echo "unko-nes must not depend on unko-core"
             exit 1
           fi
@@ -151,7 +155,7 @@ jobs:
       - name: Standalone ROM manager
         run: |
           cargo check -p unko-rom-manager --all-targets
-          if cargo tree -p unko-rom-manager | grep -Eq 'unko-core|unko-nes'; then
+          if grep -Eq 'unko-core|unko-nes' < <(cargo tree -p unko-rom-manager); then
             echo "unko-rom-manager must not depend on the NES or host core"
             exit 1
           fi

@@ -136,7 +136,8 @@ jobs:
 
       - name: Build in the checkout
         run: |
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           export RUSTFLAGS="--remap-path-prefix=$PWD=/build/unko --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo"
           cargo build --release --locked -p unko-cli -p unko-app
           cargo run --release --locked -p xtask -- package --platform linux --arch x86_64 --out /tmp/dist-a
@@ -146,7 +147,8 @@ jobs:
           mkdir -p /tmp/unko-b
           tar -c --exclude=target --exclude=.git . | tar -x -C /tmp/unko-b
           cd /tmp/unko-b
-          export SOURCE_DATE_EPOCH=$(git -C "$GITHUB_WORKSPACE" log -1 --format=%ct)
+          SOURCE_DATE_EPOCH=$(git -C "$GITHUB_WORKSPACE" log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           export RUSTFLAGS="--remap-path-prefix=/tmp/unko-b=/build/unko --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo"
           cargo build --release --locked -p unko-cli -p unko-app
           cargo run --release --locked -p xtask -- package --platform linux --arch x86_64 --out /tmp/dist-b
@@ -170,7 +172,10 @@ jobs:
         run: |
           cd artifacts
           rm -f SHA256SUMS
-          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' | sort -z | xargs -0 sha256sum > SHA256SUMS
+          # Write beside the target and move it into place: reading the directory
+          # while redirecting onto a file in it is what SC2094 reports.
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%f\0' | sort -z | xargs -0 sha256sum > SHA256SUMS.tmp
+          mv SHA256SUMS.tmp SHA256SUMS
       - name: Publish
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:

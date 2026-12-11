@@ -58,7 +58,10 @@ pid=$!
 deadline=$((SECONDS + timeout_s))
 ended=0
 while :; do
-  if tail -c 512 "$log" 2>/dev/null | grep -q 'MESENCAP-END'; then
+  # grep -q exits before tail has finished writing; with pipefail that turns a
+  # hit into a failed pipeline, so collect the line instead (SC2337).
+  recent=$(tail -c 512 "$log" 2>/dev/null | grep 'MESENCAP-END' || true)
+  if [ -n "$recent" ]; then
     ended=1
     break
   fi
