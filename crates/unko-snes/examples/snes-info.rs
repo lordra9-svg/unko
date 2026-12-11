@@ -227,6 +227,14 @@ fn main() -> ExitCode {
         .map(|path| std::fs::File::create(path).expect("create AUDIO_OUT"));
     let mut msu1_audio_out = std::env::var_os("MSU1_AUDIO_OUT")
         .map(|path| std::fs::File::create(path).expect("create MSU1_AUDIO_OUT"));
+    // Every frame's native colour indices, u16 LE per pixel, geometry matching
+    // FRAME_OUT. ares writes the same stream as frame.raw.idxseq, so the two
+    // can be compared frame by frame (see tools/snes-accuracy/comparable_frame.py).
+    let mut idxseq_out = std::env::var_os("IDXSEQ_OUT")
+        .map(|path| std::fs::File::create(path).expect("create IDXSEQ_OUT"));
+    if idxseq_out.is_some() {
+        system.ppu.enable_index_record();
+    }
     let target_frames: u32 = std::env::var("FRAMES")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -435,6 +443,15 @@ fn main() -> ExitCode {
                             );
                         }
                     }
+                }
+                if let Some(file) = idxseq_out.as_mut() {
+                    use std::io::Write;
+                    let indices = system.ppu.frame_indices();
+                    let mut bytes = Vec::with_capacity(indices.len() * 2);
+                    for &index in indices {
+                        bytes.extend_from_slice(&index.to_le_bytes());
+                    }
+                    let _ = file.write_all(&bytes);
                 }
                 if let (Some(dir), Some(every)) = (
                     std::env::var_os("FRAME_DIR"),

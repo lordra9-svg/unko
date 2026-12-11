@@ -26,6 +26,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Every cargo build/test/clippy, semgrep and mutants run in an agent session
+goes through `tools/memrun.sh`, which caps it in a cgroup v2 scope (see
+AGENTS.md, "Memory limits").
+
 `cargo test` and the AccuracyCoin example skip cleanly when `test-roms/` is not
 present.
 

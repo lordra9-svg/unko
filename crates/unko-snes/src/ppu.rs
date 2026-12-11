@@ -45,6 +45,14 @@ pub struct Ppu {
     #[serde(with = "serde_big_array::BigArray")]
     oam: [u8; 0x220],
     framebuffer: Box<[u8]>,
+    /// Native 15-bit colour indices for the frame, recorded only when the
+    /// accuracy harness enables it (`IDXSEQ_OUT`). ares' `.idxseq` stores
+    /// `native & 0x1FF`, so the recorded value uses that same mask.
+    #[serde(skip)]
+    index_buffer: Box<[u16]>,
+    /// Whether [`Self::index_buffer`] is maintained.
+    #[serde(skip)]
+    record_indices: bool,
     /// Whether the presented frame is hi-res (latched at frame start).
     frame_hires: bool,
     /// Whether the presented frame is interlaced (latched at frame start).
@@ -176,6 +184,8 @@ impl Ppu {
             cgram: [0; 256],
             oam: [0; 0x220],
             framebuffer: vec![0; MAX_FRAME_SIZE].into_boxed_slice(),
+            index_buffer: Vec::new().into_boxed_slice(),
+            record_indices: false,
             frame_hires: false,
             frame_interlace: false,
             frame_overscan: false,
@@ -525,6 +535,32 @@ impl Ppu {
     /// The RGBA8888 frame buffer for the current frame's geometry.
     pub fn frame_buffer(&self) -> &[u8] {
         &self.framebuffer[..self.frame_width() * self.frame_height() * 4]
+    }
+
+    /// Enable per-pixel native colour-index recording for the accuracy harness.
+    ///
+    /// The buffer is transient: it is not part of the save state and is
+    /// allocated on first use. Call before running frames. It mirrors ares'
+    /// `frame.raw.idxseq`, which stores the DAC colour masked to `0x1FF`.
+    pub fn enable_index_record(&mut self) {
+        let capacity = MAX_SCREEN_WIDTH * MAX_SCREEN_HEIGHT;
+        if self.index_buffer.len() < capacity {
+            self.index_buffer = vec![0; capacity].into_boxed_slice();
+        }
+        self.record_indices = true;
+    }
+
+    /// Native colour indices for the current frame, one `u16` per pixel.
+    ///
+    /// Values are the DAC's 15-bit colour masked to `0x1FF`, matching ares'
+    /// `frame.raw.idxseq`. The slice is empty unless
+    /// [`Self::enable_index_record`] was called. Geometry is the same as
+    /// [`Self::frame_buffer`].
+    pub fn frame_indices(&self) -> &[u16] {
+        if !self.record_indices {
+            return &[];
+        }
+        &self.index_buffer[..self.frame_width() * self.frame_height()]
     }
 
     /// Dots in the current scanline (341 normal, 342/340 on the PAL/NTSC
@@ -1965,7 +2001,7 @@ impl Ppu {
             // ares `Background::run`: the Above screen is advanced by one dot
             // (`if(screen == Screen::Above) x++`), so in hi-res the Above
             // screen occupies the ODD output column and Below the even one.
-            let above_px = self.dac_pixel(
+            let (above_index, above_px) = self.dac_pixel(
                 x,
                 above_color,
                 above_layer,
@@ -1975,7 +2011,7 @@ impl Ppu {
                 luma,
                 fixed,
             );
-            let below_px = self.dac_pixel(
+            let (below_index, below_px) = self.dac_pixel(
                 x,
                 below_color,
                 below_layer,
@@ -2026,25 +2062,43 @@ impl Ppu {
             if self.frame_hires {
                 if line_hires {
                     self.framebuffer[base * 4..base * 4 + 4].copy_from_slice(&below_px);
+                    self.record_index(base, below_index);
                     let odd = base + 1;
                     self.framebuffer[odd * 4..odd * 4 + 4].copy_from_slice(&above_px);
+                    self.record_index(odd, above_index);
                 } else {
                     // ares writes the Above colour to both output columns when
                     // the line itself is not hi-res.
                     self.framebuffer[base * 4..base * 4 + 4].copy_from_slice(&above_px);
+                    self.record_index(base, above_index);
                     let odd = base + 1;
                     self.framebuffer[odd * 4..odd * 4 + 4].copy_from_slice(&above_px);
+                    self.record_index(odd, above_index);
                 }
             } else {
-                let pixel = if line_hires { below_px } else { above_px };
+                let (pixel, index) = if line_hires {
+                    (below_px, below_index)
+                } else {
+                    (above_px, above_index)
+                };
                 self.framebuffer[base * 4..base * 4 + 4].copy_from_slice(&pixel);
+                self.record_index(base, index);
             }
+        }
+    }
+
+    /// Store the native colour index for a composited pixel when recording is
+    /// enabled. ares' `.idxseq` keeps only the low nine bits of the DAC colour.
+    fn record_index(&mut self, index: usize, value: u16) {
+        if self.record_indices {
+            self.index_buffer[index] = value;
         }
     }
 
     /// One DAC output column: colour math for `color` (the screen drawn to this
     /// column) against `other` (the opposite screen), then the 5-bit to 16-bit
-    /// normalization, the DAC luma and the high byte.
+    /// normalization, the DAC luma and the high byte. Returns the native colour
+    /// index (masked as ares does) alongside the RGBA pixel.
     #[allow(clippy::too_many_arguments)]
     fn dac_pixel(
         &self,
@@ -2056,7 +2110,7 @@ impl Ppu {
         other_transparent: bool,
         luma: (u32, u32),
         fixed: u16,
-    ) -> [u8; 4] {
+    ) -> (u16, [u8; 4]) {
         let (colour_above, colour_below) = self.colour_window(x);
         // ares `DAC::pixel`: the colour window off first zeroes the main-screen
         // colour, then the below window off disables colour math entirely.
@@ -2085,7 +2139,14 @@ impl Ppu {
             let value = u32::from(value & 0x1F) * 65_535 / 31;
             ((value * num / den) >> 8) as u8
         };
-        [scale(color), scale(color >> 5), scale(color >> 10), 0xFF]
+        // ares `DAC::above`/`below` return 0 while forced blank, so the index
+        // stream records black even if CGRAM was already programmed. Forced
+        // blank is the only caller path that passes a zero luma numerator.
+        let index = if luma.0 == 0 { 0 } else { color & 0x1FF };
+        (
+            index,
+            [scale(color), scale(color >> 5), scale(color >> 10), 0xFF],
+        )
     }
 
     fn fixed_color(&self) -> u16 {
@@ -2749,13 +2810,13 @@ mod tests {
         // ares `DAC::blend(0x1802, 0x4fde, halve=true)` = 0x31f0.
         assert_eq!(
             ppu.dac_pixel(0, 0x1802, 0, false, 0x0000, false, (16, 16), fixed),
-            [132, 123, 99, 0xFF]
+            (0x31F0 & 0x1FF, [132, 123, 99, 0xFF])
         );
         // Without halving the same add saturates to 0x7bfa.
         ppu.write(0x2131, 0x01);
         assert_eq!(
             ppu.dac_pixel(0, 0x1802, 0, false, 0x0000, false, (16, 16), fixed),
-            [255, 247, 206, 0xFF]
+            (0x1DF, [255, 247, 206, 0xFF])
         );
     }
 
