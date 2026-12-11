@@ -1571,3 +1571,265 @@ the crop.
 
 The rescores used `run.py` at each row's own frame count; the offset table is in
 `tools/snes-accuracy/frame_crop.py`.
+
+## SNES: the 302 progressive below-100 contents classified at 400 frames - 73 are real unko rendering failures (2026-12-10)
+
+The overscan crop correction left the committed ledger at 335 rows / 329 unique contents below 100, plus five
+`uniform: excluded` rows that are unscored. Joining the 2026-12-10 geometry scan (414 unique contents, each at
+its own row's frame count) to the current below-100 set gives 334 unique contents: progressive 302, interlaced
+4, hires 2, unclassified 1 (Doom), and 25 genuine overscan. This pass classifies the 302 progressive contents
+by **behaviour**, not by score. The committed ledger was not edited.
+
+### Method
+
+Every content was measured at 400 frames with `--frame-rule first-both-rendered`, no scripted input, unko and
+ares on the same frame index, and `ARES_REGION` pinned by the runner. The classifier selects the first frame
+at which neither side is uniform over the 256x224 canonical window and records the native-index agreement
+there. It never scores a one-side-blank pair, which is why a row where one engine draws nothing comes back as
+a named class instead of 0.000%.
+
+8 shards, round-robin by SHA-256, one `run.py` process per shard. Each shard had a private
+`XDG_RUNTIME_DIR` and scratch directory; the run took 20 min 45 s wall time. Every cargo
+command in this worktree went through `tools/memrun.sh`; the measurement itself is Python plus the existing
+release example.
+
+**Capture caveat.** Parallel ares captures are not fully reliable on this host: at eight concurrent shards,
+ares occasionally dumped 400 frames of uniform black while its audio stream ran and matched, so
+`ares_rendered_frames` could read 0 for a title ares renders. Every `ares-never-rendered`, `no-content` and
+`error` row was therefore re-measured serially on an idle machine. That recheck reproduced the negative
+classes, but not the stability of the ares capture: Ardy Lightfoot still produced a content stream in one
+standalone run and an all-black stream in the recheck. `both-rendered` and `ours-never-rendered` are
+unaffected: both require ares to have produced a non-uniform frame.
+
+### Distribution
+
+| class | contents | % of 302 |
+| --- | ---: | ---: |
+| both-rendered | 202 | 66.9 |
+| ours-never-rendered | 77 | 25.5 |
+| ares-never-rendered | 7 | 2.3 |
+| hires-unsupported | 1 | 0.3 |
+| error | 15 | 5.0 |
+| total | 302 | 100.0 |
+
+"Renders" means non-uniform over exactly the 256x224 window `diff-frame.py` compares, for at least one of the
+400 frames. `both-rendered` selects the first frame at which both sides render; the other classes are named
+findings, not scores.
+
+The index stream masks each pixel to 0x1FF, matching ares. That mask is lossy: a blue-dominant colour whose low nine bits are zero records as 0, the same as black. A per-frame RGBA check (PRESENT_HASH, one lossless hash per frame) separates the two. Of the 77 rows the index rule calls ours-never-rendered, 73 are all-black on every frame, 0 are a non-black solid, and 4 render a non-uniform RGBA that the mask hides. The last group is a metric artefact, not an emulator failure, and is listed separately below. On the ares side the capture is not stable: the same ares invocation on Ardy Lightfoot produced a 308-frame content stream in one standalone run and an all-black 400-frame stream in the batch, the serial recheck and the RGBA check. The 7 ares-never rows were all-black on the serial recheck, but because the capture itself is nondeterministic they are provisional, not established oracle gaps.
+
+
+### The real rendering backlog: score at the first co-rendered frame
+
+| band at first co-rendered frame | contents |
+| --- | ---: |
+| 100.000 | 80 |
+| 99-100 | 26 |
+| 90-99 | 33 |
+| below 90 | 63 |
+| unscored | 0 |
+| total | 202 |
+
+A 100.000 here is not a fixed bug: at the first frame both engines draw, they agree exactly. Those rows are
+below 100 in the ledger because the old metric looked at one fixed frame (or a stale build), not because the
+picture differs. The rows below 99 are the ones a re-measure would still report as differences.
+
+### `ours-never-rendered` - unko draws nothing while ares does
+
+These are candidate emulator bugs: ares produces a non-uniform picture and unko never does in the index stream.
+The RGBA column is the lossless check described above; the genuine bug list is the `all-black` rows, and a
+`rendered` row is a metric artefact to be re-scored once the harness stores a lossless index. Titles and the
+evidence (ares-rendered frames / unko-rendered frames out of 400):
+
+| title | ares frames | unko frames | ledger score | RGBA check |
+| --- | ---: | ---: | ---: | --- |
+| Akagawa Jirou - Majo-tachi no Nemuri (Japan) | 308 | 0 | 97.517 | all-black |
+| Akagawa Jirou - Majo-tachi no Nemuri (Japan) (Rev 1) | 308 | 0 | 97.517 | all-black |
+| Batman - Revenge of the Joker (USA) (Proto) | 271 | 0 | 92.392 | all-black |
+| Doom (Japan) (En) | 309 | 0 | 89.816 | rendered |
+| DSP1 Tech Demo (World) (Tech Demo) | 390 | 0 | 50.420 | rendered |
+| Earth Defense Force (Europe) | 218 | 0 | 4.051 | all-black |
+| Earth Defense Force (USA) (Beta) | 218 | 0 | 6.046 | all-black |
+| Earthworm Jim 2 (Europe) (Beta 1) | 350 | 0 | 86.147 | all-black |
+| Earthworm Jim 2 (USA) (Beta) | 340 | 0 | 93.944 | all-black |
+| Jet Pilot Rising (World) (De) (v1.1) (Aftermarket) (Unl) | 330 | 0 | 99.541 | all-black |
+| Jungle Book, The (Japan) (En) | 350 | 0 | 92.034 | all-black |
+| Jungle Book, The (USA) | 349 | 0 | 90.309 | all-black |
+| Jungle Book, The (USA) (Beta) | 349 | 0 | 90.309 | all-black |
+| Jungle Book, The (World) (Disney Classic Games) | 354 | 0 | 97.634 | all-black |
+| Lion King, The (USA) (Beta 3) | 293 | 0 | 81.281 | all-black |
+| Michael Andretti's Indy Car Challenge (Japan) | 284 | 0 | 0.000 | all-black |
+| Mighty Max (USA) (Auto Demo) | 324 | 0 | 5.397 | all-black |
+| Mortal Kombat II (USA) (Beta) | 298 | 0 | 91.473 | all-black |
+| Mutant Chronicles - Doom Troopers (USA) (Beta 1) | 365 | 0 | 0.359 | all-black |
+| Mutant Chronicles - Doom Troopers (USA) (Beta 2) | 365 | 0 | 0.359 | all-black |
+| NHL '97 (USA) (Beta) | 287 | 0 | 0.000 | all-black |
+| NHL 95 (Europe) | 306 | 0 | 0.000 | all-black |
+| NHL 95 (USA) | 289 | 0 | 1.357 | all-black |
+| NHL 96 (Europe) | 305 | 0 | 0.000 | all-black |
+| NHL 96 (USA) | 287 | 0 | 1.376 | all-black |
+| NHL 97 (Europe) | 305 | 0 | 0.000 | all-black |
+| NHL 97 (Europe) (Rev 1) | 305 | 0 | 0.000 | all-black |
+| NHL 97 (USA) | 287 | 0 | 1.376 | all-black |
+| NHL 97 (USA) (Rev 1) | 287 | 0 | 1.376 | all-black |
+| Nosferatu (Japan) | 269 | 0 | 99.503 | all-black |
+| Operation Thunderbolt (USA) (Beta) | 329 | 0 | 0.000 | all-black |
+| Pinocchio (Europe) (Beta 1) | 397 | 0 | 97.430 | all-black |
+| Pinocchio (Europe) (Beta 2) | 397 | 0 | 97.430 | all-black |
+| Planet's Champ TG 3000, The (Japan) | 235 | 0 | 80.544 | all-black |
+| PowerFest 94 (USA) (Competition Cart, 10k points) | 301 | 0 | 71.402 | all-black |
+| PowerFest 94 (USA) (Competition Cart, 1m points) | 301 | 0 | 71.402 | all-black |
+| Pro Action Replay MK2 (Europe) (Unl) [b] | 385 | 0 | 0.000 | all-black |
+| Pro Action Replay MK2 (Europe) (v1.1) (Unl) [b] | 385 | 0 | 0.000 | all-black |
+| Secret of Mana (Europe) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (Europe) (Rev 1) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (France) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (France) (Rev 1) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (Germany) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (USA) | 375 | 0 | 99.135 | all-black |
+| Secret of Mana (USA) (Virtual Console) | 375 | 0 | 99.135 | all-black |
+| Secret of Mana (World) (De) (Collection of Mana) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (World) (Fr) (Rev 1) (Collection of Mana) | 379 | 0 | 99.580 | all-black |
+| Seiken Densetsu 2 (Japan) | 374 | 0 | 99.158 | all-black |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Seiken Densetsu Collection) | 374 | 0 | 99.158 | all-black |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Virtual Console) | 374 | 0 | 99.158 | all-black |
+| Spider-Man (USA) | 283 | 0 | 68.438 | all-black |
+| Street Racer (USA) (Beta 1) | 359 | 0 | 98.200 | all-black |
+| Stunt Race FX (USA) (Rev 1) | 271 | 0 | 0.673 | all-black |
+| Super E.D.F. (Japan) (En) | 218 | 0 | 6.046 | all-black |
+| Super E.D.F. (Japan) (En) (Switch Online) | 218 | 0 | 6.046 | all-black |
+| Super Mario - Yoshi Island (Japan) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Beta) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Rev 1) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Rev 1) (Sample) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Rev 2) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Rev 2) (Sample) | 306 | 0 | 99.475 | all-black |
+| Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) (Rev 1) | 329 | 0 | 99.475 | all-black |
+| Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) (Rev 2) | 329 | 0 | 99.475 | all-black |
+| Super Mario World 2 - Yoshi's Island (USA) | 306 | 0 | 50.164 | all-black |
+| Super Mario World 2 - Yoshi's Island (USA) (Rev 1) | 306 | 0 | 50.164 | all-black |
+| Sylvester and Tweety (USA) (Proto 1) | 363 | 0 | 7.143 | all-black |
+| Sylvester and Tweety (USA) (Proto 2) | 378 | 0 | 7.143 | all-black |
+| Tarzan (USA) (Pirate) | 349 | 0 | 90.309 | all-black |
+| Theme Park (Europe) (En,Fr,De) (Beta) | 285 | 0 | 0.691 | all-black |
+| Top Gear 3000 (Europe) | 343 | 0 | 90.154 | all-black |
+| Ultima - The False Prophet (USA) (Beta) | 316 | 0 | 98.246 | all-black |
+| Ultima VI - Itsuwari no Yogensha (Japan) | 299 | 0 | 98.246 | all-black |
+| Where in Time Is Carmen Sandiego (USA) (En,Fr,De,Es,It) (Beta) | 381 | 0 | 99.789 | all-black |
+| Wild Trax (Japan) (En) (Rev 1) | 272 | 0 | 99.091 | all-black |
+| Wolfenstein 3D (USA) (Beta 1) | 300 | 0 | 20.424 | all-black |
+| Young Merlin (Europe) | 295 | 0 | 69.252 | rendered |
+| Young Merlin (Europe) (Beta) | 295 | 0 | 69.256 | rendered |
+
+Index-uniform but RGBA-rendering (metric artefacts, not bugs): DSP1 Tech Demo (World) (Tech Demo), Doom (Japan) (En), Young Merlin (Europe), Young Merlin (Europe) (Beta)
+
+Representative evidence from an independent unko-only re-run, which also shows unko is producing 400 frames of
+256x224 (so this is not an unsupported-geometry artefact):
+
+NHL 95 (USA)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=NTSC ledger=1.357
+PowerFest 94 (USA) (Competition Cart, 10k points)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=NTSC ledger=71.402
+Jungle Book, The (USA)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=NTSC ledger=90.309
+Earth Defense Force (Europe)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=PAL ledger=4.051
+Akagawa Jirou - Majo-tachi no Nemuri (Japan)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=NTSC ledger=97.517
+
+### `ares-never-rendered` - provisional, not established oracle gaps
+
+Ares drew nothing in the batch and in the serial recheck while unko drew. These are not unko failures, but they
+are not established oracle gaps either: the same ares invocation can deliver content on another run, so a
+reliable ares capture is a prerequisite before any of them is called a gap:
+
+- Ardy Lightfoot (Japan)
+- Bug's Life, A (USA) (Pirate)
+- Dennis the Menace (USA) (Beta)
+- Killer Instinct (USA) (Beta)
+- Rockfall (World) (Unl)
+- Wondrous Magic (Japan)
+- Zool (USA) (Beta)
+
+### Other classes
+
+**hires-unsupported** (1):
+
+- Porky Pig's Haunted Holiday (USA) (Beta 2) (Subgames)
+
+**error** (15): the runner refuses a pair whose frame counts differ. In 10 contents unko stops before 400 frames (304-398); in 5 ares emits more than the requested 400 (413/415).
+
+- Madden NFL '94 (Europe): frame count differs: ours 393, ares 400
+- Mr. Bloopy - Saves the World (USA) (Demo) (1994-06-21) (Levels 000): frame count differs: ours 383, ares 400
+- Mr. Bloopy Saves the World (USA) (Proto 1) (Levels-B): frame count differs: ours 393, ares 400
+- Nova the Squirrel 2 (World) (2023-09-23) (Demo) (Aftermarket) (Unl): frame count differs: ours 398, ares 400
+- Sure Instinct (World) (v1.0) (NTSC) (Aftermarket) (Unl): frame count differs: ours 362, ares 400
+- Sure Instinct (World) (v1.0) (PAL) (Aftermarket) (Unl): frame count differs: ours 304, ares 400
+- Sure Instinct (World) (v1.0.1) (NTSC) (Aftermarket) (Unl): frame count differs: ours 362, ares 400
+- Sure Instinct (World) (v1.0.1) (PAL) (Aftermarket) (Unl): frame count differs: ours 304, ares 400
+- Sure Instinct (World) (v1.0.2) (NTSC) (Aftermarket) (Unl): frame count differs: ours 362, ares 400
+- Sure Instinct (World) (v1.0.2) (PAL) (Aftermarket) (Unl): frame count differs: ours 304, ares 400
+- Tecmo Super NBA Basketball (Australia): frame count differs: ours 400, ares 413
+- Tecmo Super NBA Basketball (Europe): frame count differs: ours 400, ares 413
+- Tecmo Super NBA Basketball (Japan) (En): frame count differs: ours 400, ares 415
+- Tecmo Super NBA Basketball (Japan) (En) (Rev 1): frame count differs: ours 400, ares 415
+- Tecmo Super NBA Basketball (USA) (Beta) (SNS-XM): frame count differs: ours 400, ares 415
+
+### Geometry
+
+The 2026-12-10 scan and this 400-frame pass disagree about the last shape for 6 content(s):
+
+| title | scan last | 400-frame unko last | 400-frame histogram | class |
+| --- | --- | --- | --- | --- |
+| Donkey Kong Country (Europe) (En,Fr,De) | 256x224f0 | 512x224f1 | {'256x224f0': 339, '512x224f1': 61} | both-rendered |
+| Doom (Japan) (En) | 256x224f0 | 256x480f14 | {'256x224f0': 198, '256x240f4': 176, '256x480f6': 13, '256x480f14': 13} | ours-never-rendered |
+| Porky Pig's Haunted Holiday (USA) (Beta 1) | 256x224f0 | 512x224f1 | {'256x224f0': 143, '512x224f1': 257} | both-rendered |
+| Porky Pig's Haunted Holiday (USA) (Beta 2) (Subgames) | 256x224f0 | 512x224f1 | {'256x224f0': 192, '512x224f1': 208} | hires-unsupported |
+| Young Merlin (Europe) | 256x224f0 | 256x240f4 | {'256x224f0': 261, '256x240f4': 139} | ours-never-rendered |
+| Young Merlin (Europe) (Beta) | 256x224f0 | 256x240f4 | {'256x224f0': 261, '256x240f4': 139} | ours-never-rendered |
+
+Among both-rendered rows, the first co-rendered shape differs from the scan last shape for 1:
+- Peace Keepers, The (USA): scan 256x224f0, selected 256x240
+
+### Recommendation
+
+Fix the 73 all-black ours-never-rendered contents before spending ~25 CPU-hours on a full 400-frame re-measure.
+
+1. A re-measure cannot improve them. The comparable-frame rule refuses to score a one-side-blank pair, so these rows stay unscored however many frames are captured. They are bug reports, not low scores.
+2. The re-measure's payoff is the both-rendered band, not the tail: 80 of 202 already agree exactly at the first co-rendered frame. Re-scoring those 80 contents costs roughly 40-53 CPU-minutes at the measured 30-40 s per content, not 25 CPU-hours; the other 122 are genuine picture differences and will not move with more frames.
+3. The 7 ares-never rows are provisional, not established oracle gaps: the ares capture on this host alternates between content and all-black for the same ROM. 4 further ours-never rows are index-uniform but render in RGBA (the 0x1FF mask hides blue); those are a harness limitation, not emulator bugs.
+4. Fixing the ares capture is a prerequisite for a trustworthy re-measure. Running the 25 CPU-hour pass now would import the same nondeterminism into every ares-dependent row.
+
+Order: fix the never-rendered cluster (the NHL and Jungle Book families already show that one defect explains several titles), then re-measure. If the headline is needed sooner, re-score only the 80 exact-agreement contents; do not re-measure the whole ledger.
+
+### Reproduce
+
+```sh
+# manifests are the 302 progressive rows, sharded round-robin by SHA-256
+python3 work/split_shards.py 8
+# each shard, with its own runtime dir
+env TMPDIR=/var/tmp XDG_RUNTIME_DIR=$PWD/work/xdg-$i \
+    UNKO_MANIFEST=$PWD/work/shards/manifest-0$i.jsonl \
+    UNKO_ACC_LEDGER=$PWD/work/run400/ledger-$i.jsonl \
+    UNKO_ACC_FRAME_RULE=first-both-rendered UNKO_ACC_FRAMES=400 \
+    nice -n 19 python3 tools/snes-accuracy/run.py
+```
+
+The per-content records (content_class, selected_frame, co_rendered_frames, ours_rendered_frames,
+ares_rendered_frames, video_pct and the ledger's current score) were written to a git-excluded work/ directory during the pass
+and are not committed; the distribution and lists above are the record.
