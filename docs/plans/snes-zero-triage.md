@@ -1927,3 +1927,141 @@ capture. Five of six script tests fail against the previous script and pass agai
 
     python3 -m unittest discover -s tools/snes-oracle -p 'test_*.py'
     bash -n tools/snes-oracle/ares-capture.sh
+
+## SNES 73 single-colour contents: the DMA interleave named and fixed (2026-12-11)
+
+The behaviour classification (`b0b2e5ab`) found 73 contents where unko rendered a
+single colour on all 400 frames while ares rendered for hundreds. The families
+clustered: Secret of Mana (13), Yoshi's Island (9), NHL 95/96/97 (8), Jungle Book
+(4), Earth Defense Force (4), then pairs and singletons.
+
+The state dump is the same in each family: unko's framebuffer is one RGBA value
+on every frame (`probe.py` on the index streams), `BRIGHT_LOG` shows forced blank
+clearing and brightness reaching 15, but `PRESENT_STATE` shows the VRAM and CGRAM
+hashes **constant for all 400 frames** - the title never uploads any graphics.
+The interesting question is therefore always "what stopped the upload", and the
+S-CPU trace answers it per family.
+
+### Jungle Book: a general-purpose DMA interleaved with S-CPU writes
+
+`Jungle Book (USA)`: S-CPU trace vs ares (`ARES_PC_TRACE`, `PC_TRACE`, aligned
+after ares' two power-on entries) is identical for **195,672 instructions**, then
+both execute `$80:BC41` (`RTS`) and return to different addresses: ares to
+`$80:E1E3`, unko to `$80:0001` (a zeroed stack). `BRIGHT_LOG` never leaves
+brightness 0, so the game never got as far as its first frame.
+
+The boot routine at `$80:BBE0` clears work RAM with two `$2180` DMAs and a
+`WRAMPORT_LOG` dump of every WRAM-port write showed the mechanism:
+
+    5581606  2181 00 -> 002000      WMADD = $7E:2000
+    5581612  2182 20 -> 002000
+    ...      2180 00 (DMA)         $56,212 of the $DFFF bytes
+    6045244  2181 00 -> 002000      S-CPU runs while the transfer is pending
+    6045250  2182 00 -> 000000      WMADD retargeted mid-transfer
+    ...      2180 00 (DMA)         1,131 more bytes to $7E:0000
+    6054618  2183 01 -> 01046B      second transfer starts $046B late
+
+So `$7E:0000-$046A` - direct page and stack - was zeroed by a transfer that was
+supposed to stop at `$7E:FFFE`, and the second transfer (meant to clear
+`$7F:0000`) wrapped and zeroed the same region again. The game then returned from
+a subroutine into `$00:0000` and executed header data forever.
+
+Cause: `run_dma` parks a transfer at a frame boundary (so the frame can be
+presented) and returned to the S-CPU, which then executed instructions and bus
+writes while bytes were still pending. `dma_edge_run` had the same shape: the
+instruction whose bus access started the transfer still performed its own writes
+after the park.
+
+Fixed in `381feaff`: a general-purpose DMA in progress admits no S-CPU bus
+activity until it completes. `run_dma_to_completion` resumes the parked tail at
+both edges that can start a transfer, and `step` finishes a parked transfer
+before executing an instruction (staying stalled across a second boundary).
+HDMA is untouched - it is driven per scanline and does not use this path.
+
+Regression test: `dma_across_a_frame_boundary_finishes_before_the_next_instruction`
+(`crates/unko-snes/src/system.rs`). It runs a real program that does a `$2180`
+fixed-source memset of `$DFFF` bytes from `$7E:2000` and then retargets `WMADD`
+in the instruction the transfer starts in. It asserts that `WMADD` advanced by
+exactly the transfer length (`$FFFF`), that `$7E:2000-$7E:FFFE` is filled, that
+`$7E:0000-$1FFF` is untouched, and that a second transfer to `$7F:0000` covers
+exactly its own range. On the unfixed tree it fails at the `$7E:0000-$1FFF`
+assertion with "the retarget write landed in the middle of the first transfer";
+after the fix it passes.
+
+Measured after the fix (400 frames, same-frame pairing, `comparable_frame`):
+
+| title | before | after |
+| --- | --- | --- |
+| Jungle Book, The (USA) | unko never renders (ares from 51) | content from 49, first co-rendered 51, **100.000%** |
+| Jungle Book, The (Europe) | unko never renders | content from 43, first co-rendered 51, **100.000%** |
+| Jungle Book, The (Japan) (En) | unko never renders | content from 48, first co-rendered 50, **100.000%** |
+| Jungle Book, The (USA) (Beta) | unko never renders | content from 49, first co-rendered 51, **100.000%** |
+| NHL 95 (USA) | black at 400 | content from 108, first co-rendered 111, **100.000%** |
+| NHL 96 (USA) | black at 400 | content from 110, first co-rendered 113, **100.000%** |
+| NHL 97 (USA) | black at 400 | content from 110, first co-rendered 113, **100.000%** |
+| Super Mario World (USA) (control) | content from 85, 100.000% | content from 85, 256 rendered frames, **100.000%** (unchanged) |
+
+The NHL family shares the cause: the same `$2180` WRAM clear before its first
+upload. unko now renders two to three frames *earlier* than ares in these
+titles, which is the boot-phase offset already recorded for Star Ocean, not a
+regression from this change.
+
+### Earth Defense Force and Yoshi's Island do not share this cause
+
+Re-run after the fix, both are still single-colour for all 400 frames
+(`Earth Defense Force (USA)`: ares content 117-334, unko never; `Super Mario
+World 2 - Yoshi's Island (USA)`: ares 77-267 and 285+, unko never). EDF holds
+`$2100 = $8F` (forced blank, brightness 15) from frame 0, so it never enables
+the display; Yoshi's Island is a GSU title and is not covered by any of the
+above. Their causes are separate and unnamed.
+
+### Secret of Mana: an SPC upload handshake stall, diagnosed, not fixed
+
+`Secret of Mana (USA)`: `PRESENT_STATE` shows `vram=5e509dc5` and
+`cgram=4d7705c5` unchanged for all 400 frames, and no `$2121`/`$2122` write ever
+happens (`PPU_LOG`), so the palette upload never runs - a different failure from
+Jungle Book's. The S-CPU is spinning in the ROM uploader at `$C3:00CE`:
+
+    C3:00C7  STA $2141      ; data byte, high/aux
+    C3:00CA  XBA
+    C3:00CB  STA $2140      ; data byte
+    C3:00CE  CMP $2140
+    C3:00D1  BNE $00CE      ; wait for the S-SMP to echo the byte back
+
+At 400 frames the last write to `$2140` was `$6A` while the CPU reads back
+`$00`: `apu ports: cpu<-apu [00,00,0F,00] apu<-cpu [00,00,E9,E9]`. The S-SMP is
+not stuck - it executes 1.62 M instructions and ends in the uploaded loader:
+
+    0279  3F AF 0C    CALL $0CAF
+    027C  EB FD       MOV  Y,$FD
+    027E  F0 F9       BEQ  $0279     ; repeat while Y == 0
+
+    0CAF  F4 F0       MOV  A,$F0+X   ; read a port, X incremented every pass
+    0CB1  3D          INC  X
+    0CB2  BA F6       MOVW YA,$F6
+    0CB5  DA B6       MOVW $B6,YA
+    0CB8  BA F4       MOVW YA,$F4
+    0CBB  DA B4       MOVW $B4,YA
+    0CBE  68 83       CMP  A,#$83
+    0CC0  D0 02       BNE  $0CC4
+    0CC2  CB F5       MOV  $F5,Y
+    0CC4  C4 F4       MOV  $F4,A    ; echo
+    0CC6  64 F4       CMP  A,$F4
+    0CC8  F0 FC       BEQ  $0CC6    ; wait for the S-CPU to write a new byte
+
+An `SPC_TRACE` histogram of the last 2,000 S-SMP instructions is 249 passes of
+each of `$0CAF`, `$0CB1`, `$0279`, `$027C`, `$027E`: the loader echoes what it
+reads from `$F0+X`, the S-CPU waits for its own byte on `$2140`, and the two
+never agree, so both sides spin forever.
+
+**Named defect:** the S-SMP loader's port echo does not reproduce the byte the
+S-CPU wrote to `$2140`, i.e. the S-SMP-side port read/write path used by this
+upload protocol (indexed `$F0+X` read, `X` incremented per pass) diverges from
+ares. It is not fixed here: the harness has no ares S-SMP trace hook, so the
+first port-level divergence was not localised further. 13 of the 73 contents are
+this one defect, so it is the largest remaining item.
+
+Remaining after this pass: Secret of Mana (13), Yoshi's Island (9), Earth
+Defense Force (4), and the pairs/singletons that belong to those two classes or
+to neither. `compatibility/accuracy-snes.jsonl` was not edited; the ledger still
+records these contents as below 100 and must not be rewritten from this note.
