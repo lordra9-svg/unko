@@ -44,8 +44,13 @@ rate=${ARES_AUDIO_RATE:-32040}
 trace=$out/trace.txt
 frame=$out/frame.raw
 audio=$out/audio.f32
-rm -f "$trace" "$frame" "$audio"
-last=$((frames - 1))
+# Every artifact this run owns, not just the three the first version rewrote: a
+# stale frame.raw.idxseq or .idx left in the same directory by an earlier run
+# would satisfy the completeness check below even if this run wrote nothing.
+rm -f "$trace" "$frame" "$frame.idx" "$frame.idxseq" "$frame.rawidx" "$audio"
+# ares_capture.py holds the exact shape of a complete capture; the callers'
+# tests exercise it against synthetic fixtures.
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 
 # `setsid` puts cage and ares in their own process group so the whole tree can
 # be signalled. The patched build exits by itself once the capture is written
@@ -59,35 +64,34 @@ pid=$!
 
 # Give up (and clean up) rather than waiting forever on a stalled capture.
 deadline=$((SECONDS + ${ARES_TIMEOUT:-600}))
-prev=0
-previdx=0
-stable=0
-seen_last=0
 stalled=0
 while :; do
-  if [ "$seen_last" = 0 ] && grep -q "^frame $last " "$trace" 2>/dev/null; then
-    seen_last=1
-  fi
   # The patched build calls captureFinish() and then _Exit(0), so a clean exit
   # is the authoritative "all files are written" signal. Waiting for it also
   # avoids killing the process while captureFinish is still streaming the
-  # index sequence: at 400 frames that file is ~77 MB and takes longer to
+  # index sequence: at 400 frames that file is ~109 MB and takes longer to
   # write than the old 0.2 s grace, which truncated audio.f32 entirely.
   if ! kill -0 "$pid" 2>/dev/null; then break; fi
-  if [ "$seen_last" = 1 ]; then
-    cur=$(stat -c %s "$frame" 2>/dev/null || echo 0)
-    # captureFinish writes the RGBA frame first, then the index dumps, then
-    # audio. Require stable sizes as a fallback for builds that do not exit.
-    curidx=$(stat -c %s "$frame.idxseq" 2>/dev/null || echo 0)
-    if [ "$cur" -gt 0 ] && [ "$cur" -eq "$prev" ] &&
-       [ "$curidx" -gt 0 ] && [ "$curidx" -eq "$previdx" ]; then
-      stable=$((stable + 1))
-      if [ "$stable" -ge 4 ]; then break; fi
-    else
-      stable=0
+  # Fallback for a build that does not exit: wait for the *exact* size of a
+  # complete index stream, never merely for the size to stop changing.
+  # captureFinish writes frame.raw (RGBA8, 4 bytes per pixel) before
+  # frame.raw.idxseq (u16, 2 bytes per pixel) over the same window, so a
+  # complete stream is exactly frame_size / 2 * frames bytes. "Stopped
+  # changing" is only a stability test: a writer descheduled mid-write, or
+  # killed during the write, is stable at a short size and used to be accepted
+  # as a finished capture of a different length.
+  framesize=$(stat -c %s "$frame" 2>/dev/null || echo 0)
+  if [ "$framesize" -gt 0 ] && [ $((framesize % 4)) -eq 0 ]; then
+    index_per_frame=$((framesize / 2))
+    idxseqsize=$(stat -c %s "$frame.idxseq" 2>/dev/null || echo 0)
+    audiosize=$(stat -c %s "$audio" 2>/dev/null || echo 0)
+    # captureFinish writes the index stream and then the audio; a build that
+    # does not exit has finished its capture once both exist in their final
+    # shape. The index size is exact; the audio dump's length legitimately
+    # varies by one host audio buffer, so only its presence is asserted here.
+    if [ "$idxseqsize" -eq "$((index_per_frame * frames))" ] && [ "$audiosize" -gt 0 ]; then
+      break
     fi
-    prev=$cur
-    previdx=$curidx
   fi
   if [ "$SECONDS" -ge "$deadline" ]; then stalled=1; break; fi
   sleep 0.05
@@ -106,6 +110,11 @@ if [ "$stalled" = 1 ]; then
   exit 1
 fi
 
-test -s "$frame" || { echo "ares: frame dump missing ($frame)" >&2; exit 1; }
-test -s "$trace" || { echo "ares: trace missing ($trace)" >&2; exit 1; }
+# A capture that exited, or reached its expected index size, can still be
+# short: the trace, frame.raw, .idx and .idxseq must all agree on the frame
+# count, or the caller scores a stream that is not the run it asked for.
+python3 "$script_dir/ares_capture.py" check "$out" "$frames"
+# captureFinish writes audio last, so a missing dump means the run was cut short
+# after the index stream rather than finishing.
+test -s "$audio" || { echo "ares: audio dump missing ($audio)" >&2; exit 1; }
 ls -l "$frame" "$audio" "$trace"
