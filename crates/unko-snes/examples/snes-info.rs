@@ -227,6 +227,35 @@ fn main() -> ExitCode {
         .map(|path| std::fs::File::create(path).expect("create AUDIO_OUT"));
     let mut msu1_audio_out = std::env::var_os("MSU1_AUDIO_OUT")
         .map(|path| std::fs::File::create(path).expect("create MSU1_AUDIO_OUT"));
+    // Every frame's native colour indices, u16 LE per pixel, geometry matching
+    // FRAME_OUT. ares writes the same stream as frame.raw.idxseq, so the two
+    // can be compared frame by frame (see tools/snes-accuracy/comparable_frame.py).
+    //
+    // A title may switch overscan, hi-res or interlace between frames, so the
+    // stream alone cannot be strided by a fixed width/height. Beside it we
+    // write `<IDXSEQ_OUT>.index`: a version line and one
+    // `frame offset width height flags` line per frame. The raw stream stays
+    // byte-compatible with ares' fixed-geometry frame.raw.idxseq; a reader that
+    // ignores the index falls back to the old fixed-stride interpretation.
+    let idxseq_path = std::env::var_os("IDXSEQ_OUT");
+    let mut idxseq_out = idxseq_path
+        .as_ref()
+        .map(|path| std::fs::File::create(path).expect("create IDXSEQ_OUT"));
+    let mut idxseq_index_out = idxseq_path.as_ref().map(|path| {
+        let mut index_path = path.clone();
+        index_path.push(".index");
+        let mut file = std::fs::File::create(&index_path).expect("create IDXSEQ_OUT.index");
+        std::io::Write::write_all(
+            &mut file,
+            b"# unko idxseq index v1\n# frame offset width height flags\n",
+        )
+        .expect("write IDXSEQ_OUT.index header");
+        file
+    });
+    let mut idxseq_bytes: u64 = 0;
+    if idxseq_out.is_some() {
+        system.ppu.enable_index_record();
+    }
     let target_frames: u32 = std::env::var("FRAMES")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -433,6 +462,43 @@ fn main() -> ExitCode {
                                 cx4.regs.ram,
                                 cx4.regs.dpr
                             );
+                        }
+                    }
+                }
+                if let Some(file) = idxseq_out.as_mut() {
+                    use std::io::Write;
+                    let indices = system.ppu.frame_indices();
+                    let mut bytes = Vec::with_capacity(indices.len() * 2);
+                    for &index in indices {
+                        bytes.extend_from_slice(&index.to_le_bytes());
+                    }
+                    let offset = idxseq_bytes;
+                    if let Err(error) = file.write_all(&bytes) {
+                        eprintln!("IDXSEQ_OUT: write failed: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                    idxseq_bytes += bytes.len() as u64;
+                    if let Some(index) = idxseq_index_out.as_mut() {
+                        let width = system.ppu.frame_width();
+                        let height = system.ppu.frame_height();
+                        let mut flags = 0u8;
+                        if system.ppu.frame_hires() {
+                            flags |= 0x01;
+                        }
+                        if system.ppu.frame_interlace() {
+                            flags |= 0x02;
+                        }
+                        if system.ppu.frame_overscan() {
+                            flags |= 0x04;
+                        }
+                        if system.ppu.frame_interlace() && system.ppu.frame_field() != 0 {
+                            flags |= 0x08;
+                        }
+                        if let Err(error) =
+                            writeln!(index, "{frames} {offset} {width} {height} {flags}")
+                        {
+                            eprintln!("IDXSEQ_OUT.index: write failed: {error}");
+                            return ExitCode::FAILURE;
                         }
                     }
                 }

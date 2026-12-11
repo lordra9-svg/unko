@@ -25,6 +25,71 @@ with a `uniform_note`, because a blank screen has no hardware-defined colour;
 `mixed` (one blank, one rendering) and `no` are scored normally. A null
 `video_pct` means "unscored", not "0%".
 
+## Comparable-frame mode
+
+The default still scores one fixed frame (`--frame-rule last`). That index
+measures when the harness looked, not what the emulator drew: a slow-boot title
+is blank at 120 frames and a title that fades out is black at 400, which is why
+83 of 83 low rows were one-side-blank. `--frame-rule first-both-rendered`
+uses `comparable_frame.py` on the two all-frames index streams
+(`IDXSEQ_OUT` from `snes-info`, `frame.raw.idxseq` from ares) and selects
+the first frame at which neither side is uniform over exactly the pixels
+`diff-frame.py` compares. The selection is deterministic and not
+score-maximising.
+
+In this mode the row also carries `frame_rule`, `selected_frame`,
+`selected_geometry`, `selected_reduction`, `co_rendered_frames`,
+`unsupported_frames` and `content_class` (`both-rendered`, `no-content`,
+`ours-never-rendered`, `ares-never-rendered`, `no-overlap`,
+`hires-unsupported` or `geometry-unsupported`). Only `both-rendered`
+produces a score: `video_pct` is the native-colour index agreement at the
+selected frame (`video_metric: "index"`), never the RGBA agreement. The other
+classes record `video_pct: null`, so a blank-equal pair can never score
+100.000.
+
+```sh
+UNKO_ACC_FRAMES=400 python3 tools/snes-accuracy/run.py --frame-rule first-both-rendered
+```
+
+### Per-frame geometry and the canonical window
+
+ares writes a fixed 564x242 (NTSC) or 564x288 (PAL) canvas, but unko writes the
+frame's native geometry, and a title can switch it between frames. `snes-info`
+therefore writes `<IDXSEQ_OUT>.index` beside the raw stream: a version line,
+`# unko idxseq index v1`, then one `frame offset width height flags` line per
+frame. `flags` is a bit set: `0x01` hi-res (512-wide), `0x02` interlace,
+`0x04` overscan, `0x08` odd (second) field. The raw `IDXSEQ_OUT` stream is
+unchanged and stays byte-compatible with ares' `frame.raw.idxseq`; a reader
+that ignores the index falls back to the old fixed-stride interpretation and
+still refuses a stream whose size is not a whole number of frames.
+
+Every unko frame is reduced to the one canonical 256x224 window that
+`diff-frame.py` takes from ares at `x0=26, y0=9, sx=2` (NTSC):
+
+| unko frame | canonical reduction | what is discarded |
+| --- | --- | --- |
+| 256x224 progressive | used as-is | nothing |
+| 256x239/240 overscan | rows 9..232 | 9 top rows (border plus lines 1-8) and the bottom rows outside the window (lines 233-238 for a 239-line frame, 233-239 for 240); ares drops its 8-row vertical offset in overscan, so its canonical window starts at active line 9 |
+| 256x448 interlaced | the current field, every other row | the other field, which holds the previous frame's rows; it is not merged |
+| 256x480 interlaced overscan | the current field (240 rows), then rows 9..232 | the other field, plus the same 16 out-of-window rows |
+| 512-wide hi-res | not reduced | classified `hires-unsupported` and never scored |
+
+An unsupported frame is never silently dropped: the row records
+`unsupported_frames`, `hires_frames` and `geometry_unsupported_frames`. If a supported co-rendered frame
+exists, the first one is selected and the unsupported frames are reported
+alongside it. If none exists, `content_class` is `hires-unsupported` (or
+`geometry-unsupported`), never a score.
+
+The RGBA path (`--frame-rule last`) compares the whole captured frame, so the
+crop depends on the frame height; `frame_crop.py` holds that table. ares starts
+its 240-line field 9 rows above its 224-line picture, so a 240-row frame is
+compared against ares rows 0..239 (NTSC) or 20..259 (PAL) — the progressive
+9 / 29 minus 9, not the progressive offset itself, and not row 1, which is what
+the runner used before 2026-12-10 and why the ledger's overscan rows were
+compared one row off (nine in PAL). It is the same alignment as the canonical
+window: progressive row 0 and overscan row 9 both land on ares row 9 (NTSC) /
+29 (PAL).
+
 Controller input is opt-in and is passed to both engines unchanged:
 
 ```sh

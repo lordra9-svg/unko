@@ -1,0 +1,81 @@
+# typos configuration -- https://github.com/crate-ci/typos
+#
+# The gate runs over the whole tree (see `xtask review`). This file does two
+# jobs: it records the project vocabulary that typos cannot know (console,
+# mapper and chip mnemonics, board names, the emulators we compare against),
+# and it skips paths whose contents are data rather than prose.
+#
+# Rule for changing it: add a word only after the tool reports it, and say in
+# the comment where the word comes from. Do not add a word to silence a real
+# misspelling.
+
+[files]
+# Not prose, or not ours to rewrite:
+#  - compatibility/*.json(l) is measurement output keyed by game title, which
+#    is copied verbatim from the DATs; "Guiness" there is the DAT's spelling,
+#    not ours (1,374 findings over 5 files).
+#  - licenses/ holds upstream notices that must stay byte-identical (1).
+#  - the rest are gitignored working trees that only matter locally.
+extend-exclude = [
+  "compatibility/*.json",
+  "compatibility/*.jsonl",
+  "licenses/*",
+  "test-roms/*",
+  "target/*",
+  "refs/*",
+]
+
+[default]
+# Text reproduced verbatim, not authored here:
+#  - the AccuracyCoin failure string is quoted output from the test ROM;
+#  - nmi_occured is an identifier quoted from ares' source in
+#    docs/plans/phase-class-fix-plan.md (it does not exist in this tree, and
+#    rewriting the quote would misrepresent what the plan compared against);
+#  - 0CAF is the SPC700 address `$0CAF` in the Secret of Mana loader
+#    disassembly quoted in docs/plans/snes-zero-triage.md (2026-12-11 triage).
+#    It is a hex literal, not a word, so the pattern matches the address and
+#    leaves a real "caf" in prose a finding.
+extend-ignore-re = [
+  "Immediate occurence should be after NEXT instruction",
+  "\\bnmi_occured\\b",
+  "\\b0CAF\\b",
+]
+
+[default.extend-words]
+# --- Bus, header and file-format terms -------------------------------------
+ines = "ines"   # iNES header / iNES mapper numbering, as in INES_MAPPER
+ba = "ba"       # the A/B register half in 65816/PPU docs; not "by"/"be"
+pn = "pn"       # NES "Pn" naming, e.g. pn = "prefix number"?
+
+# --- Instruction mnemonics the dictionary does not carry -------------------
+daa = "daa"     # 6502/65816 Decimal Adjust Accumulator
+setp = "setp"   # SPC700 SETP
+cpy = "cpy"     # 6502 CPY
+sie = "sie"     # 65816 SIE (Set Interrupt Enable)
+shs = "shs"     # 65816 SHS (SHX/SHY/SHA/SHS unstable stores)
+
+# --- Emulator and hardware names -------------------------------------------
+ue = "ue"       # Nestopia UE, the libretro fork we capture from
+lod = "lod"     # level of detail, used for the CPU/PPU trace levels
+fpr = "fpr"     # floating-point register, in the N64 RSP notes
+anc = "anc"     # ANC undocumented 6502 opcode
+ded = "ded"     # DED undocumented 6502 opcode
+sav = "sav"     # .sav battery save, as written by the capture scripts
+ands = "ands"   # identifier in xtask/src/license.rs (parsed SPDX "ANDS")
+
+# --- Prefixed forms the splitter cuts in half ------------------------------
+mis = "mis"     # "mis-attributed", "mis-scheduled"
+unparseable = "unparseable"  # dictionary chains unparseable -> unparsable; both are words
+ist = "ist"     # German "ist", in a game title quoted in a ledger
+
+# --- Game titles quoted from the DATs --------------------------------------
+# The ledgers quote DAT titles in full, so a title's spelling is data.
+guiness = "guiness"  # "Ganbare Goemon 2 ... McGuiness" (sic, the DAT)
+serie = "serie"      # "Super Formation Soccer 95 - della Serie A"
+skipp = "skipp"      # "Skipp and Friends - Unexpected Journey"
+unser = "unser"      # "Al Unser Jr. Turbo Racing"
+nin = "nin"          # "4-nin Shougi", "Saikyou no 7 Nin"
+yoru = "yoru"        # "Kamaitachi no Yoru"
+hime = "hime"        # "Hime..." title fragment
+tung = "tung"        # "Co Tung CTC-15" (mapper 548 board)
+zeon = "zeon"        # "BlaZeon - The Bio-Cyborg Challenge"

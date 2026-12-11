@@ -26,7 +26,7 @@ The policy and reporting process are in [`SECURITY.md`](../SECURITY.md).
 `webbrowser` (egui). Unko never calls `origin()` on attacker URLs, so the path
 was not reachable, but the dependency was updated:
 
-```
+```text
 url 2.5.8 -> 2.5.9
 form_urlencoded 1.2.2 -> 1.2.3
 ```
@@ -137,7 +137,7 @@ unsafety in first-party code; they are tracked for a future dependency refresh
 
 ## Verification (2026-11-25)
 
-```
+```text
 cargo audit                      -> 0 vulnerabilities, 4 allowed warnings
 cargo run -p xtask -- license-audit -> 468 deps, all licenses allowed
 cargo test --workspace           -> green (see README for counts)

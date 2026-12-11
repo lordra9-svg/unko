@@ -4,7 +4,7 @@
 does not depend on `unko-core`, `unko-app` or any other Unko crate, so you can
 use it as the emulation backend of a completely separate emulator frontend.
 
-```
+```text
 your frontend ──► unko-nes (this crate)
               └► (optional) unko-nes-api + unko-nes-host ──► unko-core
 ```

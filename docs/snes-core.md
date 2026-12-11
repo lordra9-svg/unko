@@ -4,7 +4,7 @@
 It has no dependency on `unko-core`, `unko-app` or any other Unko crate, so it
 can be the backend of an independent emulator.
 
-```
+```text
 your frontend ──► unko-snes (this crate)
               └► (optional) unko-snes-api + unko-snes-host ──► unko-core
 ```

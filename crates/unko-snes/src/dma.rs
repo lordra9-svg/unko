@@ -155,6 +155,24 @@ impl Dma {
             .map(|(channels, mask)| DmaTransfer::new(channels, mask, self.debug_frame))
     }
 
+    /// Publish a finished transfer's A-bus address and byte count back into
+    /// `A1T`/`DAS` (`$43x2-$43x6`).
+    ///
+    /// ares advances `sourceAddress` and drains `transferSize` inside the
+    /// channel register file itself (`Channel::dmaRun`), so the S-CPU can read
+    /// `$43x2` after a transfer and find where it ended. Earth Defense Force
+    /// walks a display-list that way: it stores each block's start address to
+    /// `$4302`, DMAs it, reads `$4302` back, and stops at the first zero byte
+    /// after the block. Without the write-back the read-back is always the
+    /// original address, the list never advances, and the interpreter at
+    /// `$06:8057` spins forever.
+    pub fn commit_transfer(&mut self, transfer: &DmaTransfer) {
+        for (channel, finished) in self.channels.iter_mut().zip(transfer.channels.iter()) {
+            channel.source = finished.source;
+            channel.size = finished.size;
+        }
+    }
+
     /// Enable HDMA channels and reset their table cursors.
     pub fn set_hdma_enable(&mut self, mask: u8) {
         self.hdma_enable = mask;
@@ -477,6 +495,10 @@ impl DmaTransfer {
                 channel.source.wrapping_add(1)
             };
         }
+        // ares drains the count in the register file itself: its transfer loop
+        // is `while(dmaEnable && --transferSize)`, so `$43x5-6` read 0 once the
+        // channel has finished (and the live value mid-transfer).
+        channel.size = channel.size.wrapping_sub(1);
         self.transferred += 1;
         if self.transferred >= self.count {
             self.mask &= !(1 << self.channel);

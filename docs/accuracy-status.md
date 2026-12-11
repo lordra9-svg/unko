@@ -246,7 +246,7 @@ Core fixes landed during the A-Z pass, each with a regression test:
   Mousecapade/Fushigi 87.2-87.5 -> 100.000; 20 sampled 100.000 controls held.
 
 The headless performance benchmark now enables rendering after vblank, so it
-measures the real renderer (CI budget 200 fps).
+measures the real renderer (CI budget 150 fps, recalibrated 2026-12-11).
 
 Only mapper 308 (NTDEC Batman) does not draw headless at 120 or 240 frames
 without Start input. The 240-frame count is lower than 120 because the exact

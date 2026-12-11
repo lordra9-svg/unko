@@ -1518,3 +1518,1205 @@ at-100 unique count stays 3,766; `regions.py --report` is byte-identical because
 every corrected or merged row scores 100.0. `regions.RELEASE_REGIONS` gained
 `Peru` (present in the DAT), `Scandinavia` and `Latin America` (No-Intro tags the
 ledger used), with `Scandinavia` also added to the PAL title fallback.
+
+## SNES overscan crop correction: the RGBA crop was one row off in NTSC and nine off in PAL (2026-12-10)
+
+`diff-frame.py`'s `--y0` is the ares row where the compared window starts. For a full 240-row RGBA
+frame `run.py` passed `--y0 1` (NTSC) and `--y0 29` (PAL) - the progressive offsets, which belong
+to the 224-line canonical window. A 240-row frame needs its own offset, so every overscan row was
+compared one row off in NTSC and nine rows off in PAL, which depressed every one of their scores.
+
+### How it was found
+
+Pagemaster and Rampart were measured at every valid `--y0`. The ledger's low score reproduced only
+at the offset the runner had used; at the correct offset Rampart (USA) is 100.000% and the score no
+longer depends on the crop. ares starts its 240-line field 9 rows above its 224-line picture, so a
+full 240-row comparison starts at ares row 0 (NTSC) and row 20 (PAL): the progressive 9 / 29 minus
+9, not the progressive offset itself. `frame_crop.py` now holds that table, so the size -> crop
+dispatch is testable without a ROM, and `diff-frame.py` rejects a crop that runs off the dump
+instead of raising `IndexError`.
+
+### Re-measurement
+
+105 unique contents / 107 rows (89 unique contents at 120 frames, 16 at 400) were re-scored at each
+row's own frame count. The old offset reproduces all 107 ledger values, so the crop was the only
+difference. 81 rows recover to 100.000, including Pagemaster, The (USA) 65.542, Rampart (USA)
+39.777 and Tetris & Dr. Mario (USA) 52.656. 26 rows / 25 unique contents stay below 100.
+
+| metric | before | after |
+| --- | ---: | ---: |
+| below-100 unique contents, scored | 409 | 329 |
+| below-100 rows, scored | 416 | 335 |
+| below-100 unique contents, counting the five `uniform: excluded` blanks | 414 | 334 |
+| below-100 rows, counting those five | 421 | 340 |
+
+### What remains below 100
+
+The 334 unique contents split by the last-frame geometry the crop chose: progressive 302,
+interlaced 4, hires 2, unclassified 1 (Doom, whose geometry scan failed), and 25 genuine overscan.
+The overscan defect accounts for 80 of the 414; the remaining 334 are rendering differences or
+frames the metric cannot score.
+
+### The one row that moved down
+
+Adventures of the Rocketeer, The (Japan) is 0.008 lower: 5.678 -> 5.670. It is hires+overscan, and
+the change is not alignment-limited. A sweep of every valid `y0` gives 5.670 (0), 5.678 (1) and
+5.682 (2) - all about 5.67 - with mean |d| around 287, so the row differs in the picture, not in
+the crop.
+
+### Reproduce
+
+    python3 tools/snes-accuracy/test_frame_crop.py
+    python3 tools/snes-oracle/test_diff_frame.py
+
+The rescores used `run.py` at each row's own frame count; the offset table is in
+`tools/snes-accuracy/frame_crop.py`.
+
+## SNES: the 302 progressive below-100 contents classified at 400 frames - 73 are real unko rendering failures (2026-12-10)
+
+The overscan crop correction left the committed ledger at 335 rows / 329 unique contents below 100, plus five
+`uniform: excluded` rows that are unscored. Joining the 2026-12-10 geometry scan (414 unique contents, each at
+its own row's frame count) to the current below-100 set gives 334 unique contents: progressive 302, interlaced
+4, hires 2, unclassified 1 (Doom), and 25 genuine overscan. This pass classifies the 302 progressive contents
+by **behaviour**, not by score. The committed ledger was not edited.
+
+### Method
+
+Every content was measured at 400 frames with `--frame-rule first-both-rendered`, no scripted input, unko and
+ares on the same frame index, and `ARES_REGION` pinned by the runner. The classifier selects the first frame
+at which neither side is uniform over the 256x224 canonical window and records the native-index agreement
+there. It never scores a one-side-blank pair, which is why a row where one engine draws nothing comes back as
+a named class instead of 0.000%.
+
+8 shards, round-robin by SHA-256, one `run.py` process per shard. Each shard had a private
+`XDG_RUNTIME_DIR` and scratch directory; the run took 20 min 45 s wall time. Every cargo
+command in this worktree went through `tools/memrun.sh`; the measurement itself is Python plus the existing
+release example.
+
+**Capture caveat (corrected 2026-12-11).** The classification ran while the ares capture was suspected of
+being nondeterministic. It is not. Both observations that looked like flapping are reproducible from two
+inputs and one reading error, and the harness defects that could truncate a stream are now fixed - see
+"Correction: the ares capture is deterministic" below. Every `ares-never-rendered`, `no-content` and
+`error` row was re-measured serially on an idle machine, and that recheck reproduces the negative classes.
+`both-rendered` and `ours-never-rendered` are unaffected either way: both require ares to have produced a
+non-uniform frame.
+
+### Distribution
+
+| class | contents | % of 302 |
+| --- | ---: | ---: |
+| both-rendered | 202 | 66.9 |
+| ours-never-rendered | 77 | 25.5 |
+| ares-never-rendered | 7 | 2.3 |
+| hires-unsupported | 1 | 0.3 |
+| error | 15 | 5.0 |
+| total | 302 | 100.0 |
+
+"Renders" means non-uniform over exactly the 256x224 window `diff-frame.py` compares, for at least one of the
+400 frames. `both-rendered` selects the first frame at which both sides render; the other classes are named
+findings, not scores.
+
+The index stream masks each pixel to 0x1FF, matching ares. That mask is lossy: a blue-dominant colour whose low nine bits are zero records as 0, the same as black. A per-frame RGBA check (PRESENT_HASH, one lossless hash per frame) separates the two. Of the 77 rows the index rule calls ours-never-rendered, 73 are all-black on every frame, 0 are a non-black solid, and 4 render a non-uniform RGBA that the mask hides. The last group is a metric artefact, not an emulator failure, and is listed separately below. The check reads every frame of `frame.raw.idxseq`, not the final `frame.raw`, so a title that fades to black on its last frame is still classified from its content frames; the 73 are black on all 400. On the ares side the seven rows are blank *within the 400-frame budget*; the section below records what a longer window showed.
+
+
+### The real rendering backlog: score at the first co-rendered frame
+
+| band at first co-rendered frame | contents |
+| --- | ---: |
+| 100.000 | 80 |
+| 99-100 | 26 |
+| 90-99 | 33 |
+| below 90 | 63 |
+| unscored | 0 |
+| total | 202 |
+
+A 100.000 here is not a fixed bug: at the first frame both engines draw, they agree exactly. Those rows are
+below 100 in the ledger because the old metric looked at one fixed frame (or a stale build), not because the
+picture differs. The rows below 99 are the ones a re-measure would still report as differences.
+
+### `ours-never-rendered` - unko draws nothing while ares does
+
+These are candidate emulator bugs: ares produces a non-uniform picture and unko never does in the index stream.
+The RGBA column is the lossless check described above; the genuine bug list is the `all-black` rows, and a
+`rendered` row is a metric artefact to be re-scored once the harness stores a lossless index. Titles and the
+evidence (ares-rendered frames / unko-rendered frames out of 400):
+
+| title | ares frames | unko frames | ledger score | RGBA check |
+| --- | ---: | ---: | ---: | --- |
+| Akagawa Jirou - Majo-tachi no Nemuri (Japan) | 308 | 0 | 97.517 | all-black |
+| Akagawa Jirou - Majo-tachi no Nemuri (Japan) (Rev 1) | 308 | 0 | 97.517 | all-black |
+| Batman - Revenge of the Joker (USA) (Proto) | 271 | 0 | 92.392 | all-black |
+| Doom (Japan) (En) | 309 | 0 | 89.816 | rendered |
+| DSP1 Tech Demo (World) (Tech Demo) | 390 | 0 | 50.420 | rendered |
+| Earth Defense Force (Europe) | 218 | 0 | 4.051 | all-black |
+| Earth Defense Force (USA) (Beta) | 218 | 0 | 6.046 | all-black |
+| Earthworm Jim 2 (Europe) (Beta 1) | 350 | 0 | 86.147 | all-black |
+| Earthworm Jim 2 (USA) (Beta) | 340 | 0 | 93.944 | all-black |
+| Jet Pilot Rising (World) (De) (v1.1) (Aftermarket) (Unl) | 330 | 0 | 99.541 | all-black |
+| Jungle Book, The (Japan) (En) | 350 | 0 | 92.034 | all-black |
+| Jungle Book, The (USA) | 349 | 0 | 90.309 | all-black |
+| Jungle Book, The (USA) (Beta) | 349 | 0 | 90.309 | all-black |
+| Jungle Book, The (World) (Disney Classic Games) | 354 | 0 | 97.634 | all-black |
+| Lion King, The (USA) (Beta 3) | 293 | 0 | 81.281 | all-black |
+| Michael Andretti's Indy Car Challenge (Japan) | 284 | 0 | 0.000 | all-black |
+| Mighty Max (USA) (Auto Demo) | 324 | 0 | 5.397 | all-black |
+| Mortal Kombat II (USA) (Beta) | 298 | 0 | 91.473 | all-black |
+| Mutant Chronicles - Doom Troopers (USA) (Beta 1) | 365 | 0 | 0.359 | all-black |
+| Mutant Chronicles - Doom Troopers (USA) (Beta 2) | 365 | 0 | 0.359 | all-black |
+| NHL '97 (USA) (Beta) | 287 | 0 | 0.000 | all-black |
+| NHL 95 (Europe) | 306 | 0 | 0.000 | all-black |
+| NHL 95 (USA) | 289 | 0 | 1.357 | all-black |
+| NHL 96 (Europe) | 305 | 0 | 0.000 | all-black |
+| NHL 96 (USA) | 287 | 0 | 1.376 | all-black |
+| NHL 97 (Europe) | 305 | 0 | 0.000 | all-black |
+| NHL 97 (Europe) (Rev 1) | 305 | 0 | 0.000 | all-black |
+| NHL 97 (USA) | 287 | 0 | 1.376 | all-black |
+| NHL 97 (USA) (Rev 1) | 287 | 0 | 1.376 | all-black |
+| Nosferatu (Japan) | 269 | 0 | 99.503 | all-black |
+| Operation Thunderbolt (USA) (Beta) | 329 | 0 | 0.000 | all-black |
+| Pinocchio (Europe) (Beta 1) | 397 | 0 | 97.430 | all-black |
+| Pinocchio (Europe) (Beta 2) | 397 | 0 | 97.430 | all-black |
+| Planet's Champ TG 3000, The (Japan) | 235 | 0 | 80.544 | all-black |
+| PowerFest 94 (USA) (Competition Cart, 10k points) | 301 | 0 | 71.402 | all-black |
+| PowerFest 94 (USA) (Competition Cart, 1m points) | 301 | 0 | 71.402 | all-black |
+| Pro Action Replay MK2 (Europe) (Unl) [b] | 385 | 0 | 0.000 | all-black |
+| Pro Action Replay MK2 (Europe) (v1.1) (Unl) [b] | 385 | 0 | 0.000 | all-black |
+| Secret of Mana (Europe) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (Europe) (Rev 1) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (France) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (France) (Rev 1) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (Germany) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (USA) | 375 | 0 | 99.135 | all-black |
+| Secret of Mana (USA) (Virtual Console) | 375 | 0 | 99.135 | all-black |
+| Secret of Mana (World) (De) (Collection of Mana) | 379 | 0 | 99.580 | all-black |
+| Secret of Mana (World) (Fr) (Rev 1) (Collection of Mana) | 379 | 0 | 99.580 | all-black |
+| Seiken Densetsu 2 (Japan) | 374 | 0 | 99.158 | all-black |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Seiken Densetsu Collection) | 374 | 0 | 99.158 | all-black |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Virtual Console) | 374 | 0 | 99.158 | all-black |
+| Spider-Man (USA) | 283 | 0 | 68.438 | all-black |
+| Street Racer (USA) (Beta 1) | 359 | 0 | 98.200 | all-black |
+| Stunt Race FX (USA) (Rev 1) | 271 | 0 | 0.673 | all-black |
+| Super E.D.F. (Japan) (En) | 218 | 0 | 6.046 | all-black |
+| Super E.D.F. (Japan) (En) (Switch Online) | 218 | 0 | 6.046 | all-black |
+| Super Mario - Yoshi Island (Japan) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Beta) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Rev 1) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Rev 1) (Sample) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Rev 2) | 306 | 0 | 99.475 | all-black |
+| Super Mario - Yoshi Island (Japan) (Rev 2) (Sample) | 306 | 0 | 99.475 | all-black |
+| Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) (Rev 1) | 329 | 0 | 99.475 | all-black |
+| Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) (Rev 2) | 329 | 0 | 99.475 | all-black |
+| Super Mario World 2 - Yoshi's Island (USA) | 306 | 0 | 50.164 | all-black |
+| Super Mario World 2 - Yoshi's Island (USA) (Rev 1) | 306 | 0 | 50.164 | all-black |
+| Sylvester and Tweety (USA) (Proto 1) | 363 | 0 | 7.143 | all-black |
+| Sylvester and Tweety (USA) (Proto 2) | 378 | 0 | 7.143 | all-black |
+| Tarzan (USA) (Pirate) | 349 | 0 | 90.309 | all-black |
+| Theme Park (Europe) (En,Fr,De) (Beta) | 285 | 0 | 0.691 | all-black |
+| Top Gear 3000 (Europe) | 343 | 0 | 90.154 | all-black |
+| Ultima - The False Prophet (USA) (Beta) | 316 | 0 | 98.246 | all-black |
+| Ultima VI - Itsuwari no Yogensha (Japan) | 299 | 0 | 98.246 | all-black |
+| Where in Time Is Carmen Sandiego (USA) (En,Fr,De,Es,It) (Beta) | 381 | 0 | 99.789 | all-black |
+| Wild Trax (Japan) (En) (Rev 1) | 272 | 0 | 99.091 | all-black |
+| Wolfenstein 3D (USA) (Beta 1) | 300 | 0 | 20.424 | all-black |
+| Young Merlin (Europe) | 295 | 0 | 69.252 | rendered |
+| Young Merlin (Europe) (Beta) | 295 | 0 | 69.256 | rendered |
+
+Index-uniform but RGBA-rendering (metric artefacts, not bugs): DSP1 Tech Demo (World) (Tech Demo), Doom (Japan) (En), Young Merlin (Europe), Young Merlin (Europe) (Beta)
+
+Representative evidence from an independent unko-only re-run, which also shows unko is producing 400 frames of
+256x224 (so this is not an unsupported-geometry artefact):
+
+NHL 95 (USA)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=NTSC ledger=1.357
+PowerFest 94 (USA) (Competition Cart, 10k points)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=NTSC ledger=71.402
+Jungle Book, The (USA)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=NTSC ledger=90.309
+Earth Defense Force (Europe)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=PAL ledger=4.051
+Akagawa Jirou - Majo-tachi no Nemuri (Japan)
+  unko 400 frames: geometries={'256x224f0': 400} reductions={'256x224 progressive (no reduction)': 400}
+  canonical window: non-uniform frames=0 uniform=400
+  final RGBA frame: 57344 px, distinct colours=1, non-black=0
+  snes-info rc=0 region=NTSC ledger=97.517
+
+### `ares-never-rendered` - blank within the 400-frame budget, five genuine ares gaps
+
+Ares drew nothing in the batch or the serial recheck while unko drew, so these are not unko failures. They are
+not all oracle gaps either. Re-captured at 1200 and 3000 NTSC frames with the fixed harness (`b90c59be`):
+
+| title | 400 | 1200 | 3000 | verdict |
+| --- | --- | --- | --- | --- |
+| Ardy Lightfoot (Japan) | blank | 545 content frames, first at 605 | - | frame-budget artefact; ares renders |
+| Wondrous Magic (Japan) | blank | 685 content frames, first at 515 | - | frame-budget artefact; ares renders |
+| Bug's Life, A (USA) (Pirate) | blank | blank | 1 video hash | ares renders nothing |
+| Dennis the Menace (USA) (Beta) | blank | blank | 1 video hash | ares renders nothing |
+| Killer Instinct (USA) (Beta) | blank | blank | 1 video hash | ares renders nothing |
+| Rockfall (World) (Unl) | blank | blank | 1 video hash | ares renders nothing |
+| Zool (USA) (Beta) | blank | blank | 1 video hash | ares renders nothing |
+
+At 3000 frames (50 s emulated) the last five produce one video hash and one geometry hash over the whole run,
+so ares never leaves its initial screen. Two of the seven were our capture window. The full list, for the
+record:
+
+- Ardy Lightfoot (Japan)
+- Bug's Life, A (USA) (Pirate)
+- Dennis the Menace (USA) (Beta)
+- Killer Instinct (USA) (Beta)
+- Rockfall (World) (Unl)
+- Wondrous Magic (Japan)
+- Zool (USA) (Beta)
+
+### Other classes
+
+**hires-unsupported** (1):
+
+- Porky Pig's Haunted Holiday (USA) (Beta 2) (Subgames)
+
+**error** (15): the runner refuses a pair whose frame counts differ. In 10 contents unko stops before 400 frames (304-398); in 5 ares emits more than the requested 400 (413/415).
+
+- Madden NFL '94 (Europe): frame count differs: ours 393, ares 400
+- Mr. Bloopy - Saves the World (USA) (Demo) (1994-06-21) (Levels 000): frame count differs: ours 383, ares 400
+- Mr. Bloopy Saves the World (USA) (Proto 1) (Levels-B): frame count differs: ours 393, ares 400
+- Nova the Squirrel 2 (World) (2023-09-23) (Demo) (Aftermarket) (Unl): frame count differs: ours 398, ares 400
+- Sure Instinct (World) (v1.0) (NTSC) (Aftermarket) (Unl): frame count differs: ours 362, ares 400
+- Sure Instinct (World) (v1.0) (PAL) (Aftermarket) (Unl): frame count differs: ours 304, ares 400
+- Sure Instinct (World) (v1.0.1) (NTSC) (Aftermarket) (Unl): frame count differs: ours 362, ares 400
+- Sure Instinct (World) (v1.0.1) (PAL) (Aftermarket) (Unl): frame count differs: ours 304, ares 400
+- Sure Instinct (World) (v1.0.2) (NTSC) (Aftermarket) (Unl): frame count differs: ours 362, ares 400
+- Sure Instinct (World) (v1.0.2) (PAL) (Aftermarket) (Unl): frame count differs: ours 304, ares 400
+- Tecmo Super NBA Basketball (Australia): frame count differs: ours 400, ares 413
+- Tecmo Super NBA Basketball (Europe): frame count differs: ours 400, ares 413
+- Tecmo Super NBA Basketball (Japan) (En): frame count differs: ours 400, ares 415
+- Tecmo Super NBA Basketball (Japan) (En) (Rev 1): frame count differs: ours 400, ares 415
+- Tecmo Super NBA Basketball (USA) (Beta) (SNS-XM): frame count differs: ours 400, ares 415
+
+### Geometry
+
+The 2026-12-10 scan and this 400-frame pass disagree about the last shape for 6 content(s):
+
+| title | scan last | 400-frame unko last | 400-frame histogram | class |
+| --- | --- | --- | --- | --- |
+| Donkey Kong Country (Europe) (En,Fr,De) | 256x224f0 | 512x224f1 | {'256x224f0': 339, '512x224f1': 61} | both-rendered |
+| Doom (Japan) (En) | 256x224f0 | 256x480f14 | {'256x224f0': 198, '256x240f4': 176, '256x480f6': 13, '256x480f14': 13} | ours-never-rendered |
+| Porky Pig's Haunted Holiday (USA) (Beta 1) | 256x224f0 | 512x224f1 | {'256x224f0': 143, '512x224f1': 257} | both-rendered |
+| Porky Pig's Haunted Holiday (USA) (Beta 2) (Subgames) | 256x224f0 | 512x224f1 | {'256x224f0': 192, '512x224f1': 208} | hires-unsupported |
+| Young Merlin (Europe) | 256x224f0 | 256x240f4 | {'256x224f0': 261, '256x240f4': 139} | ours-never-rendered |
+| Young Merlin (Europe) (Beta) | 256x224f0 | 256x240f4 | {'256x224f0': 261, '256x240f4': 139} | ours-never-rendered |
+
+Among both-rendered rows, the first co-rendered shape differs from the scan last shape for 1:
+- Peace Keepers, The (USA): scan 256x224f0, selected 256x240
+
+### Recommendation
+
+Fix the 73 all-black ours-never-rendered contents before spending ~25 CPU-hours on a full 400-frame re-measure.
+
+1. A re-measure cannot improve them. The comparable-frame rule refuses to score a one-side-blank pair, so these rows stay unscored however many frames are captured. They are bug reports, not low scores.
+2. The re-measure's payoff is the both-rendered band, not the tail: 80 of 202 already agree exactly at the first co-rendered frame. Re-scoring those 80 contents costs roughly 40-53 CPU-minutes at the measured 30-40 s per content, not 25 CPU-hours; the other 122 are genuine picture differences and will not move with more frames.
+3. The 7 ares-never rows split 2 / 5: Ardy Lightfoot and Wondrous Magic render from frames 605 and 515, so a 400-frame capture of them is honestly blank and only a longer window scores them; the other five produce one video hash over 3000 frames and are genuine ares gaps. 4 further ours-never rows are index-uniform but render in RGBA (the 0x1FF mask hides blue); those are a harness limitation, not emulator bugs.
+4. The ares capture is deterministic once the harness is correct, so it is no longer a reason to defer the re-measure. The reason to defer is the 73: a re-measure cannot score a one-side-blank pair, so spending the pass before they are fixed would buy the 80 exact rows and nothing else.
+
+Order: fix the never-rendered cluster (the NHL and Jungle Book families already show that one defect explains several titles), then re-measure. If the headline is needed sooner, re-score only the 80 exact-agreement contents; do not re-measure the whole ledger.
+
+### Reproduce
+
+```sh
+# manifests are the 302 progressive rows, sharded round-robin by SHA-256
+python3 work/split_shards.py 8
+# each shard, with its own runtime dir
+env TMPDIR=/var/tmp XDG_RUNTIME_DIR=$PWD/work/xdg-$i \
+    UNKO_MANIFEST=$PWD/work/shards/manifest-0$i.jsonl \
+    UNKO_ACC_LEDGER=$PWD/work/run400/ledger-$i.jsonl \
+    UNKO_ACC_FRAME_RULE=first-both-rendered UNKO_ACC_FRAMES=400 \
+    nice -n 19 python3 tools/snes-accuracy/run.py
+```
+
+The per-content records (content_class, selected_frame, co_rendered_frames, ours_rendered_frames,
+ares_rendered_frames, video_pct and the ledger's current score) were written to a git-excluded work/ directory during the pass
+and are not committed; the distribution and lists above are the record.
+
+## Correction: the ares capture is deterministic (2026-12-11)
+
+The classification above was written while the ares side was suspected of being nondeterministic. It is not.
+Both observations that looked like flapping are reproducible from two inputs and one reading error, and the
+harness had two genuine defects that could truncate or recycle a stream. Fixed in `b90c59be`.
+
+### What was claimed
+
+> the same ares invocation on Ardy Lightfoot produced a 308-frame content stream in one standalone run and an
+> all-black 400-frame stream in the batch... because the capture itself is nondeterministic they are provisional
+
+Both halves are wrong. 308 is Akagawa Jirou's content-frame count, not Ardy's; and the capture does not vary
+for fixed inputs.
+
+### Determinism, measured
+
+Five runs per title, fresh output directory each run, `ARES_REGION=NTSC`, `ARES_DETERMINISTIC=1`, 120 frames.
+Every hash below was identical across all five runs of its title:
+
+| title | `frame.raw` sha256 | `frame.raw.idxseq` bytes | trace last video hash | non-uniform frames |
+| --- | --- | ---: | --- | ---: |
+| Ardy Lightfoot (Japan) | `3c00d1826c967a69` | 32,757,120 | `e90970c67938f965` | 0 |
+| Super Mario World (USA) | `75125b607d291cfe` | 32,757,120 | `638e03c364fb708d` | 35 |
+| Pocky & Rocky (USA) | `05c57ae68f209484` | 32,757,120 | `948e1991dbf0af5d` | 21 |
+
+Also identical: five runs at 400 frames; 24 concurrent captures (12 Ardy + 12 Akagawa) with twelve CPU hogs,
+24/24 byte-identical per title; `ARES_REGION` unset versus explicitly `NTSC`; and five direct `ares`
+invocations without `ARES_DETERMINISTIC`. Only `audio.f32` varies, by one host audio buffer (8-64 bytes), because
+its final flush depends on host audio callback timing - benign, and already handled by content alignment.
+
+### What actually produced two different pictures
+
+Same ROM, same 400 frames, same script, three inputs differ:
+
+| input | `frame.raw` sha256 | content frames | first content frame |
+| --- | --- | ---: | ---: |
+| `ARES_REGION=NTSC` (or unset) | `3c00d1826c967a69` | 0 | - |
+| `ARES_REGION=PAL` | `8e21e9615d946adc` | 391 | 9 |
+
+The PAL picture is the game's own "THIS GAME PACK IS NOT DESIGNED FOR YOUR SUPER FAMICOM OR SUPER NES"
+screen. Ardy is blank through frame 604 at NTSC and renders from 605, so a 400-frame capture of it is honestly
+blank; a 1200-frame one is not. Region is a caller input the script deliberately refuses to infer.
+
+And the reading error: `frame.raw` is the **last** frame, while `frame.raw.idxseq` holds all of them. Akagawa
+Jirou at 400 frames has 308 content frames (first at 78, last at 385) and a black final frame, so `frame.raw`
+alone reports black for a run that rendered 308 frames. That duality is deterministic too.
+
+### The two real defects
+
+The completion test treated "sizes stopped changing for 4 x 50 ms" as done. The script streams
+`frame.raw.idxseq` two bytes at a time, so a descheduled writer is stable **and short**, and a truncated capture
+passed the same test. The same test also accepted an `idxseq` left by the previous title, because `run.py`
+reuses one ares directory per shard.
+
+`ares-capture.sh` now waits for the exact size of a complete index stream, deletes every artefact it owns,
+validates the directory with `ares_capture.py` (trace header and line count, `frame.raw` a whole number of RGBA
+pixels, `.idx` one frame, `.idxseq` exactly `frames`), and exits 1 with the reason instead of scoring a short
+capture. Five of six script tests fail against the previous script and pass against this one.
+
+### What this changes in the classification above
+
+- `ours-never-rendered` (77 rows, 73 all-black): unaffected. The check reads every frame of `idxseq`, and the
+  ares side had to produce a non-uniform frame for the row to be compared at all.
+- `ares-never-rendered` (7 rows): 2 are frame-budget artefacts, 5 are genuine ares gaps. The section above now
+  carries the per-title table; "within the 400-frame budget" is the precise claim the other rows can make.
+- `error` (15 rows): unchanged, still a separate bounded investigation.
+
+### Still open
+
+- The frame budget is part of every verdict: at 400 frames two titles look blank. "Never rendered" means
+  "never rendered within the budget".
+- `ares` rewrites the shared `~/.local/share/ares/settings.bml` on exit, so concurrent captures race on it.
+  Nothing here was affected (region and entropy are forced by environment), but a future option read only from
+  settings would be exposed; `--settings-file` gives a capture a private copy.
+- The five remaining ares-side gaps need an ares explanation (board or ROM misload), not more frames.
+
+### Reproduce
+
+    python3 -m unittest discover -s tools/snes-oracle -p 'test_*.py'
+    bash -n tools/snes-oracle/ares-capture.sh
+
+## SNES 73 single-colour contents: the DMA interleave named and fixed (2026-12-11)
+
+The behaviour classification (`b0b2e5ab`) found 73 contents where unko rendered a
+single colour on all 400 frames while ares rendered for hundreds. The families
+clustered: Secret of Mana (13), Yoshi's Island (9), NHL 95/96/97 (8), Jungle Book
+(4), Earth Defense Force (4), then pairs and singletons.
+
+The state dump is the same in each family: unko's framebuffer is one RGBA value
+on every frame (`probe.py` on the index streams), `BRIGHT_LOG` shows forced blank
+clearing and brightness reaching 15, but `PRESENT_STATE` shows the VRAM and CGRAM
+hashes **constant for all 400 frames** - the title never uploads any graphics.
+The interesting question is therefore always "what stopped the upload", and the
+S-CPU trace answers it per family.
+
+### Jungle Book: a general-purpose DMA interleaved with S-CPU writes
+
+`Jungle Book (USA)`: S-CPU trace vs ares (`ARES_PC_TRACE`, `PC_TRACE`, aligned
+after ares' two power-on entries) is identical for **195,672 instructions**, then
+both execute `$80:BC41` (`RTS`) and return to different addresses: ares to
+`$80:E1E3`, unko to `$80:0001` (a zeroed stack). `BRIGHT_LOG` never leaves
+brightness 0, so the game never got as far as its first frame.
+
+The boot routine at `$80:BBE0` clears work RAM with two `$2180` DMAs and a
+`WRAMPORT_LOG` dump of every WRAM-port write showed the mechanism:
+
+    5581606  2181 00 -> 002000      WMADD = $7E:2000
+    5581612  2182 20 -> 002000
+    ...      2180 00 (DMA)         $56,212 of the $DFFF bytes
+    6045244  2181 00 -> 002000      S-CPU runs while the transfer is pending
+    6045250  2182 00 -> 000000      WMADD retargeted mid-transfer
+    ...      2180 00 (DMA)         1,131 more bytes to $7E:0000
+    6054618  2183 01 -> 01046B      second transfer starts $046B late
+
+So `$7E:0000-$046A` - direct page and stack - was zeroed by a transfer that was
+supposed to stop at `$7E:FFFE`, and the second transfer (meant to clear
+`$7F:0000`) wrapped and zeroed the same region again. The game then returned from
+a subroutine into `$00:0000` and executed header data forever.
+
+Cause: `run_dma` parks a transfer at a frame boundary (so the frame can be
+presented) and returned to the S-CPU, which then executed instructions and bus
+writes while bytes were still pending. `dma_edge_run` had the same shape: the
+instruction whose bus access started the transfer still performed its own writes
+after the park.
+
+Fixed in `381feaff`: a general-purpose DMA in progress admits no S-CPU bus
+activity until it completes. `run_dma_to_completion` resumes the parked tail at
+both edges that can start a transfer, and `step` finishes a parked transfer
+before executing an instruction (staying stalled across a second boundary).
+HDMA is untouched - it is driven per scanline and does not use this path.
+
+Regression test: `dma_across_a_frame_boundary_finishes_before_the_next_instruction`
+(`crates/unko-snes/src/system.rs`). It runs a real program that does a `$2180`
+fixed-source memset of `$DFFF` bytes from `$7E:2000` and then retargets `WMADD`
+in the instruction the transfer starts in. It asserts that `WMADD` advanced by
+exactly the transfer length (`$FFFF`), that `$7E:2000-$7E:FFFE` is filled, that
+`$7E:0000-$1FFF` is untouched, and that a second transfer to `$7F:0000` covers
+exactly its own range. On the unfixed tree it fails at the `$7E:0000-$1FFF`
+assertion with "the retarget write landed in the middle of the first transfer";
+after the fix it passes.
+
+Measured after the fix (400 frames, same-frame pairing, `comparable_frame`):
+
+| title | before | after |
+| --- | --- | --- |
+| Jungle Book, The (USA) | unko never renders (ares from 51) | content from 49, first co-rendered 51, **100.000%** |
+| Jungle Book, The (Europe) | unko never renders | content from 43, first co-rendered 51, **100.000%** |
+| Jungle Book, The (Japan) (En) | unko never renders | content from 48, first co-rendered 50, **100.000%** |
+| Jungle Book, The (USA) (Beta) | unko never renders | content from 49, first co-rendered 51, **100.000%** |
+| NHL 95 (USA) | black at 400 | content from 108, first co-rendered 111, **100.000%** |
+| NHL 96 (USA) | black at 400 | content from 110, first co-rendered 113, **100.000%** |
+| NHL 97 (USA) | black at 400 | content from 110, first co-rendered 113, **100.000%** |
+| Super Mario World (USA) (control) | content from 85, 100.000% | content from 85, 256 rendered frames, **100.000%** (unchanged) |
+
+The NHL family shares the cause: the same `$2180` WRAM clear before its first
+upload. unko now renders two to three frames *earlier* than ares in these
+titles, which is the boot-phase offset already recorded for Star Ocean, not a
+regression from this change.
+
+### Earth Defense Force and Yoshi's Island do not share this cause
+
+Re-run after the fix, both are still single-colour for all 400 frames
+(`Earth Defense Force (USA)`: ares content 117-334, unko never; `Super Mario
+World 2 - Yoshi's Island (USA)`: ares 77-267 and 285+, unko never). EDF holds
+`$2100 = $8F` (forced blank, brightness 15) from frame 0, so it never enables
+the display; Yoshi's Island is a GSU title and is not covered by any of the
+above. Their causes are separate and unnamed.
+
+### Secret of Mana: an SPC upload handshake stall (cause corrected 2026-12-11)
+
+`Secret of Mana (USA)`: `PRESENT_STATE` shows `vram=5e509dc5` and
+`cgram=4d7705c5` unchanged for all 400 frames, and no `$2121`/`$2122` write ever
+happens (`PPU_LOG`), so the palette upload never runs - a different failure from
+Jungle Book's. The S-CPU is spinning in the ROM uploader at `$C3:00CE`:
+
+    C3:00C7  STA $2141      ; data byte, high/aux
+    C3:00CA  XBA
+    C3:00CB  STA $2140      ; data byte
+    C3:00CE  CMP $2140
+    C3:00D1  BNE $00CE      ; wait for the S-SMP to echo the byte back
+
+At 400 frames the last write to `$2140` was `$6A` while the CPU reads back
+`$00`: `apu ports: cpu<-apu [00,00,0F,00] apu<-cpu [00,00,E9,E9]`. The S-SMP is
+not stuck - it executes 1.62 M instructions and ends in the uploaded loader:
+
+    0279  3F AF 0C    CALL $0CAF
+    027C  EB FD       MOV  Y,$FD
+    027E  F0 F9       BEQ  $0279     ; repeat while Y == 0
+
+    0CAF  F4 F0       MOV  A,$F0+X   ; read a port, X incremented every pass
+    0CB1  3D          INC  X
+    0CB2  BA F6       MOVW YA,$F6
+    0CB5  DA B6       MOVW $B6,YA
+    0CB8  BA F4       MOVW YA,$F4
+    0CBB  DA B4       MOVW $B4,YA
+    0CBE  68 83       CMP  A,#$83
+    0CC0  D0 02       BNE  $0CC4
+    0CC2  CB F5       MOV  $F5,Y
+    0CC4  C4 F4       MOV  $F4,A    ; echo
+    0CC6  64 F4       CMP  A,$F4
+    0CC8  F0 FC       BEQ  $0CC6    ; wait for the S-CPU to write a new byte
+
+An `SPC_TRACE` histogram of the last 2,000 S-SMP instructions is 249 passes of
+each of `$0CAF`, `$0CB1`, `$0279`, `$027C`, `$027E`: the loader echoes what it
+reads from `$F0+X`, and the S-CPU waits for its own byte on `$2140`. Both sides
+spin, and that much is right - but it is not because they disagree.
+
+**Hypothesis, refuted 2026-12-11.** The claim below was that the S-SMP loader's
+port echo does not reproduce the byte the S-CPU wrote to `$2140` - an S-SMP-side
+port read/write divergence. Measured against the patched ares
+(`/var/home/Lordra/ai/refs/ares`, which carries `ARES_SPC_TRACE`,
+`ARES_PORT_ORDER_LOG` and `ARES_PC_TRACE`), it is wrong:
+
+| stream | agreement |
+| --- | --- |
+| complete port event stream, 100 frames | identical - 15,722 S-SMP writes and 16,027 S-CPU writes, same order, same values |
+| S-SMP instruction PCs | identical for 95,428 instructions, then one poll-cycle shift |
+| S-CPU instruction PCs | identical for 264,123 instructions; first difference is one extra `$00:0104` entry on ares' side at the NMI return |
+
+`MOV A,$F0+X` direct-page wrapping was ruled out by inspection: unko does
+`wrapping_add` in `u8` and applies the page afterwards, as the SPC700 does. The
+two-latch port model (`apu_ports` CPU to SMP, `cpu_ports` SMP to CPU, with the
+`$F1` bits 4/5 clears) matches ares'.
+
+**Actual stall.** The S-CPU polls a direct-page work-RAM semaphore at
+`7E:A29F` (`LDA $10 / AND #$80 / BEQ`) while the S-SMP sits in its idle `$F4`
+poll, and NMIs keep being serviced - 378 of 400 frames. So the open question is
+which handler writes `$10` and why unko reads it unsatisfied, with the NMI
+return as the only trace difference. 13 of the 73 contents are this family, and
+it is still the largest remaining item, now with a smaller search space.
+
+Remaining after this pass: Secret of Mana (13), Yoshi's Island (9), Earth
+Defense Force (4), and the pairs/singletons that belong to those two classes or
+to neither. `compatibility/accuracy-snes.jsonl` was not edited; the ledger still
+records these contents as below 100 and must not be rewritten from this note.
+
+## NMI rise/hold/clear corrected to ares; Secret of Mana is still not unblocked (2026-12-11)
+
+The SoM stall above left the NMI return as the only S-CPU trace difference. The
+ares NMI model was re-read from `sfc/cpu/irq.cpp` and compared line by line:
+
+* `nmiPoll` latches the `$4210` flag (`nmiLine`) on the vblank rise and arms
+  `nmiHold` for four clocks, regardless of `$4200` bit 7;
+* four clocks later `nmiHold.lower()` raises `nmiTransition`, which
+  `lastCycle` samples;
+* `rdnmi` clears the latch only when `nmiHold` is low, so a read inside the
+  hold reports 1 and leaves it set.
+
+unko consumed `nmi_hold` inside the rise slice (any access >= 4 clocks), so
+the hold never existed; it then delayed the CPU edge by an arbitrary
+`nmi_line_clock + 22` phase fudge, and cleared `$4210` unconditionally on
+every read. Commit `20f3ab0a` records the exact PPU rise clock, arms the hold at
+the rise, takes the edge once four clocks have elapsed, and gates the `$4210`
+clear on the hold being inactive. `nmi_hold_window_matches_ares_timing` fails
+before (the second `$4210` read inside the hold returns 0; the CPU edge lands
+at +22) and passes after.
+
+**It aligns to ares at the known divergence, but it does not unblock the
+title.** On Secret of Mana (USA) the NMI trigger moves from clock 8,168,988
+(dot 9) to 8,168,956 (dot 1), the `$4210` value at the trigger goes `00` ->
+`80`, and the S-CPU trace now services the NMI at the `7E:A2A3` boundary
+(`... A2A1, 000100`) as ares does, instead of executing `A2A3 -> A2A5` first.
+The 400-frame result is unchanged: `nmi_count=378`, `irq=378`,
+5,029,020 instructions, `nonzero_pixels=0`, and every SoM/SD2 content is still
+`ours-never-rendered` (`ours_rendered_frames=0`; Secret of Mana (USA)
+`ares_rendered_frames=375`). The semaphore writer at `7E:A29F` still never
+runs, so the NMI return was a correct-but-insufficient lead.
+
+12 local No-Intro archives match `Secret of Mana` / `Seiken Densetsu 2`; the
+earlier "Secret of Mana (13)" count includes one content not present in this
+set. All 12 at 400 frames, `UNKO_ACC_FRAME_RULE=first-both-rendered`: every row
+`ours-never-rendered`, `selected_frame=null`, `co_rendered_frames=0`,
+`video_pct=null`.
+
+Chrono Trigger (the `+22` fudge was originally tuned for it) and two other
+NMI-heavy controls were measured on the old tree (`main`, a9cf04ae; the
+`/var/tmp/som` build is a2da87de, docs-only diff) and the new tree:
+
+| title | old (400f) | new (400f) | ledger |
+| --- | --- | --- | --- |
+| Chrono Trigger (USA) | both-rendered, sel 143, co 210, 100.000 | both-rendered, sel 143, co 210, 100.000 | 120f, 100.000 |
+| Super Mario World (USA) | both-rendered, sel 85, co 256, 100.000 | both-rendered, sel 85, co 256, 100.000 | 120f, 100.000 |
+| Legend of Zelda, The - A Link to the Past (USA) | both-rendered, sel 82, co 271, 100.000 | both-rendered, sel 82, co 271, 100.000 | 120f, 100.000 |
+
+The removed `+22` phase does not move Chrono Trigger or the controls. The
+Jungle Book x4 and NHL x4 regression set (NHL 95/96/97 USA and `'97` Beta) is
+unchanged at 400 frames: all eight rows `both-rendered`, 100.000, with the same
+`selected_frame` and `co_rendered_frames` as the ledger.
+`compatibility/accuracy-snes.jsonl` was not edited.
+
+## SNES DMA family-complete re-score: all 13 below-100 Jungle Book and NHL contents reach 100.000 (2026-12-11)
+
+The `381feaff` fix was first checked on a sample of four Jungle Book and three
+NHL contents. This pass re-measured every below-100 content in those two
+families at 400 frames with `UNKO_ACC_FRAME_RULE=first-both-rendered`, through
+the repaired harness (`b90c59be`: exact-size capture, every artefact cleared,
+`ares_capture.py` validation). The preceding section left the ledger
+untouched; this pass applies the scores for the contents it measured. The
+requested 4 + 8 list is family-complete.
+`NHL '97 (USA) (Beta)` was also below 100 in the ledger (0.000), so it was
+measured and re-scored as a thirteenth content.
+
+Every content is `both-rendered` at the first co-rendered frame and scores
+**100.000%** on the native index stream. No row had to be marked as a blank,
+so none was rewritten to `uniform: excluded`.
+
+| content | region | selected frame | co-rendered | ours rendered | ares rendered | video | audio |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Jungle Book, The (Japan) (En) | NTSC | 50 | 350 | 352 | 350 | 100.000 | 100.000 |
+| Jungle Book, The (USA) | NTSC | 51 | 349 | 351 | 349 | 100.000 | 100.000 |
+| Jungle Book, The (USA) (Beta) | NTSC | 51 | 349 | 351 | 349 | 100.000 | 100.000 |
+| Jungle Book, The (World) (Disney Classic Games) | NTSC | 46 | 354 | 356 | 354 | 100.000 | 100.000 |
+| NHL '97 (USA) (Beta) | NTSC | 113 | 287 | 290 | 287 | 100.000 | 69.632 |
+| NHL 95 (Europe) | PAL | 94 | 306 | 307 | 306 | 100.000 | 73.887 |
+| NHL 95 (USA) | NTSC | 111 | 289 | 292 | 289 | 100.000 | 67.840 |
+| NHL 96 (Europe) | PAL | 95 | 305 | 306 | 305 | 100.000 | 75.310 |
+| NHL 96 (USA) | NTSC | 113 | 287 | 290 | 287 | 100.000 | 69.636 |
+| NHL 97 (Europe) | PAL | 95 | 305 | 306 | 305 | 100.000 | 75.310 |
+| NHL 97 (Europe) (Rev 1) | PAL | 95 | 305 | 306 | 305 | 100.000 | 75.310 |
+| NHL 97 (USA) | NTSC | 113 | 287 | 290 | 287 | 100.000 | 69.632 |
+| NHL 97 (USA) (Rev 1) | NTSC | 113 | 287 | 290 | 287 | 100.000 | 69.632 |
+
+The pre-fix state was re-measured on the fix parent `3fa22f0b`, not taken from
+the sample: Jungle Book (USA), Jungle Book (World) (Disney Classic Games),
+NHL 95 (Europe) and NHL 95 (USA) are all `ours-never-rendered` there (ares
+renders 349, 354, 306 and 289 frames respectively; unko renders 0), and all
+four are 100.000 post-fix. That is the causal link to `381feaff`.
+
+Two measurement facts are recorded rather than absorbed:
+
+- **Frame budget.** Eight rows were 120-frame rows and now carry a 400-frame
+  score: Jungle Book (Japan), (USA) (Beta), (World) (Disney Classic Games);
+  `NHL '97 (USA) (Beta)`; and NHL 95/96/97 (Europe) plus 97 (Europe) (Rev 1).
+  The four NHL USA rows and Jungle Book (USA) were already at 400 frames.
+- **Audio.** `audio_pct` is a whole-run S-DSP comparison. The eight rows that
+  moved to 400 frames lose their 120-frame 100.000 audio score (NHL is
+  69.6-75.3 at 400 frames; Jungle Book remains 100.000). Of the five rows
+  already at 400 frames, Jungle Book (USA) stays at 100.000 and the four NHL
+  USA rows move by 1.8-2.0 points on re-capture. This is not part of the video
+  recovery claim.
+
+### Controls
+
+Four controls were captured with the same rule. Each was also captured on the
+pre-fix parent `3fa22f0b`, so a difference is attributable to the DMA change
+rather than to the metric:
+
+| control | pre-fix | post-fix | old ledger row |
+| --- | ---: | ---: | ---: |
+| Super Mario World (USA) | 100.000 | 100.000 | 100.000 (120 frames) |
+| Pocky & Rocky (USA) | 100.000 | 100.000 | 0.893 (400 frames) |
+| Donkey Kong Country (USA) | 99.904 | 99.904 | 100.000 (120 frames) |
+| Super Metroid (Japan, USA) (En,Ja) | 100.000 | 100.000 | 100.000 (120 frames) |
+
+The pre/post pairs are identical to the printed precision (Donkey Kong Country
+is 99.90408761160714 in both), so the fix moves no control. Pocky & Rocky's
+committed 0.893 and Donkey Kong Country's 100.000 are last-frame-RGBA rows;
+under the first-both-rendered index rule they are 100.000 and 99.904 even
+before the fix. Their rows were left untouched: they are controls, and
+re-scoring a metric change is a separate pass. Donkey Kong Country also shows
+50 hi-res frames (`hires_frames: 50`), which are reported and never scored.
+
+Those two were chosen because they stress DMA: Donkey Kong Country streams
+tile and background data into VRAM with general-purpose DMA, the path
+`381feaff` changes, and Super Metroid uses per-room DMA uploads alongside
+continuous HDMA, so it exercises the untouched HDMA path beside the fixed one.
+
+### One sample claim that does not reproduce
+
+The sample table above records `Jungle Book, The (Europe)` as
+`unko never renders` before the fix. That is not reproducible on the fix
+parent: with the same 400-frame first-both-rendered rule, Europe is
+`both-rendered` at frame 43 with 308 co-rendered frames and scores 100.000
+both before and after the fix. Its ledger row was already 100.000 at 120
+frames and was not re-scored. The sample also did not include Jungle Book
+(World) (Disney Classic Games), the fourth below-100 Jungle Book content;
+this pass measures it, and it is 100.000.
+
+### Ledger and counts
+
+Thirteen rows changed in `compatibility/accuracy-snes.jsonl`, in place:
+measurement fields and `tested: 2026-12-11`, identity (`sha256`, `title`)
+unchanged. `git diff --numstat` is 13 insertions and 13 deletions, and no
+other row moved.
+
+| count, from the file | before | after |
+| --- | ---: | ---: |
+| below-100 rows, scored | 335 | 322 |
+| below-100 unique contents, scored | 329 | 316 |
+| below-100 rows, counting the five `uniform: excluded` blanks | 340 | 327 |
+| below-100 unique contents, counting those five blanks | 334 | 321 |
+
+The 13 recovered contents are unique, so each count falls by exactly 13. The
+five `uniform: excluded` blanks are unchanged. All selected frames are
+256x224 progressive with `reduced_frames: 0`; no content changed geometry.
+
+## SNES: HiROM save RAM at `$20-$3F/$A0-$BF:$6000-$7FFF` was unreachable (2026-12-11)
+
+### Defect
+
+`SnesBus::read` handled banks `$00-$3F/$80-$BF` in two blocks. Below
+`$6000` it decoded WRAM and I/O; for `$6000-$7FFF` it returned `mdr`
+(open bus). `SnesBus::write` dropped the store at the same point. The
+cartridge was only consulted for `offset >= $8000` (and for banks outside
+the window), so the HiROM save-RAM window never reached `cart.read` or
+`cart.write`, even though `raw_map` already mapped
+`$20-$3F/$A0-$BF:$6000-$7FFF` to `Sram(offset & 0x1FFF)`. A blank 8 KiB
+SRAM therefore read back as open bus instead of `$FF`.
+
+### Evidence
+
+The first S-CPU divergence against ares was instruction 196,738 (frame
+~16.4), PC `$7E:ADB4`: unko `A=$3030` (the last operand byte `$30`
+twice, i.e. open bus), ares `A=$FFFF` (blank SRAM). The preceding code is
+identical in both cores:
+
+    LDA $30:6001
+    EOR $30:6401
+    EOR $30:6801
+    EOR $30:6C01
+
+`snes-info` confirms this is a bus problem, not a header problem: HiROM
+`0x21`, cartridge type `0x02`, 8192-byte SRAM, checksum matches. With a
+temporary bus probe, the eight touched addresses
+(`$30:600{1,2}`, `$30:640{1,2}`, `$30:680{1,2}`, `$30:6C0{1,2}`) returned
+the last operand byte `$30` before the fix (yielding `A=$3030`) and `$FF`
+after it. After the fix
+`PC_WATCH=ADB4` reports `A=FFFF`, matching ares, and a PC trace from
+frame 15 to 19 (about 34k instructions) matches ares with no divergence in
+PC or registers.
+
+`BWRAM_OUT` at frames 2, 4, 8, 12, 16, 20, 30 and 400 contained zero
+non-`$FF` bytes both before and after the fix. The boot path only reads
+the window: the probe logged eight reads and zero writes through frame 30,
+so the untouched SRAM dump is consistent with reads being open bus, not
+with a write path alone. Writes are now routed to `cart.write` and are
+covered by the new unit test.
+
+### Why the tests missed it
+
+The only save-RAM bus test was LoROM:
+`obc1_maps_its_ram_and_register_indirection` reads `$70:6000`. Bank
+`$70` is outside the short-circuit, so it already reached the cartridge.
+No test read or wrote the HiROM `$20-$3F/$A0-$BF:$6000-$7FFF` window.
+
+### Fix
+
+Commit `c03aef6a`. In both `read` and `write`, when
+`bank & 0x20 != 0` and `offset < $8000`, the address is handed to
+`cart.read` / `cart.write`; a cartridge that maps nothing there still
+falls back to `mdr` or a dropped store. `raw_map` maps the same-bit
+HiROM banks to SRAM and LoROM banks in the same range to nothing, so LoROM
+behaviour is unchanged by construction. BS-X, SA-1, S-DD1, CX4, SPC7110,
+OBC1, GSU, Sufami Turbo and the other coprocessor windows still intercept
+first.
+
+New tests:
+
+| test | before | after |
+| --- | --- | --- |
+| `hirom_sram_window_reaches_the_cartridge` | FAILED at `$30:6001`: left 0, right 255 | pass |
+| `hirom_without_sram_and_lorom_sram_windows_are_unchanged` | pass | pass |
+
+The first test covers `$30`, `$37`, `$A0` and `$A7`, the
+`offset & 0x1FFF` fold (`$6000` is SRAM, `$8000` is ROM), and the
+backing `cart.sram` bytes. The second keeps a no-SRAM HiROM cart on
+`mdr` and the LoROM `$70:6000` path unchanged.
+
+### Regression set
+
+Thirty contents at 400 frames with `first-both-rendered`, measured on the
+fix tree and on the pre-fix parent `2ee2afbb` in parallel. All 30 rows
+returned `ok`; **no field differs between the two trees, and no content
+moved up or down**. `video new` and `video before` are the index score at
+the selected co-rendered frame.
+
+| content | mapping / SRAM | class | sel | co | video new | video before | ledger |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| Jungle Book, The (Japan) (En) | LoROM / none | both-rendered | 50 | 350 | 100.000 | 100.000 | 100.000 (400f/first) |
+| Jungle Book, The (USA) | LoROM / none | both-rendered | 51 | 349 | 100.000 | 100.000 | 100.000 (400f/first) |
+| Jungle Book, The (USA) (Beta) | LoROM / none | both-rendered | 51 | 349 | 100.000 | 100.000 | 100.000 (400f/first) |
+| Jungle Book, The (World) (Disney Classic Games) | LoROM / none | both-rendered | 46 | 354 | 100.000 | 100.000 | 100.000 (400f/first) |
+| NHL 95 (USA) | HiROM / 8 KiB | both-rendered | 111 | 289 | 100.000 | 100.000 | 100.000 (400f/first) |
+| NHL 96 (USA) | HiROM / 8 KiB | both-rendered | 113 | 287 | 100.000 | 100.000 | 100.000 (400f/first) |
+| NHL 97 (USA) | HiROM / 8 KiB | both-rendered | 113 | 287 | 100.000 | 100.000 | 100.000 (400f/first) |
+| NHL 97 (USA) (Rev 1) | HiROM / 8 KiB | both-rendered | 113 | 287 | 100.000 | 100.000 | 100.000 (400f/first) |
+| Super Mario World (USA) | LoROM / 2 KiB | both-rendered | 85 | 256 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Legend of Zelda, The - A Link to the Past (USA) | LoROM / 8 KiB | both-rendered | 82 | 271 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Super Metroid (Japan, USA) (En,Ja) | LoROM / 8 KiB | both-rendered | 19 | 149 | 100.000 | 100.000 | 100.000 (120f/last) |
+| ActRaiser (USA) | LoROM / 8 KiB | both-rendered | 238 | 161 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Super Punch-Out!! (USA) | LoROM / 8 KiB | both-rendered | 7 | 237 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Street Fighter II Turbo (USA) | HiROM / none | both-rendered | 19 | 346 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Earthworm Jim (USA) | HiROM / none | both-rendered | 92 | 308 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Mortal Kombat II (USA) | HiROM / none | both-rendered | 87 | 313 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Lion King, The (USA) | HiROM / none | both-rendered | 108 | 292 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Final Fantasy III (USA) | HiROM / 8 KiB | both-rendered | 48 | 32 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Chrono Trigger (USA) | HiROM / 8 KiB | both-rendered | 143 | 210 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Secret of Mana (Europe) | HiROM / 8 KiB | ours-never-rendered | null | 0 | null | null | 99.580 (120f/last) |
+| Seiken Densetsu 2 (Japan) | HiROM / 8 KiB | ours-never-rendered | null | 0 | null | null | 99.158 (120f/last) |
+| Donkey Kong Country (USA) | HiROM / 2 KiB | both-rendered | 78 | 272 | 99.904 | 99.904 | 100.000 (120f/last) |
+| F-Zero (USA) | HiROM / 2 KiB | both-rendered | 127 | 273 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Super Mario RPG - Legend of the Seven Stars (USA) | LoROM / 32 KiB, SA-1 | both-rendered | 31 | 351 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Star Ocean (Japan) | LoROM / 8 KiB, S-DD1 | both-rendered | 83 | 303 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Star Fox (USA) | LoROM / none, GSU | both-rendered | 193 | 207 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Mega Man X2 (USA), no firmware | LoROM / none, CX4 header | both-rendered | 86 | 282 | 89.458 | 89.458 | 89.997 (400f/last) |
+| BS-X - Sore wa Namae o Nusumareta Machi no Monogatari (Japan) (Rev 1) | LoROM / 32 KiB, BS-X | both-rendered | 148 | 252 | 100.000 | 100.000 | 100.000 (120f/last) |
+| SuFami Turbo (Japan) | LoROM / none, base cart | both-rendered | 84 | 292 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Secret of Mana (USA) | HiROM / 8 KiB | ours-never-rendered | null | 0 | null | null | 99.135 (400f/last) |
+
+The CX4 intercept was measured separately with `CX4_ROM` set so the
+coprocessor is actually attached: `Mega Man X2 (USA)` is
+`both-rendered` at frame 86 with 282 co-rendered frames and 100.000 on
+both trees (the unattached row above is the same control without the
+firmware, and is also identical on both trees).
+
+Absolute values differ from some committed rows because the ledger rows are
+mostly 120-frame last-frame RGBA measurements, while this pass uses the
+400-frame first-both-rendered index metric. Those differences are identical
+before and after the fix, so none is attributable to this change, and
+`compatibility/accuracy-snes.jsonl` was not edited.
+
+### What this does not do
+
+`Secret of Mana (USA)` remains `ours-never-rendered` at 400 frames
+(`selected_frame: null`, `co_rendered_frames: 0`, `video_pct: null`).
+This commit fixes the first S-CPU divergence only, not the title. The next
+divergence is in the `$C3:00xx` polling loops; a naive trace diff there is
+dominated by differing loop iteration counts and needs the
+loop-canonicalising diff described in `tools/snes-oracle/README.md`.
+
+## SNES: Earth Defense Force never sets the BG mode because a finished DMA does not publish A1T/DAS (2026-12-11)
+
+`Earth Defense Force` / `Super E.D.F.` was the next family after Secret of Mana: a single
+colour for 400 frames where ares renders frames 117-334. The defect turned out to be a bus
+contract, not a PPU one, and fixing it also recovered the Secret of Mana family that the two
+earlier entries in this file had left as `ours-never-rendered`.
+
+### Symptom and first divergence
+
+Before the fix, `snes-info` at 400 frames reported `PC=06:806A`, `brightness=15`,
+`nmi_count=0`, `nonzero_pixels=0`, and the CPU was looping in `$06:8057..$06:8071`.
+
+Matched captures from power-on, 41 frames, both starting at `$00:8000/$00:8004`:
+
+    unko  314,405 instructions, clocks 186..14,621,992
+    ares  462,263 lines, 1 power-on entry dropped, 462,262 compared
+
+`diff-pc-trace.py --key pc`: first divergence at canonical index 1092, `$06:8057` (ours, the
+loop branch taken) against `$06:8073` (ares, branch not taken), and **no re-sync within 512
+canonical instructions**. `--key pc+registers` moves the first difference earlier, to canonical
+972 at `$06:806D` (`LDA $4302` has just executed): **ours `A=$8000`, ares `A=$80A4`**.
+
+That is the whole defect in one line: after a general-purpose DMA, unko still reports the
+address that was *programmed* into `A1T`, where ares reports the address the transfer *ended*
+at.
+
+### ares mechanism
+
+ares runs the transfer on the channel register file itself
+(`ares/sfc/cpu/dma.cpp`, `CPU::Channel::dmaRun`):
+
+    transfer(sourceBank << 16 | sourceAddress, index++);
+    if(!fixedTransfer) !reverseTransfer ? sourceAddress++ : sourceAddress--;
+    ...
+    } while(dmaEnable && --transferSize);
+
+`sourceAddress` and `transferSize` are the same fields `readDMA` serves for `$43x2-$43x6`,
+so a game can read `A1T` after a transfer and find where it ended, and `DAS` reads 0 once the
+channel has finished (the `--transferSize` in the loop condition). unko copies the channels in
+`Dma::begin_transfer` and drives `DmaTransfer` on that copy, so the registers kept the values
+the CPU had written.
+
+### The display-list chain at `$06:8057`
+
+`earth defense force (usa)`, bank `$06`, disassembled from the ROM:
+
+    8050: B2 02        LDA ($02)      ; pointer word from work RAM
+    8052: 85 04        STA $04
+    8054: 8D 02 43     STA $4302      ; A1T := block start
+    8057: A7 04        LDA [$04]      ; block length at that address
+    8059: 18           CLC
+    805A: 69 04 00     ADC #$0004     ; + the four-byte block header
+    805D: 8D 05 43     STA $4305      ; DAS := transfer size
+    8060: 18           CLC
+    8061: 65 08        ADC $08
+    8063: 85 08        STA $08
+    8065: A2 01        LDX #$0001
+    8067: 8E 0B 42     STX $420B      ; start channel 0
+    806A: AD 02 43     LDA $4302      ; read A1T back: where did the block end?
+    806D: 85 04        STA $04
+    806F: A7 04        LDA [$04]      ; next block's length byte, 0 terminates
+    8071: D0 E4        BNE $8057
+
+With `$4302` frozen at `$8000`, `[$04]` at `$06:806F` reads the first block's own length byte
+(`$A0`) every iteration, so `BNE $8057` loops for ever. The routine that programs the PPU mode
+is further down this same display list, so `$2105` is never written while `$2100` was already
+set to brightness 15 with forced blank off: the exact `brightness=15, mode=0` signature. The
+transfer itself did run (unko paid ~1412 master clocks between `$06:806A` and `$06:806D` for the
+`$A4`-byte block); only the register file was stale.
+
+After the fix the same 41-frame diff reports no divergence at all: ours 447,867 instructions and
+ares' 462,262 compared instructions agree instruction for instruction, and the first line the
+tool can flag is the end of our shorter capture.
+
+### Fix
+
+`crates/unko-snes/src/dma.rs`: the per-byte step now drains `channel.size` (ares'
+`--transferSize`), and a new `Dma::commit_transfer` copies each channel's `source` and `size`
+back into the register file. `crates/unko-snes/src/system.rs` calls it in `run_dma` once every
+channel of the transfer has drained.
+
+New test `dma_publishes_the_advanced_source_and_drained_count` runs a program that DMAs four
+bytes, reads `$4302/$4303/$4305/$4306` back through the CPU and stores them in zero page:
+
+| tree | result |
+| --- | --- |
+| before | FAILED: left `[0, 1, 4, 0]`, right `[4, 1, 0, 0]` |
+| after | pass |
+
+It also covers the fixed-source case (`$4300` bit 3), where `A1T` must stay put and `DAS` must
+still drain.
+
+### Audio: the one number that moved without video moving
+
+NHL 97 (USA) went from `audio_pct` 69.6322 to 97.9332 with an unchanged video score, and that
+needed explaining before it could be quoted.
+
+* The two unko streams are bit-identical up to stereo frame 74,673 (t = 2.33 s) and diverge from
+  there; the fixed stream is bit-identical to ares up to 2.38 s.
+* NHL 97 reads the DMA registers as scratch memory. With `D=$4300` (visible in the PC trace),
+  direct-page `$12-$16` *is* `$4312-$4316`, channel 1's `A1T`/`DAS`. The routine at
+  `$87:F95F` is `STX $12 / LDA [$12] / BIT #$0080 / BEQ / AND #$007F / BEQ / STA $15 / INC $12`:
+  a bitstream walker over a 24-bit pointer held in `A1T`. The first before/after CPU divergence
+  in a 145-frame trace is exactly that instruction: same `$87:F95F`, but at master clock
+  30,861,890 (before) and 31,397,546 (after) - the fixed run is 535,656 clocks later - and the
+  paths then split, `$87:F971` (before) against `$00:F195` (after).
+* So the audio moves because the *CPU timeline* moves, and the later SPC upload lands at a
+  different time. It is not a different waveform being uploaded by different code: at frame 400
+  the S-SMP RAM differs in exactly one byte (`$0065`, `$1B` before, `$1A` after).
+* Both scores live in that 2.33-2.4 s upload seam: before vs ares 130,695 differing samples over
+  104 spans, all inside it; after vs ares 8,835 over 124 spans, all inside it. `diff-audio-raw.py`
+  searches alignment only within +-256 samples, which cannot absorb the 2132-sample slip the old
+  stream had, so the pre-fix score was dominated by misalignment.
+* The fix is inert for titles that do not read the DMA registers back: Chrono Trigger (USA) and
+  Star Ocean (Japan) produce byte-identical instruction counts, cycles, S-SMP RAM and the
+  bit-identical f32 stream on both trees.
+
+Consequence for quoting: 97.9332 is a real improvement but it is not "matches ares". unko's NHL 97
+audio is still 8,835 samples (2.07%) away from ares inside the upload seam, so the number should be
+quoted as "much closer", with this paragraph attached.
+
+### Sweep
+
+UNKO_ACC_FRAME_RULE=first-both-rendered, 400 frames, video and audio, both trees, same runner.
+"ledger" is the committed row (`compatibility/accuracy-snes.jsonl`, not edited by this change).
+
+
+| content | class | sel | co | video | audio | before class | before video | before audio | ledger (frames/rule) |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| ActRaiser (USA) | both-rendered | 238 | 161 | 100.000 | 92.0248 | both-rendered | 100.000 | 92.0248 | 120/last v=100.000 a=100.0000 |
+| BS-X - Sore wa Namae o Nusumareta Machi no Monogatari (Japan) (Rev 1) | both-rendered | 148 | 252 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Chrono Trigger (USA) | both-rendered | 143 | 210 | 100.000 | 72.1410 | both-rendered | 100.000 | 72.1410 | 120/last v=100.000 a=100.0000 |
+| Contra III - The Alien Wars (USA) | both-rendered | 177 | 223 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Donkey Kong Country (USA) | both-rendered | 78 | 272 | 99.904 | 100.0000 | both-rendered | 99.904 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Earth Defense Force (Europe) | both-rendered | 99 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 120/last v=4.051 a=100.0000 |
+| Earth Defense Force (USA) | both-rendered | 117 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 400/last v=100.000 a=100.0000 |
+| Earth Defense Force (USA) (Beta) | both-rendered | 110 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 120/last v=6.046 a=100.0000 |
+| Earth Defense Force (USA, Europe) (Switch Online) | both-rendered | 117 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 400/last v=100.000 a=100.0000 |
+| Earthworm Jim (USA) | both-rendered | 92 | 308 | 100.000 | 40.3611 | both-rendered | 100.000 | 40.3611 | 120/last v=100.000 a=100.0000 |
+| F-Zero (USA) | both-rendered | 127 | 273 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Final Fantasy III (USA) | both-rendered | 48 | 32 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Gradius III (USA) | both-rendered | 19 | 358 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Illusion of Gaia (USA) | both-rendered | 86 | 267 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Jungle Book, The (Europe) | both-rendered | 43 | 308 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Jungle Book, The (Japan) (En) | both-rendered | 50 | 350 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 400/first-both-rendered v=100.000 a=100.0000 |
+| Jungle Book, The (USA) | both-rendered | 51 | 349 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 400/first-both-rendered v=100.000 a=100.0000 |
+| Jungle Book, The (USA) (Beta) | both-rendered | 51 | 349 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 400/first-both-rendered v=100.000 a=100.0000 |
+| Jungle Book, The (World) (Disney Classic Games) | both-rendered | 46 | 354 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 400/first-both-rendered v=100.000 a=100.0000 |
+| Killer Instinct (USA) | both-rendered | 96 | 304 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Legend of Zelda, The - A Link to the Past (USA) | both-rendered | 82 | 271 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Lion King, The (USA) | both-rendered | 108 | 292 | 100.000 | 27.7283 | both-rendered | 100.000 | 27.7283 | 120/last v=100.000 a=91.6174 |
+| Mega Man X2 (USA) | both-rendered | 86 | 282 | 89.458 | 100.0000 | both-rendered | 89.458 | 100.0000 | 400/last v=89.997 a=100.0000 |
+| Mortal Kombat II (USA) | both-rendered | 87 | 313 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| NBA Jam (USA) | both-rendered | 90 | 310 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| NHL '94 (USA) | both-rendered | 187 | 204 | 100.000 | 71.1459 | both-rendered | 100.000 | 71.1459 | 120/last v=100.000 a=100.0000 |
+| NHL '94 (USA) (Beta) | both-rendered | 187 | 204 | 100.000 | 71.1459 | both-rendered | 100.000 | 71.1459 | 120/last v=100.000 a=100.0000 |
+| NHL '97 (USA) (Beta) | both-rendered | 113 | 287 | 100.000 | 97.9332 | both-rendered | 100.000 | 69.6348 | 400/first-both-rendered v=100.000 a=69.6322 |
+| NHL 95 (Europe) | both-rendered | 94 | 306 | 100.000 | 90.3284 | both-rendered | 100.000 | 73.8867 | 400/first-both-rendered v=100.000 a=73.8867 |
+| NHL 95 (USA) | both-rendered | 111 | 289 | 100.000 | 90.4158 | both-rendered | 100.000 | 67.8403 | 400/first-both-rendered v=100.000 a=67.8403 |
+| NHL 96 (Europe) | both-rendered | 95 | 305 | 100.000 | 79.3017 | both-rendered | 100.000 | 75.3096 | 400/first-both-rendered v=100.000 a=75.3096 |
+| NHL 96 (USA) | both-rendered | 113 | 287 | 100.000 | 89.5407 | both-rendered | 100.000 | 69.6365 | 400/first-both-rendered v=100.000 a=69.6365 |
+| NHL 97 (Europe) | both-rendered | 95 | 305 | 100.000 | 100.0000 | both-rendered | 100.000 | 75.3096 | 400/first-both-rendered v=100.000 a=75.3104 |
+| NHL 97 (Europe) (Rev 1) | both-rendered | 95 | 305 | 100.000 | 100.0000 | both-rendered | 100.000 | 75.3096 | 400/first-both-rendered v=100.000 a=75.3104 |
+| NHL 97 (USA) | both-rendered | 113 | 287 | 100.000 | 97.9332 | both-rendered | 100.000 | 69.6322 | 400/first-both-rendered v=100.000 a=69.6320 |
+| NHL 97 (USA) (Rev 1) | both-rendered | 113 | 287 | 100.000 | 97.9332 | both-rendered | 100.000 | 69.6322 | 400/first-both-rendered v=100.000 a=69.6320 |
+| NHL 98 (USA) | both-rendered | 123 | 277 | 100.000 | 70.6506 | both-rendered | 100.000 | 70.6517 | 120/last v=100.000 a=100.0000 |
+| NHL Hockey '94 (Europe) | both-rendered | 167 | 166 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| NHL Pro Hockey '94 (Japan) | both-rendered | 187 | 204 | 100.000 | 71.1459 | both-rendered | 100.000 | 71.1459 | 120/last v=100.000 a=100.0000 |
+| NHL Stanley Cup (USA) (En,Fr) | both-rendered | 217 | 117 | 100.000 | 75.9237 | both-rendered | 100.000 | 75.9237 | 120/last v=100.000 a=100.0000 |
+| Pilotwings (USA) | both-rendered | 146 | 254 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Secret of Mana (Europe) | both-rendered | 21 | 379 | 100.000 | 27.8693 | ours-never-rendered | null | 27.6361 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (Europe) (Rev 1) | both-rendered | 21 | 379 | 100.000 | 27.8693 | ours-never-rendered | null | 27.6361 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (France) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (France) (Rev 1) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (Germany) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (USA) | both-rendered | 25 | 375 | 100.000 | 67.3934 | ours-never-rendered | null | 65.7111 | 400/last v=99.135 a=65.7111 |
+| Secret of Mana (USA) (Virtual Console) | both-rendered | 25 | 375 | 100.000 | 67.3934 | ours-never-rendered | null | 65.7111 | 400/last v=99.135 a=65.7111 |
+| Secret of Mana (World) (De) (Collection of Mana) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (World) (Fr) (Rev 1) (Collection of Mana) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Seiken Densetsu 2 (Japan) | both-rendered | 26 | 374 | 100.000 | 100.0000 | ours-never-rendered | null | 65.7111 | 120/last v=99.158 a=100.0000 |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Seiken Densetsu Collection) | both-rendered | 26 | 374 | 100.000 | 100.0000 | ours-never-rendered | null | 65.7111 | 120/last v=99.158 a=100.0000 |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Virtual Console) | both-rendered | 26 | 374 | 100.000 | 100.0000 | ours-never-rendered | null | 65.7111 | 120/last v=99.158 a=100.0000 |
+| Star Fox (USA) | both-rendered | 193 | 207 | 100.000 | 83.3910 | both-rendered | 100.000 | 83.3910 | 120/last v=100.000 a=100.0000 |
+| Star Ocean (Japan) | both-rendered | 83 | 303 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Street Fighter II Turbo (USA) | both-rendered | 19 | 346 | 100.000 | 82.8863 | both-rendered | 100.000 | 82.8863 | 120/last v=100.000 a=100.0000 |
+| SuFami Turbo (Japan) | both-rendered | 84 | 292 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Sunset Riders (USA) | both-rendered | 138 | 262 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Super Castlevania IV (USA) | both-rendered | 364 | 36 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Super E.D.F. (Japan) (En) | both-rendered | 110 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 120/last v=6.046 a=100.0000 |
+| Super E.D.F. (Japan) (En) (Switch Online) | both-rendered | 110 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 120/last v=6.046 a=100.0000 |
+| Super Mario RPG - Legend of the Seven Stars (USA) | both-rendered | 31 | 351 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Super Mario World (USA) | both-rendered | 85 | 256 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Super Metroid (Japan, USA) (En,Ja) | both-rendered | 19 | 149 | 100.000 | 99.9970 | both-rendered | 100.000 | 99.9970 | 120/last v=100.000 a=100.0000 |
+| Super Punch-Out!! (USA) | both-rendered | 7 | 237 | 100.000 | 99.7718 | both-rendered | 100.000 | 99.7718 | 120/last v=100.000 a=99.5401 |
+| Top Gear (USA) | both-rendered | 197 | 203 | 99.203 | 100.0000 | both-rendered | 99.203 | 100.0000 | 120/last v=100.000 a=100.0000 |
+
+### What moved
+
+* **Video: 18 contents recovered, none lost.** The 12 Secret of Mana / Seiken
+  Densetsu 2 contents, the 4 Earth Defense Force contents and the 2 Super E.D.F.
+  contents (16 of them the ones the brief named) all go from
+  `ours-never-rendered` to `both-rendered` at 100.000. Every row that was
+  100.000 before is still 100.000 - all five Jungle Book rows and every NHL row -
+  and the known sub-100 rows did not move at all (Donkey Kong Country 99.904,
+  Mega Man X2 89.458 without CX4 firmware, Top Gear 99.203).
+* **Audio: 19 contents up by more than a point, one down by 0.0011.** The
+  downward move is NHL 98 (USA) 70.6517 -> 70.6506. It is deterministic - two
+  runs of the fixed binary are byte-identical and two runs of the pre-fix binary
+  are byte-identical - and the stream really does change (316,426 of 1,705,632
+  bytes), so it is a rounding-level change inside a stream that sits ~29% away
+  from ares either way, not a matching stream that this broke.
+* **Everything else is byte-for-byte unchanged.** That includes the two
+  APU-heavy titles that never read the DMA registers: Chrono Trigger (USA) and
+  Star Ocean (Japan) produce identical instruction counts, identical cycle
+  counts, identical S-SMP RAM and a bit-identical f32 stream on both trees.
+
+### What this is not
+
+* The write-back is **modelled on ares** (`ares/sfc/cpu/dma.cpp`,
+  `CPU::Channel::dmaRun`), not on a hardware capture. No logic-analyser capture
+  of `A1Tx`/`DASx` across a transfer backs it; ares is the oracle for every
+  number above. The MiSTer RTL is the next reference if one is wanted.
+* `compatibility/accuracy-snes.jsonl` is deliberately untouched. The ledger
+  column above is the committed row and is often a different metric
+  (120/last against 400/first-both-rendered), which is why the before/after
+  columns are both re-measured rather than compared to the ledger alone.
+* NHL 97 audio is 97.9332, not 100: 8,835 samples (2.07%) still differ from ares
+  inside the 2.38 s upload seam. Quote it as "much closer", not as a match.
+
+## SNES DMA read-back re-score: the 18 recovered contents are 100.000, ledger updated (2026-12-11)
+
+`9e482c8b` (merged as `b0aed17f`) publishes the advanced source address and
+drained transfer size of a finished general-purpose DMA back into
+`$43x2-$43x6`, so a title that reads `A1T`/`DAS` after a transfer sees the
+end state ares reports instead of the programmed values. The sweep section
+above recorded 18 contents moving from `ours-never-rendered` to 100.000 but
+left `compatibility/accuracy-snes.jsonl` untouched. This section records the
+re-score of exactly those 18 contents from a fresh measurement on the fixed
+tree.
+
+### Method
+
+- The 18 contents named by that sweep: 12 Secret of Mana / Seiken Densetsu 2,
+  4 Earth Defense Force, 2 Super E.D.F. ROMs from the local No-Intro set.
+- 400 frames on both engines at the same frame index,
+  `UNKO_ACC_FRAME_RULE=first-both-rendered`, no scripted input, `ARES_REGION`
+  pinned by the runner, the repaired `ares-capture.sh` / `ares_capture.py`
+  validation active.
+- One sequential `run.py` process, `nice -n 19`, `TMPDIR=/var/tmp`, a private
+  temp ledger and scratch directory. The measurement is Python plus the
+  existing release `snes-info` example; every cargo command went through
+  `tools/memrun.sh`.
+- All 18 returned `status: ok`, `content_class: both-rendered`,
+  `video_pct: 100.000`. Selected frames 21-117; co-rendered frames 218-379.
+  Nothing failed to reproduce.
+
+### Result
+
+"Ledger" is the committed row before this change. Two Earth Defense Force rows
+were already 100.000 as blank-equal frames (`uniform: equal`); this run finds
+content on both sides and records `uniform: no`.
+
+| content | region | selected | co | video ledger -> new | audio ledger -> new | frames |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Secret of Mana (Europe) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 27.8693 | 120 -> 400 |
+| Secret of Mana (Europe) (Rev 1) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 27.8693 | 120 -> 400 |
+| Secret of Mana (France) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Secret of Mana (France) (Rev 1) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Secret of Mana (Germany) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Secret of Mana (USA) | NTSC | 25 | 375 | 99.135 -> 100.000 | 65.7111 -> 67.3934 | 400 -> 400 |
+| Secret of Mana (USA) (Virtual Console) | NTSC | 25 | 375 | 99.135 -> 100.000 | 65.7111 -> 67.3934 | 400 -> 400 |
+| Secret of Mana (World) (De) (Collection of Mana) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Secret of Mana (World) (Fr) (Rev 1) (Collection of Mana) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Seiken Densetsu 2 (Japan) | NTSC | 26 | 374 | 99.158 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Seiken Densetsu Collection) | NTSC | 26 | 374 | 99.158 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Virtual Console) | NTSC | 26 | 374 | 99.158 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Earth Defense Force (Europe) | PAL | 99 | 218 | 4.051 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Earth Defense Force (USA) | NTSC | 117 | 218 | 100.000 (blank-equal) -> 100.000 | 100.0000 -> 100.0000 | 400 -> 400 |
+| Earth Defense Force (USA) (Beta) | NTSC | 110 | 218 | 6.046 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Earth Defense Force (USA, Europe) (Switch Online) | NTSC | 117 | 218 | 100.000 (blank-equal) -> 100.000 | 100.0000 -> 100.0000 | 400 -> 400 |
+| Super E.D.F. (Japan) (En) | NTSC | 110 | 218 | 6.046 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Super E.D.F. (Japan) (En) (Switch Online) | NTSC | 110 | 218 | 6.046 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+
+### Audio and frame basis
+
+`audio_pct` is the whole-run S-DSP comparison, so it is not carried across
+from the older rows. Most rows are 100.0000. Four are not audio parity:
+Secret of Mana (Europe) and (Rev 1) are 27.8693 at 400 frames (they were
+91.8215 at 120 frames), and Secret of Mana (USA) and (Virtual Console) are
+67.3934. The Europe drop is a capture-length property of an already-misaligned
+stream, not a video regression; none of the four should be quoted as an audio
+match.
+
+Fourteen rows move from a 120-frame to a 400-frame basis; the four already at
+400 are Secret of Mana (USA), (USA) (Virtual Console), Earth Defense Force
+(USA) and Earth Defense Force (USA, Europe) (Switch Online). `tested` is
+2026-12-11 for all 18.
+
+### Ledger and counts
+
+Eighteen rows changed in place: measurement fields and `tested` only,
+identity (`sha256`, `title`) and field order unchanged. `git diff --numstat`
+is 18 insertions and 18 deletions, and no other row moved.
+
+| count, from the file | before | after |
+| --- | ---: | ---: |
+| below-100 rows, scored | 322 | 306 |
+| below-100 unique contents, scored | 316 | 300 |
+| below-100 rows, counting the five `uniform: excluded` blanks | 327 | 311 |
+| below-100 unique contents, counting those five blanks | 321 | 305 |
+
+Sixteen of the 18 were below 100 before and leave the count. The two Earth
+Defense Force rows already scored 100.000 as blank-equal frames, so they were
+not in the below-100 population; they are now content agreement but do not
+move the count. The five `uniform: excluded` blanks are unchanged.
+
+All 18 selected frames are 256x224 progressive with `reduced_frames: 0`.
+
+### Gates
+
+- `python3 -m unittest discover -s tools/snes-accuracy -p 'test_*.py'` -
+  176 tests, OK.
+- `python3 -m unittest discover -s tools/snes-oracle -p 'test_*.py'` -
+  191 tests, OK.
+- `tools/memrun.sh cargo run -q -p xtask -- review --fast` - clean: fmt,
+  clippy, cargo-deny, cargo-audit, markdownlint, actionlint, typos, ruff and
+  shellcheck ok; semgrep skipped by `--fast`.
+
+No Rust changed, so the build and test gates are not evidence for this
+re-score; the measurable claim is the capture plus those scripts.
+
+### Reproduce
+
+```sh
+TMPDIR=/var/tmp UNKO_ACC_TMP="$WORK/tmp" \
+  UNKO_MANIFEST="$WORK/manifest.jsonl" \
+  UNKO_ACC_LEDGER="$WORK/ledger.jsonl" \
+  UNKO_ACC_FRAME_RULE=first-both-rendered UNKO_ACC_FRAMES=400 \
+  nice -n 19 python3 tools/snes-accuracy/run.py
+```
+
+`$WORK` on `/var/home` or `/var/tmp`, not `/tmp`. The manifest is the 18
+titles with their No-Intro `.zip` paths.

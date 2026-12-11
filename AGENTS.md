@@ -33,6 +33,32 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Before opening a pull request, run the review stack over the whole tree:
+
+```sh
+cargo run -p xtask -- review          # fmt, clippy, deny, audit, markdownlint,
+                                      # actionlint, typos, shellcheck, semgrep, ruff
+cargo run -p xtask -- review --fast   # the same without semgrep
+```
+
+### Memory limits
+
+Every cargo build/test/clippy, semgrep and mutants run in an agent session goes through `tools/memrun.sh`, which runs it in a transient cgroup v2 scope with a memory ceiling; nothing heavy runs on the bare shell.
+
+```sh
+tools/memrun.sh cargo test --workspace
+```
+
+The wrapper exports three defaults, and a value already in the environment wins:
+
+| Variable | Default | Reason |
+| --- | --- | --- |
+| `CARGO_BUILD_JOBS` | `2` | peak RSS scales with the number of concurrent rustc and link jobs |
+| `RUST_TEST_THREADS` | `2` | test binaries parallelise per thread and each holds state |
+| `CARGO_PROFILE_TEST_DEBUG` | `0` | test debuginfo is the bulk of link memory |
+
+`UNKO_MEM_MAX` (default `4G`) and `UNKO_SWAP_MAX` (default `1G`) set the ceiling. The default comes from measurement: the heaviest of the three gates, `cargo test --workspace` at these defaults, peaked at 2.5G, so 4G leaves about 1.5G of headroom while still killing a runaway long before a 30G host starts swapping. Raise `UNKO_MEM_MAX` deliberately for a heavier run such as cargo-mutants rather than dropping the wrapper. If `systemd-run` or a delegated user scope is unavailable the wrapper warns and runs the command directly.
+
 CI also enforces:
 
 ```sh

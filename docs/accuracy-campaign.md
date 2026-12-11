@@ -179,7 +179,8 @@ how many were ignored.
 The headless performance benchmark now waits for vblank before enabling
 rendering, so it measures the real background renderer. (Previously the PPU
 warm-up window swallowed the single `$2001` write, making the benchmark a
-backdrop-only fast path.) The CI budget is 200 fps accordingly.
+backdrop-only fast path.) The CI budget is 150 fps accordingly (recalibrated
+from 200 on 2026-12-11; see `.github/workflows/ci.yml`).
 
 ## NES stage — palette-index re-measure against RustyNES (2026-12-08)
 
@@ -382,6 +383,123 @@ release binary (md5 `fb2c23a9908d8a5eae17f050dce16ef6`, built from `c0a915eb`;
 The three mapper-215 rows now record the ares oracle's uniform-blank error
 instead of a stale geometry score; ares cannot render that board. All seven
 titles are policy-ignored dumps, so the headline is unchanged:
+`below 97 errors 36 measured 2644 index 2644` before and after.
+
+## NES stage — RustyNES v3.7.2 mapper rows re-measured (2026-12-10)
+
+Oracle: upstream RustyNES **`v3.7.2`** (`41630c2`, tag `v3.7.2`). Nine mappers
+that were `UnsupportedMapper` in the 2026-12-08 pass now have arms in
+`crates/rustynes-mappers/src/lib.rs`: 59, 108, 196, 199, 216, 222, 224, 319,
+558. The GPL trace host at `~/ai/refs/rustynes-trace-host` was rebuilt against
+that checkout; it still emits `# unko trace v1` and
+`tools/ares-nes-accuracy/run_rustynes.py` reads it unchanged. `unko` was a
+release build of the same commit (`566fe5d7`).
+
+### Selection
+
+Rows in `compatibility/accuracy.jsonl` with `status: error` whose error names
+`UnsupportedMapper(<id>)` for one of those nine ids: **121 rows**, **114
+distinct titles**. Seven titles (`62-in-1 Hi Game 2000`, `Bubble Bobble`
+(v1.1 Whirlwind Manu), `Dragon Ninja`, `Magic Jewelry II`, `Meikyuu Jiin
+Dababa`, `Pro Wres`, `Super 98 - 51-in-1`) carry two byte-identical rows each,
+which is the 121/114 difference. The requested counts were verified, not
+assumed:
+
+| Mapper | Rows |
+|---|---:|
+| 224 | 40 |
+| 319 | 17 |
+| 59 | 13 |
+| 196 | 12 |
+| 108 | 11 |
+| 558 | 10 |
+| 216 | 6 |
+| 199 | 6 |
+| 222 | 6 |
+
+### Result
+
+Every one of the 121 rows now loads in RustyNES; none is an
+`UnsupportedMapper` any more. "Renders" below means both engines draw a
+non-uniform frame somewhere in the frames 30-119 scoring window; it is checked
+against the captured index sequences, not inferred from the score.
+
+| Outcome | Rows | Titles |
+|---|---:|---:|
+| Loaded — both engines render | 108 | 103 |
+| Loaded — unko draws nothing (uniform in frames 90-119) | 6 | 4 |
+| Loaded — RustyNES draws nothing (uniform final frame) | 7 | 7 |
+| Failed to load | 0 | 0 |
+
+The 7 oracle-blank rows (mapper 319 ×1, 558 ×3, 224 ×1, 216 ×2) are recorded
+`status: error` with `rustynes final frame is uniform blank (oracle did not
+render the board)`. That is the harness refusing to score a capture, not an
+unko failure: unko draws a non-uniform frame on all 30 tail frames for each of
+them. This is the new failure mode in the error total, and it says nothing
+about accuracy.
+
+The 6 unko-blank rows are `status: ok` but must not be read as low scores:
+`Master Fighter II` (196) 0.000, `Pro Wres` (108, two rows) 0.000,
+`Temple Labyrinth Dababa` (108) 0.9424, `Meikyuu Jiin Dababa` (108, two rows)
+1.6683. Unko's final frame is a single uniform colour on all 30 tail frames
+while RustyNES draws a menu. That is a real divergence, but the captured frame
+is a blank screen, not a mis-rendered one.
+
+Score distribution of the **108 rows that render**, 120 frames, palette-index
+metric, +/-8 alignment:
+
+| Band | Rows |
+|---|---:|
+| 0-50% | 4 |
+| 50-90% | 8 |
+| 90-99% | 5 |
+| 99-100% (not 100) | 5 |
+| 100.0% | 86 |
+
+86 rows are exactly 100.0000, 89 are at or above 99.9999 and 91 at or above
+99. Median 100.0, mean 93.7603. The four 0-50 rows are all mapper-108
+`Bubble Bobble` dumps: both engines render, but unko's frame holds only 2-4
+distinct palette indices against the oracle's 12, so unko's mapper-108 CHR
+banking is displaying the wrong tiles. The 50-90 rows are mapper 319
+`Super Game 4-in-1` multicarts plus `Olympic 2000 - 1000000-in-1`, whose menus
+are laid out differently. `Super Mario 14` (196) scores 100.0 even though its
+final frame is blank in both engines — it renders for 23 of the last 30 frames,
+which is why the classification uses the window and not frame 119 alone.
+
+### Totals
+
+The 121 rows are the only ledger lines that changed: 121 replaced, 6,980
+byte-identical, no row outside the selection touched.
+
+| Metric | Before (2026-12-09) | After |
+|---|---:|---:|
+| Ledger rows | 7,101 | 7,101 |
+| Measured | 6,504 | 6,618 |
+| Errors | 597 | 483 |
+| Exactly 100.0% | 5,004 | 5,090 |
+| At or above 99.9999% | 5,195 | 5,284 |
+| Mean | 96.5413 | 96.4091 |
+| Median | 100.0 | 100.0 |
+
+The mean falls because 108 new rows enter with a median of 100 but 17 of them
+below 99, including four at 0.000. Error breakdown: **216 `UnsupportedMapper`**
+(was 337), **143** RustyNES final frame uniform blank (was 136; +7 above),
+**86** no scorable frames, **29** unko capture failures, **9** RustyNES
+`InvalidConfig` load failures — 483 total.
+
+The mappers below are still absent upstream and their rows remain
+`UnsupportedMapper`:
+
+| Mapper | Rows left |
+|---|---:|
+| 27 / 168 | 6 each |
+| 256 / 332 / 515 / 551 / 187 | 5 each |
+| 519 / 355 / 313 / 263 / 594 / 446 / 529 / 123 / 547 / 552 / 117 / 264 | 4 each |
+| remaining | 1-3 each across the long tail |
+
+### ares primary headline
+
+`build_shortfall.py` reads the ares ledger and did not move:
 `below 97 errors 36 measured 2644 index 2644` before and after.
 
 ## Primary NES oracle: ares

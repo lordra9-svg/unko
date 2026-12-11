@@ -9,7 +9,7 @@ input, audio, screenshot or save-state code.
 
 ## The boundary
 
-```
+```text
 ┌──────────────────────────────────────────────────────────────┐
 │ host (CLI today, GUI later)                                  │
 │  - pacing, window, audio device, input binding, files        │

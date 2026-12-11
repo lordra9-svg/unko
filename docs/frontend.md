@@ -10,7 +10,7 @@ translated strings. Menu names below are functional labels, written for this app
 
 ## Dolphin's structure (what we borrow)
 
-```
+```text
 MainWindow
 ├── MenuBar        File · Emulation · View · Movie · Tools · Help
 ├── ToolBar        Open · Refresh · Play/Pause · Stop · Fullscreen ·

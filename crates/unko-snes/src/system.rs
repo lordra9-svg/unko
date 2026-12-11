@@ -1130,6 +1130,7 @@ impl Snes {
                 nmi_enable: &mut self.nmi_enable,
                 nmi_flag: &mut self.nmi_flag,
                 nmi_line: &mut self.nmi_line,
+                nmi_hold: &mut self.nmi_hold,
                 nmi_lock: &mut self.nmi_lock,
                 fast_rom: &mut self.fast_rom,
                 wram_port: &mut self.wram_port,
@@ -1155,6 +1156,13 @@ impl Snes {
     /// for the duration of the call so the system bus can borrow the rest of
     /// the machine.
     pub fn step(&mut self) -> u32 {
+        // A general-purpose DMA in progress admits no S-CPU bus activity until
+        // it completes. `run_dma` parks a transfer at a frame boundary so the
+        // frame can be presented; finish that tail before this step executes an
+        // instruction, and stay stalled if it crossed another boundary.
+        if self.dma_transfer.is_some() {
+            return self.run_dma_to_completion();
+        }
         self.live_pc = self.cpu.pc_address();
         {
             use std::sync::OnceLock;
@@ -2019,7 +2027,7 @@ impl Snes {
         }
         self.dma.arm = 0;
         self.dma.trigger_cycles = wait.max(1);
-        self.run_dma(0)
+        self.run_dma_to_completion()
     }
 
     /// Arm the pending transfer without starting it (`dma_edge_stage`), then
@@ -2038,7 +2046,36 @@ impl Snes {
 
     fn dma_edge_run(&mut self) -> u32 {
         self.dma.arm = 0;
-        self.run_dma(0)
+        self.run_dma_to_completion()
+    }
+
+    /// Run a general-purpose DMA through to its last byte.
+    ///
+    /// Invariant: **a general-purpose DMA in progress admits no S-CPU bus
+    /// activity until it completes.** On hardware the S-CPU is stalled for the
+    /// whole transfer, so an instruction whose bus access starts the transfer
+    /// must not complete its own writes while bytes are still pending.
+    /// `run_dma` parks a transfer at a frame boundary so the frame can be
+    /// presented; this helper resumes that tail before the caller's access is
+    /// serviced, so the park is only ever a suspension point *between* S-CPU
+    /// instructions, never inside one.
+    ///
+    /// HDMA does not use this path: it is a per-scanline transfer driven from
+    /// the line loop and its semantics are unchanged.
+    fn run_dma_to_completion(&mut self) -> u32 {
+        let mut cycles = self.run_dma(0);
+        // A transfer is at most 65,536 bytes (~1.5 NTSC frames), so it can
+        // cross at most two boundaries; the guard only keeps a corrupted
+        // transfer from spinning forever.
+        let mut guard = 0;
+        while self.dma_transfer.is_some() {
+            cycles = cycles.saturating_add(self.run_dma(0));
+            guard += 1;
+            if guard > 3 {
+                break;
+            }
+        }
+        cycles
     }
 
     /// Run the pending DMA/HDMA-transfer tail of an instruction.
@@ -2102,6 +2139,7 @@ impl Snes {
                         nmi_enable: &mut self.nmi_enable,
                         nmi_flag: &mut self.nmi_flag,
                         nmi_line: &mut self.nmi_line,
+                        nmi_hold: &mut self.nmi_hold,
                         nmi_lock: &mut self.nmi_lock,
                         fast_rom: &mut self.fast_rom,
                         wram_port: &mut self.wram_port,
@@ -2123,6 +2161,9 @@ impl Snes {
                 dma_clocks += advance_clocks + extra;
                 transfer.accum += clocks;
             }
+            // Every channel has drained: ares ran the transfer on the channel
+            // register file, so `A1T`/`DAS` now hold the end of the transfer.
+            self.dma.commit_transfer(&transfer);
             // ares `CPU::dmaEdge`: align the trailing stall to the
             // `status.clockCount` of the bus access that starts the DMA.
             let denom = self.dma.trigger_cycles.max(1);
@@ -2170,7 +2211,7 @@ impl Snes {
                         u8::from(self.nmi_line),
                         u8::from(self.nmi_lock),
                         self.nmi_line_clock,
-                        u8::from(self.nmi_line && self.clock >= self.nmi_line_clock + 22),
+                        u8::from(self.nmi_line),
                         u8::from(self.nmi_flag),
                         u8::from(self.nmi_enable)
                     );
@@ -2186,11 +2227,11 @@ impl Snes {
         // against the assertion instant instead of feeding the live level.
         let irq = self.irq_line && self.irq_assert_clock <= self.clock.saturating_sub(6);
         self.cpu.set_irq(irq || gsu_irq || cx4_irq || sa1_irq);
-        // ares holds `/NMI` for four poll cycles and tests it one CPU cycle
-        // early; the effective latch is four bus cycles after the line rises.
-        // Matching that phase is what puts the NMI service on the same
-        // instruction as ares (CT `$C0EC71` vs `$C0EC74`).
-        if self.nmi_line && !self.nmi_lock && self.clock >= self.nmi_line_clock + 22 {
+        // ares raises `nmiLine` at the vblank edge, holds `/NMI` for four
+        // clocks, and only then sets `nmiTransition`; `apply_interrupts` runs
+        // at the instruction boundary, so the edge that the PPU loop armed is
+        // taken here as soon as the hold has elapsed (no extra phase delay).
+        if self.nmi_line && !self.nmi_lock {
             self.nmi_line = false;
             self.cpu.trigger_nmi();
             if std::env::var_os("NMI_LOG").is_some() {
@@ -2431,6 +2472,32 @@ impl Snes {
             phase -= 4;
             let pre_dot = self.ppu.dot();
             self.ppu.tick();
+            // ares `nmiPoll`: latch `$4210` and arm the four-clock hold on the
+            // vblank rise. `self.clock - rem` is this dot's master clock, so
+            // the hold is measured from the real rise rather than from the end
+            // of the bus access that happened to contain it.
+            if self.ppu.take_nmi() {
+                if let Some(path) = std::env::var_os("NMI_POLL") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = writeln!(
+                            f,
+                            "{} pc={:06X} line={} dot={}",
+                            self.clock - u64::try_from(rem).unwrap_or(0),
+                            self.live_pc,
+                            self.ppu.line(),
+                            self.ppu.dot()
+                        );
+                    }
+                }
+                self.nmi_flag = true;
+                self.nmi_line_clock = self.clock - u64::try_from(rem).unwrap_or(0);
+                self.nmi_hold = 4;
+            }
             // ares compares `vcounter(10)`/`hcounter(10)`: both counters are
             // sampled ten clocks in the past (the interrupt pipeline delay).
             // `hcounter` is handled inside `poll_irq`; the line must be delayed
@@ -2629,37 +2696,13 @@ impl Snes {
             self.nmi_flag = false;
         }
         self.was_vblank = vblank;
-        // The $4210 flag latches at vblank regardless of $4200 bit 7; only the
-        // CPU interrupt output is gated by NMI enable.
-        if self.ppu.take_nmi() {
-            if let Some(path) = std::env::var_os("NMI_POLL") {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                {
-                    let _ = writeln!(
-                        f,
-                        "{} pc={:06X} line={} dot={}",
-                        self.clock - u64::try_from(rem).unwrap_or(0),
-                        self.live_pc,
-                        self.ppu.line(),
-                        self.ppu.dot()
-                    );
-                }
-            }
-            self.nmi_flag = true;
+        // ares `nmiPoll`: the four-clock `/NMI` hold started at the rise in
+        // the PPU loop. Once it has elapsed the interrupt edge is available;
+        // `$4200` bit 7 still gates whether it is actually taken.
+        if self.nmi_hold > 0 && self.clock.saturating_sub(self.nmi_line_clock) >= 4 {
+            self.nmi_hold = 0;
             if self.nmi_enable {
-                self.nmi_hold = 4;
-            }
-        }
-        if self.nmi_hold > 0 {
-            let step = clocks.min(u32::from(self.nmi_hold));
-            self.nmi_hold -= step as u8;
-            if self.nmi_hold == 0 {
                 self.nmi_line = true;
-                self.nmi_line_clock = self.clock;
                 self.nmi_count += 1;
             }
         }
@@ -2769,6 +2812,7 @@ impl Snes {
             nmi_enable: &mut self.nmi_enable,
             nmi_flag: &mut self.nmi_flag,
             nmi_line: &mut self.nmi_line,
+            nmi_hold: &mut self.nmi_hold,
             nmi_lock: &mut self.nmi_lock,
             fast_rom: &mut self.fast_rom,
             wram_port: &mut self.wram_port,
@@ -3129,6 +3173,7 @@ struct SnesBus<'a> {
     nmi_enable: &'a mut bool,
     nmi_flag: &'a mut bool,
     nmi_line: &'a mut bool,
+    nmi_hold: &'a mut u8,
     nmi_lock: &'a mut bool,
     fast_rom: &'a mut bool,
     wram_port: &'a mut u32,
@@ -3485,9 +3530,13 @@ impl CpuBus for SnesBus<'_> {
                 if offset == 0x4210 {
                     // ares `CPU::readCPU`: `data.bit(0,3) = io.version` and
                     // `data.bit(7) = rdnmi()`, leaving bits 4-6 from the open
-                    // bus (the MDR).
+                    // bus (the MDR). ares `rdnmi` clears the latch only once
+                    // the four-clock `nmiHold` is low, so a read inside the
+                    // hold reports 1 and leaves it set.
                     let nmi = if *self.nmi_flag { 0x80 } else { 0 };
-                    *self.nmi_flag = false;
+                    if *self.nmi_hold == 0 {
+                        *self.nmi_flag = false;
+                    }
                     return (mdr & 0x70) | 0x02 | nmi;
                 }
                 if offset == 0x4211 {
@@ -3522,6 +3571,13 @@ impl CpuBus for SnesBus<'_> {
                 return mdr;
             }
             if offset < 0x8000 {
+                // HiROM maps $20-$3F/$A0-$BF:$6000-$7FFF to save RAM; LoROM
+                // maps nothing there, so let the cartridge decide.
+                if bank & 0x20 != 0 {
+                    if let Some(value) = self.cart.read(address) {
+                        return value;
+                    }
+                }
                 return mdr;
             }
         }
@@ -3835,6 +3891,11 @@ impl CpuBus for SnesBus<'_> {
                 return;
             }
             if offset < 0x8000 {
+                // HiROM maps $20-$3F/$A0-$BF:$6000-$7FFF to save RAM; LoROM
+                // maps nothing there, so let the cartridge decide.
+                if bank & 0x20 != 0 {
+                    self.cart.write(address, value);
+                }
                 return;
             }
         }
@@ -4094,6 +4155,32 @@ mod tests {
         rom
     }
 
+    /// Build a minimal HiROM image with a selectable header.
+    fn build_hirom(cartridge_type: u8, sram_code: u8, map_mode: u8) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x1_0000];
+        let header = Mapping::HiRom.header_offset();
+        let title = b"HIROM TEST";
+        rom[header..header + title.len()].copy_from_slice(title);
+        rom[header + 0x15] = map_mode;
+        rom[header + 0x16] = cartridge_type;
+        rom[header + 0x17] = 6; // 64 KiB
+        rom[header + 0x18] = sram_code;
+        rom[header + 0x19] = 1;
+        rom[header + 0x1A] = 1;
+        rom[header + 0x3C..header + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+
+        let mut checksum_source = rom.clone();
+        checksum_source[header + 0x1C..header + 0x20].fill(0);
+        let checksum = (checksum_source
+            .iter()
+            .map(|&byte| u32::from(byte))
+            .sum::<u32>()
+            & 0xFFFF) as u16;
+        rom[header + 0x1C..header + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        rom[header + 0x1E..header + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        rom
+    }
+
     /// Build a minimal BS-X image (1 MiB, map mode `$30`, type `$E5`).
     fn build_bsx() -> Vec<u8> {
         let mut rom = vec![0u8; 0x10_0000];
@@ -4221,6 +4308,7 @@ mod tests {
             nmi_enable: &mut system.nmi_enable,
             nmi_flag: &mut system.nmi_flag,
             nmi_line: &mut system.nmi_line,
+            nmi_hold: &mut system.nmi_hold,
             nmi_lock: &mut system.nmi_lock,
             fast_rom: &mut system.fast_rom,
             wram_port: &mut system.wram_port,
@@ -4258,6 +4346,69 @@ mod tests {
             assert_eq!(bus.read(0x70_6000, 0), 0xFF);
             bus.write(0x70_6000, 0x77);
             assert_eq!(bus.read(0x71_E000, 0), 0x77);
+        }
+        assert_eq!(system.cart.sram()[0], 0x77);
+    }
+
+    #[test]
+    fn hirom_sram_window_reaches_the_cartridge() {
+        let cart = Cartridge::from_bytes(&build_hirom(0x02, 3, 0x21)).expect("valid HiROM");
+        assert_eq!(cart.header().mapping, Mapping::HiRom);
+        assert_eq!(cart.sram().len(), 0x2000);
+
+        let mut system = Snes::new(cart);
+        {
+            let mut bus = system.bus();
+            // Blank battery-backed SRAM powers up as $FF, not open bus.
+            assert_eq!(bus.read(0x30_6001, 0x00), 0xFF);
+            bus.write(0x30_6001, 0xA5);
+            assert_eq!(bus.read(0x30_6001, 0x00), 0xA5);
+            // The window mirrors through the fast bank $A0 and every bank in
+            // $20-$3F.
+            assert_eq!(bus.read(0xA0_6001, 0x00), 0xA5);
+            bus.write(0xA0_6001, 0x5A);
+            assert_eq!(bus.read(0x30_6001, 0x00), 0x5A);
+            bus.write(0x37_6001, 0x3C);
+            assert_eq!(bus.read(0xA7_6001, 0x00), 0x3C);
+            // Offset within the 8 KiB window is `offset & 0x1FFF`: $6000 and
+            // $7FFF are SRAM, while $8000 is ROM.
+            bus.write(0x30_6000, 0x11);
+            assert_eq!(bus.read(0x20_6000, 0x00), 0x11);
+            assert_eq!(bus.read(0x30_8000, 0x00), 0x00);
+            bus.write(0x30_7FFF, 0x22);
+            assert_eq!(bus.read(0x30_7FFF, 0x00), 0x22);
+        }
+        assert_eq!(system.cart.sram()[0x0000], 0x11);
+        assert_eq!(system.cart.sram()[0x0001], 0x3C);
+        assert_eq!(system.cart.sram()[0x1FFF], 0x22);
+    }
+
+    #[test]
+    fn hirom_without_sram_and_lorom_sram_windows_are_unchanged() {
+        // A HiROM cartridge with no SRAM keeps the $6000-$7FFF window on the
+        // open bus, and writes there are dropped.
+        let plain = Cartridge::from_bytes(&build_hirom(0x02, 0, 0x21)).expect("valid HiROM");
+        assert!(plain.sram().is_empty());
+        let mut system = Snes::new(plain);
+        {
+            let mut bus = system.bus();
+            assert_eq!(bus.read(0x30_6001, 0x42), 0x42);
+            bus.write(0x30_6001, 0xA5);
+            assert_eq!(bus.read(0x30_6001, 0x00), 0x00);
+        }
+        assert!(system.cart.sram().is_empty());
+
+        // LoROM save RAM still lives at $70-$7D:$0000-$7FFF; the same
+        // $6000-$7FFF offset in bank $20 is not cartridge space.
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        {
+            let mut bus = system.bus();
+            assert_eq!(bus.read(0x70_6000, 0x00), 0xFF);
+            bus.write(0x70_6000, 0x77);
+            assert_eq!(bus.read(0x70_6000, 0x00), 0x77);
+            assert_eq!(bus.read(0x20_6001, 0x42), 0x42);
+            bus.write(0x20_6001, 0xA5);
+            assert_eq!(bus.read(0x70_6001, 0x00), 0xFF);
         }
         assert_eq!(system.cart.sram()[0], 0x77);
     }
@@ -4423,6 +4574,7 @@ mod tests {
             nmi_enable: &mut system.nmi_enable,
             nmi_flag: &mut system.nmi_flag,
             nmi_line: &mut system.nmi_line,
+            nmi_hold: &mut system.nmi_hold,
             nmi_lock: &mut system.nmi_lock,
             fast_rom: &mut system.fast_rom,
             wram_port: &mut system.wram_port,
@@ -4468,6 +4620,7 @@ mod tests {
             nmi_enable: &mut system.nmi_enable,
             nmi_flag: &mut system.nmi_flag,
             nmi_line: &mut system.nmi_line,
+            nmi_hold: &mut system.nmi_hold,
             nmi_lock: &mut system.nmi_lock,
             fast_rom: &mut system.fast_rom,
             wram_port: &mut system.wram_port,
@@ -4864,6 +5017,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5059,6 +5213,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5150,6 +5305,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5192,6 +5348,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5234,6 +5391,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5264,6 +5422,10 @@ mod tests {
             system.step();
             guard += 1;
         }
+        // The vblank rise arms a four-clock `nmiHold`; ares `rdnmi` only
+        // clears the latch once that hold is low. Step past it so the reads
+        // below exercise the clear rather than the hold.
+        system.advance_peripherals(8);
         let vblank = system.ppu.in_vblank();
         let hblank = system.ppu.in_hblank();
         let (first, second) = {
@@ -5292,6 +5454,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5360,6 +5523,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5414,6 +5578,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5459,6 +5624,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5557,6 +5723,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5600,6 +5767,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5612,11 +5780,258 @@ mod tests {
         assert_eq!(system.ppu.cgram_word(1), 0x03E0);
     }
 
+    /// A `$2180` transfer longer than a frame must finish before the next
+    /// instruction's bus writes, exactly as on hardware.
+    ///
+    /// Jungle Book's boot code zeroes work RAM with two long `$2180` DMAs and
+    /// retargets `WMADD` between them (`$7E:2000`, then `$7F:0000`). When the
+    /// first transfer was parked at a frame boundary and the S-CPU was allowed
+    /// to run, the retarget landed mid-transfer: the remaining bytes went to
+    /// `$7E:0000-$046A`, zeroing direct page and stack, and the second transfer
+    /// started late, so the game returned from a subroutine to `$00:0000` and
+    /// never drew a frame.
+    #[test]
+    fn dma_across_a_frame_boundary_finishes_before_the_next_instruction() {
+        // `$2180` fixed-source memset of `$7E:2000..$7E:FFFE` with the ROM byte
+        // at `$00:BBDE` (zero). Every value is written with an 8-bit store so
+        // the program needs no register-width switch.
+        const SETUP: [u8; 57] = [
+            0xE2, 0x20, // SEP #$20 (8-bit accumulator)
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x83, 0x21, // STA $2183 (WMADD high = 0)
+            0xA9, 0x20, // LDA #$20
+            0x8D, 0x82, 0x21, // STA $2182 (WMADD mid = $20)
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x81, 0x21, // STA $2181 (WMADD = $2000)
+            0xA9, 0x08, // LDA #$08 (one byte, fixed source)
+            0x8D, 0x00, 0x43, // STA $4300
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x01, 0x43, // STA $4301 ($2180)
+            0xA9, 0xDE, // LDA #$DE
+            0x8D, 0x02, 0x43, // STA $4302
+            0xA9, 0xBB, // LDA #$BB
+            0x8D, 0x03, 0x43, // STA $4303
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x04, 0x43, // STA $4304 (bank 0)
+            0xA9, 0xFF, // LDA #$FF
+            0x8D, 0x05, 0x43, // STA $4305 (size = $DFFF)
+            0xA9, 0xDF, // LDA #$DF
+            0x8D, 0x06, 0x43, // STA $4306
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x0B, 0x42, // STA $420B (start)
+        ];
+        fn run_program(body: &[u8]) -> Snes {
+            let mut code = SETUP.to_vec();
+            code.extend_from_slice(body);
+            let mut system = Snes::new(cartridge(&code));
+            system.reset();
+            system.wram_mut()[..0x2000].fill(0xAA);
+            system.wram_mut()[0x1_0000..].fill(0xAA);
+            let mut steps = 0;
+            while !system.cpu.stp && steps < 100_000 {
+                system.step();
+                steps += 1;
+            }
+            assert!(system.cpu.stp, "program did not reach STP");
+            assert!(
+                system.dma_transfer.is_none(),
+                "a general-purpose DMA is still pending after STP"
+            );
+            assert!(
+                system.ppu.debug_frame > 0,
+                "the transfer did not cross a frame boundary (the test no longer exercises the park)"
+            );
+            system
+        }
+
+        // The transfer runs inside the instruction that follows `$420B`, so it
+        // is complete before the next step: WMADD advanced by exactly the
+        // transfer length ($2000 + $DFFF) and the whole range was written.
+        let system = run_program(&[
+            0xA9, 0x00, // LDA #$00
+            0xDB, // STP
+        ]);
+        assert_eq!(
+            system.wram_port, 0xFFFF,
+            "WMADD did not advance by the transfer length"
+        );
+        assert!(
+            system.wram()[0x2000..0xFFFF].iter().all(|&byte| byte == 0),
+            "the transfer did not fill $7E:2000-$7E:FFFE"
+        );
+        assert!(
+            system.wram()[..0x2000].iter().all(|&byte| byte == 0xAA),
+            "$7E:0000-$1FFF was written by a transfer that had already finished"
+        );
+
+        // Now the Jungle Book shape: the port write is the instruction the
+        // transfer starts in, so it must wait for the last byte. Under the old
+        // park/resume it landed mid-transfer and the tail went to `$7E:010B`,
+        // zeroing direct page and stack.
+        let system = run_program(&[
+            0x8D, 0x82, 0x21, // STA $2182 (mid := 1; must wait for the transfer)
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x82, 0x21, // STA $2182 (mid := 0)
+            0x8D, 0x81, 0x21, // STA $2181 (low := 0)
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x83, 0x21, // STA $2183 (WMADD = $10000)
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x05, 0x43, // STA $4305 (size = 0, i.e. 65,536)
+            0x8D, 0x06, 0x43, // STA $4306
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x0B, 0x42, // STA $420B (second transfer)
+            0xDB, // STP
+        ]);
+        assert!(
+            system.wram()[..0x2000].iter().all(|&byte| byte == 0xAA),
+            "the retarget write landed in the middle of the first transfer"
+        );
+        assert!(
+            system.wram()[0x2000..0xFFFF].iter().all(|&byte| byte == 0),
+            "the first transfer did not fill $7E:2000-$7E:FFFE"
+        );
+        assert!(
+            system.wram()[0x1_0000..].iter().all(|&byte| byte == 0),
+            "the second transfer did not fill $7F:0000-$7F:FFFF"
+        );
+        assert_eq!(
+            system.wram_port, 0,
+            "the two transfers did not write exactly their own ranges"
+        );
+    }
+
+    /// A finished transfer leaves its end address in `A1T` and a drained
+    /// `DAS` behind, because ares runs the transfer on the channel register
+    /// file itself (`Channel::dmaRun` increments `sourceAddress` and the
+    /// `--transferSize` in its loop condition zeroes the count).
+    ///
+    /// Earth Defense Force depends on it: `$06:8057` stores a block's start to
+    /// `$4302`, DMAs the block, reads `$4302` back to find the byte after it,
+    /// and repeats until that byte is zero. With the original address still in
+    /// the register the list never advances, the PPU mode is never programmed
+    /// and the screen stays blank at `brightness=15`.
+    #[test]
+    fn dma_publishes_the_advanced_source_and_drained_count() {
+        fn run_program(body: &[u8]) -> Snes {
+            let mut system = Snes::new(cartridge(body));
+            system.reset();
+            let mut steps = 0;
+            while !system.cpu.stp && steps < 100_000 {
+                system.step();
+                steps += 1;
+            }
+            assert!(system.cpu.stp, "program did not reach STP");
+            system
+        }
+
+        // Mode 0 (incrementing) transfer of four bytes from `$7E:0100` to
+        // `$2118`, then publish `A1T`/`DAS` into zero page.
+        let system = run_program(&[
+            0xA9, 0x00, 0x8D, 0x00, 0x43, // LDA #$00 / STA $4300
+            0xA9, 0x18, 0x8D, 0x01, 0x43, // LDA #$18 / STA $4301 ($2118)
+            0xA9, 0x00, 0x8D, 0x02, 0x43, // A1T low = $00
+            0xA9, 0x01, 0x8D, 0x03, 0x43, // A1T high = $01 -> $7E:0100
+            0xA9, 0x7E, 0x8D, 0x04, 0x43, // A1B = $7E
+            0xA9, 0x04, 0x8D, 0x05, 0x43, // DAS low = 4
+            0xA9, 0x00, 0x8D, 0x06, 0x43, // DAS high = 0
+            0xA9, 0x01, 0x8D, 0x0B, 0x42, // STA $420B (start channel 0)
+            0xAD, 0x02, 0x43, 0x85, 0x10, // LDA $4302 / STA $10
+            0xAD, 0x03, 0x43, 0x85, 0x11, // LDA $4303 / STA $11
+            0xAD, 0x05, 0x43, 0x85, 0x12, // LDA $4305 / STA $12
+            0xAD, 0x06, 0x43, 0x85, 0x13, // LDA $4306 / STA $13
+            0xDB, // STP
+        ]);
+        assert_eq!(
+            &system.wram()[0x10..0x14],
+            &[0x04, 0x01, 0x00, 0x00],
+            "A1T must advance to $0104 and DAS must read 0 after the transfer"
+        );
+
+        // Fixed-source (control bit 3): the address stays put, the count still
+        // drains, so a game can tell a completed transfer from a pending one.
+        let system = run_program(&[
+            0xA9, 0x08, 0x8D, 0x00, 0x43, // LDA #$08 / STA $4300 (fixed source)
+            0xA9, 0x18, 0x8D, 0x01, 0x43, // LDA #$18 / STA $4301 ($2118)
+            0xA9, 0x00, 0x8D, 0x02, 0x43, // A1T low = $00
+            0xA9, 0x01, 0x8D, 0x03, 0x43, // A1T high = $01 -> $7E:0100
+            0xA9, 0x7E, 0x8D, 0x04, 0x43, // A1B = $7E
+            0xA9, 0x02, 0x8D, 0x05, 0x43, // DAS low = 2
+            0xA9, 0x00, 0x8D, 0x06, 0x43, // DAS high = 0
+            0xA9, 0x01, 0x8D, 0x0B, 0x42, // STA $420B (start channel 0)
+            0xAD, 0x02, 0x43, 0x85, 0x10, // LDA $4302 / STA $10
+            0xAD, 0x03, 0x43, 0x85, 0x11, // LDA $4303 / STA $11
+            0xAD, 0x05, 0x43, 0x85, 0x12, // LDA $4305 / STA $12
+            0xDB, // STP
+        ]);
+        assert_eq!(
+            &system.wram()[0x10..0x13],
+            &[0x00, 0x01, 0x00],
+            "a fixed-source transfer must leave A1T alone and still drain DAS"
+        );
+    }
+
     #[test]
     fn header_type_is_exposed() {
         let cartridge = cartridge(&[0xDB]);
         let header: &RomHeader = cartridge.header();
         assert_eq!(header.declared_sram_size, Some(0x2000));
         assert!(header.has_battery());
+    }
+
+    /// ares' NMI window, driven one two-clock slice at a time so the four-clock
+    /// hold is observable rather than swallowed by a longer bus access.
+    ///
+    /// ares `nmiPoll` sets the `$4210` latch (`nmiLine`) on the vblank edge and
+    /// arms `nmiHold` for four cycles; `nmiTransition` follows at the end of
+    /// that hold, and `rdnmi` only clears the latch once `nmiHold` is low.
+    #[test]
+    fn nmi_hold_window_matches_ares_timing() {
+        use crate::cpu::CpuBus;
+
+        let mut system = Snes::new(cartridge(&[0x4C, 0x00, 0x80]));
+        // Enable NMI directly; a `$4200` write also arms `nmi_lock`, which is
+        // not what this test is about.
+        system.nmi_enable = true;
+
+        // Drive the PPU (which ticks once per four clocks) up to the vblank
+        // edge. The latch lands at the end of a two-clock slice.
+        let mut guard = 0u32;
+        while !system.nmi_flag {
+            system.advance_peripherals(2);
+            guard += 1;
+            assert!(guard < 200_000, "vblank NMI never latched");
+        }
+        let rise = system.clock;
+
+        // (a) The `$4210` latch is visible from the rise.
+        assert_eq!(
+            system.read(0x00_4210, 0) & 0x80,
+            0x80,
+            "$4210.r7 must read 1 from the rise"
+        );
+        // (c) A read inside the four-clock hold returns 1 and leaves the latch
+        // set; ares `rdnmi` clears it only once `nmiHold` is low.
+        assert_eq!(
+            system.read(0x00_4210, 0) & 0x80,
+            0x80,
+            "$4210.r7 must stay 1 for a second read inside the hold"
+        );
+
+        // (b) The CPU NMI edge is asserted at the end of the four-clock hold,
+        // not 22 clocks later.
+        let mut pending_at = None;
+        while system.clock < rise + 8 {
+            system.advance_peripherals(2);
+            system.apply_interrupts();
+            if system.cpu.nmi_pending {
+                pending_at = Some(system.clock);
+                break;
+            }
+        }
+        assert!(
+            pending_at.is_some(),
+            "CPU NMI must assert within the hold window (rise={rise}, now={})",
+            system.clock
+        );
     }
 }

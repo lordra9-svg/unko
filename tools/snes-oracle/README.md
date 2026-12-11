@@ -91,6 +91,38 @@ IPL=.../ipl.rom tools/snes-oracle/ours-capture.sh ROM.sfc 600 /tmp/ours-cap
 ares' internal frame counter starts two vblanks later than ours, so capture
 ares at `N` and ours at `N - 2` (or compare a static screen).
 
+### What a finished capture looks like
+
+`ares-capture.sh` waits for the patched build's own `_Exit(0)`; for a build
+that does not exit it waits for the *exact* byte size of a complete index
+stream, never for the size to merely stop changing. When either signal says the
+run is over, `ares_capture.py` checks the directory and the script exits non-zero
+rather than hand back a short stream:
+
+| file | complete shape |
+| --- | --- |
+| `trace.txt` | header `frames N` with N equal to the request, then N `frame i ...` lines numbered 0..N-1 |
+| `frame.raw` | RGBA8 over the captured window: a positive multiple of 4 bytes |
+| `frame.raw.idx` | the last frame's u16 indices: `frame.raw` size / 2 bytes |
+| `frame.raw.idxseq` | all frames' u16 indices: `frame.raw` size / 2 × N bytes |
+
+A truncated `frame.raw.idxseq` is a different capture of the same ROM at the
+same frame count, so it is rejected instead of scored. The script also deletes
+every artifact it writes (`.idx`, `.idxseq`, `.rawidx`, audio) before it starts,
+so a file left by an earlier run in the same directory cannot be mistaken for
+this run's output.
+
+### Pin the region
+
+Callers that compare canvases must pin `ARES_REGION` (the SNES accuracy
+runner does, from the cartridge header). Ares otherwise asks the mia database,
+which has no entry for homebrew, betas, protos and unlicensed images. For a
+given ROM and frame count the region can change the picture completely: Ardy
+Lightfoot (Japan) at 400 frames is blank at NTSC and paints the game's "THIS
+GAME PACK IS NOT DESIGNED FOR YOUR SUPER FAMICOM" screen from frame 9 at PAL.
+Same script, same ROM, same frame count, two different captures.
+
+
 ## MSU1 fixtures
 
 `gen-msu1-rom.py` builds a first-party LoROM that exercises the MSU1 window:
@@ -352,7 +384,45 @@ The local ares build carries two more oracle hooks used to localise CPU bugs:
 traces are comparable one-to-one after dropping ares' two power-on entries.
 Polling loops (`CMP $2140`/`BNE`-style) legitimately differ in iteration count,
 so canonicalise by removing every PC that participates in a repeated
-1-3 instruction cycle before diffing.
+1-3 instruction cycle before diffing: `tools/snes-oracle/diff-pc-trace.py` does
+that step, and reports the first canonical divergence with twenty instructions
+either side and the re-alignment after it.
+
+Capture both sides from power-on, with no frame filter on ares and an explicit
+take limit (the 2,000,000 default runs out long before 40 frames):
+
+```sh
+FRAMES=41 PC_TRACE=/var/tmp/ours.trace \
+  target/release/examples/snes-info "Secret of Mana (USA).sfc" ipl.rom
+ARES_REGION=NTSC ARES_PC_TRACE=/var/tmp/ares.trace ARES_PC_TRACE_TAKE=4000000 \
+  tools/snes-oracle/ares-capture.sh "Secret of Mana (USA).sfc" 41 /var/tmp/ares-cap
+
+tools/snes-oracle/diff-pc-trace.py /var/tmp/ours.trace /var/tmp/ares.trace
+tools/snes-oracle/diff-pc-trace.py /var/tmp/ours.trace /var/tmp/ares.trace \
+  --key pc+registers        # same path, but a register differs?
+```
+
+`--key pc` asks whether the cores executed different code; `--key pc+registers`
+asks whether the path is the same and the data differs. The collapse itself is
+always keyed on the PC alone, because a poll loop's registers change every
+iteration. `--appended fail` (the default) refuses a trace whose clock column
+jumps backwards, which is what a second `snes-info` run appended into the same
+path looks like; `--appended last` keeps the final run instead, and a file cut
+mid-line by a killed writer loses only the partial last line. Both are reported
+on the `ours` header line.
+
+Worked example (Secret of Mana (USA), 41 frames, 506,617 instructions against
+ares' 520,102): the first canonical divergence is the vblank wait loop at
+`$7E:A29F` (`LDA $4210` / `AND #$80` / `BEQ`). unko takes the NMI at the
+`$7E:A2A1` boundary with `A=$1092` (the `LDA` already read the flag), ares at
+the `$7E:A2A3` boundary with `A=$1000` (its read was one instruction earlier
+and saw the flag clear), and the streams re-align three canonical instructions
+later. `NMI_POLL` shows unko raising the flag at master clock 8,168,952 while
+ares reads `$4210` at 8,168,952 and still sees `$12` (bit 7 clear), and takes
+the NMI at 8,168,972 (`ARES_NMI_LOG`) against unko's 8,168,956 - a 16-clock,
+one-instruction phase difference at the vblank edge, not a path difference.
+`ARES_CPU_TRACE` puts both cores on the same instruction at the same master
+clock through 8,168,934, so the offset is the NMI visibility, not CPU timing.
 
 ## SPC7110
 
