@@ -2605,3 +2605,118 @@ UNKO_ACC_FRAME_RULE=first-both-rendered, 400 frames, video and audio, both trees
   columns are both re-measured rather than compared to the ledger alone.
 * NHL 97 audio is 97.9332, not 100: 8,835 samples (2.07%) still differ from ares
   inside the 2.38 s upload seam. Quote it as "much closer", not as a match.
+
+## SNES DMA read-back re-score: the 18 recovered contents are 100.000, ledger updated (2026-12-11)
+
+`9e482c8b` (merged as `b0aed17f`) publishes the advanced source address and
+drained transfer size of a finished general-purpose DMA back into
+`$43x2-$43x6`, so a title that reads `A1T`/`DAS` after a transfer sees the
+end state ares reports instead of the programmed values. The sweep section
+above recorded 18 contents moving from `ours-never-rendered` to 100.000 but
+left `compatibility/accuracy-snes.jsonl` untouched. This section records the
+re-score of exactly those 18 contents from a fresh measurement on the fixed
+tree.
+
+### Method
+
+- The 18 contents named by that sweep: 12 Secret of Mana / Seiken Densetsu 2,
+  4 Earth Defense Force, 2 Super E.D.F. ROMs from the local No-Intro set.
+- 400 frames on both engines at the same frame index,
+  `UNKO_ACC_FRAME_RULE=first-both-rendered`, no scripted input, `ARES_REGION`
+  pinned by the runner, the repaired `ares-capture.sh` / `ares_capture.py`
+  validation active.
+- One sequential `run.py` process, `nice -n 19`, `TMPDIR=/var/tmp`, a private
+  temp ledger and scratch directory. The measurement is Python plus the
+  existing release `snes-info` example; every cargo command went through
+  `tools/memrun.sh`.
+- All 18 returned `status: ok`, `content_class: both-rendered`,
+  `video_pct: 100.000`. Selected frames 21-117; co-rendered frames 218-379.
+  Nothing failed to reproduce.
+
+### Result
+
+"Ledger" is the committed row before this change. Two Earth Defense Force rows
+were already 100.000 as blank-equal frames (`uniform: equal`); this run finds
+content on both sides and records `uniform: no`.
+
+| content | region | selected | co | video ledger -> new | audio ledger -> new | frames |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Secret of Mana (Europe) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 27.8693 | 120 -> 400 |
+| Secret of Mana (Europe) (Rev 1) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 27.8693 | 120 -> 400 |
+| Secret of Mana (France) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Secret of Mana (France) (Rev 1) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Secret of Mana (Germany) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Secret of Mana (USA) | NTSC | 25 | 375 | 99.135 -> 100.000 | 65.7111 -> 67.3934 | 400 -> 400 |
+| Secret of Mana (USA) (Virtual Console) | NTSC | 25 | 375 | 99.135 -> 100.000 | 65.7111 -> 67.3934 | 400 -> 400 |
+| Secret of Mana (World) (De) (Collection of Mana) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Secret of Mana (World) (Fr) (Rev 1) (Collection of Mana) | PAL | 21 | 379 | 99.580 -> 100.000 | 91.8215 -> 100.0000 | 120 -> 400 |
+| Seiken Densetsu 2 (Japan) | NTSC | 26 | 374 | 99.158 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Seiken Densetsu Collection) | NTSC | 26 | 374 | 99.158 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Virtual Console) | NTSC | 26 | 374 | 99.158 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Earth Defense Force (Europe) | PAL | 99 | 218 | 4.051 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Earth Defense Force (USA) | NTSC | 117 | 218 | 100.000 (blank-equal) -> 100.000 | 100.0000 -> 100.0000 | 400 -> 400 |
+| Earth Defense Force (USA) (Beta) | NTSC | 110 | 218 | 6.046 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Earth Defense Force (USA, Europe) (Switch Online) | NTSC | 117 | 218 | 100.000 (blank-equal) -> 100.000 | 100.0000 -> 100.0000 | 400 -> 400 |
+| Super E.D.F. (Japan) (En) | NTSC | 110 | 218 | 6.046 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+| Super E.D.F. (Japan) (En) (Switch Online) | NTSC | 110 | 218 | 6.046 -> 100.000 | 100.0000 -> 100.0000 | 120 -> 400 |
+
+### Audio and frame basis
+
+`audio_pct` is the whole-run S-DSP comparison, so it is not carried across
+from the older rows. Most rows are 100.0000. Four are not audio parity:
+Secret of Mana (Europe) and (Rev 1) are 27.8693 at 400 frames (they were
+91.8215 at 120 frames), and Secret of Mana (USA) and (Virtual Console) are
+67.3934. The Europe drop is a capture-length property of an already-misaligned
+stream, not a video regression; none of the four should be quoted as an audio
+match.
+
+Fourteen rows move from a 120-frame to a 400-frame basis; the four already at
+400 are Secret of Mana (USA), (USA) (Virtual Console), Earth Defense Force
+(USA) and Earth Defense Force (USA, Europe) (Switch Online). `tested` is
+2026-12-11 for all 18.
+
+### Ledger and counts
+
+Eighteen rows changed in place: measurement fields and `tested` only,
+identity (`sha256`, `title`) and field order unchanged. `git diff --numstat`
+is 18 insertions and 18 deletions, and no other row moved.
+
+| count, from the file | before | after |
+| --- | ---: | ---: |
+| below-100 rows, scored | 322 | 306 |
+| below-100 unique contents, scored | 316 | 300 |
+| below-100 rows, counting the five `uniform: excluded` blanks | 327 | 311 |
+| below-100 unique contents, counting those five blanks | 321 | 305 |
+
+Sixteen of the 18 were below 100 before and leave the count. The two Earth
+Defense Force rows already scored 100.000 as blank-equal frames, so they were
+not in the below-100 population; they are now content agreement but do not
+move the count. The five `uniform: excluded` blanks are unchanged.
+
+All 18 selected frames are 256x224 progressive with `reduced_frames: 0`.
+
+### Gates
+
+- `python3 -m unittest discover -s tools/snes-accuracy -p 'test_*.py'` -
+  176 tests, OK.
+- `python3 -m unittest discover -s tools/snes-oracle -p 'test_*.py'` -
+  191 tests, OK.
+- `tools/memrun.sh cargo run -q -p xtask -- review --fast` - clean: fmt,
+  clippy, cargo-deny, cargo-audit, markdownlint, actionlint, typos, ruff and
+  shellcheck ok; semgrep skipped by `--fast`.
+
+No Rust changed, so the build and test gates are not evidence for this
+re-score; the measurable claim is the capture plus those scripts.
+
+### Reproduce
+
+```sh
+TMPDIR=/var/tmp UNKO_ACC_TMP="$WORK/tmp" \
+  UNKO_MANIFEST="$WORK/manifest.jsonl" \
+  UNKO_ACC_LEDGER="$WORK/ledger.jsonl" \
+  UNKO_ACC_FRAME_RULE=first-both-rendered UNKO_ACC_FRAMES=400 \
+  nice -n 19 python3 tools/snes-accuracy/run.py
+```
+
+`$WORK` on `/var/home` or `/var/tmp`, not `/tmp`. The manifest is the 18
+titles with their No-Intro `.zip` paths.
