@@ -3568,6 +3568,13 @@ impl CpuBus for SnesBus<'_> {
                 return mdr;
             }
             if offset < 0x8000 {
+                // HiROM maps $20-$3F/$A0-$BF:$6000-$7FFF to save RAM; LoROM
+                // maps nothing there, so let the cartridge decide.
+                if bank & 0x20 != 0 {
+                    if let Some(value) = self.cart.read(address) {
+                        return value;
+                    }
+                }
                 return mdr;
             }
         }
@@ -3881,6 +3888,11 @@ impl CpuBus for SnesBus<'_> {
                 return;
             }
             if offset < 0x8000 {
+                // HiROM maps $20-$3F/$A0-$BF:$6000-$7FFF to save RAM; LoROM
+                // maps nothing there, so let the cartridge decide.
+                if bank & 0x20 != 0 {
+                    self.cart.write(address, value);
+                }
                 return;
             }
         }
@@ -4140,6 +4152,32 @@ mod tests {
         rom
     }
 
+    /// Build a minimal HiROM image with a selectable header.
+    fn build_hirom(cartridge_type: u8, sram_code: u8, map_mode: u8) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x1_0000];
+        let header = Mapping::HiRom.header_offset();
+        let title = b"HIROM TEST";
+        rom[header..header + title.len()].copy_from_slice(title);
+        rom[header + 0x15] = map_mode;
+        rom[header + 0x16] = cartridge_type;
+        rom[header + 0x17] = 6; // 64 KiB
+        rom[header + 0x18] = sram_code;
+        rom[header + 0x19] = 1;
+        rom[header + 0x1A] = 1;
+        rom[header + 0x3C..header + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+
+        let mut checksum_source = rom.clone();
+        checksum_source[header + 0x1C..header + 0x20].fill(0);
+        let checksum = (checksum_source
+            .iter()
+            .map(|&byte| u32::from(byte))
+            .sum::<u32>()
+            & 0xFFFF) as u16;
+        rom[header + 0x1C..header + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        rom[header + 0x1E..header + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        rom
+    }
+
     /// Build a minimal BS-X image (1 MiB, map mode `$30`, type `$E5`).
     fn build_bsx() -> Vec<u8> {
         let mut rom = vec![0u8; 0x10_0000];
@@ -4305,6 +4343,69 @@ mod tests {
             assert_eq!(bus.read(0x70_6000, 0), 0xFF);
             bus.write(0x70_6000, 0x77);
             assert_eq!(bus.read(0x71_E000, 0), 0x77);
+        }
+        assert_eq!(system.cart.sram()[0], 0x77);
+    }
+
+    #[test]
+    fn hirom_sram_window_reaches_the_cartridge() {
+        let cart = Cartridge::from_bytes(&build_hirom(0x02, 3, 0x21)).expect("valid HiROM");
+        assert_eq!(cart.header().mapping, Mapping::HiRom);
+        assert_eq!(cart.sram().len(), 0x2000);
+
+        let mut system = Snes::new(cart);
+        {
+            let mut bus = system.bus();
+            // Blank battery-backed SRAM powers up as $FF, not open bus.
+            assert_eq!(bus.read(0x30_6001, 0x00), 0xFF);
+            bus.write(0x30_6001, 0xA5);
+            assert_eq!(bus.read(0x30_6001, 0x00), 0xA5);
+            // The window mirrors through the fast bank $A0 and every bank in
+            // $20-$3F.
+            assert_eq!(bus.read(0xA0_6001, 0x00), 0xA5);
+            bus.write(0xA0_6001, 0x5A);
+            assert_eq!(bus.read(0x30_6001, 0x00), 0x5A);
+            bus.write(0x37_6001, 0x3C);
+            assert_eq!(bus.read(0xA7_6001, 0x00), 0x3C);
+            // Offset within the 8 KiB window is `offset & 0x1FFF`: $6000 and
+            // $7FFF are SRAM, while $8000 is ROM.
+            bus.write(0x30_6000, 0x11);
+            assert_eq!(bus.read(0x20_6000, 0x00), 0x11);
+            assert_eq!(bus.read(0x30_8000, 0x00), 0x00);
+            bus.write(0x30_7FFF, 0x22);
+            assert_eq!(bus.read(0x30_7FFF, 0x00), 0x22);
+        }
+        assert_eq!(system.cart.sram()[0x0000], 0x11);
+        assert_eq!(system.cart.sram()[0x0001], 0x3C);
+        assert_eq!(system.cart.sram()[0x1FFF], 0x22);
+    }
+
+    #[test]
+    fn hirom_without_sram_and_lorom_sram_windows_are_unchanged() {
+        // A HiROM cartridge with no SRAM keeps the $6000-$7FFF window on the
+        // open bus, and writes there are dropped.
+        let plain = Cartridge::from_bytes(&build_hirom(0x02, 0, 0x21)).expect("valid HiROM");
+        assert!(plain.sram().is_empty());
+        let mut system = Snes::new(plain);
+        {
+            let mut bus = system.bus();
+            assert_eq!(bus.read(0x30_6001, 0x42), 0x42);
+            bus.write(0x30_6001, 0xA5);
+            assert_eq!(bus.read(0x30_6001, 0x00), 0x00);
+        }
+        assert!(system.cart.sram().is_empty());
+
+        // LoROM save RAM still lives at $70-$7D:$0000-$7FFF; the same
+        // $6000-$7FFF offset in bank $20 is not cartridge space.
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        {
+            let mut bus = system.bus();
+            assert_eq!(bus.read(0x70_6000, 0x00), 0xFF);
+            bus.write(0x70_6000, 0x77);
+            assert_eq!(bus.read(0x70_6000, 0x00), 0x77);
+            assert_eq!(bus.read(0x20_6001, 0x42), 0x42);
+            bus.write(0x20_6001, 0xA5);
+            assert_eq!(bus.read(0x70_6001, 0x00), 0xFF);
         }
         assert_eq!(system.cart.sram()[0], 0x77);
     }
