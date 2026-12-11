@@ -184,10 +184,30 @@ jobs:
       - name: Install review tools (crates)
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          # actionlint doubles as a release artefact of its own project, so
-          # install-action handles the platform binary. typos is deliberately
-          # absent from this list: see the step below.
-          tool: actionlint@1.7.12,cargo-deny,cargo-audit
+          # Only the crates install-action can actually fetch are listed here:
+          # cargo-deny and cargo-audit. actionlint and typos are absent because
+          # the pinned install-action has no platform asset for the versions
+          # this repository pins, so it falls back to cargo-binstall and fails
+          # the step. Both are downloaded explicitly in the steps below.
+          tool: cargo-deny,cargo-audit
+
+      - name: Install actionlint
+        # actionlint is a Go program with no crates.io package, so the step
+        # above has no way to install it and its cargo-binstall fallback cannot
+        # resolve the name at all. Take the release asset instead, pinned to the
+        # 1.7.12 the workflow was validated with.
+        run: |
+          dest=/usr/local/bin
+          # Runner images differ on whether the build user owns this directory,
+          # so escalate only when the write would otherwise fail.
+          if [ -w "${dest}" ]; then
+            as_root=()
+          else
+            as_root=(sudo)
+          fi
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            | "${as_root[@]}" tar xz -C "${dest}" actionlint
+          actionlint --version
 
       - name: Install typos
         # typos is downloaded by hand instead of by the step above because the
