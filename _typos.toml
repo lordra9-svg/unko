@@ -30,10 +30,15 @@ extend-exclude = [
 #  - the AccuracyCoin failure string is quoted output from the test ROM;
 #  - nmi_occured is an identifier quoted from ares' source in
 #    docs/plans/phase-class-fix-plan.md (it does not exist in this tree, and
-#    rewriting the quote would misrepresent what the plan compared against).
+#    rewriting the quote would misrepresent what the plan compared against);
+#  - 0CAF is the SPC700 address `$0CAF` in the Secret of Mana loader
+#    disassembly quoted in docs/plans/snes-zero-triage.md (2026-12-11 triage).
+#    It is a hex literal, not a word, so the pattern matches the address and
+#    leaves a real "caf" in prose a finding.
 extend-ignore-re = [
   "Immediate occurence should be after NEXT instruction",
   "\\bnmi_occured\\b",
+  "\\b0CAF\\b",
 ]
 
 [default.extend-words]
