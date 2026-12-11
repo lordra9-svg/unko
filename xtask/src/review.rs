@@ -17,8 +17,10 @@ use serde_json::Value;
 /// A check: a program to run and a parser for the findings it prints.
 struct Tool {
     name: &'static str,
-    program: &'static str,
+    program: String,
     args: Vec<String>,
+    /// Extra environment for the child, e.g. the memory wrapper's properties.
+    env: Vec<(String, String)>,
     /// Skipped by `--fast`: slow enough to break an edit-run loop.
     slow: bool,
     parse: fn(&str) -> Vec<String>,
@@ -262,14 +264,15 @@ fn tools() -> Vec<Tool> {
     let mut checks = vec![
         Tool {
             name: "fmt",
-            program: "cargo",
+            program: "cargo".into(),
             args: vec!["fmt".into(), "--all".into(), "--check".into()],
+            env: Vec::new(),
             slow: false,
             parse: parse_fmt,
         },
         Tool {
             name: "clippy",
-            program: "cargo",
+            program: "cargo".into(),
             args: vec![
                 "clippy".into(),
                 "--workspace".into(),
@@ -278,57 +281,63 @@ fn tools() -> Vec<Tool> {
                 "-D".into(),
                 "warnings".into(),
             ],
+            env: Vec::new(),
             slow: false,
             parse: parse_clippy,
         },
         Tool {
             name: "cargo-deny",
-            program: "cargo",
+            program: "cargo".into(),
             args: vec!["deny".into(), "check".into()],
+            env: Vec::new(),
             slow: false,
             parse: parse_deny,
         },
         Tool {
             name: "cargo-audit",
-            program: "cargo",
+            program: "cargo".into(),
             args: vec![
                 "audit".into(),
                 "--json".into(),
                 "--deny".into(),
                 "unmaintained".into(),
             ],
+            env: Vec::new(),
             slow: false,
             parse: parse_audit,
         },
         Tool {
             name: "markdownlint",
-            program: "markdownlint",
+            program: "markdownlint".into(),
             args: vec![
                 "--json".into(),
                 "--config".into(),
                 ".markdownlint.json".into(),
                 "**/*.md".into(),
             ],
+            env: Vec::new(),
             slow: false,
             parse: parse_markdownlint,
         },
         Tool {
             name: "actionlint",
-            program: "actionlint",
+            program: "actionlint".into(),
             args: vec!["-format".into(), "{{json .}}".into()],
+            env: Vec::new(),
             slow: false,
             parse: parse_actionlint,
         },
         Tool {
             name: "typos",
-            program: "typos",
+            program: "typos".into(),
             args: vec!["--format".into(), "json".into()],
+            env: Vec::new(),
             slow: false,
             parse: parse_typos,
         },
         Tool {
             name: "semgrep",
-            program: "semgrep",
+            program: "semgrep".into(),
             args: vec![
                 "--config".into(),
                 ".semgrep.yml".into(),
@@ -337,18 +346,20 @@ fn tools() -> Vec<Tool> {
                 "--json".into(),
                 ".".into(),
             ],
+            env: Vec::new(),
             slow: true,
             parse: parse_semgrep,
         },
         Tool {
             name: "ruff",
-            program: "ruff",
+            program: "ruff".into(),
             args: vec![
                 "check".into(),
                 "tools/".into(),
                 "--output-format".into(),
                 "json".into(),
             ],
+            env: Vec::new(),
             slow: false,
             parse: parse_ruff,
         },
@@ -361,8 +372,9 @@ fn tools() -> Vec<Tool> {
         args.extend(scripts);
         checks.push(Tool {
             name: "shellcheck",
-            program: "shellcheck",
+            program: "shellcheck".into(),
             args,
+            env: Vec::new(),
             slow: false,
             parse: parse_shellcheck,
         });
@@ -371,7 +383,11 @@ fn tools() -> Vec<Tool> {
 }
 
 fn run_tool(tool: &Tool) -> Outcome {
-    let output = match Command::new(tool.program).args(&tool.args).output() {
+    let mut command = Command::new(&tool.program);
+    command
+        .args(&tool.args)
+        .envs(tool.env.iter().map(|(key, value)| (key, value)));
+    let output = match command.output() {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Outcome::Missing,
         Err(err) => {
@@ -422,26 +438,62 @@ fn outcome(
     }
 }
 
-fn mutants_tool(spec: &str) -> Tool {
+/// The repository root: this crate is `<root>/xtask`.
+fn repo_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask's manifest directory has a parent")
+}
+
+/// `tools/memrun.sh`, resolved from the repository root so the memory ceiling
+/// applies to the mutants run no matter where `review` was started from.
+fn memrun_program() -> String {
+    repo_root().join("tools/memrun.sh").display().to_string()
+}
+
+fn mutants_tool(spec: &str) -> Result<Tool, String> {
     // A path is a file: `cargo mutants --file <path>`. Anything else is a
     // crate name. The callers guard against a whole-crate run unless the user
     // asked for it with --all.
-    let args = if Path::new(spec).extension().and_then(|ext| ext.to_str()) == Some("rs") {
-        vec![
-            "mutants".to_string(),
-            "--file".to_string(),
-            spec.to_string(),
-        ]
+    let mut args = vec!["cargo".to_string(), "mutants".to_string()];
+    if Path::new(spec).extension().and_then(|ext| ext.to_str()) == Some("rs") {
+        args.push("--file".to_string());
+        args.push(spec.to_string());
     } else {
-        vec!["mutants".to_string(), "-p".to_string(), spec.to_string()]
-    };
-    Tool {
+        args.push("-p".to_string());
+        args.push(spec.to_string());
+    }
+    // One mutant at a time: the work is CPU-bound, so parallel mutants multiply
+    // peak memory without improving throughput here. 75 s is the measured time
+    // clock.rs needs for its slowest mutant.
+    args.push("--timeout".to_string());
+    args.push("75".to_string());
+    args.push("--jobs".to_string());
+    args.push("1".to_string());
+
+    // Run through the wrapper so the cgroup ceiling applies by construction
+    // instead of relying on whoever typed the command to remember it.
+    let program = memrun_program();
+    if !Path::new(&program).is_file() {
+        return Err(format!(
+            "mutants needs {program} for its memory ceiling; xtask was built \
+             from a checkout without tools/memrun.sh"
+        ));
+    }
+    Ok(Tool {
         name: "mutants",
-        program: "cargo",
+        program,
         args,
+        // Keep the scope alive when the ceiling kills one runaway mutant's
+        // test process; otherwise systemd stops the scope and the rest of the
+        // mutation run never happens.
+        env: vec![(
+            "UNKO_MEMRUN_PROPS".to_string(),
+            "-p OOMPolicy=continue".to_string(),
+        )],
         slow: true,
         parse: parse_mutants,
-    }
+    })
 }
 
 pub fn usage() -> &'static str {
@@ -467,6 +519,19 @@ file instead:
 It is worth the wait when reviewing tests, because it is the only check here
 that reports a test which passes whether or not the code under it works -- the
 defect a green build cannot see.
+
+The run goes through tools/memrun.sh, so a cgroup memory ceiling applies by
+construction (UNKO_MUTANTS_MEM_MAX, default 4G), with --jobs 1 and a 75-second
+timeout per mutant. Its scope sets OOMPolicy=continue: when the ceiling kills
+one runaway mutant's test process the scope stays up, cargo-mutants records
+that mutant as failed and carries on, and the rest of the run completes. So a
+mutant killed at the ceiling does not make review fail by itself -- only a
+MISSED mutant does -- but it is still a finding, not noise: the mutated code
+allocated unboundedly. Name it from mutants.out/caught.txt or the newest entry
+under mutants.out/log/ (the kernel log says "oom_kill"); do not add
+--exclude-re for that function, because excluding it hides the gap that made
+it run away. cargo-mutants has no memory limit of its own, so this wrapper
+ceiling is the only bound.
 "#
 }
 
@@ -549,7 +614,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let mut checks = tools();
     if let Some(spec) = options.mutants.as_deref() {
-        checks.push(mutants_tool(spec));
+        checks.push(mutants_tool(spec)?);
     }
 
     println!("review: {} checks, whole tree", checks.len());
@@ -678,6 +743,40 @@ mod tests {
             }
             _ => panic!("a stderr report must be counted as findings"),
         }
+    }
+
+    fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        let index = args.iter().position(|arg| arg == flag)?;
+        args.get(index + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn mutants_run_goes_through_the_memory_wrapper() {
+        // The ceiling is only real if every mutants run is spawned through
+        // tools/memrun.sh, so assert the spawn path, not just the flags.
+        let tool = mutants_tool("crates/unko-nes/src/clock.rs")
+            .expect("tools/memrun.sh exists in this checkout");
+        assert!(
+            tool.program.ends_with("/tools/memrun.sh"),
+            "program is {}",
+            tool.program
+        );
+        assert_eq!(tool.args.first().map(String::as_str), Some("cargo"));
+        assert_eq!(tool.args.get(1).map(String::as_str), Some("mutants"));
+        assert_eq!(
+            flag_value(&tool.args, "--file"),
+            Some("crates/unko-nes/src/clock.rs")
+        );
+        assert_eq!(flag_value(&tool.args, "--timeout"), Some("75"));
+        assert_eq!(flag_value(&tool.args, "--jobs"), Some("1"));
+        assert_eq!(
+            tool.env
+                .iter()
+                .find(|(key, _)| key == "UNKO_MEMRUN_PROPS")
+                .map(|(_, value)| value.as_str()),
+            Some("-p OOMPolicy=continue"),
+            "a killed runaway must not tear down the whole scope"
+        );
     }
 
     #[test]
