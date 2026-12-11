@@ -43,17 +43,17 @@ impl VulkanRenderer {
             compatible_surface: None,
             force_fallback_adapter: false,
         }))
-        .ok_or_else(|| "no Vulkan adapter available".to_string())?;
+        .map_err(|err| format!("no Vulkan adapter available: {err}"))?;
         let info = adapter.get_info();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("unko-vulkan"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("unko-vulkan"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            // wgpu 27 added the experimental-feature opt-in and API tracing;
+            // both stay at their defaults (disabled).
+            ..Default::default()
+        }))
         .map_err(|err| format!("Vulkan device ({}): {err}", info.name))?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -233,6 +233,7 @@ impl VulkanRenderer {
                 label: Some("unko-vulkan-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.target_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -275,7 +276,9 @@ impl VulkanRenderer {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|err| format!("readback poll: {err}"))?;
         receiver
             .recv()
             .map_err(|err| format!("readback channel: {err}"))?
@@ -339,6 +342,10 @@ mod tests {
                 return;
             }
         };
+        eprintln!(
+            "offscreen Vulkan renderer on adapter: {}",
+            renderer.adapter_name()
+        );
         let mut frame = vec![0u8; 256 * 240 * 4];
         for (index, pixel) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             pixel[0] = (index % 256) as u8;
