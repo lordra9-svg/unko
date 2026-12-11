@@ -53,7 +53,9 @@ mednafen=${MEDNAFEN:-mednafen}
 cage=${CAGE:-cage}
 ffmpeg=${FFMPEG:-ffmpeg}
 ffprobe=${FFPROBE:-ffprobe}
-timeout_s=${MEDNAFEN_TIMEOUT:-600}
+# This script has no deadline loop (unlike the mesen and fceux captures): it
+# sleeps for run_s and then terminates mednafen, so MEDNAFEN_TIMEOUT would be a
+# knob that does nothing. Removed rather than left as a lie.
 
 command -v "$mednafen" >/dev/null 2>&1 || { echo "mednafen: not found: $mednafen" >&2; exit 1; }
 command -v "$cage" >/dev/null 2>&1 || { echo "mednafen: cage not found: $cage" >&2; exit 1; }

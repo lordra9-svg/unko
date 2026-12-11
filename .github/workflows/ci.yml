@@ -142,7 +142,11 @@ jobs:
       - name: Standalone core (no unko-core)
         run: |
           cargo check -p unko-nes --no-default-features
-          if cargo tree -p unko-nes | grep -q unko-core; then
+          # Read the tree through a process substitution. Under `set -o pipefail`
+          # (GitHub's default for run:), `grep -q` can close the pipe while
+          # `cargo tree` is still writing, which fails the pipeline and makes
+          # this guard pass when the dependency is present. See SC2337.
+          if grep -q unko-core < <(cargo tree -p unko-nes); then
             echo "unko-nes must not depend on unko-core"
             exit 1
           fi
@@ -151,7 +155,7 @@ jobs:
       - name: Standalone ROM manager
         run: |
           cargo check -p unko-rom-manager --all-targets
-          if cargo tree -p unko-rom-manager | grep -Eq 'unko-core|unko-nes'; then
+          if grep -Eq 'unko-core|unko-nes' < <(cargo tree -p unko-rom-manager); then
             echo "unko-rom-manager must not depend on the NES or host core"
             exit 1
           fi
@@ -165,6 +169,31 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Install review tools
+        # xtask review is the local gate (see CONTRIBUTING.md, "Local review").
+        # The versions are pinned to what the configs were measured against:
+        # _typos.toml, ruff.toml and .semgrep.yml accept a specific finding set,
+        # and a floating install would silently change it. markdownlint-cli is
+        # installed by the Markdown step above, at the same pinned version.
+        run: |
+          sudo apt-get install -y --no-install-recommends shellcheck
+          pipx install "semgrep==1.188.0"
+          pipx install "ruff==0.17.6"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install review tools (crates)
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          # actionlint and typos double as release artefacts of their own
+          # projects, so install-action handles the platform binary.
+          tool: actionlint@1.7.12,typos@1.53.0,cargo-deny,cargo-audit
+
+      - name: Review stack
+        # The same command contributors run locally. It repeats fmt, clippy and
+        # markdownlint, which is deliberate: this step is the one place where
+        # "green locally" and "green here" are the same sentence, and it is
+        # cheap next to the build that already happened.
+        run: cargo run --locked -p xtask -- review
       - name: Release build
         run: cargo build --workspace --release
 

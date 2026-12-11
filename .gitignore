@@ -14,5 +14,8 @@ build*/
 .deps/
 *.exe
 
+mutants.out/
+mutants.out.old/
+
 __pycache__/
 *.pyc

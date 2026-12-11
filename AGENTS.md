@@ -33,6 +33,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Before opening a pull request, run the review stack over the whole tree:
+
+```sh
+cargo run -p xtask -- review          # fmt, clippy, deny, audit, markdownlint,
+                                      # actionlint, typos, shellcheck, semgrep, ruff
+cargo run -p xtask -- review --fast   # the same without semgrep
+```
+
 ### Memory limits
 
 Every cargo build/test/clippy, semgrep and mutants run in an agent session goes through `tools/memrun.sh`, which runs it in a transient cgroup v2 scope with a memory ceiling; nothing heavy runs on the bare shell.

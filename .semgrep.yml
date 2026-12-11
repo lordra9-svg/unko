@@ -1,0 +1,67 @@
+# semgrep rules for Unko -- https://semgrep.dev
+#
+# Run by `xtask review` (and the "review" CI job). These are *local* rules on
+# purpose; see the "Semgrep" section of CONTRIBUTING.md for the measurement of
+# the registry packs (p/rust, p/python) that made them unusable here.
+#
+# The rules encode things a reviewer of this repository asks for by hand. Each
+# one is expected to be silent on a clean tree: silence is the normal state, a
+# hit is a defect to fix or an exclusion to argue for.
+rules:
+  - id: unko-rust-debug-print
+    languages: [rust]
+    severity: WARNING
+    message: >-
+      `dbg!` left in the tree. It prints to stderr and ignores
+      --release; remove it, or use a trace hook (unko-nes traces, the
+      apu-trace feature) if the output is wanted.
+    paths:
+      exclude: &generated_paths
+        - test-roms/
+        - refs/
+        - target/
+        - compatibility/*.jsonl
+        - docs/nes-accuracy-not-100.*
+        - ares-run/
+    pattern: dbg!(...)
+
+  - id: unko-rust-unimplemented-stub
+    languages: [rust]
+    severity: WARNING
+    message: >-
+      `todo!`/`unimplemented!` in a core crate panics at runtime. If this
+      is a deliberate unsupported mapper/chip, return an error instead so the
+      host can report it; if it is a stub, it needs a test that says so.
+    paths:
+      exclude: *generated_paths
+    pattern-either:
+      - pattern: todo!(...)
+      - pattern: unimplemented!(...)
+
+  - id: unko-python-subprocess-shell
+    languages: [python]
+    severity: ERROR
+    message: >-
+      subprocess call with shell=True. The harness scripts take paths from
+      argv; passing them through a shell re-interprets metacharacters.
+    paths:
+      exclude: *generated_paths
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$CALL(..., shell=True, ...)
+          - pattern: subprocess.run(..., shell=True)
+          - pattern: os.system(...)
+          - pattern: os.popen(...)
+
+  - id: unko-python-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: >-
+      eval()/exec() on a value that may come from a file or argv. The capture
+      harnesses parse machine-written artifacts; parse them instead of
+      evaluating them.
+    paths:
+      exclude: *generated_paths
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)

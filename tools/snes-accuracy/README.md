@@ -25,7 +25,7 @@ with a `uniform_note`, because a blank screen has no hardware-defined colour;
 `mixed` (one blank, one rendering) and `no` are scored normally. A null
 `video_pct` means "unscored", not "0%".
 
-### Comparable-frame mode
+## Comparable-frame mode
 
 The default still scores one fixed frame (`--frame-rule last`). That index
 measures when the harness looked, not what the emulator drew: a slow-boot title
