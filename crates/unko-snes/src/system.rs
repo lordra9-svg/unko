@@ -1130,6 +1130,7 @@ impl Snes {
                 nmi_enable: &mut self.nmi_enable,
                 nmi_flag: &mut self.nmi_flag,
                 nmi_line: &mut self.nmi_line,
+                nmi_hold: &mut self.nmi_hold,
                 nmi_lock: &mut self.nmi_lock,
                 fast_rom: &mut self.fast_rom,
                 wram_port: &mut self.wram_port,
@@ -2138,6 +2139,7 @@ impl Snes {
                         nmi_enable: &mut self.nmi_enable,
                         nmi_flag: &mut self.nmi_flag,
                         nmi_line: &mut self.nmi_line,
+                        nmi_hold: &mut self.nmi_hold,
                         nmi_lock: &mut self.nmi_lock,
                         fast_rom: &mut self.fast_rom,
                         wram_port: &mut self.wram_port,
@@ -2206,7 +2208,7 @@ impl Snes {
                         u8::from(self.nmi_line),
                         u8::from(self.nmi_lock),
                         self.nmi_line_clock,
-                        u8::from(self.nmi_line && self.clock >= self.nmi_line_clock + 22),
+                        u8::from(self.nmi_line),
                         u8::from(self.nmi_flag),
                         u8::from(self.nmi_enable)
                     );
@@ -2222,11 +2224,11 @@ impl Snes {
         // against the assertion instant instead of feeding the live level.
         let irq = self.irq_line && self.irq_assert_clock <= self.clock.saturating_sub(6);
         self.cpu.set_irq(irq || gsu_irq || cx4_irq || sa1_irq);
-        // ares holds `/NMI` for four poll cycles and tests it one CPU cycle
-        // early; the effective latch is four bus cycles after the line rises.
-        // Matching that phase is what puts the NMI service on the same
-        // instruction as ares (CT `$C0EC71` vs `$C0EC74`).
-        if self.nmi_line && !self.nmi_lock && self.clock >= self.nmi_line_clock + 22 {
+        // ares raises `nmiLine` at the vblank edge, holds `/NMI` for four
+        // clocks, and only then sets `nmiTransition`; `apply_interrupts` runs
+        // at the instruction boundary, so the edge that the PPU loop armed is
+        // taken here as soon as the hold has elapsed (no extra phase delay).
+        if self.nmi_line && !self.nmi_lock {
             self.nmi_line = false;
             self.cpu.trigger_nmi();
             if std::env::var_os("NMI_LOG").is_some() {
@@ -2467,6 +2469,32 @@ impl Snes {
             phase -= 4;
             let pre_dot = self.ppu.dot();
             self.ppu.tick();
+            // ares `nmiPoll`: latch `$4210` and arm the four-clock hold on the
+            // vblank rise. `self.clock - rem` is this dot's master clock, so
+            // the hold is measured from the real rise rather than from the end
+            // of the bus access that happened to contain it.
+            if self.ppu.take_nmi() {
+                if let Some(path) = std::env::var_os("NMI_POLL") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = writeln!(
+                            f,
+                            "{} pc={:06X} line={} dot={}",
+                            self.clock - u64::try_from(rem).unwrap_or(0),
+                            self.live_pc,
+                            self.ppu.line(),
+                            self.ppu.dot()
+                        );
+                    }
+                }
+                self.nmi_flag = true;
+                self.nmi_line_clock = self.clock - u64::try_from(rem).unwrap_or(0);
+                self.nmi_hold = 4;
+            }
             // ares compares `vcounter(10)`/`hcounter(10)`: both counters are
             // sampled ten clocks in the past (the interrupt pipeline delay).
             // `hcounter` is handled inside `poll_irq`; the line must be delayed
@@ -2665,37 +2693,13 @@ impl Snes {
             self.nmi_flag = false;
         }
         self.was_vblank = vblank;
-        // The $4210 flag latches at vblank regardless of $4200 bit 7; only the
-        // CPU interrupt output is gated by NMI enable.
-        if self.ppu.take_nmi() {
-            if let Some(path) = std::env::var_os("NMI_POLL") {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                {
-                    let _ = writeln!(
-                        f,
-                        "{} pc={:06X} line={} dot={}",
-                        self.clock - u64::try_from(rem).unwrap_or(0),
-                        self.live_pc,
-                        self.ppu.line(),
-                        self.ppu.dot()
-                    );
-                }
-            }
-            self.nmi_flag = true;
+        // ares `nmiPoll`: the four-clock `/NMI` hold started at the rise in
+        // the PPU loop. Once it has elapsed the interrupt edge is available;
+        // `$4200` bit 7 still gates whether it is actually taken.
+        if self.nmi_hold > 0 && self.clock.saturating_sub(self.nmi_line_clock) >= 4 {
+            self.nmi_hold = 0;
             if self.nmi_enable {
-                self.nmi_hold = 4;
-            }
-        }
-        if self.nmi_hold > 0 {
-            let step = clocks.min(u32::from(self.nmi_hold));
-            self.nmi_hold -= step as u8;
-            if self.nmi_hold == 0 {
                 self.nmi_line = true;
-                self.nmi_line_clock = self.clock;
                 self.nmi_count += 1;
             }
         }
@@ -2805,6 +2809,7 @@ impl Snes {
             nmi_enable: &mut self.nmi_enable,
             nmi_flag: &mut self.nmi_flag,
             nmi_line: &mut self.nmi_line,
+            nmi_hold: &mut self.nmi_hold,
             nmi_lock: &mut self.nmi_lock,
             fast_rom: &mut self.fast_rom,
             wram_port: &mut self.wram_port,
@@ -3165,6 +3170,7 @@ struct SnesBus<'a> {
     nmi_enable: &'a mut bool,
     nmi_flag: &'a mut bool,
     nmi_line: &'a mut bool,
+    nmi_hold: &'a mut u8,
     nmi_lock: &'a mut bool,
     fast_rom: &'a mut bool,
     wram_port: &'a mut u32,
@@ -3521,9 +3527,13 @@ impl CpuBus for SnesBus<'_> {
                 if offset == 0x4210 {
                     // ares `CPU::readCPU`: `data.bit(0,3) = io.version` and
                     // `data.bit(7) = rdnmi()`, leaving bits 4-6 from the open
-                    // bus (the MDR).
+                    // bus (the MDR). ares `rdnmi` clears the latch only once
+                    // the four-clock `nmiHold` is low, so a read inside the
+                    // hold reports 1 and leaves it set.
                     let nmi = if *self.nmi_flag { 0x80 } else { 0 };
-                    *self.nmi_flag = false;
+                    if *self.nmi_hold == 0 {
+                        *self.nmi_flag = false;
+                    }
                     return (mdr & 0x70) | 0x02 | nmi;
                 }
                 if offset == 0x4211 {
@@ -4257,6 +4267,7 @@ mod tests {
             nmi_enable: &mut system.nmi_enable,
             nmi_flag: &mut system.nmi_flag,
             nmi_line: &mut system.nmi_line,
+            nmi_hold: &mut system.nmi_hold,
             nmi_lock: &mut system.nmi_lock,
             fast_rom: &mut system.fast_rom,
             wram_port: &mut system.wram_port,
@@ -4459,6 +4470,7 @@ mod tests {
             nmi_enable: &mut system.nmi_enable,
             nmi_flag: &mut system.nmi_flag,
             nmi_line: &mut system.nmi_line,
+            nmi_hold: &mut system.nmi_hold,
             nmi_lock: &mut system.nmi_lock,
             fast_rom: &mut system.fast_rom,
             wram_port: &mut system.wram_port,
@@ -4504,6 +4516,7 @@ mod tests {
             nmi_enable: &mut system.nmi_enable,
             nmi_flag: &mut system.nmi_flag,
             nmi_line: &mut system.nmi_line,
+            nmi_hold: &mut system.nmi_hold,
             nmi_lock: &mut system.nmi_lock,
             fast_rom: &mut system.fast_rom,
             wram_port: &mut system.wram_port,
@@ -4900,6 +4913,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5095,6 +5109,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5186,6 +5201,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5228,6 +5244,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5270,6 +5287,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5300,6 +5318,10 @@ mod tests {
             system.step();
             guard += 1;
         }
+        // The vblank rise arms a four-clock `nmiHold`; ares `rdnmi` only
+        // clears the latch once that hold is low. Step past it so the reads
+        // below exercise the clear rather than the hold.
+        system.advance_peripherals(8);
         let vblank = system.ppu.in_vblank();
         let hblank = system.ppu.in_hblank();
         let (first, second) = {
@@ -5328,6 +5350,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5396,6 +5419,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5450,6 +5474,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5495,6 +5520,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5593,6 +5619,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5636,6 +5663,7 @@ mod tests {
                 nmi_enable: &mut system.nmi_enable,
                 nmi_flag: &mut system.nmi_flag,
                 nmi_line: &mut system.nmi_line,
+                nmi_hold: &mut system.nmi_hold,
                 nmi_lock: &mut system.nmi_lock,
                 fast_rom: &mut system.fast_rom,
                 wram_port: &mut system.wram_port,
@@ -5773,5 +5801,62 @@ mod tests {
         let header: &RomHeader = cartridge.header();
         assert_eq!(header.declared_sram_size, Some(0x2000));
         assert!(header.has_battery());
+    }
+
+    /// ares' NMI window, driven one two-clock slice at a time so the four-clock
+    /// hold is observable rather than swallowed by a longer bus access.
+    ///
+    /// ares `nmiPoll` sets the `$4210` latch (`nmiLine`) on the vblank edge and
+    /// arms `nmiHold` for four cycles; `nmiTransition` follows at the end of
+    /// that hold, and `rdnmi` only clears the latch once `nmiHold` is low.
+    #[test]
+    fn nmi_hold_window_matches_ares_timing() {
+        use crate::cpu::CpuBus;
+
+        let mut system = Snes::new(cartridge(&[0x4C, 0x00, 0x80]));
+        // Enable NMI directly; a `$4200` write also arms `nmi_lock`, which is
+        // not what this test is about.
+        system.nmi_enable = true;
+
+        // Drive the PPU (which ticks once per four clocks) up to the vblank
+        // edge. The latch lands at the end of a two-clock slice.
+        let mut guard = 0u32;
+        while !system.nmi_flag {
+            system.advance_peripherals(2);
+            guard += 1;
+            assert!(guard < 200_000, "vblank NMI never latched");
+        }
+        let rise = system.clock;
+
+        // (a) The `$4210` latch is visible from the rise.
+        assert_eq!(
+            system.read(0x00_4210, 0) & 0x80,
+            0x80,
+            "$4210.r7 must read 1 from the rise"
+        );
+        // (c) A read inside the four-clock hold returns 1 and leaves the latch
+        // set; ares `rdnmi` clears it only once `nmiHold` is low.
+        assert_eq!(
+            system.read(0x00_4210, 0) & 0x80,
+            0x80,
+            "$4210.r7 must stay 1 for a second read inside the hold"
+        );
+
+        // (b) The CPU NMI edge is asserted at the end of the four-clock hold,
+        // not 22 clocks later.
+        let mut pending_at = None;
+        while system.clock < rise + 8 {
+            system.advance_peripherals(2);
+            system.apply_interrupts();
+            if system.cpu.nmi_pending {
+                pending_at = Some(system.clock);
+                break;
+            }
+        }
+        assert!(
+            pending_at.is_some(),
+            "CPU NMI must assert within the hold window (rise={rise}, now={})",
+            system.clock
+        );
     }
 }
