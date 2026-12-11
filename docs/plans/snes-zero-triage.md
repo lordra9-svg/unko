@@ -2376,3 +2376,232 @@ This commit fixes the first S-CPU divergence only, not the title. The next
 divergence is in the `$C3:00xx` polling loops; a naive trace diff there is
 dominated by differing loop iteration counts and needs the
 loop-canonicalising diff described in `tools/snes-oracle/README.md`.
+
+## SNES: Earth Defense Force never sets the BG mode because a finished DMA does not publish A1T/DAS (2026-12-11)
+
+`Earth Defense Force` / `Super E.D.F.` was the next family after Secret of Mana: a single
+colour for 400 frames where ares renders frames 117-334. The defect turned out to be a bus
+contract, not a PPU one, and fixing it also recovered the Secret of Mana family that the two
+earlier entries in this file had left as `ours-never-rendered`.
+
+### Symptom and first divergence
+
+Before the fix, `snes-info` at 400 frames reported `PC=06:806A`, `brightness=15`,
+`nmi_count=0`, `nonzero_pixels=0`, and the CPU was looping in `$06:8057..$06:8071`.
+
+Matched captures from power-on, 41 frames, both starting at `$00:8000/$00:8004`:
+
+    unko  314,405 instructions, clocks 186..14,621,992
+    ares  462,263 lines, 1 power-on entry dropped, 462,262 compared
+
+`diff-pc-trace.py --key pc`: first divergence at canonical index 1092, `$06:8057` (ours, the
+loop branch taken) against `$06:8073` (ares, branch not taken), and **no re-sync within 512
+canonical instructions**. `--key pc+registers` moves the first difference earlier, to canonical
+972 at `$06:806D` (`LDA $4302` has just executed): **ours `A=$8000`, ares `A=$80A4`**.
+
+That is the whole defect in one line: after a general-purpose DMA, unko still reports the
+address that was *programmed* into `A1T`, where ares reports the address the transfer *ended*
+at.
+
+### ares mechanism
+
+ares runs the transfer on the channel register file itself
+(`ares/sfc/cpu/dma.cpp`, `CPU::Channel::dmaRun`):
+
+    transfer(sourceBank << 16 | sourceAddress, index++);
+    if(!fixedTransfer) !reverseTransfer ? sourceAddress++ : sourceAddress--;
+    ...
+    } while(dmaEnable && --transferSize);
+
+`sourceAddress` and `transferSize` are the same fields `readDMA` serves for `$43x2-$43x6`,
+so a game can read `A1T` after a transfer and find where it ended, and `DAS` reads 0 once the
+channel has finished (the `--transferSize` in the loop condition). unko copies the channels in
+`Dma::begin_transfer` and drives `DmaTransfer` on that copy, so the registers kept the values
+the CPU had written.
+
+### The display-list chain at `$06:8057`
+
+`earth defense force (usa)`, bank `$06`, disassembled from the ROM:
+
+    8050: B2 02        LDA ($02)      ; pointer word from work RAM
+    8052: 85 04        STA $04
+    8054: 8D 02 43     STA $4302      ; A1T := block start
+    8057: A7 04        LDA [$04]      ; block length at that address
+    8059: 18           CLC
+    805A: 69 04 00     ADC #$0004     ; + the four-byte block header
+    805D: 8D 05 43     STA $4305      ; DAS := transfer size
+    8060: 18           CLC
+    8061: 65 08        ADC $08
+    8063: 85 08        STA $08
+    8065: A2 01        LDX #$0001
+    8067: 8E 0B 42     STX $420B      ; start channel 0
+    806A: AD 02 43     LDA $4302      ; read A1T back: where did the block end?
+    806D: 85 04        STA $04
+    806F: A7 04        LDA [$04]      ; next block's length byte, 0 terminates
+    8071: D0 E4        BNE $8057
+
+With `$4302` frozen at `$8000`, `[$04]` at `$06:806F` reads the first block's own length byte
+(`$A0`) every iteration, so `BNE $8057` loops for ever. The routine that programs the PPU mode
+is further down this same display list, so `$2105` is never written while `$2100` was already
+set to brightness 15 with forced blank off: the exact `brightness=15, mode=0` signature. The
+transfer itself did run (unko paid ~1412 master clocks between `$06:806A` and `$06:806D` for the
+`$A4`-byte block); only the register file was stale.
+
+After the fix the same 41-frame diff reports no divergence at all: ours 447,867 instructions and
+ares' 462,262 compared instructions agree instruction for instruction, and the first line the
+tool can flag is the end of our shorter capture.
+
+### Fix
+
+`crates/unko-snes/src/dma.rs`: the per-byte step now drains `channel.size` (ares'
+`--transferSize`), and a new `Dma::commit_transfer` copies each channel's `source` and `size`
+back into the register file. `crates/unko-snes/src/system.rs` calls it in `run_dma` once every
+channel of the transfer has drained.
+
+New test `dma_publishes_the_advanced_source_and_drained_count` runs a program that DMAs four
+bytes, reads `$4302/$4303/$4305/$4306` back through the CPU and stores them in zero page:
+
+| tree | result |
+| --- | --- |
+| before | FAILED: left `[0, 1, 4, 0]`, right `[4, 1, 0, 0]` |
+| after | pass |
+
+It also covers the fixed-source case (`$4300` bit 3), where `A1T` must stay put and `DAS` must
+still drain.
+
+### Audio: the one number that moved without video moving
+
+NHL 97 (USA) went from `audio_pct` 69.6322 to 97.9332 with an unchanged video score, and that
+needed explaining before it could be quoted.
+
+* The two unko streams are bit-identical up to stereo frame 74,673 (t = 2.33 s) and diverge from
+  there; the fixed stream is bit-identical to ares up to 2.38 s.
+* NHL 97 reads the DMA registers as scratch memory. With `D=$4300` (visible in the PC trace),
+  direct-page `$12-$16` *is* `$4312-$4316`, channel 1's `A1T`/`DAS`. The routine at
+  `$87:F95F` is `STX $12 / LDA [$12] / BIT #$0080 / BEQ / AND #$007F / BEQ / STA $15 / INC $12`:
+  a bitstream walker over a 24-bit pointer held in `A1T`. The first before/after CPU divergence
+  in a 145-frame trace is exactly that instruction: same `$87:F95F`, but at master clock
+  30,861,890 (before) and 31,397,546 (after) - the fixed run is 535,656 clocks later - and the
+  paths then split, `$87:F971` (before) against `$00:F195` (after).
+* So the audio moves because the *CPU timeline* moves, and the later SPC upload lands at a
+  different time. It is not a different waveform being uploaded by different code: at frame 400
+  the S-SMP RAM differs in exactly one byte (`$0065`, `$1B` before, `$1A` after).
+* Both scores live in that 2.33-2.4 s upload seam: before vs ares 130,695 differing samples over
+  104 spans, all inside it; after vs ares 8,835 over 124 spans, all inside it. `diff-audio-raw.py`
+  searches alignment only within +-256 samples, which cannot absorb the 2132-sample slip the old
+  stream had, so the pre-fix score was dominated by misalignment.
+* The fix is inert for titles that do not read the DMA registers back: Chrono Trigger (USA) and
+  Star Ocean (Japan) produce byte-identical instruction counts, cycles, S-SMP RAM and the
+  bit-identical f32 stream on both trees.
+
+Consequence for quoting: 97.9332 is a real improvement but it is not "matches ares". unko's NHL 97
+audio is still 8,835 samples (2.07%) away from ares inside the upload seam, so the number should be
+quoted as "much closer", with this paragraph attached.
+
+### Sweep
+
+UNKO_ACC_FRAME_RULE=first-both-rendered, 400 frames, video and audio, both trees, same runner.
+"ledger" is the committed row (`compatibility/accuracy-snes.jsonl`, not edited by this change).
+
+
+| content | class | sel | co | video | audio | before class | before video | before audio | ledger (frames/rule) |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| ActRaiser (USA) | both-rendered | 238 | 161 | 100.000 | 92.0248 | both-rendered | 100.000 | 92.0248 | 120/last v=100.000 a=100.0000 |
+| BS-X - Sore wa Namae o Nusumareta Machi no Monogatari (Japan) (Rev 1) | both-rendered | 148 | 252 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Chrono Trigger (USA) | both-rendered | 143 | 210 | 100.000 | 72.1410 | both-rendered | 100.000 | 72.1410 | 120/last v=100.000 a=100.0000 |
+| Contra III - The Alien Wars (USA) | both-rendered | 177 | 223 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Donkey Kong Country (USA) | both-rendered | 78 | 272 | 99.904 | 100.0000 | both-rendered | 99.904 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Earth Defense Force (Europe) | both-rendered | 99 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 120/last v=4.051 a=100.0000 |
+| Earth Defense Force (USA) | both-rendered | 117 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 400/last v=100.000 a=100.0000 |
+| Earth Defense Force (USA) (Beta) | both-rendered | 110 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 120/last v=6.046 a=100.0000 |
+| Earth Defense Force (USA, Europe) (Switch Online) | both-rendered | 117 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 400/last v=100.000 a=100.0000 |
+| Earthworm Jim (USA) | both-rendered | 92 | 308 | 100.000 | 40.3611 | both-rendered | 100.000 | 40.3611 | 120/last v=100.000 a=100.0000 |
+| F-Zero (USA) | both-rendered | 127 | 273 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Final Fantasy III (USA) | both-rendered | 48 | 32 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Gradius III (USA) | both-rendered | 19 | 358 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Illusion of Gaia (USA) | both-rendered | 86 | 267 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Jungle Book, The (Europe) | both-rendered | 43 | 308 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Jungle Book, The (Japan) (En) | both-rendered | 50 | 350 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 400/first-both-rendered v=100.000 a=100.0000 |
+| Jungle Book, The (USA) | both-rendered | 51 | 349 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 400/first-both-rendered v=100.000 a=100.0000 |
+| Jungle Book, The (USA) (Beta) | both-rendered | 51 | 349 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 400/first-both-rendered v=100.000 a=100.0000 |
+| Jungle Book, The (World) (Disney Classic Games) | both-rendered | 46 | 354 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 400/first-both-rendered v=100.000 a=100.0000 |
+| Killer Instinct (USA) | both-rendered | 96 | 304 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Legend of Zelda, The - A Link to the Past (USA) | both-rendered | 82 | 271 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Lion King, The (USA) | both-rendered | 108 | 292 | 100.000 | 27.7283 | both-rendered | 100.000 | 27.7283 | 120/last v=100.000 a=91.6174 |
+| Mega Man X2 (USA) | both-rendered | 86 | 282 | 89.458 | 100.0000 | both-rendered | 89.458 | 100.0000 | 400/last v=89.997 a=100.0000 |
+| Mortal Kombat II (USA) | both-rendered | 87 | 313 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| NBA Jam (USA) | both-rendered | 90 | 310 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| NHL '94 (USA) | both-rendered | 187 | 204 | 100.000 | 71.1459 | both-rendered | 100.000 | 71.1459 | 120/last v=100.000 a=100.0000 |
+| NHL '94 (USA) (Beta) | both-rendered | 187 | 204 | 100.000 | 71.1459 | both-rendered | 100.000 | 71.1459 | 120/last v=100.000 a=100.0000 |
+| NHL '97 (USA) (Beta) | both-rendered | 113 | 287 | 100.000 | 97.9332 | both-rendered | 100.000 | 69.6348 | 400/first-both-rendered v=100.000 a=69.6322 |
+| NHL 95 (Europe) | both-rendered | 94 | 306 | 100.000 | 90.3284 | both-rendered | 100.000 | 73.8867 | 400/first-both-rendered v=100.000 a=73.8867 |
+| NHL 95 (USA) | both-rendered | 111 | 289 | 100.000 | 90.4158 | both-rendered | 100.000 | 67.8403 | 400/first-both-rendered v=100.000 a=67.8403 |
+| NHL 96 (Europe) | both-rendered | 95 | 305 | 100.000 | 79.3017 | both-rendered | 100.000 | 75.3096 | 400/first-both-rendered v=100.000 a=75.3096 |
+| NHL 96 (USA) | both-rendered | 113 | 287 | 100.000 | 89.5407 | both-rendered | 100.000 | 69.6365 | 400/first-both-rendered v=100.000 a=69.6365 |
+| NHL 97 (Europe) | both-rendered | 95 | 305 | 100.000 | 100.0000 | both-rendered | 100.000 | 75.3096 | 400/first-both-rendered v=100.000 a=75.3104 |
+| NHL 97 (Europe) (Rev 1) | both-rendered | 95 | 305 | 100.000 | 100.0000 | both-rendered | 100.000 | 75.3096 | 400/first-both-rendered v=100.000 a=75.3104 |
+| NHL 97 (USA) | both-rendered | 113 | 287 | 100.000 | 97.9332 | both-rendered | 100.000 | 69.6322 | 400/first-both-rendered v=100.000 a=69.6320 |
+| NHL 97 (USA) (Rev 1) | both-rendered | 113 | 287 | 100.000 | 97.9332 | both-rendered | 100.000 | 69.6322 | 400/first-both-rendered v=100.000 a=69.6320 |
+| NHL 98 (USA) | both-rendered | 123 | 277 | 100.000 | 70.6506 | both-rendered | 100.000 | 70.6517 | 120/last v=100.000 a=100.0000 |
+| NHL Hockey '94 (Europe) | both-rendered | 167 | 166 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| NHL Pro Hockey '94 (Japan) | both-rendered | 187 | 204 | 100.000 | 71.1459 | both-rendered | 100.000 | 71.1459 | 120/last v=100.000 a=100.0000 |
+| NHL Stanley Cup (USA) (En,Fr) | both-rendered | 217 | 117 | 100.000 | 75.9237 | both-rendered | 100.000 | 75.9237 | 120/last v=100.000 a=100.0000 |
+| Pilotwings (USA) | both-rendered | 146 | 254 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Secret of Mana (Europe) | both-rendered | 21 | 379 | 100.000 | 27.8693 | ours-never-rendered | null | 27.6361 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (Europe) (Rev 1) | both-rendered | 21 | 379 | 100.000 | 27.8693 | ours-never-rendered | null | 27.6361 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (France) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (France) (Rev 1) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (Germany) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (USA) | both-rendered | 25 | 375 | 100.000 | 67.3934 | ours-never-rendered | null | 65.7111 | 400/last v=99.135 a=65.7111 |
+| Secret of Mana (USA) (Virtual Console) | both-rendered | 25 | 375 | 100.000 | 67.3934 | ours-never-rendered | null | 65.7111 | 400/last v=99.135 a=65.7111 |
+| Secret of Mana (World) (De) (Collection of Mana) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Secret of Mana (World) (Fr) (Rev 1) (Collection of Mana) | both-rendered | 21 | 379 | 100.000 | 100.0000 | ours-never-rendered | null | 27.7591 | 120/last v=99.580 a=91.8215 |
+| Seiken Densetsu 2 (Japan) | both-rendered | 26 | 374 | 100.000 | 100.0000 | ours-never-rendered | null | 65.7111 | 120/last v=99.158 a=100.0000 |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Seiken Densetsu Collection) | both-rendered | 26 | 374 | 100.000 | 100.0000 | ours-never-rendered | null | 65.7111 | 120/last v=99.158 a=100.0000 |
+| Seiken Densetsu 2 (Japan) (Rev 1) (Virtual Console) | both-rendered | 26 | 374 | 100.000 | 100.0000 | ours-never-rendered | null | 65.7111 | 120/last v=99.158 a=100.0000 |
+| Star Fox (USA) | both-rendered | 193 | 207 | 100.000 | 83.3910 | both-rendered | 100.000 | 83.3910 | 120/last v=100.000 a=100.0000 |
+| Star Ocean (Japan) | both-rendered | 83 | 303 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Street Fighter II Turbo (USA) | both-rendered | 19 | 346 | 100.000 | 82.8863 | both-rendered | 100.000 | 82.8863 | 120/last v=100.000 a=100.0000 |
+| SuFami Turbo (Japan) | both-rendered | 84 | 292 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Sunset Riders (USA) | both-rendered | 138 | 262 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Super Castlevania IV (USA) | both-rendered | 364 | 36 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Super E.D.F. (Japan) (En) | both-rendered | 110 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 120/last v=6.046 a=100.0000 |
+| Super E.D.F. (Japan) (En) (Switch Online) | both-rendered | 110 | 218 | 100.000 | 100.0000 | ours-never-rendered | null | 100.0000 | 120/last v=6.046 a=100.0000 |
+| Super Mario RPG - Legend of the Seven Stars (USA) | both-rendered | 31 | 351 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Super Mario World (USA) | both-rendered | 85 | 256 | 100.000 | 100.0000 | both-rendered | 100.000 | 100.0000 | 120/last v=100.000 a=100.0000 |
+| Super Metroid (Japan, USA) (En,Ja) | both-rendered | 19 | 149 | 100.000 | 99.9970 | both-rendered | 100.000 | 99.9970 | 120/last v=100.000 a=100.0000 |
+| Super Punch-Out!! (USA) | both-rendered | 7 | 237 | 100.000 | 99.7718 | both-rendered | 100.000 | 99.7718 | 120/last v=100.000 a=99.5401 |
+| Top Gear (USA) | both-rendered | 197 | 203 | 99.203 | 100.0000 | both-rendered | 99.203 | 100.0000 | 120/last v=100.000 a=100.0000 |
+
+### What moved
+
+* **Video: 18 contents recovered, none lost.** The 12 Secret of Mana / Seiken
+  Densetsu 2 contents, the 4 Earth Defense Force contents and the 2 Super E.D.F.
+  contents (16 of them the ones the brief named) all go from
+  `ours-never-rendered` to `both-rendered` at 100.000. Every row that was
+  100.000 before is still 100.000 - all five Jungle Book rows and every NHL row -
+  and the known sub-100 rows did not move at all (Donkey Kong Country 99.904,
+  Mega Man X2 89.458 without CX4 firmware, Top Gear 99.203).
+* **Audio: 19 contents up by more than a point, one down by 0.0011.** The
+  downward move is NHL 98 (USA) 70.6517 -> 70.6506. It is deterministic - two
+  runs of the fixed binary are byte-identical and two runs of the pre-fix binary
+  are byte-identical - and the stream really does change (316,426 of 1,705,632
+  bytes), so it is a rounding-level change inside a stream that sits ~29% away
+  from ares either way, not a matching stream that this broke.
+* **Everything else is byte-for-byte unchanged.** That includes the two
+  APU-heavy titles that never read the DMA registers: Chrono Trigger (USA) and
+  Star Ocean (Japan) produce identical instruction counts, identical cycle
+  counts, identical S-SMP RAM and a bit-identical f32 stream on both trees.
+
+### What this is not
+
+* The write-back is **modelled on ares** (`ares/sfc/cpu/dma.cpp`,
+  `CPU::Channel::dmaRun`), not on a hardware capture. No logic-analyser capture
+  of `A1Tx`/`DASx` across a transfer backs it; ares is the oracle for every
+  number above. The MiSTer RTL is the next reference if one is wanted.
+* `compatibility/accuracy-snes.jsonl` is deliberately untouched. The ledger
+  column above is the committed row and is often a different metric
+  (120/last against 400/first-both-rendered), which is why the before/after
+  columns are both re-measured rather than compared to the ledger alone.
+* NHL 97 audio is 97.9332, not 100: 8,835 samples (2.07%) still differ from ares
+  inside the 2.38 s upload seam. Quote it as "much closer", not as a match.
