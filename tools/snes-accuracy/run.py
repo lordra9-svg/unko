@@ -37,35 +37,28 @@ def input_env():
     if segments:
         env.update({'JOYPAD0_SEGMENTS':segments,'ARES_JOYPAD_SEGMENTS':segments})
     return env
-def frame_crop(size, region):
-    """Ours geometry and the ares crop used by the RGBA comparator.
+def canonical_crop(region):
+    """The one canonical comparison window, independent of frame geometry.
 
-    This mirrors the `diff-frame.py` flags chosen below: ares samples x0 + x*sx
-    and y0 + y, where hi-res output uses one ares column per ours column.
+    ares writes a fixed 564x242 (NTSC) or 564x288 (PAL) canvas. The comparable
+    frame rule reduces every unko frame -- 224 progressive, 240 overscan,
+    448/480 interlaced -- to the same 256x224 window and crops ares at
+    `diff-frame.py`'s coordinates. That is why this no longer depends on the
+    last frame's raw size: the per-frame geometry comes from
+    `ours.idxseq.index`, and a title may change shape between frames.
     """
-    if size % 4:
-        raise RuntimeError(f'frame size {size} is not RGBA8888')
-    pixels = size // 4
-    if pixels in (256 * 224, 256 * 240):
-        width = 256
-    elif pixels in (512 * 224, 512 * 240):
-        width = 512
-    else:
-        raise RuntimeError(f'unsupported frame geometry {size} bytes')
-    height = pixels // width
     if region == 'PAL':
         ares_height, x0, y0 = 288, 22, 29
     else:
-        ares_height, x0 = 242, 26
-        y0 = 1 if height == 240 else 9
+        ares_height, x0, y0 = 242, 26, 9
     return {
-        'ours_width': width,
-        'ours_height': height,
+        'ours_width': 256,
+        'ours_height': 224,
         'ares_width': 564,
         'ares_height': ares_height,
         'x0': x0,
         'y0': y0,
-        'sx': 1 if width == 512 else 2,
+        'sx': 2,
     }
 
 
@@ -170,15 +163,21 @@ def main(limit=None, frame_rule='last'):
                 decision=analyse_frames(
                     ours_idxseq,
                     os.path.join(ares_dir,'frame.raw.idxseq'),
-                    **frame_crop(size, region),
+                    **canonical_crop(region),
                 )
                 rec.update({
                     'frame_rule':decision['frame_rule'],
                     'selected_frame':decision['selected_frame'],
+                    'selected_geometry':decision['selected_geometry'],
+                    'selected_reduction':decision['selected_reduction'],
                     'co_rendered_frames':decision['co_rendered_frames'],
                     'content_class':decision['content_class'],
                     'ours_rendered_frames':decision['ours_rendered_frames'],
                     'ares_rendered_frames':decision['ares_rendered_frames'],
+                    'reduced_frames':decision['reduced_frames'],
+                    'unsupported_frames':decision['unsupported_frames'],
+                    'hires_frames':decision['hires_frames'],
+                    'geometry_unsupported_frames':decision['geometry_unsupported_frames'],
                 })
                 if decision['content_class']=='both-rendered':
                     rec.update({'video_pct':decision['video_pct'],'uniform':'no','video_metric':'index'})

@@ -532,6 +532,13 @@ impl Ppu {
         self.frame_interlace
     }
 
+    /// Which field the current frame writes: 0 for the even output rows, 1 for
+    /// the odd rows. Only the interlaced fields alternate; a progressive frame
+    /// leaves this at the value the counter last latched.
+    pub const fn frame_field(&self) -> u8 {
+        self.field as u8
+    }
+
     /// The RGBA8888 frame buffer for the current frame's geometry.
     pub fn frame_buffer(&self) -> &[u8] {
         &self.framebuffer[..self.frame_width() * self.frame_height() * 4]

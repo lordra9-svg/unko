@@ -38,23 +38,47 @@ the first frame at which neither side is uniform over exactly the pixels
 score-maximising.
 
 In this mode the row also carries `frame_rule`, `selected_frame`,
-`co_rendered_frames` and `content_class` (`both-rendered`, `no-content`,
-`ours-never-rendered`, `ares-never-rendered`, or `no-overlap`). Only
-`both-rendered` produces a score: `video_pct` is the native-colour index
-agreement at the selected frame (`video_metric: "index"`), never the RGBA
-agreement. The other classes record `video_pct: null`, so a blank-equal pair
-can never score 100.000.
+`selected_geometry`, `selected_reduction`, `co_rendered_frames`,
+`unsupported_frames` and `content_class` (`both-rendered`, `no-content`,
+`ours-never-rendered`, `ares-never-rendered`, `no-overlap`,
+`hires-unsupported` or `geometry-unsupported`). Only `both-rendered`
+produces a score: `video_pct` is the native-colour index agreement at the
+selected frame (`video_metric: "index"`), never the RGBA agreement. The other
+classes record `video_pct: null`, so a blank-equal pair can never score
+100.000.
 
 ```sh
 UNKO_ACC_FRAMES=400 python3 tools/snes-accuracy/run.py --frame-rule first-both-rendered
 ```
 
-Both sequence readers require a fixed per-frame geometry, the same assumption
-ares' `frame.raw.idxseq` makes. A title that toggles overscan, hi-res
-or interlace mid-run produces a variable-length unko stream and is recorded as an error
-(`... are not a whole number of WxH u16 frames`) rather than silently
-mis-parsed. Such rows need a per-frame geometry header before they can be
-scored with this rule.
+### Per-frame geometry and the canonical window
+
+ares writes a fixed 564x242 (NTSC) or 564x288 (PAL) canvas, but unko writes the
+frame's native geometry, and a title can switch it between frames. `snes-info`
+therefore writes `<IDXSEQ_OUT>.index` beside the raw stream: a version line,
+`# unko idxseq index v1`, then one `frame offset width height flags` line per
+frame. `flags` is a bit set: `0x01` hi-res (512-wide), `0x02` interlace,
+`0x04` overscan, `0x08` odd (second) field. The raw `IDXSEQ_OUT` stream is
+unchanged and stays byte-compatible with ares' `frame.raw.idxseq`; a reader
+that ignores the index falls back to the old fixed-stride interpretation and
+still refuses a stream whose size is not a whole number of frames.
+
+Every unko frame is reduced to the one canonical 256x224 window that
+`diff-frame.py` takes from ares at `x0=26, y0=9, sx=2` (NTSC):
+
+| unko frame | canonical reduction | what is discarded |
+| --- | --- | --- |
+| 256x224 progressive | used as-is | nothing |
+| 256x239/240 overscan | rows 9..232 | 9 top rows (border plus lines 1-8) and the bottom rows outside the window (lines 233-238 for a 239-line frame, 233-239 for 240); ares drops its 8-row vertical offset in overscan, so its canonical window starts at active line 9 |
+| 256x448 interlaced | the current field, every other row | the other field, which holds the previous frame's rows; it is not merged |
+| 256x480 interlaced overscan | the current field (240 rows), then rows 9..232 | the other field, plus the same 16 out-of-window rows |
+| 512-wide hi-res | not reduced | classified `hires-unsupported` and never scored |
+
+An unsupported frame is never silently dropped: the row records
+`unsupported_frames`, `hires_frames` and `geometry_unsupported_frames`. If a supported co-rendered frame
+exists, the first one is selected and the unsupported frames are reported
+alongside it. If none exists, `content_class` is `hires-unsupported` (or
+`geometry-unsupported`), never a score.
 
 Controller input is opt-in and is passed to both engines unchanged:
 
