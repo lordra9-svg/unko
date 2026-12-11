@@ -2015,7 +2015,7 @@ World 2 - Yoshi's Island (USA)`: ares 77-267 and 285+, unko never). EDF holds
 the display; Yoshi's Island is a GSU title and is not covered by any of the
 above. Their causes are separate and unnamed.
 
-### Secret of Mana: an SPC upload handshake stall, diagnosed, not fixed
+### Secret of Mana: an SPC upload handshake stall (cause corrected 2026-12-11)
 
 `Secret of Mana (USA)`: `PRESENT_STATE` shows `vram=5e509dc5` and
 `cgram=4d7705c5` unchanged for all 400 frames, and no `$2121`/`$2122` write ever
@@ -2051,15 +2051,32 @@ not stuck - it executes 1.62 M instructions and ends in the uploaded loader:
 
 An `SPC_TRACE` histogram of the last 2,000 S-SMP instructions is 249 passes of
 each of `$0CAF`, `$0CB1`, `$0279`, `$027C`, `$027E`: the loader echoes what it
-reads from `$F0+X`, the S-CPU waits for its own byte on `$2140`, and the two
-never agree, so both sides spin forever.
+reads from `$F0+X`, and the S-CPU waits for its own byte on `$2140`. Both sides
+spin, and that much is right - but it is not because they disagree.
 
-**Named defect:** the S-SMP loader's port echo does not reproduce the byte the
-S-CPU wrote to `$2140`, i.e. the S-SMP-side port read/write path used by this
-upload protocol (indexed `$F0+X` read, `X` incremented per pass) diverges from
-ares. It is not fixed here: the harness has no ares S-SMP trace hook, so the
-first port-level divergence was not localised further. 13 of the 73 contents are
-this one defect, so it is the largest remaining item.
+**Hypothesis, refuted 2026-12-11.** The claim below was that the S-SMP loader's
+port echo does not reproduce the byte the S-CPU wrote to `$2140` - an S-SMP-side
+port read/write divergence. Measured against the patched ares
+(`/var/home/Lordra/ai/refs/ares`, which carries `ARES_SPC_TRACE`,
+`ARES_PORT_ORDER_LOG` and `ARES_PC_TRACE`), it is wrong:
+
+| stream | agreement |
+| --- | --- |
+| complete port event stream, 100 frames | identical - 15,722 S-SMP writes and 16,027 S-CPU writes, same order, same values |
+| S-SMP instruction PCs | identical for 95,428 instructions, then one poll-cycle shift |
+| S-CPU instruction PCs | identical for 264,123 instructions; first difference is one extra `$00:0104` entry on ares' side at the NMI return |
+
+`MOV A,$F0+X` direct-page wrapping was ruled out by inspection: unko does
+`wrapping_add` in `u8` and applies the page afterwards, as the SPC700 does. The
+two-latch port model (`apu_ports` CPU to SMP, `cpu_ports` SMP to CPU, with the
+`$F1` bits 4/5 clears) matches ares'.
+
+**Actual stall.** The S-CPU polls a direct-page work-RAM semaphore at
+`7E:A29F` (`LDA $10 / AND #$80 / BEQ`) while the S-SMP sits in its idle `$F4`
+poll, and NMIs keep being serviced - 378 of 400 frames. So the open question is
+which handler writes `$10` and why unko reads it unsatisfied, with the NMI
+return as the only trace difference. 13 of the 73 contents are this family, and
+it is still the largest remaining item, now with a smaller search space.
 
 Remaining after this pass: Secret of Mana (13), Yoshi's Island (9), Earth
 Defense Force (4), and the pairs/singletons that belong to those two classes or
