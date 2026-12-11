@@ -20,9 +20,6 @@ ignore = [
     # instant is unmaintained (RUSTSEC-2024-0384). Unavoidable: only reachable
     # through ggrs 0.13.0's dependency tree.
     "RUSTSEC-2024-0384",
-    # paste is unmaintained (RUSTSEC-2024-0436). Only reachable through
-    # wgpu/metal on macOS; cannot be dropped until those crates move off it.
-    "RUSTSEC-2024-0436",
     # ttf-parser is unmaintained (RUSTSEC-2026-0192). Reachable through
     # egui 0.33.3 -> epaint -> ab_glyph; it clears only when egui moves off
     # ab_glyph (tracked with the remaining eframe bumps).
