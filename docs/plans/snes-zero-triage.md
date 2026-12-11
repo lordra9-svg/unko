@@ -2083,6 +2083,60 @@ Defense Force (4), and the pairs/singletons that belong to those two classes or
 to neither. `compatibility/accuracy-snes.jsonl` was not edited; the ledger still
 records these contents as below 100 and must not be rewritten from this note.
 
+## NMI rise/hold/clear corrected to ares; Secret of Mana is still not unblocked (2026-12-11)
+
+The SoM stall above left the NMI return as the only S-CPU trace difference. The
+ares NMI model was re-read from `sfc/cpu/irq.cpp` and compared line by line:
+
+* `nmiPoll` latches the `$4210` flag (`nmiLine`) on the vblank rise and arms
+  `nmiHold` for four clocks, regardless of `$4200` bit 7;
+* four clocks later `nmiHold.lower()` raises `nmiTransition`, which
+  `lastCycle` samples;
+* `rdnmi` clears the latch only when `nmiHold` is low, so a read inside the
+  hold reports 1 and leaves it set.
+
+unko consumed `nmi_hold` inside the rise slice (any access >= 4 clocks), so
+the hold never existed; it then delayed the CPU edge by an arbitrary
+`nmi_line_clock + 22` phase fudge, and cleared `$4210` unconditionally on
+every read. Commit `20f3ab0a` records the exact PPU rise clock, arms the hold at
+the rise, takes the edge once four clocks have elapsed, and gates the `$4210`
+clear on the hold being inactive. `nmi_hold_window_matches_ares_timing` fails
+before (the second `$4210` read inside the hold returns 0; the CPU edge lands
+at +22) and passes after.
+
+**It aligns to ares at the known divergence, but it does not unblock the
+title.** On Secret of Mana (USA) the NMI trigger moves from clock 8,168,988
+(dot 9) to 8,168,956 (dot 1), the `$4210` value at the trigger goes `00` ->
+`80`, and the S-CPU trace now services the NMI at the `7E:A2A3` boundary
+(`... A2A1, 000100`) as ares does, instead of executing `A2A3 -> A2A5` first.
+The 400-frame result is unchanged: `nmi_count=378`, `irq=378`,
+5,029,020 instructions, `nonzero_pixels=0`, and every SoM/SD2 content is still
+`ours-never-rendered` (`ours_rendered_frames=0`; Secret of Mana (USA)
+`ares_rendered_frames=375`). The semaphore writer at `7E:A29F` still never
+runs, so the NMI return was a correct-but-insufficient lead.
+
+12 local No-Intro archives match `Secret of Mana` / `Seiken Densetsu 2`; the
+earlier "Secret of Mana (13)" count includes one content not present in this
+set. All 12 at 400 frames, `UNKO_ACC_FRAME_RULE=first-both-rendered`: every row
+`ours-never-rendered`, `selected_frame=null`, `co_rendered_frames=0`,
+`video_pct=null`.
+
+Chrono Trigger (the `+22` fudge was originally tuned for it) and two other
+NMI-heavy controls were measured on the old tree (`main`, a9cf04ae; the
+`/var/tmp/som` build is a2da87de, docs-only diff) and the new tree:
+
+| title | old (400f) | new (400f) | ledger |
+| --- | --- | --- | --- |
+| Chrono Trigger (USA) | both-rendered, sel 143, co 210, 100.000 | both-rendered, sel 143, co 210, 100.000 | 120f, 100.000 |
+| Super Mario World (USA) | both-rendered, sel 85, co 256, 100.000 | both-rendered, sel 85, co 256, 100.000 | 120f, 100.000 |
+| Legend of Zelda, The - A Link to the Past (USA) | both-rendered, sel 82, co 271, 100.000 | both-rendered, sel 82, co 271, 100.000 | 120f, 100.000 |
+
+The removed `+22` phase does not move Chrono Trigger or the controls. The
+Jungle Book x4 and NHL x4 regression set (NHL 95/96/97 USA and `'97` Beta) is
+unchanged at 400 frames: all eight rows `both-rendered`, 100.000, with the same
+`selected_frame` and `co_rendered_frames` as the ledger.
+`compatibility/accuracy-snes.jsonl` was not edited.
+
 ## SNES DMA family-complete re-score: all 13 below-100 Jungle Book and NHL contents reach 100.000 (2026-12-11)
 
 The `381feaff` fix was first checked on a sample of four Jungle Book and three
