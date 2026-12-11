@@ -1155,6 +1155,13 @@ impl Snes {
     /// for the duration of the call so the system bus can borrow the rest of
     /// the machine.
     pub fn step(&mut self) -> u32 {
+        // A general-purpose DMA in progress admits no S-CPU bus activity until
+        // it completes. `run_dma` parks a transfer at a frame boundary so the
+        // frame can be presented; finish that tail before this step executes an
+        // instruction, and stay stalled if it crossed another boundary.
+        if self.dma_transfer.is_some() {
+            return self.run_dma_to_completion();
+        }
         self.live_pc = self.cpu.pc_address();
         {
             use std::sync::OnceLock;
@@ -2019,7 +2026,7 @@ impl Snes {
         }
         self.dma.arm = 0;
         self.dma.trigger_cycles = wait.max(1);
-        self.run_dma(0)
+        self.run_dma_to_completion()
     }
 
     /// Arm the pending transfer without starting it (`dma_edge_stage`), then
@@ -2038,7 +2045,36 @@ impl Snes {
 
     fn dma_edge_run(&mut self) -> u32 {
         self.dma.arm = 0;
-        self.run_dma(0)
+        self.run_dma_to_completion()
+    }
+
+    /// Run a general-purpose DMA through to its last byte.
+    ///
+    /// Invariant: **a general-purpose DMA in progress admits no S-CPU bus
+    /// activity until it completes.** On hardware the S-CPU is stalled for the
+    /// whole transfer, so an instruction whose bus access starts the transfer
+    /// must not complete its own writes while bytes are still pending.
+    /// `run_dma` parks a transfer at a frame boundary so the frame can be
+    /// presented; this helper resumes that tail before the caller's access is
+    /// serviced, so the park is only ever a suspension point *between* S-CPU
+    /// instructions, never inside one.
+    ///
+    /// HDMA does not use this path: it is a per-scanline transfer driven from
+    /// the line loop and its semantics are unchanged.
+    fn run_dma_to_completion(&mut self) -> u32 {
+        let mut cycles = self.run_dma(0);
+        // A transfer is at most 65,536 bytes (~1.5 NTSC frames), so it can
+        // cross at most two boundaries; the guard only keeps a corrupted
+        // transfer from spinning forever.
+        let mut guard = 0;
+        while self.dma_transfer.is_some() {
+            cycles = cycles.saturating_add(self.run_dma(0));
+            guard += 1;
+            if guard > 3 {
+                break;
+            }
+        }
+        cycles
     }
 
     /// Run the pending DMA/HDMA-transfer tail of an instruction.
@@ -5612,6 +5648,125 @@ mod tests {
         assert_eq!(system.ppu.cgram_word(1), 0x03E0);
     }
 
+    /// A `$2180` transfer longer than a frame must finish before the next
+    /// instruction's bus writes, exactly as on hardware.
+    ///
+    /// Jungle Book's boot code zeroes work RAM with two long `$2180` DMAs and
+    /// retargets `WMADD` between them (`$7E:2000`, then `$7F:0000`). When the
+    /// first transfer was parked at a frame boundary and the S-CPU was allowed
+    /// to run, the retarget landed mid-transfer: the remaining bytes went to
+    /// `$7E:0000-$046A`, zeroing direct page and stack, and the second transfer
+    /// started late, so the game returned from a subroutine to `$00:0000` and
+    /// never drew a frame.
+    #[test]
+    fn dma_across_a_frame_boundary_finishes_before_the_next_instruction() {
+        // `$2180` fixed-source memset of `$7E:2000..$7E:FFFE` with the ROM byte
+        // at `$00:BBDE` (zero). Every value is written with an 8-bit store so
+        // the program needs no register-width switch.
+        const SETUP: [u8; 57] = [
+            0xE2, 0x20, // SEP #$20 (8-bit accumulator)
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x83, 0x21, // STA $2183 (WMADD high = 0)
+            0xA9, 0x20, // LDA #$20
+            0x8D, 0x82, 0x21, // STA $2182 (WMADD mid = $20)
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x81, 0x21, // STA $2181 (WMADD = $2000)
+            0xA9, 0x08, // LDA #$08 (one byte, fixed source)
+            0x8D, 0x00, 0x43, // STA $4300
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x01, 0x43, // STA $4301 ($2180)
+            0xA9, 0xDE, // LDA #$DE
+            0x8D, 0x02, 0x43, // STA $4302
+            0xA9, 0xBB, // LDA #$BB
+            0x8D, 0x03, 0x43, // STA $4303
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x04, 0x43, // STA $4304 (bank 0)
+            0xA9, 0xFF, // LDA #$FF
+            0x8D, 0x05, 0x43, // STA $4305 (size = $DFFF)
+            0xA9, 0xDF, // LDA #$DF
+            0x8D, 0x06, 0x43, // STA $4306
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x0B, 0x42, // STA $420B (start)
+        ];
+        fn run_program(body: &[u8]) -> Snes {
+            let mut code = SETUP.to_vec();
+            code.extend_from_slice(body);
+            let mut system = Snes::new(cartridge(&code));
+            system.reset();
+            system.wram_mut()[..0x2000].fill(0xAA);
+            system.wram_mut()[0x1_0000..].fill(0xAA);
+            let mut steps = 0;
+            while !system.cpu.stp && steps < 100_000 {
+                system.step();
+                steps += 1;
+            }
+            assert!(system.cpu.stp, "program did not reach STP");
+            assert!(
+                system.dma_transfer.is_none(),
+                "a general-purpose DMA is still pending after STP"
+            );
+            assert!(
+                system.ppu.debug_frame > 0,
+                "the transfer did not cross a frame boundary (the test no longer exercises the park)"
+            );
+            system
+        }
+
+        // The transfer runs inside the instruction that follows `$420B`, so it
+        // is complete before the next step: WMADD advanced by exactly the
+        // transfer length ($2000 + $DFFF) and the whole range was written.
+        let system = run_program(&[
+            0xA9, 0x00, // LDA #$00
+            0xDB, // STP
+        ]);
+        assert_eq!(
+            system.wram_port, 0xFFFF,
+            "WMADD did not advance by the transfer length"
+        );
+        assert!(
+            system.wram()[0x2000..0xFFFF].iter().all(|&byte| byte == 0),
+            "the transfer did not fill $7E:2000-$7E:FFFE"
+        );
+        assert!(
+            system.wram()[..0x2000].iter().all(|&byte| byte == 0xAA),
+            "$7E:0000-$1FFF was written by a transfer that had already finished"
+        );
+
+        // Now the Jungle Book shape: the port write is the instruction the
+        // transfer starts in, so it must wait for the last byte. Under the old
+        // park/resume it landed mid-transfer and the tail went to `$7E:010B`,
+        // zeroing direct page and stack.
+        let system = run_program(&[
+            0x8D, 0x82, 0x21, // STA $2182 (mid := 1; must wait for the transfer)
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x82, 0x21, // STA $2182 (mid := 0)
+            0x8D, 0x81, 0x21, // STA $2181 (low := 0)
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x83, 0x21, // STA $2183 (WMADD = $10000)
+            0xA9, 0x00, // LDA #$00
+            0x8D, 0x05, 0x43, // STA $4305 (size = 0, i.e. 65,536)
+            0x8D, 0x06, 0x43, // STA $4306
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x0B, 0x42, // STA $420B (second transfer)
+            0xDB, // STP
+        ]);
+        assert!(
+            system.wram()[..0x2000].iter().all(|&byte| byte == 0xAA),
+            "the retarget write landed in the middle of the first transfer"
+        );
+        assert!(
+            system.wram()[0x2000..0xFFFF].iter().all(|&byte| byte == 0),
+            "the first transfer did not fill $7E:2000-$7E:FFFE"
+        );
+        assert!(
+            system.wram()[0x1_0000..].iter().all(|&byte| byte == 0),
+            "the second transfer did not fill $7F:0000-$7F:FFFF"
+        );
+        assert_eq!(
+            system.wram_port, 0,
+            "the two transfers did not write exactly their own ranges"
+        );
+    }
     #[test]
     fn header_type_is_exposed() {
         let cartridge = cartridge(&[0xDB]);
