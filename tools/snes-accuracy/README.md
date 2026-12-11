@@ -80,6 +80,16 @@ exists, the first one is selected and the unsupported frames are reported
 alongside it. If none exists, `content_class` is `hires-unsupported` (or
 `geometry-unsupported`), never a score.
 
+The RGBA path (`--frame-rule last`) compares the whole captured frame, so the
+crop depends on the frame height; `frame_crop.py` holds that table. ares starts
+its 240-line field 9 rows above its 224-line picture, so a 240-row frame is
+compared against ares rows 0..239 (NTSC) or 20..259 (PAL) — the progressive
+9 / 29 minus 9, not the progressive offset itself, and not row 1, which is what
+the runner used before 2026-12-10 and why the ledger's overscan rows were
+compared one row off (nine in PAL). It is the same alignment as the canonical
+window: progressive row 0 and overscan row 9 both land on ares row 9 (NTSC) /
+29 (PAL).
+
 Controller input is opt-in and is passed to both engines unchanged:
 
 ```sh

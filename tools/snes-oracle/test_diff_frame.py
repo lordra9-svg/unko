@@ -6,6 +6,7 @@ the default NTSC one (ares 564x242, visible 256x224 at 26,9, horizontal scale
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -147,6 +148,105 @@ class QuantizeTests(unittest.TestCase):
         self.assertIn("quantized:   top 5 bits per channel", out)
         self.assertIn("exact:       57344 (100.000%)", out)
         self.assertIn("uniform:     equal", out)
+
+
+OVERSCAN_H = 240
+# ares writes a fixed 564x242 (NTSC) dump and puts the 240-line overscan field
+# at the top of it, so the crop for a full 240-row comparison starts at row 0.
+OVERSCAN_ARES_Y0 = 0
+
+
+def write_overscan_pair(directory, pattern, top=0, height=OVERSCAN_H,
+                        ares_top=OVERSCAN_ARES_Y0):
+    """Write an overscan pair: our rows `top..top+height-1` against an ares dump.
+
+    The ares dump is the same 564x242 canvas as the progressive fixture, but the
+    240-line field occupies rows `ares_top..ares_top+239` (border below), which
+    is where ares puts it. `top` lets a test hand the comparator the canonical
+    224-row window (our rows 9..232) instead of the whole field.
+    """
+    ours = os.path.join(directory, "ours.raw")
+    ares = os.path.join(directory, "ares.raw")
+    write_frame(ours, OURS_W, height, lambda x, y: pattern(x, top + y))
+
+    def ares_pixel(x, y):
+        field_y = y - ares_top
+        if X0 <= x < X0 + OURS_W * SX and 0 <= field_y < OVERSCAN_H:
+            return pattern((x - X0) // SX, field_y)
+        return (0xFF, 0x00, 0xFF, 0xFF)  # border ares leaves around the field
+
+    write_frame(ares, ARES_W, ARES_H, ares_pixel)
+    return ours, ares
+
+
+def exact_pct(stdout):
+    match = re.search(r"exact:\s+\d+\s+\(([0-9.]+)%\)", stdout)
+    return float(match.group(1)) if match else None
+
+
+class OverscanOffsetTests(unittest.TestCase):
+    """A 240-line frame is aligned at ares row 0, not at the progressive row 9.
+
+    The four overscan titles in the ledger were scored with ares row 1, which
+    shifts every compared row by one; Pagemaster (USA) read 65.542% and Rampart
+    (USA) 39.777% for that reason alone.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.directory = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    @staticmethod
+    def pattern(x, y):
+        return ((x * 3) % 256, (y * 5) % 256, (x + y * 7) % 256, 0xFF)
+
+    def test_full_overscan_frame_is_exact_at_row_zero(self):
+        ours, ares = write_overscan_pair(self.directory, self.pattern)
+        code, out = run(ours, ares, "--ours-h", str(OVERSCAN_H),
+                        "--y0", str(OVERSCAN_ARES_Y0))
+        self.assertEqual(code, 0)
+        self.assertIn("exact:       61440 (100.000%)", out)
+
+    def test_old_row_one_offset_is_materially_worse(self):
+        # The value run.py used before 2026-12-10. Every row is off by one, so
+        # only a frame that is mostly blank could score well here.
+        ours, ares = write_overscan_pair(self.directory, self.pattern)
+        code, out = run(ours, ares, "--ours-h", str(OVERSCAN_H), "--y0", "1")
+        self.assertEqual(code, 1)
+        self.assertLess(exact_pct(out), 50.0)
+
+    def test_canonical_window_is_exact_at_row_nine(self):
+        # The canonical 224-row window of a 240-line frame (our rows 9..232)
+        # against the same dump: the same alignment, at ares row 9. This is the
+        # measurement the geometry branch reported as y0=9 -> 100.000%.
+        ours, ares = write_overscan_pair(self.directory, self.pattern, top=9,
+                                         height=224)
+        code, out = run(ours, ares, "--y0", "9")
+        self.assertEqual(code, 0)
+        self.assertIn("exact:       57344 (100.000%)", out)
+
+    def test_canonical_window_is_materially_worse_at_row_one(self):
+        ours, ares = write_overscan_pair(self.directory, self.pattern, top=9,
+                                         height=224)
+        code, out = run(ours, ares, "--y0", "1")
+        self.assertEqual(code, 1)
+        self.assertLess(exact_pct(out), 50.0)
+
+    def test_crop_past_the_dump_is_a_named_error(self):
+        # y0=9 with a 240-row frame reads rows 9..248 of a 242-row dump. That is
+        # a geometry mistake, so it must not surface as an IndexError.
+        ours, ares = write_overscan_pair(self.directory, self.pattern)
+        process = subprocess.run(
+            [sys.executable, DIFF, ours, ares, "--ours-h", str(OVERSCAN_H),
+             "--y0", "9"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("crop does not fit", process.stderr)
+        self.assertNotIn("Traceback", process.stderr)
 
 
 if __name__ == "__main__":
