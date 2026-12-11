@@ -91,6 +91,38 @@ IPL=.../ipl.rom tools/snes-oracle/ours-capture.sh ROM.sfc 600 /tmp/ours-cap
 ares' internal frame counter starts two vblanks later than ours, so capture
 ares at `N` and ours at `N - 2` (or compare a static screen).
 
+### What a finished capture looks like
+
+`ares-capture.sh` waits for the patched build's own `_Exit(0)`; for a build
+that does not exit it waits for the *exact* byte size of a complete index
+stream, never for the size to merely stop changing. When either signal says the
+run is over, `ares_capture.py` checks the directory and the script exits non-zero
+rather than hand back a short stream:
+
+| file | complete shape |
+| --- | --- |
+| `trace.txt` | header `frames N` with N equal to the request, then N `frame i ...` lines numbered 0..N-1 |
+| `frame.raw` | RGBA8 over the captured window: a positive multiple of 4 bytes |
+| `frame.raw.idx` | the last frame's u16 indices: `frame.raw` size / 2 bytes |
+| `frame.raw.idxseq` | all frames' u16 indices: `frame.raw` size / 2 × N bytes |
+
+A truncated `frame.raw.idxseq` is a different capture of the same ROM at the
+same frame count, so it is rejected instead of scored. The script also deletes
+every artifact it writes (`.idx`, `.idxseq`, `.rawidx`, audio) before it starts,
+so a file left by an earlier run in the same directory cannot be mistaken for
+this run's output.
+
+### Pin the region
+
+Callers that compare canvases must pin `ARES_REGION` (the SNES accuracy
+runner does, from the cartridge header). Ares otherwise asks the mia database,
+which has no entry for homebrew, betas, protos and unlicensed images. For a
+given ROM and frame count the region can change the picture completely: Ardy
+Lightfoot (Japan) at 400 frames is blank at NTSC and paints the game's "THIS
+GAME PACK IS NOT DESIGNED FOR YOUR SUPER FAMICOM" screen from frame 9 at PAL.
+Same script, same ROM, same frame count, two different captures.
+
+
 ## MSU1 fixtures
 
 `gen-msu1-rom.py` builds a first-party LoROM that exercises the MSU1 window:
