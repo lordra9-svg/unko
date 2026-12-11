@@ -5,6 +5,20 @@ Default geometry is NTSC non-hires: ares renders 564x242 and contains the
 256x224 visible frame at (26, 9) with horizontal scale 2 (each of our pixels is
 two ares columns). Override with --x0/--y0/--sx if a demo uses another mode.
 
+Overscan frames are 256x240, and ares starts its 240-line field 9 rows above
+where it puts the 224-line picture (it drops the 8-row vertical offset and our
+240-row frame begins with its own top-border row). The vertical offset for a
+full 240-row comparison is therefore 0 in NTSC and 20 in PAL - the progressive
+9 / 29 minus 9 - and not the 1 an earlier runner used, which shifted every
+NTSC row by one and every PAL row by nine. Measured 2026-12-10: Pagemaster
+(USA) and Rampart (USA) at 400 frames score 100.000% at row 0 and 65.542% /
+39.777% at row 1 (the ledger's old values); Pagemaster (Europe) at 120 PAL
+scores 100.000% at row 20 and 89.453% at 29 (its old value). Row 9 is out of
+range for a 240-row crop of a 242-row dump. The canonical 224-row window is the
+same alignment: our rows 9..232 against ares row 9 (NTSC) or 29 (PAL). --y0 is
+validated against --ares-h so a crop that does not fit is an error, not an
+IndexError.
+
 The final `uniform:` line classifies the compared region as `equal` (both
 sides blank with the same colour), `differing` (both blank, different
 colours), `mixed` (one blank, one rendering) or `no`. The raw `exact`
@@ -50,6 +64,20 @@ def main() -> int:
         sys.exit(f"{args.ours}: {len(ours)} bytes, need {need_o}")
     if len(ares) < need_a:
         sys.exit(f"{args.ares}: {len(ares)} bytes, need {need_a}")
+    # The crop is read as ares[(y0 + y) * ares_w + x0 + x * sx]. A window that
+    # runs off the dump means the geometry, not the emulation, is wrong -- fail
+    # with that instead of an IndexError from the pixel loop.
+    if args.y0 + args.ours_h > args.ares_h:
+        sys.exit(
+            f"crop does not fit: y0 {args.y0} + {args.ours_h} rows exceeds the "
+            f"{args.ares_h}-row ares frame (a 240-row overscan frame starts at "
+            f"ares row 0 / 20, not at the 224-row offset 9 / 29)"
+        )
+    if args.x0 + (args.ours_w - 1) * args.sx >= args.ares_w:
+        sys.exit(
+            f"crop does not fit: x0 {args.x0} + {args.ours_w} x {args.sx} "
+            f"columns exceeds the {args.ares_w}-column ares frame"
+        )
 
     exact = 0
     total = 0

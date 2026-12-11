@@ -1,6 +1,7 @@
 import json, os, shutil, subprocess, sys, tempfile, zipfile, hashlib, time, re, glob
 
 from comparable_frame import analyse as analyse_frames
+from frame_crop import frame_crop_args
 from frame_metric import parse_uniform, video_fields
 from region import check_capture_canvas, region_for_country
 ROOT=os.getcwd()
@@ -186,28 +187,12 @@ def main(limit=None, frame_rule='last'):
                     # blank-equal or one-side-blank window.
                     rec.update({'video_pct':None,'uniform':'excluded','video_metric':'index'})
             else:
-                if region=='PAL':
-                    if size==256*224*4:
-                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ares-h','288','--x0','22','--y0','29']
-                    elif size==256*240*4:
-                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-h','240','--ares-h','288','--x0','22','--y0','29']
-                    elif size==512*224*4:
-                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--sx','1','--ares-h','288','--x0','22','--y0','29']
-                    elif size==512*240*4:
-                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--ours-h','240','--sx','1','--ares-h','288','--x0','22','--y0','29']
-                    else:
-                        raise RuntimeError(f'unsupported frame geometry {size} bytes')
-                else:
-                    if size==256*224*4:
-                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame]
-                    elif size==256*240*4:
-                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-h','240','--ares-h','242','--y0','1']
-                    elif size==512*224*4:
-                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--sx','1']
-                    elif size==512*240*4:
-                        fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame,'--ours-w','512','--ours-h','240','--ares-h','242','--y0','1','--sx','1']
-                    else:
-                        raise RuntimeError(f'unsupported frame geometry {size} bytes')
+                # One crop table for every geometry (frame_crop.py). A 240-row
+                # frame is compared against ares row 0 (NTSC) / 20 (PAL), not the
+                # progressive 9 / 29 and not the 1 this runner used before
+                # 2026-12-10: ares puts the overscan field at the top of its dump,
+                # so row 1 shifted every compared row by one and row 9 does not fit.
+                fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame]+frame_crop_args(region,size)
                 f=subprocess.run(fcmd,capture_output=True,text=True)
                 video=parse_pct(f.stdout,r'exact:\s+\d+\s+\(([0-9.]+)%\)')
                 if video is None: raise RuntimeError('frame diff: '+(f.stdout+f.stderr).strip()[:250])
