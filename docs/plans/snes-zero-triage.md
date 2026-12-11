@@ -2065,3 +2065,109 @@ Remaining after this pass: Secret of Mana (13), Yoshi's Island (9), Earth
 Defense Force (4), and the pairs/singletons that belong to those two classes or
 to neither. `compatibility/accuracy-snes.jsonl` was not edited; the ledger still
 records these contents as below 100 and must not be rewritten from this note.
+
+## SNES DMA family-complete re-score: all 13 below-100 Jungle Book and NHL contents reach 100.000 (2026-12-11)
+
+The `381feaff` fix was first checked on a sample of four Jungle Book and three
+NHL contents. This pass re-measured every below-100 content in those two
+families at 400 frames with `UNKO_ACC_FRAME_RULE=first-both-rendered`, through
+the repaired harness (`b90c59be`: exact-size capture, every artefact cleared,
+`ares_capture.py` validation). The preceding section left the ledger
+untouched; this pass applies the scores for the contents it measured. The
+requested 4 + 8 list is family-complete.
+`NHL '97 (USA) (Beta)` was also below 100 in the ledger (0.000), so it was
+measured and re-scored as a thirteenth content.
+
+Every content is `both-rendered` at the first co-rendered frame and scores
+**100.000%** on the native index stream. No row had to be marked as a blank,
+so none was rewritten to `uniform: excluded`.
+
+| content | region | selected frame | co-rendered | ours rendered | ares rendered | video | audio |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Jungle Book, The (Japan) (En) | NTSC | 50 | 350 | 352 | 350 | 100.000 | 100.000 |
+| Jungle Book, The (USA) | NTSC | 51 | 349 | 351 | 349 | 100.000 | 100.000 |
+| Jungle Book, The (USA) (Beta) | NTSC | 51 | 349 | 351 | 349 | 100.000 | 100.000 |
+| Jungle Book, The (World) (Disney Classic Games) | NTSC | 46 | 354 | 356 | 354 | 100.000 | 100.000 |
+| NHL '97 (USA) (Beta) | NTSC | 113 | 287 | 290 | 287 | 100.000 | 69.632 |
+| NHL 95 (Europe) | PAL | 94 | 306 | 307 | 306 | 100.000 | 73.887 |
+| NHL 95 (USA) | NTSC | 111 | 289 | 292 | 289 | 100.000 | 67.840 |
+| NHL 96 (Europe) | PAL | 95 | 305 | 306 | 305 | 100.000 | 75.310 |
+| NHL 96 (USA) | NTSC | 113 | 287 | 290 | 287 | 100.000 | 69.636 |
+| NHL 97 (Europe) | PAL | 95 | 305 | 306 | 305 | 100.000 | 75.310 |
+| NHL 97 (Europe) (Rev 1) | PAL | 95 | 305 | 306 | 305 | 100.000 | 75.310 |
+| NHL 97 (USA) | NTSC | 113 | 287 | 290 | 287 | 100.000 | 69.632 |
+| NHL 97 (USA) (Rev 1) | NTSC | 113 | 287 | 290 | 287 | 100.000 | 69.632 |
+
+The pre-fix state was re-measured on the fix parent `3fa22f0b`, not taken from
+the sample: Jungle Book (USA), Jungle Book (World) (Disney Classic Games),
+NHL 95 (Europe) and NHL 95 (USA) are all `ours-never-rendered` there (ares
+renders 349, 354, 306 and 289 frames respectively; unko renders 0), and all
+four are 100.000 post-fix. That is the causal link to `381feaff`.
+
+Two measurement facts are recorded rather than absorbed:
+
+- **Frame budget.** Eight rows were 120-frame rows and now carry a 400-frame
+  score: Jungle Book (Japan), (USA) (Beta), (World) (Disney Classic Games);
+  `NHL '97 (USA) (Beta)`; and NHL 95/96/97 (Europe) plus 97 (Europe) (Rev 1).
+  The four NHL USA rows and Jungle Book (USA) were already at 400 frames.
+- **Audio.** `audio_pct` is a whole-run S-DSP comparison. The eight rows that
+  moved to 400 frames lose their 120-frame 100.000 audio score (NHL is
+  69.6-75.3 at 400 frames; Jungle Book remains 100.000). Of the five rows
+  already at 400 frames, Jungle Book (USA) stays at 100.000 and the four NHL
+  USA rows move by 1.8-2.0 points on re-capture. This is not part of the video
+  recovery claim.
+
+### Controls
+
+Four controls were captured with the same rule. Each was also captured on the
+pre-fix parent `3fa22f0b`, so a difference is attributable to the DMA change
+rather than to the metric:
+
+| control | pre-fix | post-fix | old ledger row |
+| --- | ---: | ---: | ---: |
+| Super Mario World (USA) | 100.000 | 100.000 | 100.000 (120 frames) |
+| Pocky & Rocky (USA) | 100.000 | 100.000 | 0.893 (400 frames) |
+| Donkey Kong Country (USA) | 99.904 | 99.904 | 100.000 (120 frames) |
+| Super Metroid (Japan, USA) (En,Ja) | 100.000 | 100.000 | 100.000 (120 frames) |
+
+The pre/post pairs are identical to the printed precision (Donkey Kong Country
+is 99.90408761160714 in both), so the fix moves no control. Pocky & Rocky's
+committed 0.893 and Donkey Kong Country's 100.000 are last-frame-RGBA rows;
+under the first-both-rendered index rule they are 100.000 and 99.904 even
+before the fix. Their rows were left untouched: they are controls, and
+re-scoring a metric change is a separate pass. Donkey Kong Country also shows
+50 hi-res frames (`hires_frames: 50`), which are reported and never scored.
+
+Those two were chosen because they stress DMA: Donkey Kong Country streams
+tile and background data into VRAM with general-purpose DMA, the path
+`381feaff` changes, and Super Metroid uses per-room DMA uploads alongside
+continuous HDMA, so it exercises the untouched HDMA path beside the fixed one.
+
+### One sample claim that does not reproduce
+
+The sample table above records `Jungle Book, The (Europe)` as
+`unko never renders` before the fix. That is not reproducible on the fix
+parent: with the same 400-frame first-both-rendered rule, Europe is
+`both-rendered` at frame 43 with 308 co-rendered frames and scores 100.000
+both before and after the fix. Its ledger row was already 100.000 at 120
+frames and was not re-scored. The sample also did not include Jungle Book
+(World) (Disney Classic Games), the fourth below-100 Jungle Book content;
+this pass measures it, and it is 100.000.
+
+### Ledger and counts
+
+Thirteen rows changed in `compatibility/accuracy-snes.jsonl`, in place:
+measurement fields and `tested: 2026-12-11`, identity (`sha256`, `title`)
+unchanged. `git diff --numstat` is 13 insertions and 13 deletions, and no
+other row moved.
+
+| count, from the file | before | after |
+| --- | ---: | ---: |
+| below-100 rows, scored | 335 | 322 |
+| below-100 unique contents, scored | 329 | 316 |
+| below-100 rows, counting the five `uniform: excluded` blanks | 340 | 327 |
+| below-100 unique contents, counting those five blanks | 334 | 321 |
+
+The 13 recovered contents are unique, so each count falls by exactly 13. The
+five `uniform: excluded` blanks are unchanged. All selected frames are
+256x224 progressive with `reduced_frames: 0`; no content changed geometry.
