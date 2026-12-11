@@ -11,6 +11,7 @@ mod osv;
 mod package;
 mod platform;
 mod repair;
+mod review;
 mod snes_scan;
 
 use std::process::ExitCode;
@@ -21,6 +22,7 @@ fn usage() -> &'static str {
   xtask compat-scan --system ID --core nes|fds|snes|n64|none (--input DIR | --list FILE) --out FILE
   xtask license-audit
   xtask osv-audit
+  xtask review [--fast] [--mutants <crate>]
   xtask repair-vs <source-dir> [-o <output-dir>] [--all]
   xtask package --platform linux|windows|macos --arch <arch> [--out DIR]
                 [--target-dir DIR] [--version VERSION]
@@ -49,6 +51,7 @@ fn main() -> ExitCode {
         },
         "license-audit" => license::run(rest),
         "osv-audit" => osv::run(rest),
+        "review" => review::run(rest),
         "repair-vs" => repair::run(rest),
         "package" => package::run(rest),
         "pgo" => platform::pgo(rest),

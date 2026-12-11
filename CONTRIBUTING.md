@@ -66,6 +66,95 @@ is expected to pass as written. CI lints only the `.md` files a change touches
 `.github/workflows/ci.yml`); the full-tree run above is the belt-and-braces
 check.
 
+## Local review
+
+`xtask review` runs the deterministic half of a pull-request review over the
+whole tree, the things a reviewer would otherwise ask for by hand. It prints
+one line per tool and exits non-zero if any of them reports a finding:
+
+```sh
+cargo run -p xtask -- review          # everything
+cargo run -p xtask -- review --fast   # skip semgrep and mutation testing
+cargo run -p xtask -- review --mutants crates/unko-nes/src/clock.rs  # + mutation testing
+```
+
+Each tool runs on its own, so one missing binary does not hide the others. A
+tool that is not installed is reported as `skipped (not installed)`; that is
+not a pass, and CI installs every one of them, so a local skip means CI is
+stricter than this run. The `Review stack` step of the `check` job in
+`.github/workflows/ci.yml` runs exactly this command, with the tools installed
+at the versions the configs were measured against.
+
+| tool | what it covers | what it cannot see |
+|---|---|---|
+| `cargo fmt --check` | layout | whether the code is right |
+| `clippy -D warnings` | suspicious Rust, wrong-by-default APIs | intent, and it stops at what a lint knows |
+| `cargo-deny` | duplicate, banned, GPL or unknown-licence crates | a licence text that changed in a patch release |
+| `cargo-audit --deny unmaintained` | RustSec advisories, including unmaintained crates | a vulnerability with no advisory yet |
+| `markdownlint` | prose structure, broken headings, table style | whether the prose is true |
+| `actionlint` | workflow YAML, expression syntax, shellcheck inside `run:` | whether the workflow does what the commit says |
+| `typos` | misspellings in code, comments and docs | a wrong word that is spelled correctly |
+| `shellcheck` | the capture scripts under `tools/` | quoting bugs that only show at runtime with real data |
+| `semgrep` | the project rules in `.semgrep.yml` | anything outside those patterns |
+| `ruff` | Python defects in `tools/` (see the config) | type errors; there is no type checker here |
+| `cargo-mutants` | tests that pass with the code broken | behaviour that no test exercises at all |
+
+None of this replaces reading the diff. The stack knows nothing about the
+accuracy ledgers, the ares provenance rules, or whether a divergence note is
+still true; those are the reviewer's job, and `AGENTS.md` says where.
+
+### Configuration, and why it looks like this
+
+Every config here was written after measuring the corpus, not before:
+
+- `_typos.toml` holds the project vocabulary (console, mapper and chip
+  mnemonics, board names, the emulators we compare against) plus a small
+  exclude list for paths that are data rather than prose:
+  `compatibility/*.json(l)` are keyed by game titles copied from the DATs, and
+  `licenses/` must stay byte-identical to upstream. Both are counted in the
+  file. Add a word only after the tool reports it.
+- `ruff.toml` scopes ruff to `tools/`. The select list is the defect-shaped
+  rule families; ruff's own defaults add 541 findings of style churn
+  (percent-formatting, shebang bits, `open()` without `with`). The ignore list
+  is the part of the defect families this corpus already trips, with the
+  measured count next to each code. It is a backlog: delete a line when its
+  count reaches zero, and put a measurement in before adding one.
+- `.semgrep.yml` is a local rule file rather than a registry pack. `p/rust`
+  has no ERROR or WARNING rules at all (only INFO audits for `temp_dir`,
+  `env::args`, `unsafe` and `current_exe`, which this tree uses on purpose),
+  and `p/python` at ERROR/WARNING reports 34 findings in `tools/`, all of them
+  sha1/md5 for ROM hashes and subprocess calls with a path from argv. A rule
+  set that is silent, or that has to be excluded everywhere, is not worth
+  running, so the file holds four project rules instead: `dbg!`,
+  `todo!`/`unimplemented!`, `shell=True`, and `eval`/`exec`. They are also
+  offline and version-controlled, which a registry pack is not.
+
+`.markdownlint.json` and `.markdownlintignore` are described under "Markdown
+style" above; the ratchet rule there applies to the ignore lists in this
+section too.
+
+### Mutation testing
+
+`--mutants` runs [cargo-mutants](https://mutants.rs) and reports the mutants
+the tests did not kill. It is off by default and it refuses a crate name
+unless `--all` is given, because it is slow: it rebuilds and re-tests once per
+mutant. Measured on this tree, unko-nes has 30,755 mutants, and merely
+enumerating them takes 44 seconds, so a whole-crate run is an overnight job
+rather than a review step. Point it at the file you changed:
+
+```sh
+cargo run -p xtask -- review --fast --mutants crates/unko-nes/src/clock.rs
+```
+
+The refusal is the point: a flag that silently takes hours gets deleted by the
+first person it inconveniences. `--all` is there for the deliberate run, not
+for the default one.
+
+It is worth the wait when the change is mostly test code. A test that asserts
+nothing, or that only exercises the happy path, still passes when the code
+under it is deliberately broken, which is the one defect no other check here
+can see: clippy and the test suite are both green in that case.
+
 ## Accuracy workflow
 
 1. Pick a failure from `docs/accuracy-divergences.md`.

@@ -33,6 +33,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Before opening a pull request, run the review stack over the whole tree:
+
+```sh
+cargo run -p xtask -- review          # fmt, clippy, deny, audit, markdownlint,
+                                      # actionlint, typos, shellcheck, semgrep, ruff
+cargo run -p xtask -- review --fast   # the same without semgrep
+```
+
 CI also enforces:
 
 ```sh
