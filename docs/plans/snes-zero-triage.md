@@ -2242,3 +2242,137 @@ other row moved.
 The 13 recovered contents are unique, so each count falls by exactly 13. The
 five `uniform: excluded` blanks are unchanged. All selected frames are
 256x224 progressive with `reduced_frames: 0`; no content changed geometry.
+
+## SNES: HiROM save RAM at `$20-$3F/$A0-$BF:$6000-$7FFF` was unreachable (2026-12-11)
+
+### Defect
+
+`SnesBus::read` handled banks `$00-$3F/$80-$BF` in two blocks. Below
+`$6000` it decoded WRAM and I/O; for `$6000-$7FFF` it returned `mdr`
+(open bus). `SnesBus::write` dropped the store at the same point. The
+cartridge was only consulted for `offset >= $8000` (and for banks outside
+the window), so the HiROM save-RAM window never reached `cart.read` or
+`cart.write`, even though `raw_map` already mapped
+`$20-$3F/$A0-$BF:$6000-$7FFF` to `Sram(offset & 0x1FFF)`. A blank 8 KiB
+SRAM therefore read back as open bus instead of `$FF`.
+
+### Evidence
+
+The first S-CPU divergence against ares was instruction 196,738 (frame
+~16.4), PC `$7E:ADB4`: unko `A=$3030` (the last operand byte `$30`
+twice, i.e. open bus), ares `A=$FFFF` (blank SRAM). The preceding code is
+identical in both cores:
+
+    LDA $30:6001
+    EOR $30:6401
+    EOR $30:6801
+    EOR $30:6C01
+
+`snes-info` confirms this is a bus problem, not a header problem: HiROM
+`0x21`, cartridge type `0x02`, 8192-byte SRAM, checksum matches. With a
+temporary bus probe, the eight touched addresses
+(`$30:600{1,2}`, `$30:640{1,2}`, `$30:680{1,2}`, `$30:6C0{1,2}`) returned
+the last operand byte `$30` before the fix (yielding `A=$3030`) and `$FF`
+after it. After the fix
+`PC_WATCH=ADB4` reports `A=FFFF`, matching ares, and a PC trace from
+frame 15 to 19 (about 34k instructions) matches ares with no divergence in
+PC or registers.
+
+`BWRAM_OUT` at frames 2, 4, 8, 12, 16, 20, 30 and 400 contained zero
+non-`$FF` bytes both before and after the fix. The boot path only reads
+the window: the probe logged eight reads and zero writes through frame 30,
+so the untouched SRAM dump is consistent with reads being open bus, not
+with a write path alone. Writes are now routed to `cart.write` and are
+covered by the new unit test.
+
+### Why the tests missed it
+
+The only save-RAM bus test was LoROM:
+`obc1_maps_its_ram_and_register_indirection` reads `$70:6000`. Bank
+`$70` is outside the short-circuit, so it already reached the cartridge.
+No test read or wrote the HiROM `$20-$3F/$A0-$BF:$6000-$7FFF` window.
+
+### Fix
+
+Commit `c03aef6a`. In both `read` and `write`, when
+`bank & 0x20 != 0` and `offset < $8000`, the address is handed to
+`cart.read` / `cart.write`; a cartridge that maps nothing there still
+falls back to `mdr` or a dropped store. `raw_map` maps the same-bit
+HiROM banks to SRAM and LoROM banks in the same range to nothing, so LoROM
+behaviour is unchanged by construction. BS-X, SA-1, S-DD1, CX4, SPC7110,
+OBC1, GSU, Sufami Turbo and the other coprocessor windows still intercept
+first.
+
+New tests:
+
+| test | before | after |
+| --- | --- | --- |
+| `hirom_sram_window_reaches_the_cartridge` | FAILED at `$30:6001`: left 0, right 255 | pass |
+| `hirom_without_sram_and_lorom_sram_windows_are_unchanged` | pass | pass |
+
+The first test covers `$30`, `$37`, `$A0` and `$A7`, the
+`offset & 0x1FFF` fold (`$6000` is SRAM, `$8000` is ROM), and the
+backing `cart.sram` bytes. The second keeps a no-SRAM HiROM cart on
+`mdr` and the LoROM `$70:6000` path unchanged.
+
+### Regression set
+
+Thirty contents at 400 frames with `first-both-rendered`, measured on the
+fix tree and on the pre-fix parent `2ee2afbb` in parallel. All 30 rows
+returned `ok`; **no field differs between the two trees, and no content
+moved up or down**. `video new` and `video before` are the index score at
+the selected co-rendered frame.
+
+| content | mapping / SRAM | class | sel | co | video new | video before | ledger |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| Jungle Book, The (Japan) (En) | LoROM / none | both-rendered | 50 | 350 | 100.000 | 100.000 | 100.000 (400f/first) |
+| Jungle Book, The (USA) | LoROM / none | both-rendered | 51 | 349 | 100.000 | 100.000 | 100.000 (400f/first) |
+| Jungle Book, The (USA) (Beta) | LoROM / none | both-rendered | 51 | 349 | 100.000 | 100.000 | 100.000 (400f/first) |
+| Jungle Book, The (World) (Disney Classic Games) | LoROM / none | both-rendered | 46 | 354 | 100.000 | 100.000 | 100.000 (400f/first) |
+| NHL 95 (USA) | HiROM / 8 KiB | both-rendered | 111 | 289 | 100.000 | 100.000 | 100.000 (400f/first) |
+| NHL 96 (USA) | HiROM / 8 KiB | both-rendered | 113 | 287 | 100.000 | 100.000 | 100.000 (400f/first) |
+| NHL 97 (USA) | HiROM / 8 KiB | both-rendered | 113 | 287 | 100.000 | 100.000 | 100.000 (400f/first) |
+| NHL 97 (USA) (Rev 1) | HiROM / 8 KiB | both-rendered | 113 | 287 | 100.000 | 100.000 | 100.000 (400f/first) |
+| Super Mario World (USA) | LoROM / 2 KiB | both-rendered | 85 | 256 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Legend of Zelda, The - A Link to the Past (USA) | LoROM / 8 KiB | both-rendered | 82 | 271 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Super Metroid (Japan, USA) (En,Ja) | LoROM / 8 KiB | both-rendered | 19 | 149 | 100.000 | 100.000 | 100.000 (120f/last) |
+| ActRaiser (USA) | LoROM / 8 KiB | both-rendered | 238 | 161 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Super Punch-Out!! (USA) | LoROM / 8 KiB | both-rendered | 7 | 237 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Street Fighter II Turbo (USA) | HiROM / none | both-rendered | 19 | 346 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Earthworm Jim (USA) | HiROM / none | both-rendered | 92 | 308 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Mortal Kombat II (USA) | HiROM / none | both-rendered | 87 | 313 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Lion King, The (USA) | HiROM / none | both-rendered | 108 | 292 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Final Fantasy III (USA) | HiROM / 8 KiB | both-rendered | 48 | 32 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Chrono Trigger (USA) | HiROM / 8 KiB | both-rendered | 143 | 210 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Secret of Mana (Europe) | HiROM / 8 KiB | ours-never-rendered | null | 0 | null | null | 99.580 (120f/last) |
+| Seiken Densetsu 2 (Japan) | HiROM / 8 KiB | ours-never-rendered | null | 0 | null | null | 99.158 (120f/last) |
+| Donkey Kong Country (USA) | HiROM / 2 KiB | both-rendered | 78 | 272 | 99.904 | 99.904 | 100.000 (120f/last) |
+| F-Zero (USA) | HiROM / 2 KiB | both-rendered | 127 | 273 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Super Mario RPG - Legend of the Seven Stars (USA) | LoROM / 32 KiB, SA-1 | both-rendered | 31 | 351 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Star Ocean (Japan) | LoROM / 8 KiB, S-DD1 | both-rendered | 83 | 303 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Star Fox (USA) | LoROM / none, GSU | both-rendered | 193 | 207 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Mega Man X2 (USA), no firmware | LoROM / none, CX4 header | both-rendered | 86 | 282 | 89.458 | 89.458 | 89.997 (400f/last) |
+| BS-X - Sore wa Namae o Nusumareta Machi no Monogatari (Japan) (Rev 1) | LoROM / 32 KiB, BS-X | both-rendered | 148 | 252 | 100.000 | 100.000 | 100.000 (120f/last) |
+| SuFami Turbo (Japan) | LoROM / none, base cart | both-rendered | 84 | 292 | 100.000 | 100.000 | 100.000 (120f/last) |
+| Secret of Mana (USA) | HiROM / 8 KiB | ours-never-rendered | null | 0 | null | null | 99.135 (400f/last) |
+
+The CX4 intercept was measured separately with `CX4_ROM` set so the
+coprocessor is actually attached: `Mega Man X2 (USA)` is
+`both-rendered` at frame 86 with 282 co-rendered frames and 100.000 on
+both trees (the unattached row above is the same control without the
+firmware, and is also identical on both trees).
+
+Absolute values differ from some committed rows because the ledger rows are
+mostly 120-frame last-frame RGBA measurements, while this pass uses the
+400-frame first-both-rendered index metric. Those differences are identical
+before and after the fix, so none is attributable to this change, and
+`compatibility/accuracy-snes.jsonl` was not edited.
+
+### What this does not do
+
+`Secret of Mana (USA)` remains `ours-never-rendered` at 400 frames
+(`selected_frame: null`, `co_rendered_frames: 0`, `video_pct: null`).
+This commit fixes the first S-CPU divergence only, not the title. The next
+divergence is in the `$C3:00xx` polling loops; a naive trace diff there is
+dominated by differing loop iteration counts and needs the
+loop-canonicalising diff described in `tools/snes-oracle/README.md`.
