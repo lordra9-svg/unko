@@ -2161,6 +2161,9 @@ impl Snes {
                 dma_clocks += advance_clocks + extra;
                 transfer.accum += clocks;
             }
+            // Every channel has drained: ares ran the transfer on the channel
+            // register file, so `A1T`/`DAS` now hold the end of the transfer.
+            self.dma.commit_transfer(&transfer);
             // ares `CPU::dmaEdge`: align the trailing stall to the
             // `status.clockCount` of the bus access that starts the DMA.
             let denom = self.dma.trigger_cycles.max(1);
@@ -5896,6 +5899,77 @@ mod tests {
             "the two transfers did not write exactly their own ranges"
         );
     }
+
+    /// A finished transfer leaves its end address in `A1T` and a drained
+    /// `DAS` behind, because ares runs the transfer on the channel register
+    /// file itself (`Channel::dmaRun` increments `sourceAddress` and the
+    /// `--transferSize` in its loop condition zeroes the count).
+    ///
+    /// Earth Defense Force depends on it: `$06:8057` stores a block's start to
+    /// `$4302`, DMAs the block, reads `$4302` back to find the byte after it,
+    /// and repeats until that byte is zero. With the original address still in
+    /// the register the list never advances, the PPU mode is never programmed
+    /// and the screen stays blank at `brightness=15`.
+    #[test]
+    fn dma_publishes_the_advanced_source_and_drained_count() {
+        fn run_program(body: &[u8]) -> Snes {
+            let mut system = Snes::new(cartridge(body));
+            system.reset();
+            let mut steps = 0;
+            while !system.cpu.stp && steps < 100_000 {
+                system.step();
+                steps += 1;
+            }
+            assert!(system.cpu.stp, "program did not reach STP");
+            system
+        }
+
+        // Mode 0 (incrementing) transfer of four bytes from `$7E:0100` to
+        // `$2118`, then publish `A1T`/`DAS` into zero page.
+        let system = run_program(&[
+            0xA9, 0x00, 0x8D, 0x00, 0x43, // LDA #$00 / STA $4300
+            0xA9, 0x18, 0x8D, 0x01, 0x43, // LDA #$18 / STA $4301 ($2118)
+            0xA9, 0x00, 0x8D, 0x02, 0x43, // A1T low = $00
+            0xA9, 0x01, 0x8D, 0x03, 0x43, // A1T high = $01 -> $7E:0100
+            0xA9, 0x7E, 0x8D, 0x04, 0x43, // A1B = $7E
+            0xA9, 0x04, 0x8D, 0x05, 0x43, // DAS low = 4
+            0xA9, 0x00, 0x8D, 0x06, 0x43, // DAS high = 0
+            0xA9, 0x01, 0x8D, 0x0B, 0x42, // STA $420B (start channel 0)
+            0xAD, 0x02, 0x43, 0x85, 0x10, // LDA $4302 / STA $10
+            0xAD, 0x03, 0x43, 0x85, 0x11, // LDA $4303 / STA $11
+            0xAD, 0x05, 0x43, 0x85, 0x12, // LDA $4305 / STA $12
+            0xAD, 0x06, 0x43, 0x85, 0x13, // LDA $4306 / STA $13
+            0xDB, // STP
+        ]);
+        assert_eq!(
+            &system.wram()[0x10..0x14],
+            &[0x04, 0x01, 0x00, 0x00],
+            "A1T must advance to $0104 and DAS must read 0 after the transfer"
+        );
+
+        // Fixed-source (control bit 3): the address stays put, the count still
+        // drains, so a game can tell a completed transfer from a pending one.
+        let system = run_program(&[
+            0xA9, 0x08, 0x8D, 0x00, 0x43, // LDA #$08 / STA $4300 (fixed source)
+            0xA9, 0x18, 0x8D, 0x01, 0x43, // LDA #$18 / STA $4301 ($2118)
+            0xA9, 0x00, 0x8D, 0x02, 0x43, // A1T low = $00
+            0xA9, 0x01, 0x8D, 0x03, 0x43, // A1T high = $01 -> $7E:0100
+            0xA9, 0x7E, 0x8D, 0x04, 0x43, // A1B = $7E
+            0xA9, 0x02, 0x8D, 0x05, 0x43, // DAS low = 2
+            0xA9, 0x00, 0x8D, 0x06, 0x43, // DAS high = 0
+            0xA9, 0x01, 0x8D, 0x0B, 0x42, // STA $420B (start channel 0)
+            0xAD, 0x02, 0x43, 0x85, 0x10, // LDA $4302 / STA $10
+            0xAD, 0x03, 0x43, 0x85, 0x11, // LDA $4303 / STA $11
+            0xAD, 0x05, 0x43, 0x85, 0x12, // LDA $4305 / STA $12
+            0xDB, // STP
+        ]);
+        assert_eq!(
+            &system.wram()[0x10..0x13],
+            &[0x00, 0x01, 0x00],
+            "a fixed-source transfer must leave A1T alone and still drain DAS"
+        );
+    }
+
     #[test]
     fn header_type_is_exposed() {
         let cartridge = cartridge(&[0xDB]);
