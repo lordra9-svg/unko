@@ -1593,13 +1593,13 @@ a named class instead of 0.000%.
 command in this worktree went through `tools/memrun.sh`; the measurement itself is Python plus the existing
 release example.
 
-**Capture caveat.** Parallel ares captures are not fully reliable on this host: at eight concurrent shards,
-ares occasionally dumped 400 frames of uniform black while its audio stream ran and matched, so
-`ares_rendered_frames` could read 0 for a title ares renders. Every `ares-never-rendered`, `no-content` and
-`error` row was therefore re-measured serially on an idle machine. That recheck reproduced the negative
-classes, but not the stability of the ares capture: Ardy Lightfoot still produced a content stream in one
-standalone run and an all-black stream in the recheck. `both-rendered` and `ours-never-rendered` are
-unaffected: both require ares to have produced a non-uniform frame.
+**Capture caveat (corrected 2026-12-11).** The classification ran while the ares capture was suspected of
+being nondeterministic. It is not. Both observations that looked like flapping are reproducible from two
+inputs and one reading error, and the harness defects that could truncate a stream are now fixed - see
+"Correction: the ares capture is deterministic" below. Every `ares-never-rendered`, `no-content` and
+`error` row was re-measured serially on an idle machine, and that recheck reproduces the negative classes.
+`both-rendered` and `ours-never-rendered` are unaffected either way: both require ares to have produced a
+non-uniform frame.
 
 ### Distribution
 
@@ -1616,7 +1616,7 @@ unaffected: both require ares to have produced a non-uniform frame.
 400 frames. `both-rendered` selects the first frame at which both sides render; the other classes are named
 findings, not scores.
 
-The index stream masks each pixel to 0x1FF, matching ares. That mask is lossy: a blue-dominant colour whose low nine bits are zero records as 0, the same as black. A per-frame RGBA check (PRESENT_HASH, one lossless hash per frame) separates the two. Of the 77 rows the index rule calls ours-never-rendered, 73 are all-black on every frame, 0 are a non-black solid, and 4 render a non-uniform RGBA that the mask hides. The last group is a metric artefact, not an emulator failure, and is listed separately below. On the ares side the capture is not stable: the same ares invocation on Ardy Lightfoot produced a 308-frame content stream in one standalone run and an all-black 400-frame stream in the batch, the serial recheck and the RGBA check. The 7 ares-never rows were all-black on the serial recheck, but because the capture itself is nondeterministic they are provisional, not established oracle gaps.
+The index stream masks each pixel to 0x1FF, matching ares. That mask is lossy: a blue-dominant colour whose low nine bits are zero records as 0, the same as black. A per-frame RGBA check (PRESENT_HASH, one lossless hash per frame) separates the two. Of the 77 rows the index rule calls ours-never-rendered, 73 are all-black on every frame, 0 are a non-black solid, and 4 render a non-uniform RGBA that the mask hides. The last group is a metric artefact, not an emulator failure, and is listed separately below. The check reads every frame of `frame.raw.idxseq`, not the final `frame.raw`, so a title that fades to black on its last frame is still classified from its content frames; the 73 are black on all 400. On the ares side the seven rows are blank *within the 400-frame budget*; the section below records what a longer window showed.
 
 
 ### The real rendering backlog: score at the first co-rendered frame
@@ -1752,11 +1752,24 @@ Akagawa Jirou - Majo-tachi no Nemuri (Japan)
   final RGBA frame: 57344 px, distinct colours=1, non-black=0
   snes-info rc=0 region=NTSC ledger=97.517
 
-### `ares-never-rendered` - provisional, not established oracle gaps
+### `ares-never-rendered` - blank within the 400-frame budget, five genuine ares gaps
 
-Ares drew nothing in the batch and in the serial recheck while unko drew. These are not unko failures, but they
-are not established oracle gaps either: the same ares invocation can deliver content on another run, so a
-reliable ares capture is a prerequisite before any of them is called a gap:
+Ares drew nothing in the batch or the serial recheck while unko drew, so these are not unko failures. They are
+not all oracle gaps either. Re-captured at 1200 and 3000 NTSC frames with the fixed harness (`b90c59be`):
+
+| title | 400 | 1200 | 3000 | verdict |
+| --- | --- | --- | --- | --- |
+| Ardy Lightfoot (Japan) | blank | 545 content frames, first at 605 | - | frame-budget artefact; ares renders |
+| Wondrous Magic (Japan) | blank | 685 content frames, first at 515 | - | frame-budget artefact; ares renders |
+| Bug's Life, A (USA) (Pirate) | blank | blank | 1 video hash | ares renders nothing |
+| Dennis the Menace (USA) (Beta) | blank | blank | 1 video hash | ares renders nothing |
+| Killer Instinct (USA) (Beta) | blank | blank | 1 video hash | ares renders nothing |
+| Rockfall (World) (Unl) | blank | blank | 1 video hash | ares renders nothing |
+| Zool (USA) (Beta) | blank | blank | 1 video hash | ares renders nothing |
+
+At 3000 frames (50 s emulated) the last five produce one video hash and one geometry hash over the whole run,
+so ares never leaves its initial screen. Two of the seven were our capture window. The full list, for the
+record:
 
 - Ardy Lightfoot (Japan)
 - Bug's Life, A (USA) (Pirate)
@@ -1812,8 +1825,8 @@ Fix the 73 all-black ours-never-rendered contents before spending ~25 CPU-hours 
 
 1. A re-measure cannot improve them. The comparable-frame rule refuses to score a one-side-blank pair, so these rows stay unscored however many frames are captured. They are bug reports, not low scores.
 2. The re-measure's payoff is the both-rendered band, not the tail: 80 of 202 already agree exactly at the first co-rendered frame. Re-scoring those 80 contents costs roughly 40-53 CPU-minutes at the measured 30-40 s per content, not 25 CPU-hours; the other 122 are genuine picture differences and will not move with more frames.
-3. The 7 ares-never rows are provisional, not established oracle gaps: the ares capture on this host alternates between content and all-black for the same ROM. 4 further ours-never rows are index-uniform but render in RGBA (the 0x1FF mask hides blue); those are a harness limitation, not emulator bugs.
-4. Fixing the ares capture is a prerequisite for a trustworthy re-measure. Running the 25 CPU-hour pass now would import the same nondeterminism into every ares-dependent row.
+3. The 7 ares-never rows split 2 / 5: Ardy Lightfoot and Wondrous Magic render from frames 605 and 515, so a 400-frame capture of them is honestly blank and only a longer window scores them; the other five produce one video hash over 3000 frames and are genuine ares gaps. 4 further ours-never rows are index-uniform but render in RGBA (the 0x1FF mask hides blue); those are a harness limitation, not emulator bugs.
+4. The ares capture is deterministic once the harness is correct, so it is no longer a reason to defer the re-measure. The reason to defer is the 73: a re-measure cannot score a one-side-blank pair, so spending the pass before they are fixed would buy the 80 exact rows and nothing else.
 
 Order: fix the never-rendered cluster (the NHL and Jungle Book families already show that one defect explains several titles), then re-measure. If the headline is needed sooner, re-score only the 80 exact-agreement contents; do not re-measure the whole ledger.
 
@@ -1833,3 +1846,84 @@ env TMPDIR=/var/tmp XDG_RUNTIME_DIR=$PWD/work/xdg-$i \
 The per-content records (content_class, selected_frame, co_rendered_frames, ours_rendered_frames,
 ares_rendered_frames, video_pct and the ledger's current score) were written to a git-excluded work/ directory during the pass
 and are not committed; the distribution and lists above are the record.
+
+## Correction: the ares capture is deterministic (2026-12-11)
+
+The classification above was written while the ares side was suspected of being nondeterministic. It is not.
+Both observations that looked like flapping are reproducible from two inputs and one reading error, and the
+harness had two genuine defects that could truncate or recycle a stream. Fixed in `b90c59be`.
+
+### What was claimed
+
+> the same ares invocation on Ardy Lightfoot produced a 308-frame content stream in one standalone run and an
+> all-black 400-frame stream in the batch... because the capture itself is nondeterministic they are provisional
+
+Both halves are wrong. 308 is Akagawa Jirou's content-frame count, not Ardy's; and the capture does not vary
+for fixed inputs.
+
+### Determinism, measured
+
+Five runs per title, fresh output directory each run, `ARES_REGION=NTSC`, `ARES_DETERMINISTIC=1`, 120 frames.
+Every hash below was identical across all five runs of its title:
+
+| title | `frame.raw` sha256 | `frame.raw.idxseq` bytes | trace last video hash | non-uniform frames |
+| --- | --- | ---: | --- | ---: |
+| Ardy Lightfoot (Japan) | `3c00d1826c967a69` | 32,757,120 | `e90970c67938f965` | 0 |
+| Super Mario World (USA) | `75125b607d291cfe` | 32,757,120 | `638e03c364fb708d` | 35 |
+| Pocky & Rocky (USA) | `05c57ae68f209484` | 32,757,120 | `948e1991dbf0af5d` | 21 |
+
+Also identical: five runs at 400 frames; 24 concurrent captures (12 Ardy + 12 Akagawa) with twelve CPU hogs,
+24/24 byte-identical per title; `ARES_REGION` unset versus explicitly `NTSC`; and five direct `ares`
+invocations without `ARES_DETERMINISTIC`. Only `audio.f32` varies, by one host audio buffer (8-64 bytes), because
+its final flush depends on host audio callback timing - benign, and already handled by content alignment.
+
+### What actually produced two different pictures
+
+Same ROM, same 400 frames, same script, three inputs differ:
+
+| input | `frame.raw` sha256 | content frames | first content frame |
+| --- | --- | ---: | ---: |
+| `ARES_REGION=NTSC` (or unset) | `3c00d1826c967a69` | 0 | - |
+| `ARES_REGION=PAL` | `8e21e9615d946adc` | 391 | 9 |
+
+The PAL picture is the game's own "THIS GAME PACK IS NOT DESIGNED FOR YOUR SUPER FAMICOM OR SUPER NES"
+screen. Ardy is blank through frame 604 at NTSC and renders from 605, so a 400-frame capture of it is honestly
+blank; a 1200-frame one is not. Region is a caller input the script deliberately refuses to infer.
+
+And the reading error: `frame.raw` is the **last** frame, while `frame.raw.idxseq` holds all of them. Akagawa
+Jirou at 400 frames has 308 content frames (first at 78, last at 385) and a black final frame, so `frame.raw`
+alone reports black for a run that rendered 308 frames. That duality is deterministic too.
+
+### The two real defects
+
+The completion test treated "sizes stopped changing for 4 x 50 ms" as done. The script streams
+`frame.raw.idxseq` two bytes at a time, so a descheduled writer is stable **and short**, and a truncated capture
+passed the same test. The same test also accepted an `idxseq` left by the previous title, because `run.py`
+reuses one ares directory per shard.
+
+`ares-capture.sh` now waits for the exact size of a complete index stream, deletes every artefact it owns,
+validates the directory with `ares_capture.py` (trace header and line count, `frame.raw` a whole number of RGBA
+pixels, `.idx` one frame, `.idxseq` exactly `frames`), and exits 1 with the reason instead of scoring a short
+capture. Five of six script tests fail against the previous script and pass against this one.
+
+### What this changes in the classification above
+
+- `ours-never-rendered` (77 rows, 73 all-black): unaffected. The check reads every frame of `idxseq`, and the
+  ares side had to produce a non-uniform frame for the row to be compared at all.
+- `ares-never-rendered` (7 rows): 2 are frame-budget artefacts, 5 are genuine ares gaps. The section above now
+  carries the per-title table; "within the 400-frame budget" is the precise claim the other rows can make.
+- `error` (15 rows): unchanged, still a separate bounded investigation.
+
+### Still open
+
+- The frame budget is part of every verdict: at 400 frames two titles look blank. "Never rendered" means
+  "never rendered within the budget".
+- `ares` rewrites the shared `~/.local/share/ares/settings.bml` on exit, so concurrent captures race on it.
+  Nothing here was affected (region and entropy are forced by environment), but a future option read only from
+  settings would be exposed; `--settings-file` gives a capture a private copy.
+- The five remaining ares-side gaps need an ares explanation (board or ROM misload), not more frames.
+
+### Reproduce
+
+    python3 -m unittest discover -s tools/snes-oracle -p 'test_*.py'
+    bash -n tools/snes-oracle/ares-capture.sh

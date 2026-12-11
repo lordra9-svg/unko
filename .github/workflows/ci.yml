@@ -184,10 +184,30 @@ jobs:
       - name: Install review tools (crates)
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          # actionlint doubles as a release artefact of its own project, so
-          # install-action handles the platform binary. typos is deliberately
-          # absent from this list: see the step below.
-          tool: actionlint@1.7.12,cargo-deny,cargo-audit
+          # Only the crates install-action can actually fetch are listed here:
+          # cargo-deny and cargo-audit. actionlint and typos are absent because
+          # the pinned install-action has no platform asset for the versions
+          # this repository pins, so it falls back to cargo-binstall and fails
+          # the step. Both are downloaded explicitly in the steps below.
+          tool: cargo-deny,cargo-audit
+
+      - name: Install actionlint
+        # actionlint is a Go program with no crates.io package, so the step
+        # above has no way to install it and its cargo-binstall fallback cannot
+        # resolve the name at all. Take the release asset instead, pinned to the
+        # 1.7.12 the workflow was validated with.
+        run: |
+          dest=/usr/local/bin
+          # Runner images differ on whether the build user owns this directory,
+          # so escalate only when the write would otherwise fail.
+          if [ -w "${dest}" ]; then
+            as_root=()
+          else
+            as_root=(sudo)
+          fi
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            | "${as_root[@]}" tar xz -C "${dest}" actionlint
+          actionlint --version
 
       - name: Install typos
         # typos is downloaded by hand instead of by the step above because the
@@ -304,7 +324,21 @@ jobs:
           # Shared-runner contention only ever makes a run slower, so the best
           # of three attempts is the truest measurement of this build. A real
           # regression is reproducible and will miss the budget on all three.
-          budget=200
+          #
+          # Budget history. This was 200 fps, taken from a local measurement
+          # that does not hold on the shared runner. On 706a45d5 the runner
+          # measured 196.5 / 196.5 / 196.8 fps (0.15% spread over three
+          # attempts, so a stable number and not contention) while the same
+          # commit measured 388.8 / 389.5 / 393.4 fps on the development
+          # machine. 200 was therefore one bad runner away from failing
+          # forever. 150 keeps 24% of headroom under the runner's 196 fps
+          # baseline for a slower or differently-shaped runner, while still
+          # failing on a ~1.3x regression (196 / 150 = 1.31), which is the
+          # largest claim a shared-runner budget can honestly make. Lowering it
+          # further would stop catching regressions of interest; raising it
+          # toward the runner's measured floor turns the gate back into a coin
+          # flip.
+          budget=150
           passed=0
           for attempt in 1 2 3; do
             echo "performance attempt ${attempt}/3 (budget ${budget} fps):"

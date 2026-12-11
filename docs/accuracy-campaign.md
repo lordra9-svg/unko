@@ -179,7 +179,8 @@ how many were ignored.
 The headless performance benchmark now waits for vblank before enabling
 rendering, so it measures the real background renderer. (Previously the PPU
 warm-up window swallowed the single `$2001` write, making the benchmark a
-backdrop-only fast path.) The CI budget is 200 fps accordingly.
+backdrop-only fast path.) The CI budget is 150 fps accordingly (recalibrated
+from 200 on 2026-12-11; see `.github/workflows/ci.yml`).
 
 ## NES stage — palette-index re-measure against RustyNES (2026-12-08)
 

@@ -68,10 +68,14 @@ per second, and the per-frame ceilings above**.
 
 `unko bench --synthetic [frames] --min-fps N` runs a self-contained rendering
 NROM (no ROM file or copyrighted content) and fails when throughput falls below
-the budget. CI requires **300 fps** for 3,000 frames on the shared Linux runner;
-the current development machine measures **784.7 fps** (13.06x real-time)
-for the same workload. This catches gross per-cycle regressions
-without making CI dependent on a commercial ROM.
+the budget. CI requires **150 fps** for 3,000 frames on the shared Linux runner,
+which measures about **196 fps** for the same workload (196.5 / 196.5 / 196.8
+across three attempts on 706a45d5, a 0.15% spread); the host used for the
+2026-12-11 recalibration measures about **390 fps** on the same commit (the
+784.7 fps figure above is a different host). The 150 floor keeps 24% of
+headroom under the runner's own number while still failing on a ~1.3x
+regression. This catches gross per-cycle regressions without making CI
+dependent on a commercial ROM.
 
 ## PGO
 
