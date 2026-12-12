@@ -471,18 +471,18 @@ impl Cpu {
     /// read starting at $FFFF takes its high byte from the next bank. Young
     /// Merlin depends on it: a 64 KiB clear at $7E:2000 spills into $7F, while
     /// wrapping inside the bank overwrites the stack page.
-fn bank_indexed(&self, base: u16, index: u16) -> u32 {
-    ((self.dbr as u32) << 16)
-        .wrapping_add(u32::from(base))
-        .wrapping_add(u32::from(index))
-        & 0x00FF_FFFF
-}
+    fn bank_indexed(&self, base: u16, index: u16) -> u32 {
+        ((self.dbr as u32) << 16)
+            .wrapping_add(u32::from(base))
+            .wrapping_add(u32::from(index))
+            & 0x00FF_FFFF
+    }
 
-fn read_indexed16(&mut self, bus: &mut impl CpuBus, address: u32) -> u16 {
-    let low = self.read(bus, address);
-    let high = self.read(bus, address.wrapping_add(1) & 0x00FF_FFFF);
-    u16::from_le_bytes([low, high])
-}
+    fn read_indexed16(&mut self, bus: &mut impl CpuBus, address: u32) -> u16 {
+        let low = self.read(bus, address);
+        let high = self.read(bus, address.wrapping_add(1) & 0x00FF_FFFF);
+        u16::from_le_bytes([low, high])
+    }
     fn read_stack(&mut self, bus: &mut impl CpuBus, offset: u16) -> u8 {
         self.read(bus, self.s.wrapping_add(offset) as u32)
     }
@@ -1199,7 +1199,11 @@ fn read_indexed16(&mut self, bus: &mut impl CpuBus, address: u32) -> u16 {
                 let address = self.bank_indexed(base, index);
                 self.write(bus, address, value as u8);
                 if !eight {
-                    self.write(bus, address.wrapping_add(1) & 0x00FF_FFFF, (value >> 8) as u8);
+                    self.write(
+                        bus,
+                        address.wrapping_add(1) & 0x00FF_FFFF,
+                        (value >> 8) as u8,
+                    );
                 }
             }
             Mode::Long | Mode::LongX => {
