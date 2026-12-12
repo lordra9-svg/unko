@@ -68,6 +68,8 @@ pub struct Dma {
     pub hdma_enable: u8,
     /// Completed-frame counter, mirrored from the PPU for debug logging.
     pub debug_frame: u64,
+    /// Master clock at the last `$420B`/HDMA run, for debug logs.
+    pub debug_clock: u64,
     /// Clock count of the S-CPU access that triggered the current DMA
     /// (ares `status.clockCount` at the DMA tick).
     pub trigger_cycles: u32,
@@ -346,7 +348,8 @@ impl Dma {
                         {
                             let _ = writeln!(
                                 f,
-                                "ch{} target={:02X} value={:02X} addr={:06X} indirect={} ctrl={:02X} bank={:02X} iaddr={:04X} ibank={:02X}",
+                                "clock={} ch{} target={:02X} value={:02X} addr={:06X} indirect={} ctrl={:02X} bank={:02X} iaddr={:04X} ibank={:02X}",
+                                self.debug_clock,
                                 index,
                                 target,
                                 value,
