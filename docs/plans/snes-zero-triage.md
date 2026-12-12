@@ -2814,3 +2814,104 @@ next defect waiting in these two titles.
 - `python3 -m unittest discover -s tools/snes-accuracy -p 'test_*.py'` - 176 tests, OK
 - `tools/memrun.sh cargo run -q -p xtask -- review --fast` - clean
 
+
+## SNES GSU re-score: all 10 below-100 Yoshi's Island contents reach 100.000 (2026-12-11)
+
+`70f80bf0` (merged as `9b3d002b`) maps the SuperFX GSU-2 ROM banks `$40-$5F`
+and `$C0-$DF` linearly, so Yoshi's Island leaves its SPC upload loop and renders
+from frame 77. The committed ledger still held the pre-fix scores for the whole
+GSU family. This pass re-measures every below-100 Yoshi's Island / Super Mario
+World 2 content at 400 frames with `UNKO_ACC_FRAME_RULE=first-both-rendered`,
+plus `Star Fox (USA)` and `Star Fox (Japan)` as controls.
+
+The file holds **ten** `video_pct < 100` contents in this family, not the nine
+the 2026-12-10 classification prose quoted; the classification table itself
+lists the same ten (six Japan, two USA, two Europe Rev 1/Rev 2). All ten were
+measured and all ten recovered.
+
+### Measurement
+
+Every content is `both-rendered` at the first co-rendered frame and scores
+**100.000%** on the native index stream. Audio is the whole-run S-DSP
+comparison and is 100.0000 for all ten.
+
+| content | region | frames | selected | co-rendered | ours rendered | ares rendered | video | audio | previous ledger (video / audio @ frames) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Super Mario - Yoshi Island (Japan) | NTSC | 400 | 77 | 232 | 233 | 306 | 100.000 | 100.000 | 99.475 / 76.2413 @120 |
+| Super Mario - Yoshi Island (Japan) (Beta) | NTSC | 400 | 77 | 232 | 233 | 306 | 100.000 | 100.000 | 99.475 / 76.2413 @120 |
+| Super Mario - Yoshi Island (Japan) (Rev 1) | NTSC | 400 | 77 | 232 | 233 | 306 | 100.000 | 100.000 | 99.475 / 76.2413 @120 |
+| Super Mario - Yoshi Island (Japan) (Rev 1) (Sample) | NTSC | 400 | 77 | 232 | 233 | 306 | 100.000 | 100.000 | 99.475 / 76.2413 @120 |
+| Super Mario - Yoshi Island (Japan) (Rev 2) | NTSC | 400 | 77 | 232 | 233 | 306 | 100.000 | 100.000 | 99.475 / 76.2413 @120 |
+| Super Mario - Yoshi Island (Japan) (Rev 2) (Sample) | NTSC | 400 | 77 | 232 | 233 | 306 | 100.000 | 100.000 | 99.475 / 76.2413 @120 |
+| Super Mario World 2 - Yoshi's Island (USA) | NTSC | 400 | 77 | 232 | 233 | 306 | 100.000 | 100.000 | 50.164 / 88.6383 @400 |
+| Super Mario World 2 - Yoshi's Island (USA) (Rev 1) | NTSC | 400 | 77 | 232 | 233 | 306 | 100.000 | 100.000 | 50.164 / 88.6383 @400 |
+| Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) (Rev 1) | PAL | 400 | 63 | 329 | 329 | 329 | 100.000 | 100.000 | 99.475 / 80.2954 @120 |
+| Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) (Rev 2) | PAL | 400 | 63 | 329 | 329 | 329 | 100.000 | 100.000 | 99.475 / 80.2954 @120 |
+
+The six Japan and two USA contents also report 19 hi-res frames
+(`unsupported_frames: 19`, `hires_frames: 19`); none is scored, and the
+selected frame is the progressive 256x224 window the comparator uses. The two
+Europe Rev 1/Rev 2 contents report zero unsupported frames.
+
+### Controls
+
+`Star Fox (USA)` and `Star Fox (Japan)` were re-measured in the same run and
+stay at **100.000 video**, so they do not enter the below-100 population and
+their ledger rows are untouched.
+
+| control | region | frames | selected | co-rendered | video | audio @400 | ledger row (not edited) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Star Fox (USA) | NTSC | 400 | 193 | 207 | 100.000 | 83.3910 | 120 frames, 100.000 / 100.0000 |
+| Star Fox (Japan) | NTSC | 400 | 193 | 207 | 100.000 | 83.3446 | 120 frames, 100.000 / 100.0000 |
+
+The 400-frame audio figure is a whole-run comparison; the unchanged 120-frame
+rows keep their own 100.0000. The control claim is the video score, which did
+not move.
+
+The Europe base content (`Super Mario World 2 - Yoshi's Island (Europe)
+(En,Fr,De)`) was measured as context: both-rendered at frame 262, 100.000 video
+and 100.000 audio at 400 frames. Its ledger row is video 100.000 / audio
+80.2954 at 120 frames, so it is not in the `video_pct < 100` population and the
+row was left alone.
+
+### Ledger and counts
+
+Ten rows changed in place: measurement fields and `tested` only, identity
+(`sha256`, `title`) and field order unchanged. `git diff --numstat` is 10
+insertions and 10 deletions, and no other row moved. Eight rows move from a
+120-frame to a 400-frame basis; the two USA rows were already at 400 and keep
+it. `tested` is 2026-12-11 for all ten.
+
+| count, from the file | before | after |
+| --- | ---: | ---: |
+| below-100 rows, scored | 306 | 296 |
+| below-100 unique contents, scored | 300 | 290 |
+| below-100 rows, counting the five `uniform: excluded` blanks | 311 | 301 |
+| below-100 unique contents, counting those five blanks | 305 | 295 |
+
+The ten recovered rows leave the count; the five `uniform: excluded` blanks are
+unchanged.
+
+### Gates
+
+- `python3 -m unittest discover -s tools/snes-accuracy -p 'test_*.py'` -
+  176 tests, OK.
+- `python3 -m unittest discover -s tools/snes-oracle -p 'test_*.py'` -
+  191 tests, OK.
+- `tools/memrun.sh cargo run -q -p xtask -- review --fast` - clean.
+
+No Rust changed, so the cargo build and test gates are not evidence for this
+re-score; the measurable claim is the capture plus those scripts.
+
+### Reproduce
+
+```sh
+TMPDIR=/var/tmp UNKO_ACC_TMP="$WORK/tmp" \
+  UNKO_MANIFEST="$WORK/manifest.jsonl" \
+  UNKO_ACC_LEDGER="$WORK/ledger.jsonl" \
+  UNKO_ACC_FRAME_RULE=first-both-rendered UNKO_ACC_FRAMES=400 \
+  nice -n 19 python3 tools/snes-accuracy/run.py
+```
+
+`$WORK` on `/var/home` or `/var/tmp`, not `/tmp`. The manifest is the thirteen
+titles in the tables above with their No-Intro `.zip` paths.
