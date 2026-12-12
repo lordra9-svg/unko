@@ -3,6 +3,10 @@
 //! General-purpose DMA is executed one byte at a time; HDMA walks a table once
 //! per scanline and supports direct and indirect entries.
 
+/// Set while HDMA is performing a B-bus write, so the WRAM-port debug log
+/// can tell an HDMA write from a general-purpose DMA or CPU write.
+pub static HDMA_WRITE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// One DMA channel's register state.
 ///
 /// Every field powers on as `$FF`. ares declares each with a `0xff` default
@@ -362,7 +366,9 @@ impl Dma {
                             );
                         }
                     }
+                    HDMA_WRITE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
                     bus.write_b(target, value);
+                    HDMA_WRITE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
                     cost += 8;
                     if indirect {
                         state.indirect_address = state.indirect_address.wrapping_add(1);
