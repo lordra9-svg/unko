@@ -938,7 +938,14 @@ impl Ppu {
             0x2104 => {
                 let address = self.oam_address;
                 self.oam_address = (self.oam_address + 1) & 0x3FF;
-                if address >= 0x200 {
+                if !self.display_disable && self.line < self.vdisp() {
+                    // During active display an OAM write is driven to the
+                    // evaluator and lands in the high table rather than at the
+                    // CPU OAMADDR: `0x200 | ((addr & 0x1F0) >> 4)` (fullsnes and
+                    // the SNESdev Wiki, the Uniracers case; AccuracySNES C7.10).
+                    let high = 0x200 | ((address & 0x1F0) >> 4);
+                    self.oam[Self::oam_index(high)] = data;
+                } else if address >= 0x200 {
                     // The high table takes one byte per write and commits it
                     // immediately; the low/high pairing rule is a property of
                     // the low table only (AccuracySNES C1.03b).
@@ -3146,10 +3153,14 @@ mod tests {
         for byte in [0x11, 0x22, 0x33, 0x44] {
             ppu.write(0x2104, byte);
         }
-        // ares redirects to `latch.oamAddress << 2 | address & 1`, so only the
-        // first word of sprite 1 is touched.
-        assert_eq!(ppu.oam[4..8], [0x33, 0x44, 0, 0]);
-        assert_eq!(ppu.read(0x2138, 0), 0x33);
+        // During active display the write is driven to the evaluator and lands
+        // in the high table at `0x200 | ((addr & 0x1F0) >> 4)` (fullsnes and the
+        // SNESdev Wiki, the Uniracers case). With OAMADDR below $10 all four
+        // bytes address the same high-table byte, and the low table is
+        // untouched.
+        assert_eq!(ppu.oam[0x200], 0x44);
+        assert_eq!(ppu.oam[..8], [0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ppu.read(0x2138, 0), 0x00);
         // Force blank addresses OAM normally again.
         ppu.write(0x2100, 0x80);
         ppu.write(0x2102, 0);
