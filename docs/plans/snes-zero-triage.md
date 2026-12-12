@@ -3288,3 +3288,24 @@ instrument rather than a register fix:
   `$4017` open-bus bits.
 
 Plus `E8.02`: key-on takes 5 samples.
+
+### Sprite evaluator: redirect and range-over dot (2026-12-12)
+
+    after 213F        pass=301  fail=10
+    after joypad      pass=307  fail=4    auto-poll grid, both controllers in the harness
+    after auto-read   pass=308  fail=3    mid-render $2104 writes to the OAM high table (C7.10)
+    after range scan  pass=309  fail=2    Range Over at OAM.INDEX * 2 (C7.05)
+
+`C7.10`: during active display an OAM write is driven to the evaluator and lands in the high table at
+`0x200 | ((addr & 0x1F0) >> 4)` (fullsnes and the SNESdev Wiki, the Uniracers case), not at the CPU
+OAMADDR. unko redirected it to the low table at the last evaluated sprite.
+
+`C7.05`: range evaluation keys on `OBJ.YLOC` itself and walks OAM two dots per sprite, so the 33rd
+in-range sprite trips Range Over at `H = index * 2` on `V = YLOC`, one line before the sprite draws
+(drawing uses `Y + 1`). The scan runs from `tick()` and is limited to the visible line range, because a
+sprite parked at `Y = 240` wraps onto line 0 and would otherwise trip the flag in vblank, which C7.09
+forbids. The per-line evaluator no longer sets Range Over; it still sets Time Over.
+
+An earlier attempt used `Y + 1` for the range test and regressed C7.09 at its third assertion (the flag
+must clear on a frame with nothing in range); a scan log showed the trip on line 0 from the parked
+sprites. `C7.06` still fails with code 5, and `E8.02` remains.
