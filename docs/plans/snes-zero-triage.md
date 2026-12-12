@@ -3104,3 +3104,37 @@ established before claiming anything about it.
 3. Resolve the `Young Merlin` header before treating it as the same family. Both Europe and USA still
    report `ours-never-rendered` at 400 frames after the `$1A` fix, and their LoROM header reads
    `mode=0x30 type=0x00`, which declares no coprocessor at all.
+
+## Young Merlin: the cartridge header does not declare the GSU (2026-12-11, night)
+
+`Young Merlin` (Europe and USA) still reports `ours-never-rendered` at 400 frames after the type-`$1A` fix,
+and it is not the same defect. Its header is genuine and it declares no coprocessor:
+
+    title    YOUNG MERLIN
+    mode     $30   FastROM LoROM
+    type     $00   ROM only
+    rom      $0B   2 MiB
+    sram     $00   none
+    checksum $7664 / complement $899B, xor $FFFF  (a valid pair)
+
+The extended header at `$7FB0` is all `$FF`, so there is no board name to read either. ares does not use
+the header for this: `sfc/cartridge/load.cpp` takes the board from `information.board`, a per-game entry in
+a ROM-digest database, which is how it knows these cartridges carry a GSU-2 despite the header.
+
+unko has no equivalent. Every coprocessor it recognises is detected from header fields alone - `has_sa1`
+from map modes `$23`/`$33`, `has_sdd1` from `$22`/`$32`, `has_cx4` from its own field, `has_spc7110` from
+type `$F5`, `has_superfx` from the cartridge type - so a cartridge whose header lies cannot be identified
+at all.
+
+That makes this a design decision rather than a bug fix, with two honest options:
+
+1. **A small digest table for known-lying headers**, in the style of the ares games database. ares is ISC
+   and may be adapted with attribution, so entries could be derived from it and recorded in
+   `PROVENANCE.md`; the table would hold only cartridges whose header contradicts the board, not a general
+   database.
+2. **A narrow runtime heuristic**: attach a GSU when the S-CPU writes the GSU register window
+   (`$3030-$303F`) and none is present. This needs no data, but it changes emulator behaviour on guest
+   actions, which is a property this project has otherwise avoided.
+
+Neither is done here. Two retail contents are blocked on it, so it should be decided deliberately rather
+than by patching until the frame renders.
