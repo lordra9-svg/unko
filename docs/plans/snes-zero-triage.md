@@ -3187,3 +3187,25 @@ loop would clobber the stack page on real hardware too, which cannot be how a sh
 ares is modelling something about this board that is not in the CPU (a WRAM mirroring detail), or the
 disassembly reading above is incomplete. That has to be settled from documentation or a hardware capture
 before either core is changed; changing unko to match ares here would be fitting the emulator to the oracle.
+
+## Absolute indexed addressing carries into the next bank (2026-12-11, night)
+
+The Young Merlin question above is settled by documentation, and unko was wrong. The SFC wiki
+*Instruction Wrapping* page states, for `a,X`: "Adding X may carry into the next bank. Word reads in native
+mode will carry into the next bank." The `gilligan/snesdev` `docs/65816.txt` says the same in more words:
+where a 6502 would wrap into zero page, the 65816 accesses the next bank.
+
+That is the opposite of what this note argued earlier, and the error was mine: I applied the 6502 rule to a
+65816. ares was right, and the 64 KiB clear at `$7E:2000` really does spill into `$7F` on hardware, which is
+why its stack page survives.
+
+unko computed `base.wrapping_add(index)` as a `u16` in all three `a,X`/`a,Y` paths (two reads and the write)
+and let `read_bank`/`write_bank` OR the bank back in, discarding the carry. `bank_indexed` now adds in 24 bits
+without masking, and `read_indexed16` carries the high byte of a word read into the next bank.
+
+Result: `Young Merlin (USA)` and `(Europe)` render from frames 101 and 84, at 81.08 and 48.10 rather than
+never rendering at all. The four controls (`Stunt Race FX`, `Wild Trax`, `Yoshi's Island`, `Star Fox`) stay at
+100.000, and the whole crate suite passes unchanged - which is itself the finding: nothing in the suite
+exercised an indexed access crossing a bank boundary.
+
+A remaining difference of 81.08 and 48.10 is a rendering gap, not an addressing one, and is separate work.
