@@ -335,7 +335,9 @@ impl Dma {
                         (u32::from(channel.bank) << 16) | u32::from(state.address)
                     };
                     let value = bus.read_a(address);
-                    if std::env::var_os("HDMA_LOG").is_some() && (0x21..=0x22).contains(&target) {
+                    if std::env::var_os("HDMA_LOG").is_some()
+                        && ((0x21..=0x22).contains(&target) || target == 0x80)
+                    {
                         use std::io::Write;
                         if let Ok(mut f) = std::fs::OpenOptions::new()
                             .create(true)
