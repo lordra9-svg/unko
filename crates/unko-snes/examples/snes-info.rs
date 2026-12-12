@@ -298,7 +298,7 @@ fn main() -> ExitCode {
                     .unwrap_or(u64::MAX);
                 if (from..=to).contains(&system.clock) {
                     let line = format!(
-                        "{} {:02X}:{:04X} d={:04X} b={:02X} a={:04X} x={:04X} y={:04X}\n",
+                        "{} {:02X}:{:04X} d={:04X} b={:02X} a={:04X} x={:04X} y={:04X} s={:04X} p={:02X}\n",
                         system.clock,
                         system.cpu.pbr,
                         system.cpu.pc,
@@ -306,7 +306,9 @@ fn main() -> ExitCode {
                         system.cpu.dbr,
                         system.cpu.a,
                         system.cpu.x,
-                        system.cpu.y
+                        system.cpu.y,
+                        system.cpu.s,
+                        system.cpu.p()
                     );
                     let _ = std::fs::OpenOptions::new()
                         .create(true)
