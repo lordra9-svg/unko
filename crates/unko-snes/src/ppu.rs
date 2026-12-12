@@ -643,6 +643,13 @@ impl Ppu {
         }
         // ares `CPU::nmiPoll`: NMI asserts once `vcounter >= vdisp`, where
         // `vdisp` is 225 normally and 240 with overscan (`SETINI` bit 2).
+        // ares `Object::scanline`: at the first vblank line the OAM address
+        // reloads from its base while the display is enabled. The disabled
+        // case is handled by the `$2100` write below.
+        if self.line == self.vdisp() && !self.display_disable {
+            self.oam_address = self.oam_base << 1;
+            self.set_first_sprite();
+        }
         if self.line >= self.vdisp() && !self.nmi_fired {
             self.nmi_fired = true;
             self.vblank = true;
