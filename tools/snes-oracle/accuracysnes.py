@@ -23,7 +23,8 @@ INFO = os.path.join(ROOT, "target/release/examples/snes-info")
 IPL = os.environ.get("UNKO_SNES_IPL", "/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/ipl.rom")
 DEFAULT_ROM = "/var/home/Lordra/ai/refs/RustySNES/tests/roms/AccuracySNES/build/accuracysnes.sfc"
 CATALOG = "/var/home/Lordra/ai/refs/RustySNES/tests/roms/AccuracySNES/SOURCE_CATALOG.tsv"
-CONTRACT = "9050"  # B + Start + X + R, the mask the cart waits for
+CONTRACT = "9050"   # B + Start + X + R on controller 1
+CONTRACT2 = "60A0"  # Y + Select + A + L on controller 2 (F1.03 needs a distinct second pad)
 BASE = 0xF000
 
 
@@ -49,7 +50,7 @@ def run(rom, frames):
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "wram.bin")
         env = dict(os.environ)
-        env.update({"FRAMES": str(frames), "JOYPAD0": CONTRACT, "WRAM_OUT": out})
+        env.update({"FRAMES": str(frames), "JOYPAD0": CONTRACT, "JOYPAD1": CONTRACT2, "WRAM_OUT": out})
         env.setdefault("TMPDIR", "/var/tmp")
         subprocess.run([INFO, rom, IPL], env=env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, check=True)

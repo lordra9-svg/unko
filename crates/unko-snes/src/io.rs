@@ -300,8 +300,14 @@ impl CpuIo {
                 self.auto_joy2 = (self.auto_joy2 << 1) | ((self.auto_serial2 >> 15) & 1);
                 self.auto_joy3 = (self.auto_joy3 << 1) | 1;
                 self.auto_joy4 = (self.auto_joy4 << 1) | 1;
-                self.auto_serial1 <<= 1;
-                self.auto_serial2 <<= 1;
+                // While $4016 bit 0 is held the ports reload their shift
+                // registers instead of shifting, so an auto-read taken across
+                // the strobe returns the same bit in every position
+                // (AccuracySNES F1.11).
+                if !self.latched {
+                    self.auto_serial1 <<= 1;
+                    self.auto_serial2 <<= 1;
+                }
             }
         }
     }

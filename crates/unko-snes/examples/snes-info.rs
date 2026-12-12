@@ -141,6 +141,14 @@ fn main() -> ExitCode {
     let joypad0 = std::env::var("JOYPAD0")
         .ok()
         .and_then(|bits| u16::from_str_radix(bits.trim_start_matches("0x"), 16).ok());
+    // JOYPAD1 holds controller port 2. The AccuracySNES cart needs a second
+    // controller at a different mask ($60A0) so that "port 2 latched" is
+    // distinguishable from "port 2 echoes port 1".
+    if let Ok(bits) = std::env::var("JOYPAD1") {
+        if let Ok(value) = u16::from_str_radix(bits.trim_start_matches("0x"), 16) {
+            system.set_joypad(1, value);
+        }
+    }
     let joypad0_from: u32 = std::env::var("JOYPAD0_FROM")
         .ok()
         .and_then(|value| value.parse().ok())
