@@ -214,9 +214,11 @@ impl RomHeader {
     /// Whether the cartridge type declares a SuperFX (GSU) coprocessor.
     ///
     /// `$13` is SuperFX, `$14` is SuperFX + RAM + battery and `$15` is
-    /// SuperFX + RAM.
+    /// SuperFX + RAM. `$1A` is the GSU-1 board type declared by the Star
+    /// Fox-era SuperFX carts (Stunt Race FX, Wild Trax); it sits outside the
+    /// `$13`-`$15` range, so it has to be named separately.
     pub const fn has_superfx(&self) -> bool {
-        matches!(self.cartridge_type, 0x13..=0x15)
+        matches!(self.cartridge_type, 0x13..=0x15 | 0x1A)
     }
 
     /// Human-readable cartridge type.
@@ -731,6 +733,7 @@ pub const fn cartridge_type_name(code: u8) -> &'static str {
         0x04 => "ROM + coprocessor + RAM",
         0x05 => "ROM + coprocessor + RAM + battery",
         0x13 => "ROM + coprocessor + RAM + battery",
+        0x1A => "ROM + coprocessor (SuperFX)",
         _ => "Other",
     }
 }
@@ -998,6 +1001,42 @@ mod tests {
         let plain = Cartridge::from_bytes(&plain_rom).expect("valid LoROM");
         assert!(!plain.header().has_superfx());
         assert_eq!(plain.read(0x50_0342), Some(0x5A));
+    }
+    /// Cartridge type `$1A` is the GSU-1 board type: `Stunt Race FX` and
+    /// `Wild Trax` both declare it. It used to fall outside `has_superfx`
+    /// (`$13`-`$15`), so no GSU was attached and the SuperFX linear ROM
+    /// window was not applied to either title.
+    #[test]
+    fn gsu1_type_1a_is_recognised_as_superfx() {
+        let mut rom = build_rom(Mapping::LoRom, 0x20_0000, "GSU1 TYPE 1A", 0, 0x20);
+        rom[LOROM_HEADER + 0x16] = 0x1A;
+        rom[0x10_0342] = 0x42;
+        rom[0x08_0342] = 0xBD;
+        let cartridge = Cartridge::from_bytes(&rom).expect("valid GSU-1 LoROM");
+        assert_eq!(cartridge.header().cartridge_type, 0x1A);
+        assert!(
+            cartridge.header().has_superfx(),
+            "type $1A declares a SuperFX coprocessor"
+        );
+        assert_ne!(rom[0x10_0342], rom[0x08_0342]);
+        assert_eq!(
+            cartridge.read(0x50_0342),
+            Some(0x42),
+            "the linear window must apply to a type-$1A cart"
+        );
+
+        // The neighbouring types are unchanged.
+        for ty in [0x13u8, 0x14, 0x15] {
+            let mut r = build_rom(Mapping::LoRom, 0x20_0000, "GSU TYPES", 0, 0x20);
+            r[LOROM_HEADER + 0x16] = ty;
+            let c = Cartridge::from_bytes(&r).expect("valid SuperFX LoROM");
+            assert!(c.header().has_superfx(), "type {ty:02X} must stay SuperFX");
+        }
+        // A plain ROM is still not.
+        let mut plain = build_rom(Mapping::LoRom, 0x20_0000, "PLAIN", 0, 0x20);
+        plain[LOROM_HEADER + 0x16] = 0x00;
+        let p = Cartridge::from_bytes(&plain).expect("valid LoROM");
+        assert!(!p.header().has_superfx());
     }
 
     #[test]

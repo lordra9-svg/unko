@@ -3088,6 +3088,12 @@ established before claiming anything about it.
 
 1. Add `$1A` to `has_superfx` with a test that fails before and passes after, and confirm it does not disturb
    `Star Fox` (0x13) or `Yoshi's Island` (0x15). This is a one-line change in `crates/unko-snes/src/rom.rs`.
+   **Done:** `has_superfx` now accepts `$1A` and `cartridge_type_name` names it. The test fails before
+   (`type $1A declares a SuperFX coprocessor`) and passes after; the crate suite is green. **It does not
+   unblock the title**: re-running the 41-frame diff shows the same spin at `$04:D72C` and the same zeroed
+   APU ports, so the GSU gap is a second, real defect behind the APU handshake rather than the blocker.
+   Only two cartridges in the whole 4,435-image set declare `$1A` - `Stunt Race FX` and `Wild Trax` - so the
+   change cannot disturb any other title.
 2. Re-run the 41-frame diff for `Stunt Race FX`. If the divergence moves past `$04:D72C`, the GSU gap was the
    blocker; if it does not, the APU port state is the next thread and should be compared against ares at the
    exact clock the game first reads `$2140`.
