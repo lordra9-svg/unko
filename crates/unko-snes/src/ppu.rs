@@ -158,6 +158,9 @@ pub struct Ppu {
     ppu2_mdr: u8,
     /// ares `Object::io.rangeOver`: more than 32 sprites on the line.
     range_over: bool,
+    obj_scan_index: u8,
+    obj_scan_count: u8,
+    obj_scan_done: bool,
     /// ares `Object::io.timeOver`: more than 34 object tiles on the line.
     time_over: bool,
     /// ares `latch.oamAddress`: the sprite index the renderer last evaluated;
@@ -258,6 +261,9 @@ impl Ppu {
             ppu1_mdr: 0,
             ppu2_mdr: 0,
             range_over: false,
+            obj_scan_index: 0,
+            obj_scan_count: 0,
+            obj_scan_done: false,
             time_over: false,
             latch_oam_address: 0,
             latch_cgram_address: 0,
@@ -588,6 +594,18 @@ impl Ppu {
 
     /// Advance one PPU dot.
     pub fn tick(&mut self) {
+        // Range evaluation walks OAM two dots per sprite on the sprite's own
+        // line (V = OBJ.YLOC, one line before it draws, which uses Y + 1), so
+        // the 33rd in-range sprite trips Range Over at H = index * 2
+        // (AccuracySNES C7.05; fullsnes and the SNESdev Wiki).
+        if !self.display_disable
+            && self.line >= 1
+            && self.line <= self.visible_last()
+            && self.dot < 256
+            && self.dot.is_multiple_of(2)
+        {
+            self.scan_range_over();
+        }
         self.dot += 1;
         if self.dot < self.line_dots {
             return;
@@ -634,6 +652,9 @@ impl Ppu {
         } else if !self.frame_interlace && self.field && self.line == 240 {
             self.line_dots = DOTS_PER_LINE - 1;
         }
+        self.obj_scan_index = 0;
+        self.obj_scan_count = 0;
+        self.obj_scan_done = false;
         if self.line == 0 {
             self.vblank = false;
             // ares `Object::frame`: the overflow flags are cleared once per
@@ -1294,6 +1315,40 @@ impl Ppu {
         self.oam[index] = data;
     }
 
+    fn scan_range_over(&mut self) {
+        if self.obj_scan_done {
+            return;
+        }
+        if self.obj_scan_index >= 128 {
+            self.obj_scan_done = true;
+            return;
+        }
+        let index = self.obj_scan_index;
+        self.obj_scan_index = self.obj_scan_index.wrapping_add(1);
+        let sprite = self.first_sprite.wrapping_add(index) & 0x7F;
+        let base = usize::from(sprite) * 4;
+        let high = self.oam[0x200 + usize::from(sprite) / 4];
+        let high_bit = (usize::from(sprite) & 3) * 2;
+        let size = (high >> (high_bit + 1)) & 1;
+        let base_size = (self.obsel >> 5) & 0x07;
+        let obj_interlace = self.setini & 0x02 != 0;
+        let height = if size == 0 && obj_interlace && base_size >= 6 {
+            16
+        } else {
+            sprite_size(base_size, size, true)
+        } >> u16::from(obj_interlace);
+        // Range evaluation keys on OBJ.YLOC itself, not the drawn first line.
+        let first = usize::from(self.oam[base + 1]);
+        let row = self.line.wrapping_sub(first as u16) & 0xFF;
+        if row < height {
+            self.obj_scan_count = self.obj_scan_count.wrapping_add(1);
+            if self.obj_scan_count == 33 {
+                self.range_over = true;
+                self.obj_scan_done = true;
+            }
+        }
+    }
+
     fn render_line(&mut self, y: usize, row: usize) {
         let mut main = [Pixel::default(); SCREEN_WIDTH];
         let mut sub = [Pixel::default(); SCREEN_WIDTH];
@@ -1338,7 +1393,7 @@ impl Ppu {
             let mut scratch_sub = [Pixel::default(); SCREEN_WIDTH];
             self.render_sprites(&mut scratch_main, &mut scratch_sub, y, &obj_priority)
         };
-        self.range_over |= range_over;
+        let _ = range_over; // Range Over comes from the dot-driven scan
         self.time_over |= time_over;
         self.latch_oam_address = latch_oam;
         self.present_line(row, &main, &sub);
@@ -3279,6 +3334,18 @@ mod tests {
             }
             ppu.write(0x2104, value);
         }
+        // Range evaluation keys on OAM Y itself, so these sprites (Y = 99) are
+        // in range on line 99; the per-sprite scan needs the display on and
+        // advances two dots per sprite (AccuracySNES C7.05). Drawing is on
+        // line Y + 1, so the fetch-phase tile budget is checked by rendering
+        // line 100.
+        ppu.write(0x2100, 0x0F); // display on
+        ppu.line = 99;
+        ppu.dot = 0;
+        for _ in 0..70 {
+            ppu.tick();
+        }
+        ppu.line = 100;
         ppu.render_line(100, 0);
         let stat = ppu.read(0x213E, 0);
         assert_ne!(stat & 0x40, 0, "rangeOver should be latched");
