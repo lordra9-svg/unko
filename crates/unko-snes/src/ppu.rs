@@ -925,10 +925,14 @@ impl Ppu {
                 self.oam_priority = data & 0x80 != 0;
             }
             0x2104 => {
-                let latch_bit = self.oam_address & 1;
                 let address = self.oam_address;
                 self.oam_address = (self.oam_address + 1) & 0x3FF;
-                if latch_bit == 0 {
+                if address >= 0x200 {
+                    // The high table takes one byte per write and commits it
+                    // immediately; the low/high pairing rule is a property of
+                    // the low table only (AccuracySNES C1.03b).
+                    self.write_oam(address, data);
+                } else if address & 1 == 0 {
                     self.oam_latch = data;
                 } else {
                     self.write_oam(address & !1, self.oam_latch);
