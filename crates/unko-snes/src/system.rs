@@ -2548,6 +2548,7 @@ impl Snes {
                     sufami_turbo: &mut self.sufami_turbo,
                     snes_mar: self.snes_mar,
                     snes_refresh: self.refresh_active,
+                    wram_port: &mut self.wram_port,
                 };
                 self.hdma_pending_cost += self.dma.hdma_line(&mut bus);
             }
@@ -2631,6 +2632,7 @@ impl Snes {
                         sufami_turbo: &mut self.sufami_turbo,
                         snes_mar: self.snes_mar,
                         snes_refresh: self.refresh_active,
+                        wram_port: &mut self.wram_port,
                     };
                     self.hdma_pending_cost += self.dma.hdma_setup(&mut bus);
                 }
@@ -2657,6 +2659,7 @@ impl Snes {
                         sufami_turbo: &mut self.sufami_turbo,
                         snes_mar: self.snes_mar,
                         snes_refresh: self.refresh_active,
+                        wram_port: &mut self.wram_port,
                     };
                     self.hdma_pending_cost += self.dma.hdma_setup(&mut bus);
                 }
@@ -3245,6 +3248,24 @@ impl SnesBus<'_> {
     }
 
     fn write_wram_port(&mut self, offset: usize, value: u8) {
+        if std::env::var_os("WMPORT_LOG").is_some() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/opencode/wmport.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "clock={} port={:04X} value={:02X} wmadd={:05X} hdma={}",
+                    self.clock,
+                    0x2180 + offset,
+                    value,
+                    *self.wram_port,
+                    crate::dma::HDMA_WRITE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+                );
+            }
+        }
         match offset {
             0x2180 => {
                 let address = 0x7E_0000 | *self.wram_port;
@@ -3982,6 +4003,9 @@ struct HdmaBus<'a> {
     sufami_turbo: &'a mut Option<SufamiTurbo>,
     snes_mar: u32,
     snes_refresh: bool,
+    /// The `$2180` write latch the CPU and DMA share. HDMA can target WMDATA,
+    /// so it has to advance the same pointer rather than drop the write.
+    wram_port: &'a mut u32,
 }
 
 impl HdmaBus<'_> {
@@ -4085,6 +4109,25 @@ impl HdmaBus<'_> {
                     self.ppu.write(offset as u16, value);
                 } else if (0x2140..=0x2143).contains(&offset) {
                     self.apu.cpu_write(offset - 0x2140, value);
+                } else if (0x2180..=0x2183).contains(&offset) {
+                    // HDMA can target WMDATA: the write goes through the same
+                    // pointer the CPU uses, so the trail lands at WMADD.
+                    match offset {
+                        0x2180 => {
+                            let index = (*self.wram_port & 0x1_FFFF) as usize;
+                            self.wram[index] = value;
+                            *self.wram_port = (*self.wram_port + 1) & 0x1_FFFF;
+                        }
+                        0x2181 => *self.wram_port = (*self.wram_port & 0x1_FF00) | u32::from(value),
+                        0x2182 => {
+                            *self.wram_port = (*self.wram_port & 0x1_00FF) | (u32::from(value) << 8)
+                        }
+                        0x2183 => {
+                            *self.wram_port =
+                                (*self.wram_port & 0x0_FFFF) | (u32::from(value & 0x01) << 16)
+                        }
+                        _ => {}
+                    }
                 }
                 return;
             }
