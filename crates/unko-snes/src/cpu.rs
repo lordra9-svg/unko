@@ -463,6 +463,26 @@ impl Cpu {
         u16::from_le_bytes([low, high])
     }
 
+    /// Absolute indexed address (a,X and a,Y), which carries into the next bank
+    /// when the 16-bit sum overflows.
+    ///
+    /// Per the SFC wiki Instruction Wrapping page: adding X may carry into the
+    /// next bank. The 6502 wraps inside the page; the 65816 does not, and a word
+    /// read starting at $FFFF takes its high byte from the next bank. Young
+    /// Merlin depends on it: a 64 KiB clear at $7E:2000 spills into $7F, while
+    /// wrapping inside the bank overwrites the stack page.
+fn bank_indexed(&self, base: u16, index: u16) -> u32 {
+    ((self.dbr as u32) << 16)
+        .wrapping_add(u32::from(base))
+        .wrapping_add(u32::from(index))
+        & 0x00FF_FFFF
+}
+
+fn read_indexed16(&mut self, bus: &mut impl CpuBus, address: u32) -> u16 {
+    let low = self.read(bus, address);
+    let high = self.read(bus, address.wrapping_add(1) & 0x00FF_FFFF);
+    u16::from_le_bytes([low, high])
+}
     fn read_stack(&mut self, bus: &mut impl CpuBus, offset: u16) -> u8 {
         self.read(bus, self.s.wrapping_add(offset) as u32)
     }
@@ -953,11 +973,11 @@ impl Cpu {
                 let base = self.fetch16(bus);
                 let index = if mode == Mode::BankX { self.x } else { self.y };
                 self.idle4(bus, base, base.wrapping_add(index));
-                let address = base.wrapping_add(index);
+                let address = self.bank_indexed(base, index);
                 if eight {
-                    u16::from(self.read_bank(bus, address))
+                    u16::from(self.read(bus, address))
                 } else {
-                    self.read_bank16(bus, address)
+                    self.read_indexed16(bus, address)
                 }
             }
             Mode::Long => {
@@ -1112,11 +1132,11 @@ impl Cpu {
                 let base = self.fetch16(bus);
                 let index = if mode == Mode::BankX { self.x } else { self.y };
                 self.idle4(bus, base, base.wrapping_add(index));
-                let address = base.wrapping_add(index);
+                let address = self.bank_indexed(base, index);
                 if eight {
-                    u16::from(self.read_bank(bus, address))
+                    u16::from(self.read(bus, address))
                 } else {
-                    self.read_bank16(bus, address)
+                    self.read_indexed16(bus, address)
                 }
             }
             _ => unreachable!("invalid index addressing mode"),
@@ -1176,10 +1196,10 @@ impl Cpu {
                 let base = self.fetch16(bus);
                 let index = if mode == Mode::BankX { self.x } else { self.y };
                 self.idle(bus);
-                let address = base.wrapping_add(index);
-                self.write_bank(bus, address, value as u8);
+                let address = self.bank_indexed(base, index);
+                self.write(bus, address, value as u8);
                 if !eight {
-                    self.write_bank(bus, address.wrapping_add(1), (value >> 8) as u8);
+                    self.write(bus, address.wrapping_add(1) & 0x00FF_FFFF, (value >> 8) as u8);
                 }
             }
             Mode::Long | Mode::LongX => {
