@@ -3251,6 +3251,20 @@ impl SnesBus<'_> {
                 let index = ((address & 0x1_0000) | (address & 0xFFFF)) as usize & 0x1FFFF;
                 self.wram[index] = value;
                 watch_wram(address, index, value);
+                if std::env::var_os("WMADD_LOG").is_some() && (value == 0x11 || value == 0x22) {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/opencode/wmadd.log")
+                    {
+                        let _ = writeln!(
+                            f,
+                            "clock={} value={:02X} index={:05X}",
+                            self.clock, value, index
+                        );
+                    }
+                }
                 *self.wram_port = (*self.wram_port + 1) & 0x1_FFFF;
             }
             0x2181 => *self.wram_port = (*self.wram_port & 0x1_FF00) | u32::from(value),

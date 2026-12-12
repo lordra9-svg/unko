@@ -881,10 +881,14 @@ impl Ppu {
                 // latched the counters.
                 self.counter_latch_h = false;
                 self.counter_latch_v = false;
-                self.ppu2_mdr = (self.ppu2_mdr & 0x80)
+                // ares `case 0x213f`: bits 0-3 are the PPU2 version, bit 4 the
+                // region, bit 6 the counter latch, bit 7 the interlace field,
+                // and bit 5 is left as PPU2 open bus.
+                self.ppu2_mdr = (self.ppu2_mdr & 0x20)
                     | 0x03
                     | (u8::from(self.region.is_pal()) << 4)
-                    | (u8::from(self.counters_latched) << 6);
+                    | (u8::from(self.counters_latched) << 6)
+                    | (u8::from(self.field) << 7);
                 self.counters_latched = false;
                 self.ppu2_mdr | (u8::from(self.field) << 7)
             }
