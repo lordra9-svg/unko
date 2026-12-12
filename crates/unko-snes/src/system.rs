@@ -2522,7 +2522,7 @@ impl Snes {
             };
             let poll_clock = self.clock - u64::try_from(rem).unwrap_or(0);
             self.update_irq_line(delayed_line, u32::from(pre_dot) * 4 + 2, poll_clock);
-            if pre_dot == 32 && self.ppu.line() == 225 && !self.auto_poll_started {
+            if pre_dot == 64 && self.ppu.line() == 225 && !self.auto_poll_started {
                 // ares `CPU::joypadEdge` starts the sequence on line 225 at
                 // hcounter 130-384, not at the start of the line.
                 self.auto_poll_started = true;
