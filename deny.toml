@@ -8,6 +8,12 @@
 # Advisories
 # ---------------------------------------------------------------------------
 [advisories]
+# Report unmaintained advisories across the whole dependency graph, not just
+# workspace dependencies. cargo-deny's default scope (`workspace`) only
+# reports them for direct dependencies, which hides the transitive notices the
+# ignore list below is meant to acknowledge. The list is only meaningful if
+# those advisories are actually reported.
+unmaintained = "all"
 # This list must only ever shrink; a real vulnerability never goes here.
 # Entries mirror .cargo/audit.toml verbatim in intent: each is a known,
 # currently-unfixable "unmaintained" notice, not a live vulnerability.
