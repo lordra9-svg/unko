@@ -3295,6 +3295,7 @@ Plus `E8.02`: key-on takes 5 samples.
     after joypad      pass=307  fail=4    auto-poll grid, both controllers in the harness
     after auto-read   pass=308  fail=3    mid-render $2104 writes to the OAM high table (C7.10)
     after range scan  pass=309  fail=2    Range Over at OAM.INDEX * 2 (C7.05)
+    after fetch       pass=310  fail=1    Time Over set by the fetch phase at the end of the eval line (C7.06)
 
 `C7.10`: during active display an OAM write is driven to the evaluator and lands in the high table at
 `0x200 | ((addr & 0x1F0) >> 4)` (fullsnes and the SNESdev Wiki, the Uniracers case), not at the CPU
@@ -3306,6 +3307,8 @@ in-range sprite trips Range Over at `H = index * 2` on `V = YLOC`, one line befo
 sprite parked at `Y = 240` wraps onto line 0 and would otherwise trip the flag in vblank, which C7.09
 forbids. The per-line evaluator no longer sets Range Over; it still sets Time Over.
 
-An earlier attempt used `Y + 1` for the range test and regressed C7.09 at its third assertion (the flag
-must clear on a frame with nothing in range); a scan log showed the trip on line 0 from the parked
-sprites. `C7.06` still fails with code 5, and `E8.02` remains.
+`C7.06`: the 34-tile budget is counted by the fetch phase as the line closes (ares `Object::fetch` sets
+`timeOver` at the end of the line, H ~ 1080), not by the paint pass at the start of the next line. unko
+set it in `render_line`, so an IRQ at H = 0..78 of the paint line read it clear; the flag now comes from
+a separate per-line count that mirrors the fetch's first-32 items and off-right tile skip. `E8.02` is the
+last scored failure.
