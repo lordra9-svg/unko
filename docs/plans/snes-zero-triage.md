@@ -3297,6 +3297,7 @@ Plus `E8.02`: key-on takes 5 samples.
     after range scan  pass=309  fail=2    Range Over at OAM.INDEX * 2 (C7.05)
     after fetch       pass=310  fail=1    Time Over set by the fetch phase at the end of the eval line (C7.06)
     after timer edge  pass=311  fail=0    T2OUT survives the disable write (E8.02)
+    after H latch     pass=311  fail=0    $213C never reports dot 340 (B2.01; PAL 310 -> 311)
 
 `C7.10`: during active display an OAM write is driven to the evaluator and lands in the high table at
 `0x200 | ((addr & 0x1F0) >> 4)` (fullsnes and the SNESdev Wiki, the Uniracers case), not at the CPU
@@ -3321,3 +3322,16 @@ correct: KON at sample 117614 and the first non-zero ENVX at 117622 (eight sampl
 delay plus the poll). The suite reference implementation resets on the 0->1 edge only, for all three
 timers, and the conformance test requires the count to survive, so the handler now does that. This
 diverges from the ares/fullsnes wording ("set TnOUT=0 on disable") and is recorded here as such.
+
+The conformance battery is clean on both regions. The cart ships an NTSC and a PAL build; running the
+same oracle against `accuracysnes-pal.sfc` exposed one PAL-only failure that the NTSC run cannot see.
+
+`B2.01`: the H counter latch may never report a value above 339. unko latched the raw PPU dot, so a
+341-dot line could report 340 at its last dot. fullsnes' H-counter latch histogram records dot 340
+latching zero times, because dots 323 and 327 are two clocks longer; ares `PPUcounter::hdot` removes
+those two stretches before the divide by four. The latch now does the same, in dot units (`dot * 4`
+clocks, or plain `>> 2` on the 1360-clock NTSC short line), and the unit test pins dot 340 -> 339,
+323 -> 323 and 328 -> 327.
+
+The one remaining skip is regional and chosen by the cart itself: B2.05 (PAL frame is 312 lines) skips
+when V tops out at 261, and B2.04 (the NTSC counterpart) passes; the PAL build skips B2.04 instead.

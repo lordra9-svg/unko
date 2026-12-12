@@ -1112,9 +1112,24 @@ impl Ppu {
         }
     }
 
+    /// The H value `$213C` reports (ares `PPUcounter::hdot`). A line is 1364
+    /// clocks, 1360 on the NTSC short line. Dots 323 and 327 are two clocks
+    /// longer, and removing those stretches keeps the reported value at
+    /// 0..339 on a 341-dot line: fullsnes' latch histogram records dot 340
+    /// never appearing (AccuracySNES B2.01).
+    fn latched_hcounter(&self) -> u16 {
+        let clocks = u32::from(self.dot) * 4;
+        let adjusted = if self.line_dots == 340 {
+            clocks
+        } else {
+            clocks - u32::from(clocks > 1292) * 2 - u32::from(clocks > 1310) * 2
+        };
+        (adjusted >> 2) as u16
+    }
+
     /// Latch the H/V counters for `$213C`/`$213D` (ares `latchCounters`).
     pub fn latch_counters(&mut self) {
-        self.latched_h = self.dot;
+        self.latched_h = self.latched_hcounter();
         self.latched_v = self.line;
         self.counters_latched = true;
     }
@@ -3412,6 +3427,25 @@ mod tests {
         assert_ne!(stat & 0x40, 0, "rangeOver should be latched");
         // 32 stored 16x16 sprites are 64 tiles, well over the 34-tile limit.
         assert_ne!(stat & 0x80, 0, "timeOver should be latched");
+    }
+
+    #[test]
+    fn ophct_never_reports_a_dot_above_339() {
+        // fullsnes' H-counter latch histogram: a 341-dot line reports 0..339
+        // and dot 340 never latches, because dots 323 and 327 are two clocks
+        // longer and the two stretches are removed from the reported value
+        // (AccuracySNES B2.01).
+        let mut ppu = Ppu::new();
+        ppu.line = 100;
+        ppu.dot = 340;
+        ppu.latch_counters();
+        assert_eq!(ppu.latched_h, 339);
+        ppu.dot = 323;
+        ppu.latch_counters();
+        assert_eq!(ppu.latched_h, 323);
+        ppu.dot = 328;
+        ppu.latch_counters();
+        assert_eq!(ppu.latched_h, 327);
     }
 
     #[test]
