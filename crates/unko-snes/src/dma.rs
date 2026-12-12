@@ -5,10 +5,12 @@
 
 /// One DMA channel's register state.
 ///
-/// The registers power up zeroed (ares `channels[id] = {}`). Games such as
-/// Super Mario World rely on that: they program only the A-bus side of the
-/// indirect HDMA channel and leave A2A at zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+/// Every field powers on as `$FF`. ares declares each with a `0xff` default
+/// initialiser and resets channels with `channels[id] = {}`, which
+/// value-initialises to those defaults rather than zeroing them (cpu.hpp
+/// `struct Channel`, cpu.cpp:294). `Heian Fuuunden` depends on it, and the
+/// AccuracySNES `D1.11` test asserts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DmaChannel {
     /// `$43x0` mode, direction, fixed and reverse bits.
     pub control: u8,
@@ -26,6 +28,25 @@ pub struct DmaChannel {
     pub hdma_address: u16,
     /// `$43xA` HDMA line counter.
     pub line_counter: u8,
+    /// `$43xB`, mirrored at `$43xF`: a scratch byte with no function, but it
+    /// does read back what was written (ares `channel.unknown`).
+    pub unknown: u8,
+}
+
+impl Default for DmaChannel {
+    fn default() -> Self {
+        Self {
+            control: 0xFF,
+            target: 0xFF,
+            source: 0xFFFF,
+            bank: 0xFF,
+            size: 0xFFFF,
+            indirect_bank: 0xFF,
+            hdma_address: 0xFFFF,
+            line_counter: 0xFF,
+            unknown: 0xFF,
+        }
+    }
 }
 
 /// Per-channel HDMA table cursor.
@@ -107,6 +128,7 @@ impl Dma {
             0x8 => channel.hdma_address as u8,
             0x9 => (channel.hdma_address >> 8) as u8,
             0xA => channel.line_counter,
+            0xB | 0xF => channel.unknown,
             _ => 0,
         }
     }
@@ -129,6 +151,7 @@ impl Dma {
                 channel.hdma_address = (channel.hdma_address & 0x00FF) | (u16::from(value) << 8);
             }
             0xA => channel.line_counter = value,
+            0xB | 0xF => channel.unknown = value,
             _ => {}
         }
     }
