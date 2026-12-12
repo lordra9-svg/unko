@@ -3250,3 +3250,19 @@ The 26 failing entries, by group:
 Four of those (A2.07, A2.10, A3.03, A3.06) are the same family as the carry fix just landed and are the next
 thing to take. The DMA/HDMA block is the other cluster worth a pass, given how much of this campaign ended up
 in DMA.
+
+### First pass on the gate: four addressing failures fixed
+
+`A2.07 (dp),Y carries bank`, `A3.06 (d,S),Y escape + carry`, `A2.10 PEI does not page-wrap` and
+`A3.03 PLD escapes, PLY not` all pass now.
+
+The two indirect-indexed modes computed `pointer + Y` in `u16` and let `read_bank`/`write_bank` OR the bank
+back in, so the carry was discarded - the same mistake as `abs,X`, one addressing mode over. `PEI` was taking
+the emulation-mode direct-page wrap for its pointer fetch, and `PLD` was taking the page-1 wrap that `PLY` is
+supposed to keep, so `PLD` now pulls through `pull_word_escaping`.
+
+    before   tests=347 pass=286 fail=25 skip=1 golden=35
+    after    tests=347 pass=291 fail=20 skip=1 golden=35
+
+Remaining failures are the PPU (C1/C7/C13), DMA and HDMA (D1/D2), APU (E8.02), joypad (F1) and one power-on
+case (G1.19) groups.
