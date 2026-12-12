@@ -215,6 +215,16 @@ impl Dma {
         }
     }
 
+    /// Mirror the working table pointer and line counter into the `$4308`/`$430A`
+    /// registers.
+    ///
+    /// ares keeps that state in the channel fields themselves (`hdmaAddress`,
+    /// `lineCounter`), so a CPU read-back shows where the table actually is; this
+    /// state struct has to publish it back after every change.
+    fn hdma_publish(&mut self, index: usize) {
+        self.channels[index].hdma_address = self.hdma[index].address;
+        self.channels[index].line_counter = self.hdma[index].line_counter;
+    }
     /// Read the next HDMA table entry when the current block has run out
     /// (ares `Channel::hdmaReload`).
     fn hdma_reload(&mut self, bus: &mut impl DmaBus, index: usize, channel: DmaChannel) -> u32 {
@@ -256,6 +266,7 @@ impl Dma {
             }
             reads += 2;
         }
+        self.hdma_publish(index);
         reads
     }
 
@@ -278,6 +289,7 @@ impl Dma {
             state.line_counter = 0;
             state.completed = false;
             cost += 8 + 8 * self.hdma_reload(bus, index, channel);
+            self.hdma_publish(index);
         }
         cost
     }
@@ -361,6 +373,7 @@ impl Dma {
             // additionally reads the two pointer bytes.
             cost += 8;
             cost += 8 * self.hdma_reload(bus, index, channel);
+            self.hdma_publish(index);
             if std::env::var_os("HDMA_LINE_LOG").is_some() && index == 5 {
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new()
