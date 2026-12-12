@@ -3562,10 +3562,32 @@ impl CpuBus for SnesBus<'_> {
                 if offset == 0x4212 {
                     // ares sets bits 0, 6 and 7; bits 1-5 are open bus.
                     let busy = u8::from(self.io.auto_poll_busy());
-                    return (mdr & 0x3E)
+                    let value = (mdr & 0x3E)
                         | (u8::from(self.vblank) << 7)
                         | (u8::from(self.hblank) << 6)
                         | busy;
+                    if std::env::var_os("IO4212_LOG").is_some() {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open("/tmp/opencode/io4212.log")
+                        {
+                            let _ = writeln!(
+                                f,
+                                "clock={} line={} dot={} value={:02X} busy={} auto={} vbl={} hbl={}",
+                                self.clock,
+                                self.ppu.line(),
+                                self.ppu.dot(),
+                                value,
+                                busy,
+                                self.io.auto_poll_counter(),
+                                u8::from(self.vblank),
+                                u8::from(self.hblank)
+                            );
+                        }
+                    }
+                    return value;
                 }
                 if offset == 0x4016 || offset == 0x4017 {
                     // Only the driven low bits are replaced; the rest is

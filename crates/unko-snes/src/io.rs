@@ -179,10 +179,12 @@ impl CpuIo {
             // the beam position until software clears it.
             pio: 0xFF,
             math: MathUnit {
-                multiplicand: 0,
-                multiplier: 0,
-                dividend: 0,
-                divisor: 0,
+                // $4202-$4206 power on as $FF/$FF/$FFFF/$FF (anomie regs.txt and
+                // fullsnes agree; toggling a comparator against 0 would differ).
+                multiplicand: 0xFF,
+                multiplier: 0xFF,
+                dividend: 0xFFFF,
+                divisor: 0xFF,
                 multiply_counter: 0,
                 divide_counter: 0,
                 shift: 0,
@@ -224,6 +226,11 @@ impl CpuIo {
     /// `$4201` WRIO (bit 7 gates `$2137` counter latching).
     pub const fn pio(&self) -> u8 {
         self.pio
+    }
+
+    /// Raw auto-poll counter (debug: 33 means idle).
+    pub const fn auto_poll_counter(&self) -> u8 {
+        self.auto_counter
     }
 
     /// Whether auto-polling is running (`$4212` bit 0).
