@@ -3105,36 +3105,33 @@ established before claiming anything about it.
    report `ours-never-rendered` at 400 frames after the `$1A` fix, and their LoROM header reads
    `mode=0x30 type=0x00`, which declares no coprocessor at all.
 
-## Young Merlin: the cartridge header does not declare the GSU (2026-12-11, night)
+## Young Merlin: the header is accurate, and the CPU stream matches ares (2026-12-11, night)
 
-`Young Merlin` (Europe and USA) still reports `ours-never-rendered` at 400 frames after the type-`$1A` fix,
-and it is not the same defect. Its header is genuine and it declares no coprocessor:
+An earlier version of this section claimed the cartridge header lies about a SuperFX coprocessor and that a
+digest table was needed to detect it. Both parts were wrong, and the correction is recorded here rather than
+quietly replaced.
 
-    title    YOUNG MERLIN
-    mode     $30   FastROM LoROM
-    type     $00   ROM only
-    rom      $0B   2 MiB
-    sram     $00   none
-    checksum $7664 / complement $899B, xor $FFFF  (a valid pair)
+The header is genuine and accurate: `YOUNG MERLIN`, mode `$30` (FastROM LoROM), type `$00` (ROM only), ROM
+code `$0B` (2 MiB), SRAM code `$00`, and a valid checksum pair (`$7664`/`$899B`). The ares database agrees
+with it: board `SHVC-1A0N-(01,02,10,20,30)`, one 2 MiB program ROM, no save RAM, and no `processor
+architecture=GSU` entry. `Young Merlin` is not a SuperFX title at all, so neither `has_superfx` nor a board
+database is the problem, and the digest-table decision is moot for this title.
 
-The extended header at `$7FB0` is all `$FF`, so there is no board name to read either. ares does not use
-the header for this: `sfc/cartridge/load.cpp` takes the board from `information.board`, a per-game entry in
-a ROM-digest database, which is how it knows these cartridges carry a GSU-2 despite the header.
+What the trace does show, with the IPL argument this time:
 
-unko has no equivalent. Every coprocessor it recognises is detected from header fields alone - `has_sa1`
-from map modes `$23`/`$33`, `has_sdd1` from `$22`/`$32`, `has_cx4` from its own field, `has_spc7110` from
-type `$F5`, `has_superfx` from the cartridge type - so a cartridge whose header lies cannot be identified
-at all.
+    canonical ours  223302 instructions (650858 raw)
+    canonical ares  231514 instructions (665147 raw)
+    result          canonical streams agree for 223302, then one side ends
+    resync          not applicable: one stream is a strict prefix of the other
 
-That makes this a design decision rather than a bug fix, with two honest options:
+unko executes exactly the same instruction sequence as ares for the whole 41-frame window and simply runs out
+of instructions first, because it completes fewer per frame (650858 against 665147). So the defect is not a
+path divergence: it is either timing, or the PPU side of the same writes. At frame 41 unko reports
+`brightness=0`, `nmi_count=0`, `irq_count=0` and `nonzero_pixels=0`, while ares frame hashes begin varying
+from about frame 34 - ares is rendering and unko is not, with identical CPU code.
 
-1. **A small digest table for known-lying headers**, in the style of the ares games database. ares is ISC
-   and may be adapted with attribution, so entries could be derived from it and recorded in
-   `PROVENANCE.md`; the table would hold only cartridges whose header contradicts the board, not a general
-   database.
-2. **A narrow runtime heuristic**: attach a GSU when the S-CPU writes the GSU register window
-   (`$3030-$303F`) and none is present. This needs no data, but it changes emulator behaviour on guest
-   actions, which is a property this project has otherwise avoided.
+The next question is therefore narrow: given the same register writes, why does unko end at brightness 0 with
+no interrupts taken? Compare the INIDISP writes and the vblank/NMI path between the two cores at the frame
+where ares first renders, rather than the instruction stream, which is already known to match.
 
-Neither is done here. Two retail contents are blocked on it, so it should be decided deliberately rather
-than by patching until the frame renders.
+Two contents are blocked on this and both are retail.
