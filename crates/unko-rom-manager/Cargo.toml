@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-quick-xml = "0.41"
+quick-xml = "0.42"
 zip = { version = "9.3", default-features = false, features = ["deflate"] }
 crc32fast = "1"
 sha1 = "0.10"
