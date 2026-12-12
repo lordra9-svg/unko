@@ -3039,3 +3039,56 @@ this pass as an improvement.
 
 None of this is emulator work. It is the ledger catching up with the measurement rule the campaign adopted
 earlier today, and it moves the headline further than any single defect fixed in the same period.
+
+## The four remaining SuperFX retail titles: two defects, neither of them the GSU (2026-12-11, night)
+
+`Young Merlin` (Europe, USA), `Stunt Race FX (USA) (Rev 1)` and `Wild Trax (Japan) (En) (Rev 1)` still render
+nothing while ares renders 271-295 frames. Traced `Stunt Race FX` with `diff-pc-trace.py` against ares.
+
+### The S-CPU spin is an APU handshake wait, not a GSU stall
+
+unko collapses to 194 canonical instructions and then spins for ~13 M clocks; ares runs 508,469. The first
+canonical divergence is a loop ares leaves immediately:
+
+    04:D72C  EC 40 21   CPX $2140    ; wait for $2140/$2141 to read $BBAA
+    04:D72F  D0 FB      BNE $D72C
+    04:D731  A9 CC      LDA #$CC     ; ares reaches here at canonical 193
+
+`X` is `$BBAA`, so the loop waits for the S-SMP to echo `$AA`/`$BB` on the APU ports. unko's ports are all
+zero after 41 frames (`cpu<-apu [00,00,00,00] apu<-cpu [00,00,00,00]`) and its S-SMP is at `PC=$ACBB`, far from
+the IPL at `$0200`. ares' ports already hold the echo. That is an APU/IPL observation, and it is **not** the
+GSU.
+
+### A real defect found on the way: cartridge type `$1A` is not recognised as SuperFX
+
+    content                          mode   type   rom    has_superfx()?
+    Star Fox (USA)                   0x20   0x13   1 MiB  yes  (works, 100.000)
+    Super Mario World 2 - Yoshi     0x20   0x15   2 MiB  yes  (fixed today)
+    Stunt Race FX (USA) (Rev 1)      0x20   0x1A   1 MiB  NO
+    Wild Trax (Japan) (En) (Rev 1)   0x20   0x1A   1 MiB  NO
+
+`RomHeader::has_superfx` matches `0x13..=0x15`. Type `$1A` is the GSU-1 board type used by the Star Fox-era
+SuperFX carts, so for `Stunt Race FX` and `Wild Trax` unko attaches no GSU and does not apply the linear ROM
+window fixed earlier today. Whatever else is wrong with these titles, that is wrong on its own.
+
+`Young Merlin` is a separate puzzle: its LoROM header reads `mode=0x30 type=0x00 rom=0x0b`, which is not a
+SuperFX declaration at all. Either its header sits at a different offset or the image is unusual; that has to be
+established before claiming anything about it.
+
+### What is not established
+
+- Whether recognising `$1A` makes `Stunt Race FX` or `Wild Trax` render. The observed spin is an APU wait, so
+  the GSU gap may be a second defect behind the first, or may be unrelated to the render failure.
+- Whether the APU-port state at `$04:D72C` is an IPL timing difference or a real port bug. `Secret of Mana`
+  now passes the same class of handshake, so the port path itself works; what differs here is the initial
+  state at the moment the game checks it.
+- Nothing about `Young Merlin` until its header is resolved.
+
+### Next, in order
+
+1. Add `$1A` to `has_superfx` with a test that fails before and passes after, and confirm it does not disturb
+   `Star Fox` (0x13) or `Yoshi's Island` (0x15). This is a one-line change in `crates/unko-snes/src/rom.rs`.
+2. Re-run the 41-frame diff for `Stunt Race FX`. If the divergence moves past `$04:D72C`, the GSU gap was the
+   blocker; if it does not, the APU port state is the next thread and should be compared against ares at the
+   exact clock the game first reads `$2140`.
+3. Resolve the `Young Merlin` header before treating it as the same family.
