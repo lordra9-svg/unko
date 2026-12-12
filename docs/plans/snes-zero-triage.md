@@ -2915,3 +2915,101 @@ TMPDIR=/var/tmp UNKO_ACC_TMP="$WORK/tmp" \
 
 `$WORK` on `/var/home` or `/var/tmp`, not `/tmp`. The manifest is the thirteen
 titles in the tables above with their No-Intro `.zip` paths.
+
+## SNES tail re-classified after the five fixes (2026-12-11, evening)
+
+The classification at 2026-12-10 described 302 progressive below-100 contents. Five emulator defects were fixed
+after it (two DMA, the HiROM save-RAM window, the SuperFX linear ROM window, the NMI hold model), so the
+population was re-classified rather than assumed. Method unchanged: 400 frames, `first-both-rendered`, eight
+shards, `run.py` against `main` at `cba2b2e5`. 290 unique contents, 282 captured.
+
+### Distribution
+
+| class | contents | share |
+| --- | ---: | ---: |
+| both-rendered | 235 | 81.0% |
+| ours-never-rendered | 34 | 11.7% |
+| error | 9 | 3.1% |
+| ares-never-rendered | 7 | 2.4% |
+| hires-unsupported | 5 | 1.7% |
+| total | 290 | 100% |
+
+`ours-never-rendered` fell from 73 to 34 across the five fixes. That is the clearest measure of what the
+day's emulator work actually bought: half of the family that used to draw nothing now renders.
+
+### Score bands for the 235 both-rendered
+
+| band at the first co-rendered frame | contents |
+| --- | ---: |
+| 100.000 | 129 |
+| 99-100 | 27 |
+| 90-99 | 25 |
+| below 90 | 54 |
+
+**129 of 235 already agree exactly.** These are not rendering failures: their ledger rows were measured at 120
+frames under the last-frame rule, and the comparable-frame rule at 400 frames finds a frame where both engines
+agree exactly. Re-scoring them is a measurement pass of roughly 40-55 CPU-minutes, not emulator work, and it
+would move the below-100 count further than any single defect found today.
+
+### The 34 ours-never-rendered
+
+22 are non-retail (beta, prototype, demo, sample, competition cart, unlicensed, aftermarket). 12 are retail:
+
+| content | ares rendered frames |
+| --- | ---: |
+| Michael Andretti's Indy Car Challenge (Japan) | 284 |
+| Ultima VI - Itsuwari no Yogensha (Japan) | 299 |
+| Young Merlin (Europe) / (USA) | 295 / 276 |
+| Romance of the Three Kingdoms II (USA) | 306 |
+| Super Sangokushi II (Japan) / (Rev 1) | 306 / 306 |
+| Nosferatu (Japan) | 269 |
+| Stunt Race FX (USA) (Rev 1) | 271 |
+| Wild Trax (Japan) (En) (Rev 1) | 272 |
+| Planet's Champ TG 3000, The (Japan) | 235 |
+| Top Gear 3000 (Europe) | 343 |
+
+`Young Merlin` and `Stunt Race FX` are SuperFX titles and `Wild Trax` is Star Fox's Japanese release, so the
+GSU linear-window fix did not cover them - either they need a second mapping (the `$20-$3F:$8000-$FFFF` window
+that was measured as unused by Yoshi's Island and Star Fox but not by these) or they fail for another reason.
+That is the next family to trace, and it is bounded at four contents.
+
+### ares-never-rendered: unchanged
+
+The same seven contents, still blank in ares while unko renders 295-386 frames. Two (Ardy Lightfoot, Wondrous
+Magic) were frame-budget artefacts at 400 frames and render later; the other five produce one video hash over
+3000 frames and are genuine ares-side gaps. Nothing here is an unko failure.
+
+### hires-unsupported: 5
+
+Derby Stallion 96, Porky Pig's Haunted Holiday (Beta 2), Adventures of the Rocketeer, Doom (USA), Super
+Adventure Island II (Beta). The metric cannot score hi-res output, so these are unscored rather than failed.
+
+### Errors: 9
+
+Five `Tecmo Super NBA Basketball` contents abort the ares capture (`incomplete ares capture`), which the
+repaired harness now reports instead of scoring a short capture. Four stop early in unko: Mr. Bloopy (383 and
+392 frames), Madden NFL '94 Europe (393), Nova the Squirrel 2 (398) - each a handful of frames short of 400, so
+either the game halts or our frame accounting is one step behind at the end of a run.
+
+### What to do next, in order
+
+1. Re-score the 129 exact-agreement contents. Measurement only, no emulator change, the largest single move
+   available.
+2. Trace the four SuperFX contents in the 34 (`Young Merlin` x2, `Stunt Race FX`, `Wild Trax`) against the
+   `$20-$3F:$8000-$FFFF` window that Yoshi's Island and Star Fox were measured not to use.
+3. Leave the 22 non-retail contents until last: betas and protos have unusual headers and DMA patterns, and the
+   ledger's regions policy already marks them ignored.
+
+### Reproduce
+
+    for i in 0 1 2 3 4 5 6 7; do
+      mkdir -p /var/tmp/reclass/run-$i && chmod 700 /var/tmp/reclass/run-$i
+      env TMPDIR=/var/tmp XDG_RUNTIME_DIR=/var/tmp/reclass/run-$i \
+          UNKO_MANIFEST=/var/tmp/reclass/manifest-$i.jsonl \
+          UNKO_ACC_LEDGER=/var/tmp/reclass/ledger-$i.jsonl \
+          UNKO_ACC_FRAME_RULE=first-both-rendered UNKO_ACC_FRAMES=400 \
+          nice -n 19 python3 tools/snes-accuracy/run.py &
+    done; wait
+
+`XDG_RUNTIME_DIR` must exist and be mode 700: ares' headless backend aborts otherwise, and overriding `HOME`
+breaks it too. Both cost a full wasted pass before this was found.
