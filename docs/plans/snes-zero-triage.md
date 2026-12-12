@@ -3209,3 +3209,44 @@ never rendering at all. The four controls (`Stunt Race FX`, `Wild Trax`, `Yoshi'
 exercised an indexed access crossing a bank boundary.
 
 A remaining difference of 81.08 and 48.10 is a rendering gap, not an addressing one, and is separate work.
+
+## AccuracySNES conformance baseline (2026-12-12)
+
+The refs already contained a hardware-derived conformance suite - `RustySNES/tests/roms/AccuracySNES` - with
+built ROMs, a generated failure-code dictionary and a per-test catalogue. It is runnable here and is now the
+repo gate: `tools/snes-oracle/accuracysnes.py`.
+
+Two things had to be got right before it would report anything, and both had already cost time:
+
+- The cart sits in its opening menu and never publishes until the host holds `PAD_CONTRACT` (`$9050` = B +
+  Start + X + R), MSB-first in the same order the $4016 shift returns. Without the mask it looks like a hang;
+  with it the battery runs to completion in about 3000 frames.
+- Its results block is at `$7EF000`, not at the offset a naive WRAM dump reader would guess, and it is
+  published up front as well as at the end, so a missing magic means the battery never started.
+
+Baseline on main after the bank-carry fix:
+
+    tests=347 done=0xa5 pass=286 fail=25 skip=1 golden=35
+
+`A4.03 abs,X carries bank` and `A4.04 16-bit abs carries bank` are absent from the failing list, which is
+independent confirmation of the carry fix from a test ROM rather than from prose.
+
+The 26 failing entries, by group:
+
+    A2.07 (dp),Y carries bank          A2.10 PEI does not page-wrap
+    A3.03 PLD escapes, PLY not         A3.06 (d,S),Y escape + carry
+    C1.03b high table commits bytes    C1.06 OAM addr reloads
+    C1.07 blank edge reloads OAM       C7.05 RangeOver dot = idx*2
+    C7.06 TimeOver by YLOC+1           C7.10 OAM write to high table
+    C13.02 PPU2 open bus in $213F      C13.03 PPU1/PPU2 bus separate
+    B5.05 mul/div power-on state       D1.10 DMA $43xB scratch latch
+    D1.11 DMA power-on state           D2.03 HDMA line-count byte
+    D2.04 HDMA repeat flag             D2.05 HDMA indirect mode
+    D2.06 HDMA $4308/$430A state        D2.09 HDMA armed mid-frame
+    E8.02 key-on takes 5 samples       F1.03 shared $4016 latch
+    F1.10 auto-read start race         F1.11 latch corrupts auto-read
+    F1.14 $4213 reads $4201 back       G1.19 power-on $4201/timers
+
+Four of those (A2.07, A2.10, A3.03, A3.06) are the same family as the carry fix just landed and are the next
+thing to take. The DMA/HDMA block is the other cluster worth a pass, given how much of this campaign ended up
+in DMA.
