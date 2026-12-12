@@ -610,6 +610,13 @@ impl Ppu {
         if self.dot < self.line_dots {
             return;
         }
+        // ares `Object::fetch` runs at the end of the line and tests the same
+        // line it was evaluated on (V = OBJ.YLOC), so Time Over reads set by
+        // the start of the line the sprites paint on, one line later
+        // (AccuracySNES C7.06).
+        if !self.display_disable && self.line >= 1 && self.line <= self.visible_last() {
+            self.scan_time_over();
+        }
         self.dot = 0;
         self.line += 1;
         self.line_event = true;
@@ -1349,6 +1356,55 @@ impl Ppu {
         }
     }
 
+    /// ares `Object::fetch`: count the 34-tile line budget at the end of the
+    /// line, for the sprites the range phase put on it.
+    fn scan_time_over(&mut self) {
+        let base_size = (self.obsel >> 5) & 0x07;
+        let obj_interlace = self.setini & 0x02 != 0;
+        let sprite_height = |size: u8| -> u16 {
+            if size == 0 && obj_interlace && base_size >= 6 {
+                16
+            } else {
+                sprite_size(base_size, size, true)
+            }
+        };
+        let mut item_count = 0usize;
+        let mut tile_count = 0u32;
+        for index in 0..128u8 {
+            let sprite = self.first_sprite.wrapping_add(index) & 0x7F;
+            let base = usize::from(sprite) * 4;
+            let high = self.oam[0x200 + usize::from(sprite) / 4];
+            let high_bit = (usize::from(sprite) & 3) * 2;
+            let size = (high >> (high_bit + 1)) & 1;
+            let height = sprite_height(size) >> u16::from(obj_interlace);
+            // The fetch phase keys on OBJ.YLOC itself.
+            let first = usize::from(self.oam[base + 1]);
+            let row = self.line.wrapping_sub(first as u16) & 0xFF;
+            if row >= height {
+                continue;
+            }
+            if item_count == 32 {
+                break;
+            }
+            item_count += 1;
+            let width = sprite_size(base_size, size, false);
+            let x9 = u16::from(self.oam[base]) | (u16::from((high >> high_bit) & 1) << 8);
+            for tx in 0..width / 8 {
+                // ares `Object::fetch`: a tile wholly to the right that cannot
+                // wrap is skipped and does not consume the budget.
+                let object_x = (u32::from(x9) + u32::from(tx) * 8) & 511;
+                if x9 != 256 && object_x >= 256 && object_x + 7 < 512 {
+                    continue;
+                }
+                tile_count += 1;
+                if tile_count > 34 {
+                    self.time_over = true;
+                    return;
+                }
+            }
+        }
+    }
+
     fn render_line(&mut self, y: usize, row: usize) {
         let mut main = [Pixel::default(); SCREEN_WIDTH];
         let mut sub = [Pixel::default(); SCREEN_WIDTH];
@@ -1393,8 +1449,8 @@ impl Ppu {
             let mut scratch_sub = [Pixel::default(); SCREEN_WIDTH];
             self.render_sprites(&mut scratch_main, &mut scratch_sub, y, &obj_priority)
         };
-        let _ = range_over; // Range Over comes from the dot-driven scan
-        self.time_over |= time_over;
+
+        let _ = (range_over, time_over); // both overflow flags come from the dot/fetch phases
         self.latch_oam_address = latch_oam;
         self.present_line(row, &main, &sub);
     }
@@ -3345,7 +3401,12 @@ mod tests {
         for _ in 0..70 {
             ppu.tick();
         }
-        ppu.line = 100;
+        // The fetch phase runs as the line closes, so Time Over is set at the
+        // end of the line the sprites are evaluated on, one line before they
+        // paint (AccuracySNES C7.06).
+        while ppu.line == 99 {
+            ppu.tick();
+        }
         ppu.render_line(100, 0);
         let stat = ppu.read(0x213E, 0);
         assert_ne!(stat & 0x40, 0, "rangeOver should be latched");
