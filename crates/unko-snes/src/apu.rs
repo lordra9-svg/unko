@@ -1384,7 +1384,11 @@ impl Apu {
                     let enable = value & (1 << index) != 0;
                     let rising = enable && !timer.enable;
                     timer.enable = enable;
-                    if rising != (index == 2) {
+                    // The divider and the 4-bit output reset on the 0->1
+                    // enable edge only. Disabling must not clear the count:
+                    // a driver reads TnOUT right after disabling the timer
+                    // (AccuracySNES E8.02).
+                    if rising {
                         timer.stage2 = 0;
                         timer.stage3 = 0;
                     }
@@ -2949,9 +2953,11 @@ impl SpcBus for ApuBus<'_> {
                     let enable = value & (1 << index) != 0;
                     let rising = enable && !timer.enable;
                     timer.enable = enable;
-                    // ares resets timers 0/1 on a rising enable edge, but
-                    // timer 2 on every write that is not a rising edge.
-                    if rising != (index == 2) {
+                    // The divider and the 4-bit output reset on the 0->1
+                    // enable edge only. Disabling must not clear the count:
+                    // a driver reads TnOUT right after disabling the timer
+                    // (AccuracySNES E8.02).
+                    if rising {
                         timer.stage2 = 0;
                         timer.stage3 = 0;
                     }
@@ -3483,14 +3489,48 @@ mod timer_tests {
     use super::*;
 
     #[test]
-    fn timer_reaches_output() {
+    fn timer_output_survives_disable() {
+        // A driver clears T2OUT, enables timer 2, polls, then disables the
+        // timer and reads T2OUT for the elapsed count (AccuracySNES E8.02).
+        // The divider and the 4-bit output reset on the 0->1 enable edge only;
+        // the disable write must not clear the count before the read.
         let mut apu = Apu::new();
-        apu.timers[0].target = 1;
-        apu.timers[0].enable = true;
-        for _ in 0..2000 {
-            apu.timers[0].step(2, 128, true, false);
+        let mut bus = ApuBus {
+            ram: &mut apu.ram[..],
+            ipl: &apu.ipl,
+            ipl_loaded: apu.ipl_loaded,
+            iplrom_enable: &mut apu.iplrom_enable,
+            ram_writable: &mut apu.ram_writable,
+            ram_disable: &mut apu.ram_disable,
+            timers_enable: &mut apu.timers_enable,
+            timers_disable: &mut apu.timers_disable,
+            internal_wait: &mut apu.internal_wait,
+            external_wait: &mut apu.external_wait,
+            timers: &mut apu.timers,
+            dsp_address: &mut apu.dsp_address,
+            dsp: &mut apu.dsp,
+            smp_clock: &mut apu.smp_clock,
+            dsp_clock: &mut apu.dsp_clock,
+            samples: &mut apu.samples,
+            apu_ports: &mut apu.apu_ports,
+            dsp_target: None,
+            cx4_schedule: false,
+            cpu_ports: &mut apu.cpu_ports,
+            aux4: &mut apu.aux4,
+            aux5: &mut apu.aux5,
+            timer_targets: &mut apu.timer_targets,
+            page_flag: false,
+            spc_pc: 0,
+            debug: None,
+        };
+        SpcBus::write(&mut bus, 0x00FC, 1); // T2DIV, and the stage-2 target, = 1
+        SpcBus::read(&mut bus, 0x00FF); // clear T2OUT
+        SpcBus::write(&mut bus, 0x00F1, 0x04); // timer 2 enable (rising edge)
+        for _ in 0..16 {
+            SpcBus::advance(&mut bus, 2); // 16 timer-2 clocks, one output tick
         }
-        assert!(apu.timers[0].stage3 > 0);
+        SpcBus::write(&mut bus, 0x00F1, 0x84); // IPL ROM on, timer 2 off
+        assert_eq!(SpcBus::read(&mut bus, 0x00FF), 1);
     }
 }
 

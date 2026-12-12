@@ -3296,6 +3296,7 @@ Plus `E8.02`: key-on takes 5 samples.
     after auto-read   pass=308  fail=3    mid-render $2104 writes to the OAM high table (C7.10)
     after range scan  pass=309  fail=2    Range Over at OAM.INDEX * 2 (C7.05)
     after fetch       pass=310  fail=1    Time Over set by the fetch phase at the end of the eval line (C7.06)
+    after timer edge  pass=311  fail=0    T2OUT survives the disable write (E8.02)
 
 `C7.10`: during active display an OAM write is driven to the evaluator and lands in the high table at
 `0x200 | ((addr & 0x1F0) >> 4)` (fullsnes and the SNESdev Wiki, the Uniracers case), not at the CPU
@@ -3310,5 +3311,13 @@ forbids. The per-line evaluator no longer sets Range Over; it still sets Time Ov
 `C7.06`: the 34-tile budget is counted by the fetch phase as the line closes (ares `Object::fetch` sets
 `timeOver` at the end of the line, H ~ 1080), not by the paint pass at the start of the next line. unko
 set it in `render_line`, so an IRQ at H = 0..78 of the paint line read it clear; the flag now comes from
-a separate per-line count that mirrors the fetch's first-32 items and off-right tile skip. `E8.02` is the
-last scored failure.
+a separate per-line count that mirrors the first-32 items of the fetch phase and the off-right tile skip.
+
+`E8.02`: the driver clears T2OUT, enables timer 2, polls ENVX on voice 0, disables the timer, and then
+reads T2OUT for the elapsed count. The `$F1` handler cleared the timer-2 divider and output on every
+write that was not a rising enable edge (taken from ares), so the disable write zeroed the count before
+the read and both the baseline and the key-on poll read 0. A `samples_run` trace showed the DSP half is
+correct: KON at sample 117614 and the first non-zero ENVX at 117622 (eight samples, the five-sample
+delay plus the poll). The suite reference implementation resets on the 0->1 edge only, for all three
+timers, and the conformance test requires the count to survive, so the handler now does that. This
+diverges from the ares/fullsnes wording ("set TnOUT=0 on disable") and is recorded here as such.
