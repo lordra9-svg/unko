@@ -3013,3 +3013,29 @@ either the game halts or our frame accounting is one step behind at the end of a
 
 `XDG_RUNTIME_DIR` must exist and be mode 700: ares' headless backend aborts otherwise, and overriding `HOME`
 breaks it too. Both cost a full wasted pass before this was found.
+
+## SNES stale rows re-scored: 132 rows move to 100.000 without touching the emulator (2026-12-11, night)
+
+The re-classification above found 129 of the 235 both-rendered contents agreeing **exactly** at the first
+co-rendered frame while their ledger rows still held a below-100 score. Those rows were measured at 120 frames
+under the last-frame rule; the comparable-frame rule at 400 frames finds a frame where both engines match
+precisely. This pass re-scored them from the same measurements, in place.
+
+| count | before | after |
+| --- | ---: | ---: |
+| below-100 rows, scored | 296 | 164 |
+| below-100 unique contents, scored | 290 | 161 |
+| below-100 rows, counting the five `uniform: excluded` blanks | 301 | 169 |
+| below-100 unique contents, counting those five | 295 | 166 |
+| rows at exactly 100.000 | 3,973 | 4,105 |
+
+132 rows changed (129 unique contents; three contents have two rows). Identity (`sha256`, `title`, `oracle`,
+`region`) is unchanged on every row, no video score moved down, and the total row count is unchanged at 4,317.
+
+Audio is re-measured on the same 400-frame whole-run basis, so it moves independently of video and in both
+directions - for example `2048 (World) (Aftermarket) (Unl)` goes 61.422 -> 100.000 video and 93.4784 -> 63.1985
+audio. That is a basis change from 120 frames, not a regression, and it is why audio should not be quoted from
+this pass as an improvement.
+
+None of this is emulator work. It is the ledger catching up with the measurement rule the campaign adopted
+earlier today, and it moves the headline further than any single defect fixed in the same period.
