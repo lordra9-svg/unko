@@ -3266,3 +3266,25 @@ supposed to keep, so `PLD` now pulls through `pull_word_escaping`.
 
 Remaining failures are the PPU (C1/C7/C13), DMA and HDMA (D1/D2), APU (E8.02), joypad (F1) and one power-on
 case (G1.19) groups.
+
+### Gate progress after the first two passes (2026-12-12)
+
+    start             tests=347 pass=286 fail=25 skip=1 golden=35
+    after addressing  pass=291  fail=20   carry, PEI/PLD escape list
+    after DMA         pass=294  fail=17   power-on FF, 43xB latch, HDMA pointer
+    after OAM/4213    pass=299  fail=12   OAM high table, 4213 read-back, timers
+    after 213F        pass=301  fail=10   PPU2 open bus and interlace field
+
+Eleven entries remain, ten scored and D2.09 contested. They fall into three groups that each need an
+instrument rather than a register fix:
+
+- the sprite evaluator: RangeOver at `OAM.INDEX * 2`, TimeOver at `YLOC + 1`, and the mid-render `$2104`
+  redirect. `C7.05`, `C7.06`, `C7.10`.
+- HDMA per-line behaviour: `D2.03`, `D2.04`, `D2.05`. The HDMA log now covers target `$2180` and
+  `WMADD_LOG` records every `$2180` write, but a whole-battery run cannot separate one test from another,
+  so the next step is a clock window around the test table rather than a longer log.
+- the joypad port: `F1.03`, `F1.10`, `F1.11`. The auto-poll itself is correct - not busy at vblank entry,
+  busy from line 225 dot 67 - so what remains is the test landing point versus the vblank flag, and the
+  `$4017` open-bus bits.
+
+Plus `E8.02`: key-on takes 5 samples.
