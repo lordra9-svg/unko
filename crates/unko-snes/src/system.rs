@@ -1164,6 +1164,9 @@ impl Snes {
             return self.run_dma_to_completion();
         }
         self.live_pc = self.cpu.pc_address();
+        if wram_watch_enabled() {
+            WATCH_PC.store(self.live_pc, std::sync::atomic::Ordering::Relaxed);
+        }
         {
             use std::sync::OnceLock;
             static W: OnceLock<Option<(String, u64, u64)>> = OnceLock::new();
@@ -1451,6 +1454,9 @@ impl Snes {
                     // Keep the debug PC on the instruction about to run: the
                     // forward loop executes extra instructions in this step.
                     self.live_pc = self.cpu.pc_address();
+                    if wram_watch_enabled() {
+                        WATCH_PC.store(self.live_pc, std::sync::atomic::Ordering::Relaxed);
+                    }
                     input = crate::cpu_coroutine::CpuInput::Start(std::mem::take(&mut self.cpu));
                 }
                 corosensei::CoroutineResult::Return(()) => {
@@ -3185,6 +3191,14 @@ struct SnesBus<'a> {
 ///
 /// The line carries the master clock so the two cores' write streams can be
 /// aligned even though their frame boundaries differ.
+static WATCH_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether WRAM_WATCH is set.
+fn wram_watch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("WRAM_WATCH").is_some())
+}
+
 fn watch_wram(address: u32, index: usize, value: u8) {
     use std::sync::OnceLock;
     static WATCH: OnceLock<Option<usize>> = OnceLock::new();
@@ -3211,7 +3225,7 @@ fn watch_wram(address: u32, index: usize, value: u8) {
             address,
             index,
             value,
-            crate::cx4::DEBUG_PC.load(std::sync::atomic::Ordering::Relaxed)
+            WATCH_PC.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
 }
@@ -3236,6 +3250,7 @@ impl SnesBus<'_> {
                 let address = 0x7E_0000 | *self.wram_port;
                 let index = ((address & 0x1_0000) | (address & 0xFFFF)) as usize & 0x1FFFF;
                 self.wram[index] = value;
+                watch_wram(address, index, value);
                 *self.wram_port = (*self.wram_port + 1) & 0x1_FFFF;
             }
             0x2181 => *self.wram_port = (*self.wram_port & 0x1_FF00) | u32::from(value),

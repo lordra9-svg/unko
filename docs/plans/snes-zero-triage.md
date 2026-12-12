@@ -3158,3 +3158,32 @@ watch: a write watch on `$00:00F0` around this point, on both cores, to see whic
 and when. unko `WRAM_WATCH` is the obvious hook but it is known-broken (its clock and PC fields are dead
 because `cx4::debug_clock_needed()` does not include it, and the `$2180` port path bypasses `watch_wram`), so
 fixing that hook is the first step.
+
+### The watch, and a difference that needs a decision
+
+`WRAM_WATCH` now works: it was gated behind a CX4 logging variable for its clock and PC, and the `$2180` port
+path bypassed it. Both are fixed (`debug_clock_needed` includes `WRAM_WATCH`, a dedicated `WATCH_PC` is stored
+once per instruction only while the watch is on, and `write_wram_port` calls `watch_wram`), and the log now
+reports a real clock and PC.
+
+Watching `$00:00F0` on both cores, 120 frames:
+
+    unko  32565446  $00:00F0 v=20 pc=80AF61   PHP pushes the entry P
+          34997906  $7E:00F0 v=00 pc=80AF6E   the clear loop overwrites it
+          35339378  $00:00F0 v=84 pc=7080DC   execution has gone into garbage
+
+    ares  32565446  addr=0000f0 v=20 pc=80af62   same push
+          (no write from 80AF6E)
+          35334008  addr=0000f0 v=00 pc=80af7d   only after the routine returns
+
+The clear loop is `STA $2000,X` with `DB=$7E` and `X` running 0 to `$FFFE`. At `X=$E0F0` the 16-bit offset
+overflows. unko wraps it within the bank - `$7E:0000-$7E:1FFE`, which is the same 8 KiB that bank `$00`
+mirrors as the stack page - and destroys the byte `PLP` needs. ares adds into the 24-bit address instead, so
+the write lands at `$7F:0000-$7F:1FFE` and the stack page survives.
+
+This is not a bug to patch on either side yet. On the 65816 the effective address for absolute,X is the
+16-bit sum of the operand and X with the bank from DB, which is unko behaviour - and if that is right, the
+loop would clobber the stack page on real hardware too, which cannot be how a shipping game behaves. Either
+ares is modelling something about this board that is not in the CPU (a WRAM mirroring detail), or the
+disassembly reading above is incomplete. That has to be settled from documentation or a hardware capture
+before either core is changed; changing unko to match ares here would be fitting the emulator to the oracle.

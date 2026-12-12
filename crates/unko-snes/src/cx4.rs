@@ -1728,6 +1728,7 @@ pub fn debug_clock_needed() -> bool {
         std::env::var_os("CX4_INSN_LOG").is_some()
             || std::env::var_os("CX4_TRACE").is_some()
             || std::env::var_os("CX4_SPIN_LOG").is_some()
+            || std::env::var_os("WRAM_WATCH").is_some()
     })
 }
 
