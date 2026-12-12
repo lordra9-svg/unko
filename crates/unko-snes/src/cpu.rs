@@ -516,6 +516,22 @@ impl Cpu {
         };
     }
 
+    /// Pull a word without the emulation-mode page-1 wrap.
+    ///
+    /// PLD is on the escape list: with S at $01FF it reads $01FF and $0200,
+    /// where a 6502-style instruction such as PLY wraps back to $0100.
+    fn pull_word_escaping(&mut self, bus: &mut impl CpuBus) -> u16 {
+        self.idle(bus);
+        self.idle(bus);
+        let low_address = self.s.wrapping_add(1);
+        let low = self.read(bus, low_address as u32);
+        let high = self.read(bus, low_address.wrapping_add(1) as u32);
+        self.s = self.s.wrapping_add(2);
+        if self.emulation {
+            self.s = 0x0100 | (self.s & 0x00FF);
+        }
+        u16::from_le_bytes([low, high])
+    }
     fn pull(&mut self, bus: &mut impl CpuBus) -> u8 {
         self.s = if self.emulation {
             0x0100 | (self.s.wrapping_add(1) & 0x00FF)
@@ -1028,11 +1044,11 @@ impl Cpu {
                 self.idle2(bus);
                 let pointer = self.read_direct16(bus, u16::from(base));
                 self.idle4(bus, pointer, pointer.wrapping_add(self.y));
-                let address = pointer.wrapping_add(self.y);
+                let address = self.bank_indexed(pointer, self.y);
                 if eight {
-                    u16::from(self.read_bank(bus, address))
+                    u16::from(self.read(bus, address))
                 } else {
-                    self.read_bank16(bus, address)
+                    self.read_indexed16(bus, address)
                 }
             }
             Mode::IndirectLong | Mode::IndirectLongY => {
@@ -1067,11 +1083,11 @@ impl Cpu {
                 self.idle(bus);
                 let pointer = self.read_stack16(bus, base);
                 self.idle(bus);
-                let address = pointer.wrapping_add(self.y);
+                let address = self.bank_indexed(pointer, self.y);
                 if eight {
-                    u16::from(self.read_bank(bus, address))
+                    u16::from(self.read(bus, address))
                 } else {
-                    self.read_bank16(bus, address)
+                    self.read_indexed16(bus, address)
                 }
             }
             Mode::Implied => unreachable!("implied read"),
@@ -1242,10 +1258,14 @@ impl Cpu {
                 self.idle2(bus);
                 let pointer = self.read_direct16(bus, base);
                 self.idle(bus);
-                let address = pointer.wrapping_add(self.y);
-                self.write_bank(bus, address, value as u8);
+                let address = self.bank_indexed(pointer, self.y);
+                self.write(bus, address, value as u8);
                 if !eight {
-                    self.write_bank(bus, address.wrapping_add(1), (value >> 8) as u8);
+                    self.write(
+                        bus,
+                        address.wrapping_add(1) & 0x00FF_FFFF,
+                        (value >> 8) as u8,
+                    );
                 }
             }
             Mode::IndirectLong | Mode::IndirectLongY => {
@@ -1276,10 +1296,14 @@ impl Cpu {
                 self.idle(bus);
                 let pointer = self.read_stack16(bus, base);
                 self.idle(bus);
-                let address = pointer.wrapping_add(self.y);
-                self.write_bank(bus, address, value as u8);
+                let address = self.bank_indexed(pointer, self.y);
+                self.write(bus, address, value as u8);
                 if !eight {
-                    self.write_bank(bus, address.wrapping_add(1), (value >> 8) as u8);
+                    self.write(
+                        bus,
+                        address.wrapping_add(1) & 0x00FF_FFFF,
+                        (value >> 8) as u8,
+                    );
                 }
             }
             Mode::Immediate => unreachable!("immediate write"),
@@ -1538,7 +1562,13 @@ impl Cpu {
     fn push_effective_indirect(&mut self, bus: &mut impl CpuBus) {
         let base = u16::from(self.fetch(bus));
         self.idle2(bus);
-        let value = self.read_direct16(bus, base);
+        // PEI is on the escape list: its pointer fetch does not take the
+        // emulation-mode direct-page wrap, so a pointer at $FF reads $00FF and
+        // $0100 rather than wrapping to $0000.
+        let address = self.d.wrapping_add(base);
+        let low = self.read(bus, address as u32);
+        let high = self.read(bus, address.wrapping_add(1) as u32);
+        let value = u16::from_le_bytes([low, high]);
         self.push_n(bus, (value >> 8) as u8);
         self.push_n(bus, value as u8);
         if self.emulation {
@@ -1720,12 +1750,9 @@ impl Cpu {
             0x29 => self.read_op(bus, ReadOp::And, Mode::Immediate),
             0x2A => self.modify_op(bus, ModifyOp::Rol, Mode::Implied),
             0x2B => {
-                let d = self.pull_word(bus);
+                let d = self.pull_word_escaping(bus);
                 self.d = d;
                 self.set_zn16(d);
-                if self.emulation {
-                    self.s = 0x0100 | (self.s & 0x00FF);
-                }
             }
             0x2C => self.read_op(bus, ReadOp::Bit, Mode::Bank),
             0x2D => self.read_op(bus, ReadOp::And, Mode::Bank),
