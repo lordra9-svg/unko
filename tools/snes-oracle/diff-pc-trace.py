@@ -73,13 +73,15 @@ CLOCK, PC, D, B, A, X, Y = range(7)
 OURS_LINE = re.compile(
     r'^(\d+)\s+([0-9A-Fa-f]{2}):([0-9A-Fa-f]{4})\s+'
     r'd=([0-9A-Fa-f]{1,4})\s+b=([0-9A-Fa-f]{1,2})\s+'
-    r'a=([0-9A-Fa-f]{1,4})\s+x=([0-9A-Fa-f]{1,4})\s+y=([0-9A-Fa-f]{1,4})\s*$',
+    r'a=([0-9A-Fa-f]{1,4})\s+x=([0-9A-Fa-f]{1,4})\s+y=([0-9A-Fa-f]{1,4})'
+    r'(?:\s+s=[0-9A-Fa-f]{1,4}\s+p=[0-9A-Fa-f]{1,2})?\s*$',
     re.IGNORECASE,
 )
 ARES_LINE = re.compile(
     r'^([0-9A-Fa-f]{6})\s+'
     r'd=([0-9A-Fa-f]{1,4})\s+b=([0-9A-Fa-f]{1,2})\s+'
-    r'a=([0-9A-Fa-f]{1,4})\s+x=([0-9A-Fa-f]{1,4})\s+y=([0-9A-Fa-f]{1,4})\s*$',
+    r'a=([0-9A-Fa-f]{1,4})\s+x=([0-9A-Fa-f]{1,4})\s+y=([0-9A-Fa-f]{1,4})'
+    r'(?:\s+s=[0-9A-Fa-f]{1,4}\s+p=[0-9A-Fa-f]{1,2})?\s*$',
     re.IGNORECASE,
 )
 

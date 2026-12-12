@@ -3135,3 +3135,26 @@ no interrupts taken? Compare the INIDISP writes and the vblank/NMI path between 
 where ares first renders, rather than the instruction stream, which is already known to match.
 
 Two contents are blocked on this and both are retail.
+
+### Instrumented follow-up: the stack byte differs at a PLP
+
+Neither trace recorded `S` or `P`, so both were added to the S-CPU trace on each side - `s=` and `p=` after
+`y=` in `snes-info`, and the same two fields in the local ares `ARES_PC_TRACE` hook - and
+`diff-pc-trace.py` now accepts them as an optional suffix. With them, the divergence is one instruction wide:
+
+    733475  80:AF75  PLP   ours s=00EF p=02   ares s=00EF p=02
+    733476  80:AF76  PLB   ours s=00F0 p=00   ares s=00F0 p=20   <- P differs
+    733478  80:AF78  PLA   ours s=00F3 p=02   ares s=00F3 p=20
+    733479  80:AF79  RTS   ours s=00F5 p=02   ares s=00F4 p=20   <- S differs
+
+`PLP` at `$80:AF75` pulls a byte and `set_p` applies it; unko ends with `M=0` (16-bit A) and ares with
+`M=1`. Because `S` matches up to that instruction, both pull from the same address, so the byte in work RAM
+at `$00:00F0` differs between the two runs. The following `PLA` then pops two bytes in unko and one in ares,
+`S` drifts by one, and the `RTS` returns to `$80:0001` instead of the caller.
+
+The routine is a 64 KiB WRAM clear (`STA $2000,X` with `DB=$7E`), which wraps through `$7E:0000-$7E:1FFE`
+for the top of X - the same 8 KiB that bank `$00` mirrors as the stack page. That is the next thing to
+watch: a write watch on `$00:00F0` around this point, on both cores, to see which one writes the wrong byte
+and when. unko `WRAM_WATCH` is the obvious hook but it is known-broken (its clock and PC fields are dead
+because `cx4::debug_clock_needed()` does not include it, and the `$2180` port path bypasses `watch_wram`), so
+fixing that hook is the first step.
