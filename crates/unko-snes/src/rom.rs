@@ -452,6 +452,18 @@ impl Cartridge {
     /// Offsets are folded into the actual image size, matching the mirroring
     /// used by the hardware for smaller-than-bank ROMs and SRAM.
     pub fn map(&self, address: u32) -> Option<BusTarget> {
+        // SuperFX boards expose the ROM linearly across `$40-$5F` and
+        // `$C0-$DF` (ares' board map `40-5f,c0-df:0000-ffff`, which carries no
+        // address mask), so the LoROM 32 KiB stride is wrong there. Fold the
+        // whole 24-bit address into the image instead; the first-MiB LoROM
+        // window and every other layout stay with `raw_map`.
+        let bank = (address >> 16) as u8;
+        if self.header.has_superfx()
+            && ((0x40..=0x5F).contains(&bank) || (0xC0..=0xDF).contains(&bank))
+            && !self.rom.is_empty()
+        {
+            return Some(BusTarget::Rom(address as usize % self.rom.len()));
+        }
         match raw_map(self.header.mapping, address)? {
             RawTarget::Rom(offset) if !self.rom.is_empty() => {
                 Some(BusTarget::Rom(offset % self.rom.len()))
@@ -954,6 +966,38 @@ mod tests {
         assert_eq!(cartridge.read(0x70_0000), Some(0x5A));
         assert_eq!(cartridge.read(0x70_6000), Some(0x5A));
         assert_eq!(cartridge.read(0xF0_0000), Some(0x5A));
+    }
+
+    #[test]
+    fn maps_superfx_linear_rom_window() {
+        // SuperFX boards wire the ROM banks linearly over the whole image; the
+        // plain LoROM `bank << 15` stride is wrong for `$40-$5F/$C0-$DF`. ares
+        // maps `40-5f,c0-df:0000-ffff` with no address mask, so `$50:0342`
+        // in a 2 MiB image is file offset `0x10_0342`, not `0x08_0342`.
+        let mut rom = build_rom(Mapping::LoRom, 0x20_0000, "GSU LINEAR", 0, 0x20);
+        rom[LOROM_HEADER + 0x16] = 0x15; // SuperFX + RAM
+
+        // Distinct markers at the two candidate offsets, so the guard is about
+        // the mapping rather than build_rom's fill pattern.
+        rom[0x10_0342] = 0x42;
+        rom[0x10_8342] = 0x99;
+        rom[0x08_0342] = 0xBD;
+        let cartridge = Cartridge::from_bytes(&rom).expect("valid SuperFX LoROM");
+        assert!(cartridge.header().has_superfx());
+        assert_ne!(rom[0x10_0342], rom[0x08_0342]);
+        assert_eq!(cartridge.read(0x50_0342), Some(0x42));
+        assert_eq!(cartridge.read(0x50_8342), Some(0x99));
+        assert_eq!(cartridge.read(0xD0_0342), Some(0x42));
+        // The first MiB still uses the LoROM window.
+        assert_eq!(cartridge.read(0x01_8000), Some(rom[0x8000]));
+
+        // A non-SuperFX LoROM keeps the plain mapping.
+        let mut plain_rom = build_rom(Mapping::LoRom, 0x20_0000, "PLAIN LOROM", 0, 0x20);
+        plain_rom[0x10_0342] = 0xA5;
+        plain_rom[0x08_0342] = 0x5A;
+        let plain = Cartridge::from_bytes(&plain_rom).expect("valid LoROM");
+        assert!(!plain.header().has_superfx());
+        assert_eq!(plain.read(0x50_0342), Some(0x5A));
     }
 
     #[test]

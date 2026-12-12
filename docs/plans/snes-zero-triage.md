@@ -2720,3 +2720,97 @@ TMPDIR=/var/tmp UNKO_ACC_TMP="$WORK/tmp" \
 
 `$WORK` on `/var/home` or `/var/tmp`, not `/tmp`. The manifest is the 18
 titles with their No-Intro `.zip` paths.
+
+## SNES: GSU-2 ROM banks were addressed with the LoROM 32 KiB stride (2026-12-11)
+
+Yoshi's Island / Super Mario World 2 (all 9 contents) rendered one colour for
+400 frames while ares rendered from frame 77. The S-CPU sat in the SPC upload
+loop at `$00:8440`/`$00:8443` with `brightness=15`. `Star Fox (USA)`, also
+GSU, was already 100.000.
+
+### First divergence
+
+Matched power-on PC traces, frames 0-40 (ours 534,322 instructions, ares
+548,623 after dropping one power-on entry). `diff-pc-trace.py --key pc` first
+diverges at canonical 1031 and re-syncs (36 ares instructions skipped, 32
+matched): the APU poll loop's iteration count, the phase difference the tool is
+designed to ignore. `--key pc+registers` puts the first data divergence at
+canonical 222 / raw line 223, at `$00:845E` (`LDA [$00],Y`, 16-bit):
+
+    ours  a=BD30 x=0004
+    ares  a=0042 x=0004
+
+There is no re-sync within 512 canonical instructions. Both cores hold the same
+long pointer, `$50:0342` (built by the boot routine at `$841F` from the table
+at `$84AB`). The word read is the SPC upload block length: `$BD30` (48,432
+words) instead of `$42` (66 words), so the S-CPU spins in the upload loop and
+never reaches the point where it enables rendering.
+
+### The mapping
+
+ares' SuperFX board definition (`ares/System/Super Famicom/boards.bml`):
+
+    map address=00-3f,80-bf:8000-ffff mask=0x8000
+    map address=40-5f,c0-df:0000-ffff
+
+`sfc/memory/memory.cpp` folds the second map into the image with `mirror`, so
+`$50:0342` is file offset `0x10_0342` of the 2 MiB ROM. unko's `raw_map`
+(`Mapping::LoRom`, banks `$40-$7D`, `offset < 0x8000`) used
+`(bank & 0x7F) << 15`, i.e. `0x28_0342` folded to `0x08_0342`. The bytes show
+it directly:
+
+    ROM 0x08_0342 = 30 BD   (unko read BD30)
+    ROM 0x10_0342 = 42 00   (ares read 0042)
+
+Star Fox is 1 MiB and never needs the GSU-2 second-MiB window; Yoshi's Island is
+2 MiB (cartridge type `$15`).
+
+### Fix
+
+`Cartridge::map` (`crates/unko-snes/src/rom.rs`) now maps `$40-$5F` and
+`$C0-$DF` linearly for a cartridge whose header declares SuperFX
+(`has_superfx`: types `$13-$15`), folding the whole address into the image;
+`raw_map` still handles the first-MiB LoROM window and every other layout.
+Regression test `maps_superfx_linear_rom_window` fails before the change with
+`read(0x50_0342) = 0xBD` and passes after with `0x42`; a non-GSU 2 MiB LoROM
+still uses the old stride.
+
+### Verification
+
+41-frame re-run: `diff-pc-trace.py` reports the canonical streams agree for
+307,129 instructions under both `--key pc` and `--key pc+registers`, with only
+ares continuing (our capture ends 13 instructions earlier); the first loaded
+word is `$0042`.
+
+400 frames, `first-both-rendered`, temp ledger (the committed
+`compatibility/accuracy-snes.jsonl` was not edited):
+
+| title | selected frame | video |
+| --- | --- | --- |
+| Super Mario World 2 - Yoshi's Island (USA) | 77 | 100.000 |
+| Star Fox (USA) | 193 | 100.000 |
+| Jungle Book, The (USA) | 51 | 100.000 |
+| NHL 97 (USA) | 113 | 100.000 |
+| Secret of Mana (USA) | 25 | 100.000 |
+
+Yoshi's Island is `both-rendered` from frame 77 (ares' first rendered frame),
+with 232 co-rendered frames. It renders 233 frames against ares' 306, so a later
+scene still differs in how long it stays non-uniform; that is not part of this
+defect.
+
+### The next window, measured
+
+Banks `$20-$3F:$8000-$FFFF` are ROM in unko but unmapped on ares' GSU boards.
+That mapping was left unchanged. Neither title reads the window at 41 or 400
+frames (env-gated read counter, removed after the measurement), so it is not the
+next defect waiting in these two titles.
+
+### Gates
+
+- `tools/memrun.sh cargo fmt --all --check` - exit 0
+- `tools/memrun.sh cargo clippy -p unko-snes --all-targets -- -D warnings` - exit 0
+- `tools/memrun.sh cargo test -p unko-snes` - exit 0 (278 lib + 40 + 18 + 17 + 1 + 1 + 8)
+- `python3 -m unittest discover -s tools/snes-oracle -p 'test_*.py'` - 191 tests, OK
+- `python3 -m unittest discover -s tools/snes-accuracy -p 'test_*.py'` - 176 tests, OK
+- `tools/memrun.sh cargo run -q -p xtask -- review --fast` - clean
+
