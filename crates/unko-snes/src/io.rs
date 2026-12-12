@@ -189,8 +189,11 @@ impl CpuIo {
                 quotient: 0,
                 product: 0,
             },
-            htime: 0,
-            vtime: 0,
+            // Power-on HTIME/VTIME are $1FF: past the end of both a line and a
+            // frame, so no comparator can match until software programs them.
+            // $0000 would match every frame (AccuracySNES G1.19).
+            htime: 0x1FF,
+            vtime: 0x1FF,
             h_irq: false,
             v_irq: false,
             irq_flag: false,
@@ -346,7 +349,12 @@ impl CpuIo {
                 value
             }
             0x4212 => (u8::from(self.auto_poll_busy())) | 0x40,
-            0x4213 => 0,
+            0x4213 => {
+                // RDIO: the WRIO output pins are open-collector, so with
+                // nothing driving them low the latch written to $4201 reads
+                // back unchanged (AccuracySNES F1.14).
+                self.pio
+            }
             0x4214..=0x4217 => self.math.read(address),
             0x4218 => self.auto_joy1 as u8,
             0x4219 => (self.auto_joy1 >> 8) as u8,
@@ -426,6 +434,9 @@ mod tests {
     #[test]
     fn v_irq_fires_once_per_frame() {
         let mut io = CpuIo::new();
+        // HTIME/VTIME power on at $1FF, so both bytes must be programmed:
+        // writing only the low byte leaves the high bit set.
+        io.write(0x420A, 0);
         io.write(0x4209, 100);
         io.write(0x4200, 0x20);
         assert!(!io.poll_irq(99, 0));
@@ -439,7 +450,9 @@ mod tests {
     #[test]
     fn h_and_v_irq_match_one_dot() {
         let mut io = CpuIo::new();
+        io.write(0x4208, 0);
         io.write(0x4207, 50);
+        io.write(0x420A, 0);
         io.write(0x4209, 120);
         io.write(0x4200, 0x30);
         // ares fires when hcounter - 10 == 4 * (htime + 1) = 204.
