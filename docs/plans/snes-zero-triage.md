@@ -3335,3 +3335,18 @@ clocks, or plain `>> 2` on the 1360-clock NTSC short line), and the unit test pi
 
 The one remaining skip is regional and chosen by the cart itself: B2.05 (PAL frame is 312 lines) skips
 when V tops out at 261, and B2.04 (the NTSC counterpart) passes; the PAL build skips B2.04 instead.
+
+### Mapping variants and the golden channel (2026-12-12)
+
+The suite also ships single-purpose build variants; the same oracle runs them against the same core:
+
+    HiROM     tests=2 pass=2 fail=0   G1.15 HiROM decode, G1.17 HiROM SRAM window
+    ExHiROM   tests=1 pass=1 fail=0   G1.16 ExHiROM A23->A22
+
+Those are the dedicated carts for the mapping paths, so the earlier HiROM SRAM-window and ExHiROM
+decode fixes hold where the suite tests them narrowly rather than incidentally.
+
+The 35 `golden` entries are excluded from the pass rate by design: they record what they observed at
+`$7E:E200` instead of asserting (Contested provenance; see ERROR_CODES.md). After a full battery the
+channel holds 56 non-zero bytes of measurements, so those vectors executed rather than being silently
+skipped.
