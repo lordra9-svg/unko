@@ -3394,3 +3394,30 @@ because ares never applies the game mid-line $2133 writes, so it stays progressi
 while unko goes hires-interlaced; 15 unloadable or non-game images; and one ares
 capture failure (Aladdin 2000). The $2133 raster-write divergence is the next core
 item for those 11 rows.
+
+### The $2133 DMA divergence (2026-12-13)
+
+Eleven rows stay `geometry-unsupported` because ares and unko disagree on the video
+mode at the final frame. What the investigation established:
+
+- Both engines execute identical CPU instructions and register values for the first
+  25 frames (canonicalising diff: 224,717 canonical instructions agree; `--key pc`
+  and `--key pc+registers` are both clean).
+- unko stores $2133 from the CPU only twice, both 0x00 at boot. The later writes
+  (0x0C at frame 20, 0x38-0x3B from frame 35) come from general DMA: a
+  `DmaBus::write_b` probe logged `DMAB 33 0C` at frame 20.
+- ares receives a single $2133 write (0x00) and presents 564x242 for the whole run,
+  so it never enters hires or interlace.
+- ares routes general-DMA B-bus writes through `Channel::writeB`; a probe over 25
+  frames logged 90,612 such writes with none targeting 0x33.
+
+The CPU paths agree, so the difference is in the DMA register file or in DMA
+execution, not in the game code. The open question is the BBAD value ares writes to
+$4301. The current ares logs cannot answer it: `ARES_BUSLOG` truncates at
+`_Exit(0)` because it never flushes, and `ARES_BUSLOG2` flushes but has no data
+column. Next step: log $4300-$437F writes with values (a flushed BUSLOG2 variant)
+and compare against the A register at the same instruction in unko trace.
+
+Until then the 11 rows stay `geometry-unsupported`. A DMA to $2133 is legal
+hardware behaviour and nothing found so far shows unko is wrong, so unko is not
+changed to match the oracle.
