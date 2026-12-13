@@ -59,7 +59,9 @@ Super Mario World 600/600 presents (the last one uses the documented per-title
 HDMA phase calibration), Zelda / Super Mario All-Stars / F-Zero / Donkey Kong
 Country / Chrono Trigger 1200/1200, Mega Man X3 and Star Fox 10000/10000, and
 Mega Man X2 9996/10000 with only three proved torn presents excluded. The 212
-test-ROM baseline and the `unko-snes` test suite are green. Retail-music audio is measured per title against ares'
+test-ROM baseline and the `unko-snes` test suite are green. The hardware-derived AccuracySNES cart passes end to end: **311 pass / 0 fail** on both the
+NTSC and PAL builds (one regional skip each, 35 unscored golden vectors), plus the dedicated
+**HiROM 2/2** and **ExHiROM 1/1** mapping carts. Retail-music audio is measured per title against ares'
 pre-resampler stream with its exact DSP thread clocks: **all seven reference
 titles are bit-exact on the 600-frame gate in the default configuration**
 (Donkey Kong Country, Zelda, F-Zero, Castlevania IV, Super Mario All-Stars,
@@ -118,9 +120,12 @@ accuracy). The first full ares NES pass (7,101 headered images) measured 7,069
 with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
-while ares matched Unko. Full SNES stage (4,642 ROMs, 120 frames, ares):
-**4,606 measured / 36 errors**, **73.4%** final-frame exact, **93.7%**
-raw-audio exact, **71.0%** both exact. Details:
+while ares matched Unko. Full SNES stage (2026-12-13 refresh, ares; 4,642 archives, one ledger row per
+unique content): **4,273 scored / 49 harness errors**, **96.7%** final-frame
+exact, **93.4%** raw-audio exact, **90.6%** both exact, **142** rows below 100.
+The 73.4% this line carried before was a 2026-11-25 headline that predates the
+crop/alignment fixes and the index-metric rows; the ledger is the source of
+truth. Details:
 [`docs/accuracy-campaign.md`](docs/accuracy-campaign.md).
 
 Details: [`docs/library-scan.md`](docs/library-scan.md).
