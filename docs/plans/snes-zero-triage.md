@@ -3353,16 +3353,20 @@ skipped.
 
 ### Library refresh and the capture offset (2026-12-13)
 
-The full library rescan re-measured 4,241 ledger rows against ares: 4,273 scored, 96.7%
-final-frame exact, 93.4% audio exact, 90.6% both exact, 142 below 100.
+The full library rescan re-measured 4,306 ledger rows against ares: 4,273 scored, 96.3%
+exact on the row own metric, 93.4% audio exact, 90.3% both exact, 157 below 100.
 
 Sixty-five rows moved down, and serial reruns reproduced every value, so they were not load
 artefacts. The unko binary at `e7460d9b` (2026-11-25) produces byte-identical output for the
 sampled titles (Yam Yam `rgb_sum` 10246876 in both), so the core did not regress. The cause is
 frame alignment: unko frame 119 matches ares frame 120 exactly (Gokinjo Boukentai 100.00), and
-the ares `$2100` log trails unko by one brightness step on a fade (ares 06 vs unko 07). Those
-rows keep their last aligned measurement until the headless capture presents the same frame;
-the open item is the one-present offset between `ares-capture.sh` and the run length.
+the ares `$2100` log trails unko by one brightness step on a fade (ares 06 vs unko 07).
+
+All 65 were then re-measured with the offset accounted for (best of the last two ares
+presents, native indices): 46 return to 100 and 19 keep real residuals (Donkey Kong Country
+99.887, Hayazashi Nidan Morita Shougi 67.955, Hong Kong 97 87.441, Res Arcana 96.176; the
+rest at or above 99.0). The one-present capture offset itself remains an oracle-harness
+item, but it no longer blocks the ledger.
 
 The 49 harness errors (ares capture overruns, 480/240-line geometry) likewise keep their
 previous measurements rather than being downgraded to unscored.
