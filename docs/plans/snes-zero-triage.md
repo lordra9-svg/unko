@@ -3474,3 +3474,25 @@ Effect: the spurious SETINI writes disappear (the only $2133 write is the boot
 Rantarou 2 96.429, SD Hiryuu no Ken 98.439. Three rows stay geometry-unsupported
 (Smash Tennis Europe and Beta, Super Family Tennis) and need their own look at
 the final-frame mode mismatch.
+
+### The three remaining geometry-unsupported rows (2026-12-13)
+
+Smash Tennis (Europe), Smash Tennis (Europe) (Beta) and Super Family Tennis
+(Japan) still present different video modes at the final frame. Super Family
+Tennis shows why:
+
+- Both engines write SETINI = 0x01 (interlace on) at frame ~41; unko also writes
+  0x00 at frame 46 and stays progressive, while ares keeps 564x484 to the end.
+- All three writes are CPU stores from the same routine (pc 00:8D76), a loop
+  that copies a table over $2100-$2133 with X as the register index; the $2133
+  store happens when X reaches $33.
+- The CPU traces diverge once, at clock ~9.6M (frame ~26): ares executes one
+  extra instruction at 00:8A98, then both streams resynchronise. ares runs one
+  fewer pass of the register-copy loop later, so it never issues the final
+  SETINI = 0 write.
+
+Which engine matches the game intent is not settled: the cartridge's own table
+copy wants the final write, which unko performs; ares's shorter run is either a
+timing consequence of the one-instruction divergence or an oracle difference.
+Until a hardware reference or a tighter trace says otherwise, the three rows
+stay geometry-unsupported rather than being forced to a score.
