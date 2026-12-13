@@ -57,6 +57,11 @@ The ares build in `refs/ares` carries local capture patches:
   or a transition exposes as a one-frame difference. The SNES runner sets it;
   the NES harness does not yet, so leave it unset there until that ledger is
   re-validated on the same alignment.
+  With the offset removed a content transition aligns (Gokinjo Boukentai scores
+  100.0 on the last-frame RGBA rule, where it previously compared against frame
+  120), but a fade still differs by one brightness step: the core applies the
+  vblank INIDISP write one frame before ares. Fade rows are therefore scored on
+  native indices.
 - `ARES_CAPTURE_LOG=<path>` appends one line per captured present (index,
   master clock, geometry) for diagnosing capture timing.
 

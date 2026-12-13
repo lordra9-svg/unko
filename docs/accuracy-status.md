@@ -289,6 +289,10 @@ runner), and ares frame N is our frame N. Sixty-five rows were re-measured on
 the aligned capture: 46 return to 100 and 19 keep real residuals (Donkey Kong
 Country 99.887, Hayazashi Nidan Morita Shougi 67.955, Hong Kong 97 87.441,
 Res Arcana 96.176, Sonic Blast Man II 99.997, the rest at or above 99.0).
+On the aligned capture a content transition scores 100 on the RGBA rule
+(Gokinjo Boukentai, previously compared against ares frame 120). A fade still
+differs by one brightness step because the core applies the vblank INIDISP
+write one frame before ares, which is why fade rows use the index metric.
 
 ### SNES definition of done (recorded 2026-11-19)
 

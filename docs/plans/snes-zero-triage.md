@@ -3374,5 +3374,12 @@ keep real residuals (Donkey Kong Country 99.887, Hayazashi Nidan Morita Shougi 6
 Kong 97 87.441, Res Arcana 96.176, Sonic Blast Man II 99.997; the rest at or above 99.0).
 The ledger now reports 4,273 scored, 96.3% exact, 158 below 100.
 
+The capture offset is now fixed. A fade still exposes a separate one-frame INIDISP
+application difference: our core applies the vblank write one frame before ares, so a
+fade-frame RGBA comparison stays one brightness step apart (Yam Yam 0.0 on the RGBA rule,
+100.0 on native indices), while a content transition now aligns (Gokinjo Boukentai 100.0 on
+the RGBA rule where it previously compared against ares frame 120). Scoring fade rows on
+native indices is deliberate: the pixels match and the brightness register does not.
+
 The 49 harness errors (ares capture overruns, 480/240-line geometry) likewise keep their
 previous measurements rather than being downgraded to unscored.
