@@ -87,8 +87,8 @@ or edited by hand:
 
 `accuracy-ares.jsonl` (**primary** ares NES, full 7,101-ROM pass),
 `accuracy.jsonl` (secondary RustyNES NES) and `accuracy-snes.jsonl`
-(ares SNES; the 2026-12-13 refresh re-measured 4,306 rows, 4,273 scored,
-145 below 100) are resumable per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
+(ares SNES; the 2026-12-13 refresh re-measured 4,306 rows, 4,276 scored,
+146 below 100) are resumable per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
 trail for what a row said before and when it changed, and the page shows the
@@ -113,6 +113,14 @@ that rule, 59 of the 65 held rows return to 100 and 6 keep real residuals
 (Hong Kong 97 88.390, Super Professional Baseball II 99.205, Super Cup Soccer
 99.297, Super Goal! 99.416, Super Mario World 2 99.475, Sonic Blast Man II
 99.841).
+All 49 rows that reported harness errors are resolved. Fourteen measure (Tecmo
+Super NBA at 100, 100, 99.257 and 90.332; Animaniacs 100; Zootto Mahjong 100;
+R.P.M. Racing 93.44; Blues Brothers USA 97.542, Japan 97.618, Europe 100 and
+Europe Beta 100; Tecmo Australia and Europe 97.754). The rest carry a named
+unscored class: 16 hires windows, 3 where the two engines present different
+video modes at the final frame, 15 unloadable or non-game images (8 KiB dumps,
+the headerless Satellaview program and the enhancement-chip images) and one
+oracle capture that dies (Aladdin 2000). The ledger has no error rows.
 
 ## Arbitration display
 

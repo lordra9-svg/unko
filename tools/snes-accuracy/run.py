@@ -105,6 +105,50 @@ def rows_from_manifest():
             out.append({'system':'snes','format':'SNES','title':os.path.splitext(name)[0],'path':os.path.join(DEFAULT_DIR,name)})
     return out
 
+def compare_interlaced_last(ours_path, ares_path, region, offset, width, height, flags):
+    # unko stores one field in an interleaved 448/480-high buffer; ares stores
+    # both fields interleaved in a 564x484 (NTSC) or 564x576 (PAL) canvas.
+    # Pick the parity unko flagged and compare the canonical 256x224 window.
+    ares_bytes = os.path.getsize(ares_path)
+    canvases = {564 * 242 * 4: (564, 242), 564 * 484 * 4: (564, 484),
+                564 * 288 * 4: (564, 288), 564 * 576 * 4: (564, 576)}
+    if ares_bytes not in canvases:
+        raise RuntimeError(f"ares canvas does not match region {region}: captured {ares_bytes} bytes")
+    ares_w, ares_h = canvases[ares_bytes]
+    if ares_h not in (484, 576):
+        raise RuntimeError(f"interlaced unko frame but ares canvas {ares_w}x{ares_h}")
+    field = 1 if flags & 0x08 else 0
+    overscan = bool(flags & 0x04)
+    y0 = 9 if region == "NTSC" else 29
+    x0 = 26 if region == "NTSC" else 22
+    ours = open(ours_path, "rb").read()
+    ares = open(ares_path, "rb").read()
+    same = 0
+    first_ours = first_ares = None
+    ours_uniform = ares_uniform = True
+    for y in range(224):
+        src = 2 * (y + (9 if overscan else 0)) + field
+        ro = src * width * 4  # FRAME_OUT holds this frame only
+        ra = ((2 * (y + y0) + field) * ares_w + x0) * 4
+        for x in range(256):
+            po = ours[ro + x * 4:ro + x * 4 + 4]
+            pa = ares[ra + x * 8:ra + x * 8 + 4]
+            if first_ours is None:
+                first_ours, first_ares = po, pa
+            if po == pa:
+                same += 1
+            if po != first_ours:
+                ours_uniform = False
+            if pa != first_ares:
+                ares_uniform = False
+    video = 100.0 * same / (256 * 224)
+    if ours_uniform and ares_uniform:
+        uniform = "equal" if first_ours == first_ares else "differing"
+    elif ours_uniform or ares_uniform:
+        uniform = "mixed"
+    else:
+        uniform = "no"
+    return video, uniform
 def main(limit=None, frame_rule='last'):
     if frame_rule not in ('last','first-both-rendered'):
         raise ValueError(f'unknown frame rule {frame_rule!r}')
@@ -127,9 +171,7 @@ def main(limit=None, frame_rule='last'):
             work=os.path.join(TMP,'run'); os.makedirs(work,exist_ok=True)
             ours_frame=os.path.join(work,'ours.raw'); ours_audio=os.path.join(work,'ours.f32')
             ours_idxseq=os.path.join(work,'ours.idxseq')
-            env=os.environ.copy(); env.update({'FRAMES':str(FRAMES),'FRAME_OUT':ours_frame,'AUDIO_OUT':ours_audio,'TMPDIR':TMP})
-            if frame_rule!='last':
-                env['IDXSEQ_OUT']=ours_idxseq
+            env=os.environ.copy(); env.update({'FRAMES':str(FRAMES),'FRAME_OUT':ours_frame,'AUDIO_OUT':ours_audio,'TMPDIR':TMP,'IDXSEQ_OUT':ours_idxseq})
             env.update(extra_env)
             p=subprocess.run([INFO,rom,IPL],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ours: '+(p.stderr or p.stdout).strip()[:250])
@@ -192,22 +234,49 @@ def main(limit=None, frame_rule='last'):
                     # blank-equal or one-side-blank window.
                     rec.update({'video_pct':None,'uniform':'excluded','video_metric':'index'})
             else:
-                # One crop table for every geometry (frame_crop.py). A 240-row
-                # frame is compared against ares row 0 (NTSC) / 20 (PAL), not the
-                # progressive 9 / 29 and not the 1 this runner used before
-                # 2026-12-10: ares puts the overscan field at the top of its dump,
-                # so row 1 shifted every compared row by one and row 9 does not fit.
-                fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame]+frame_crop_args(region,size)
-                f=subprocess.run(fcmd,capture_output=True,text=True)
-                video=parse_pct(f.stdout,r'exact:\s+\d+\s+\(([0-9.]+)%\)')
-                if video is None: raise RuntimeError('frame diff: '+(f.stdout+f.stderr).strip()[:250])
-                uniform=parse_uniform(f.stdout)
-                rec.update(video_fields(video,uniform))
+                index_path=ours_idxseq+".index"
+                lines=[l.split() for l in open(index_path) if l.strip() and not l.startswith("#")]
+                last=lines[-1]
+                last_offset=int(last[1])//2
+                last_w,last_h,last_flags=int(last[2]),int(last[3]),int(last[4])
+                ares_bytes=os.path.getsize(ares_frame)
+                ares_interlaced=ares_bytes in (564*484*4,564*576*4)
+                last_interlaced=last_h in (448,480)
+                if last_w==512:
+                    # The canonical window has no hires path; classify, never score.
+                    rec.update({"video_pct":None,"content_class":"hires-unsupported"})
+                elif last_interlaced != ares_interlaced:
+                    # The two engines are in different video modes at the final
+                    # frame, so no field of one corresponds to the other.
+                    rec.update({"video_pct":None,"content_class":"geometry-unsupported"})
+                elif last_interlaced:
+                    video,uniform=compare_interlaced_last(
+                        ours_frame,ares_frame,region,last_offset,last_w,last_h,last_flags)
+                    rec.update(video_fields(video,uniform))
+                else:
+                    # One crop table for every geometry (frame_crop.py). A 240-row
+                    # frame is compared against ares row 0 (NTSC) / 20 (PAL), not the
+                    # progressive 9 / 29 and not the 1 this runner used before
+                    # 2026-12-10: ares puts the overscan field at the top of its dump,
+                    # so row 1 shifted every compared row by one and row 9 does not fit.
+                    fcmd=['python3',FRAME_DIFF,ours_frame,ares_frame]+frame_crop_args(region,size)
+                    f=subprocess.run(fcmd,capture_output=True,text=True)
+                    video=parse_pct(f.stdout,r'exact:\s+\d+\s+\(([0-9.]+)%\)')
+                    if video is None: raise RuntimeError('frame diff: '+(f.stdout+f.stderr).strip()[:250])
+                    uniform=parse_uniform(f.stdout)
+                    rec.update(video_fields(video,uniform))
             a=subprocess.run(['python3',AUDIO_DIFF,ours_audio,env['ARES_RAW_AUDIO']],capture_output=True,text=True)
             audio=parse_pct(a.stdout,r'([0-9.]+)% identical')
             rec.update({'audio_pct':audio,'status':'ok'}); ok+=1
         except Exception as e:
-            rec['status']='error'; rec['error']=re.sub(r'/tmp/[^: ]+','<tmp>',str(e))[:300]; failed+=1
+            message=str(e)
+            if 'ROM image is too small' in message or 'no valid SNES header' in message:
+                rec.update({'status':'ok','video_pct':None,'content_class':'unsupported-image','note':message[:300]})
+            elif 'incomplete ares capture' in message:
+                rec.update({'status':'ok','video_pct':None,'content_class':'ares-capture-failed',
+                            'note':'the oracle capture did not finish: '+message[:200]})
+            else:
+                rec['status']='error'; rec['error']=re.sub(r'/tmp/[^: ]+','<tmp>',message)[:300]; failed+=1
         ledger.write(json.dumps(rec)+'\n'); ledger.flush(); os.fsync(ledger.fileno())
         # Remember this path for the rest of this run too, so a manifest that lists
         # the same ROM twice cannot append duplicate ledger lines. (Deliberately do

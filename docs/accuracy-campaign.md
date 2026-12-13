@@ -571,8 +571,8 @@ The SNES oracle is the calibrated ares capture pipeline in
 | Video + audio both exact | 3,273 / 4,606 (71.0%) |
 
 > **Refresh (2026-12-13):** the SNES ledger was re-measured in full. Current
-> counts are 4,273 scored, 96.6% exact on the row own metric, 93.4% audio exact, 90.6%
-> both exact and 145 below 100. The capture now skips the partial power-on
+> counts are 4,276 scored, 96.6% exact on the row own metric, 93.4% audio exact, 90.5%
+> both exact and 146 below 100. The capture now skips the partial power-on
 > present and captures one extra present, so the last frame compared is the
 > same frame; 59 of the 65 affected rows return to 100. See
 > [`accuracy-status.md`](accuracy-status.md). The table above is the
