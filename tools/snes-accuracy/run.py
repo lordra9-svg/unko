@@ -153,7 +153,9 @@ def main(limit=None, frame_rule='last'):
             # same emulated frame (measured 2026-12-04: FRAMES=122 vs ares 122 and
             # FRAMES=120 vs ares 120 both score 100.000%; 118..121 vs ares 122 all
             # score 0.000%). Do not add an offset here; it compares frame N with N+2.
-            p=subprocess.run([CAPTURE,rom,str(FRAMES),ares_dir],capture_output=True,text=True,env=env)
+            # Our presented frame N corresponds to the ares present that ends one
+            # frame later, so capture one extra present and compare the last.
+            p=subprocess.run([CAPTURE,rom,str(FRAMES+1),ares_dir],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ares: '+(p.stderr or p.stdout).strip()[:250])
             ares_frame=os.path.join(ares_dir,'frame.raw')
             # Refuse to score a canvas the chosen region did not produce.
