@@ -281,7 +281,7 @@ exposed). Every change carries a fail-before/pass-after unit test and the
 eight-title regression showed no movement.
 
 A full library rescan on 2026-12-13 re-measured 4,306 ledger rows against
-ares: 4,276 scored, **96.6%** at 100, **93.4%** audio exact, **90.5%** both
+ares: 4,284 scored, **96.6%** at 100, **93.4%** audio exact, **90.5%** both
 exact, **146** below 100. Two capture corrections were needed: the headless
 build used to fire once on a partial power-on frame our core never presents,
 and our presented frame N corresponds to the ares present that ends one frame
@@ -292,14 +292,18 @@ real residuals (Hong Kong 97 88.390, Super Professional Baseball II 99.205,
 Super Cup Soccer 99.297, Super Goal! 99.416, Super Mario World 2 99.475,
 Sonic Blast Man II 99.841). A fade now scores 100 on the RGBA rule (Yam Yam),
 as does a content transition (Gokinjo Boukentai).
-All 49 rows that reported harness errors are resolved. Fourteen measure (Tecmo
-Super NBA at 100, 100, 99.257 and 90.332; Animaniacs 100; Zootto Mahjong 100;
-R.P.M. Racing 93.44; Blues Brothers USA 97.542, Japan 97.618, Europe 100 and
-Europe Beta 100; Tecmo Australia and Europe 97.754). The rest carry a named
-unscored class: 16 hires windows, 3 where the two engines present different
-video modes at the final frame, 15 unloadable or non-game images (8 KiB dumps,
-the headerless Satellaview program and the enhancement-chip images) and one
-oracle capture that dies (Aladdin 2000). The ledger has no error rows.
+All 49 rows that reported harness errors are resolved. The hires-interlaced
+comparator added on 2026-12-13 turns 8 hires rows into 100.000 (Bishoujo
+Wrestler Retsuden, GT Racing, Olivia no Mystery, Radical Psycho Machine Racing
+x3, Yu Yu Hakusho x2). Fourteen others measure (Tecmo Super NBA at 100, 100,
+99.257 and 90.332; Animaniacs 100; Zootto Mahjong 100; R.P.M. Racing 93.44;
+Blues Brothers USA 97.542, Japan 97.618, Europe 100 and Europe Beta 100; Tecmo
+Australia and Europe 97.754). The remainder carry a named unscored class: 11
+geometry-unsupported (the other 8 hires titles and 3 256-wide ones, where ares
+never applies the game mid-line $2133 writes and stays progressive while unko
+goes hires-interlaced), 15 unloadable or non-game images (8 KiB dumps, the
+headerless Satellaview program and the enhancement-chip images) and one oracle
+capture that dies (Aladdin 2000). The ledger has no error rows.
 
 ### SNES definition of done (recorded 2026-11-19)
 

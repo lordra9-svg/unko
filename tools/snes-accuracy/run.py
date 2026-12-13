@@ -121,6 +121,9 @@ def compare_interlaced_last(ours_path, ares_path, region, offset, width, height,
     overscan = bool(flags & 0x04)
     y0 = 9 if region == "NTSC" else 29
     x0 = 26 if region == "NTSC" else 22
+    # ares doubles 256-wide output (x*2) but writes 512 hires pixels 1:1 at x0.
+    scale = 2 if width == 256 else 1
+    total = width * 224
     ours = open(ours_path, "rb").read()
     ares = open(ares_path, "rb").read()
     same = 0
@@ -130,9 +133,10 @@ def compare_interlaced_last(ours_path, ares_path, region, offset, width, height,
         src = 2 * (y + (9 if overscan else 0)) + field
         ro = src * width * 4  # FRAME_OUT holds this frame only
         ra = ((2 * (y + y0) + field) * ares_w + x0) * 4
-        for x in range(256):
+        for x in range(width):
             po = ours[ro + x * 4:ro + x * 4 + 4]
-            pa = ares[ra + x * 8:ra + x * 8 + 4]
+            ax = ra + x * scale * 4
+            pa = ares[ax:ax + 4]
             if first_ours is None:
                 first_ours, first_ares = po, pa
             if po == pa:
@@ -141,7 +145,7 @@ def compare_interlaced_last(ours_path, ares_path, region, offset, width, height,
                 ours_uniform = False
             if pa != first_ares:
                 ares_uniform = False
-    video = 100.0 * same / (256 * 224)
+    video = 100.0 * same / total
     if ours_uniform and ares_uniform:
         uniform = "equal" if first_ours == first_ares else "differing"
     elif ours_uniform or ares_uniform:
@@ -242,17 +246,17 @@ def main(limit=None, frame_rule='last'):
                 ares_bytes=os.path.getsize(ares_frame)
                 ares_interlaced=ares_bytes in (564*484*4,564*576*4)
                 last_interlaced=last_h in (448,480)
-                if last_w==512:
-                    # The canonical window has no hires path; classify, never score.
-                    rec.update({"video_pct":None,"content_class":"hires-unsupported"})
-                elif last_interlaced != ares_interlaced:
+                if last_interlaced != ares_interlaced:
                     # The two engines are in different video modes at the final
                     # frame, so no field of one corresponds to the other.
                     rec.update({"video_pct":None,"content_class":"geometry-unsupported"})
                 elif last_interlaced:
+                    # 256- or 512-wide: select the flagged field on both sides.
                     video,uniform=compare_interlaced_last(
                         ours_frame,ares_frame,region,last_offset,last_w,last_h,last_flags)
                     rec.update(video_fields(video,uniform))
+                elif last_w==512 and last_h not in (224,240):
+                    rec.update({"video_pct":None,"content_class":"hires-unsupported"})
                 else:
                     # One crop table for every geometry (frame_crop.py). A 240-row
                     # frame is compared against ares row 0 (NTSC) / 20 (PAL), not the
