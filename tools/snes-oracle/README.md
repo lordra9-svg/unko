@@ -51,6 +51,14 @@ The ares build in `refs/ares` carries local capture patches:
   Callers that compare canvases must pin the region: `ares-capture.sh` is
   shared with the NES harness and cannot infer a video region from the ROM, so
   it only validates that a set value is `NTSC` or `PAL`.
+- `ARES_SKIP_POWERON=1` drops the capture
+  first callback, a partial power-on frame the SNES core never presents.
+  Without it the headless build records one frame ahead of ours, which a fade
+  or a transition exposes as a one-frame difference. The SNES runner sets it;
+  the NES harness does not yet, so leave it unset there until that ledger is
+  re-validated on the same alignment.
+- `ARES_CAPTURE_LOG=<path>` appends one line per captured present (index,
+  master clock, geometry) for diagnosing capture timing.
 
 Rebuild it with:
 

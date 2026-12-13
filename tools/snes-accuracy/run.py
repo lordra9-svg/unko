@@ -145,6 +145,9 @@ def main(limit=None, frame_rule='last'):
             # homebrew and can then pick PAL for an NTSC header. That mismatch
             # used to be scored as if the capture were 242 lines.
             env['ARES_REGION']=region
+            # The headless capture fires once on a partial power-on frame that our
+            # core never presents; skip it so ares frame N is our frame N.
+            env['ARES_SKIP_POWERON']='1'
             env.update(extra_env)
             # Capture the SAME frame index from ares. unko@N and ares@N are the
             # same emulated frame (measured 2026-12-04: FRAMES=122 vs ares 122 and

@@ -572,8 +572,9 @@ The SNES oracle is the calibrated ares capture pipeline in
 
 > **Refresh (2026-12-13):** the SNES ledger was re-measured in full. Current
 > counts are 4,273 scored, 96.3% exact on the row own metric, 93.4% audio exact, 90.3%
-> both exact and 157 below 100. The 65 rows the capture offset affected were
-> re-measured with the offset accounted for. See
+> both exact and 158 below 100. The capture now skips the partial power-on
+> present, so ares frame N is our frame N; the 65 affected rows were
+> re-measured on the aligned capture. See
 > [`accuracy-status.md`](accuracy-status.md). The table above is the
 > 2026-11-25 measurement and stays as the historical record.
 
