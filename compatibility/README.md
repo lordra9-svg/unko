@@ -87,8 +87,8 @@ or edited by hand:
 
 `accuracy-ares.jsonl` (**primary** ares NES, full 7,101-ROM pass),
 `accuracy.jsonl` (secondary RustyNES NES) and `accuracy-snes.jsonl`
-(ares SNES; the 2026-12-13 refresh re-measured 4,241 rows, 4,273 scored,
-142 below 100) are resumable per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
+(ares SNES; the 2026-12-13 refresh re-measured 4,306 rows, 4,273 scored,
+157 below 100) are resumable per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
 trail for what a row said before and when it changed, and the page shows the
@@ -102,14 +102,14 @@ RustyNES expose differently filtered host streams. Ares NES completed with
 7,069 measured / 32 errors; 4,370 measured ROMs (61.8%) reach 100% by the
 relevant metric (NTSC steady geometry; calibrated PAL final-frame pixel). See
 [`docs/accuracy-campaign.md`](../docs/accuracy-campaign.md).
-The SNES rows record their own `frames` and `frame_rule`: the 2026-12-13 pass
+The SNES rows record their own `frames` and `frame_rule`. The 2026-12-13 pass
 used the 120-frame final frame for 4,083 rows and the existing 400-frame rules
-for the rest. Sixty-five rows keep their last aligned measurement: on those,
-the current headless ares capture ends one present behind our frame (our
-frame 119 matches ares frame 120 exactly, and the ares `$2100` log trails by
-one brightness step on a fade), while the core output was verified
-byte-identical to the 2026-11-25 build for the sampled titles. They will be
-re-measured when the capture alignment is fixed.
+for the rest. Sixty-five rows needed a second pass: the headless ares capture
+ends one present behind our frame, so they were re-measured with the offset
+accounted for (best of the last two ares presents, native indices). 46 return
+to 100; 19 keep real residuals (Donkey Kong Country 99.887, Hayazashi Nidan
+Morita Shougi 67.955, Hong Kong 97 87.441, Res Arcana 96.176, the rest at or
+above 99.0).
 
 ## Arbitration display
 
