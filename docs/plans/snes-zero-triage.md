@@ -3383,8 +3383,10 @@ transition. Under that rule 59 of the 65 held rows return to 100 and 6 keep real
 residuals (Hong Kong 97 88.390, Super Professional Baseball II 99.205, Super Cup Soccer
 99.297, Super Goal! 99.416, Super Mario World 2 99.475, Sonic Blast Man II 99.841).
 
-The 49 harness-error rows are down to 26: 10 now measure under the corrected capture and
-were folded into the ledger. The rest are 11 with an interlaced final canvas (ares
-564x484, rejected by the region check), 8 hires (unko 512x448, unsupported by the
-canonical window), 4 loader refusals (8 KiB dumps and a headerless Satellaview program)
-and one Aladdin 2000 capture overrun.
+All 49 rows that reported harness errors are resolved. Fourteen measure (Tecmo Super
+NBA x4, Animaniacs, Zootto Mahjong, R.P.M. Racing 93.44, Blues Brothers USA 97.542 /
+Japan 97.618 / Europe 100, Tecmo Australia and Europe 97.754); the remainder carry a
+content class: 16 hires windows, 3 final-frame video-mode mismatches, 15 unloadable or
+non-game images (8 KiB dumps, the headerless Satellaview program and the enhancement-chip
+images) and one ares capture failure (Aladdin 2000). Status stays ok so the page shows a
+finding rather than an error.

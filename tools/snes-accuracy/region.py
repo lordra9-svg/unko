@@ -75,7 +75,8 @@ def check_canvas_size(size, region):
     """Fail loudly when an ares dump is not the canvas the region implies."""
     width, height = expected_canvas(region)
     expected = width * height * BYTES_PER_PIXEL
-    if size == expected:
+    # An interlaced frame stacks both fields, so the canvas is twice as tall.
+    if size in (expected, expected * 2):
         return
     try:
         actual_w, actual_h = canvas_dims(size)
