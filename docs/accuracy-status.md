@@ -282,12 +282,13 @@ eight-title regression showed no movement.
 
 A full library rescan on 2026-12-13 re-measured 4,306 ledger rows against
 ares: 4,273 scored, **96.3%** at 100, **93.4%** audio exact, **90.3%** both
-exact, **157** below 100. Sixty-five of those rows needed a second pass because
-the headless ares capture ends one present behind our frame; they were
-re-measured with the offset accounted for (best of the last two ares presents,
-native indices). 46 return to 100 and 19 keep real residuals (Donkey Kong
+exact, **158** below 100. The headless ares capture used to fire once on a
+partial power-on frame our core never presents, leaving ares one frame ahead;
+the harness now skips that present (`ARES_SKIP_POWERON`, set by the SNES
+runner), and ares frame N is our frame N. Sixty-five rows were re-measured on
+the aligned capture: 46 return to 100 and 19 keep real residuals (Donkey Kong
 Country 99.887, Hayazashi Nidan Morita Shougi 67.955, Hong Kong 97 87.441,
-Res Arcana 96.176, the rest at or above 99.0).
+Res Arcana 96.176, Sonic Blast Man II 99.997, the rest at or above 99.0).
 
 ### SNES definition of done (recorded 2026-11-19)
 

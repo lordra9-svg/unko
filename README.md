@@ -122,7 +122,7 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 rendering defect
 while ares matched Unko. Full SNES stage (2026-12-13 refresh, ares; 4,642 archives, one ledger row per
 unique content): **4,273 scored / 49 harness errors**, **96.3%** exact on the
-row own metric, **93.4%** raw-audio exact, **90.3%** both exact, **157** rows below 100.
+row own metric, **93.4%** raw-audio exact, **90.3%** both exact, **158** rows below 100.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
 crop/alignment fixes and the index-metric rows; the ledger is the source of
 truth. Details:
