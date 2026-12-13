@@ -928,7 +928,12 @@ impl Ppu {
     pub fn write(&mut self, address: u16, data: u8) {
         static PPU_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *PPU_LOG.get_or_init(|| std::env::var_os("PPU_LOG").is_some());
-        if enabled && matches!(address, 0x2100 | 0x2121 | 0x2122 | 0x2130 | 0x2131 | 0x2132) {
+        if enabled
+            && matches!(
+                address,
+                0x2100 | 0x2121 | 0x2122 | 0x2130 | 0x2131 | 0x2132 | 0x2133
+            )
+        {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
