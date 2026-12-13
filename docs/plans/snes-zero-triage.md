@@ -3475,24 +3475,92 @@ Rantarou 2 96.429, SD Hiryuu no Ken 98.439. Three rows stay geometry-unsupported
 (Smash Tennis Europe and Beta, Super Family Tennis) and need their own look at
 the final-frame mode mismatch.
 
-### The three remaining geometry-unsupported rows (2026-12-13)
+### The three remaining geometry-unsupported rows (2026-12-13, revised)
 
 Smash Tennis (Europe), Smash Tennis (Europe) (Beta) and Super Family Tennis
-(Japan) still present different video modes at the final frame. Super Family
-Tennis shows why:
+(Japan) present different video modes at the final frame.
 
-- Both engines write SETINI = 0x01 (interlace on) at frame ~41; unko also writes
-  0x00 at frame 46 and stays progressive, while ares keeps 564x484 to the end.
-- All three writes are CPU stores from the same routine (pc 00:8D76), a loop
-  that copies a table over $2100-$2133 with X as the register index; the $2133
-  store happens when X reaches $33.
-- The CPU traces diverge once, at clock ~9.6M (frame ~26): ares executes one
-  extra instruction at 00:8A98, then both streams resynchronise. ares runs one
-  fewer pass of the register-copy loop later, so it never issues the final
-  SETINI = 0 write.
+The first note in this file ("ares runs one fewer pass of the register-copy
+loop") was wrong and is superseded. The register copy is not one long loop whose
+pass count differs: it is a subroutine called several times with different
+tables, and unko makes one call that ares never makes.
 
-Which engine matches the game intent is not settled: the cartridge's own table
-copy wants the final write, which unko performs; ares's shorter run is either a
-timing consequence of the one-instruction divergence or an oracle difference.
-Until a hardware reference or a tighter trace says otherwise, the three rows
-stay geometry-unsupported rather than being forced to a score.
+The copier, read straight from the image (bank 00 $8D58):
+
+    $008D58  PHP; PHD; PEA $2100; PLD; TXY; REP #$20; LDX #$0000; TXA; SEP #$20
+    $008D67  LDA $0000,Y        ; index byte
+    $008D6A  CMP #$FF ; BEQ done
+    $008D6E  TAX                ; X = register offset
+    $008D6F  LDA $0001,Y        ; value byte
+    $008D72  INY ; INY          ; next pair
+    $008D74  STA $00,X          ; $2100+X, D was set to $2100 by the PEA/PLD
+    $008D76  BRA $008D67
+
+The two mode tables it copies are ROM data and match the traces byte for byte:
+
+    $02:A2A0  05 35 01 02 2C 12 2D 12 15 80 08 73 0B 00 33 01 FF
+              -> last pair 33 01: SETINI = $01, interlace on
+    $02:A3B0  05 09 2C 04 2D 00 15 80 07 70 09 7C 0B 00 0C 04
+              2E 00 2F 00 23 00 24 00 25 00 30 00 31 00 26 FF
+              27 00 28 FF 29 00 33 00 FF
+              -> last pair 33 00: SETINI = $00, interlace off
+
+Both engines, byte-identical:
+
+    call 0  boot table in ROM at $00:81E7 (file offset 0x01E7), 59 pairs, ends 33 00
+    call 1  table $02:A2A0, 8 pairs, ends 33 01 (interlace on)
+
+unko only (never in ares, not even over 200 presents):
+
+    call 2  table $02:A3B0, 20 pairs, ends 33 00 (interlace off)
+
+So the cartridge does intend the final SETINI = $00 write and unko performs it.
+
+Why the call happens in unko only, layer by layer (each step is a measured
+value, not an inference):
+
+    $008866  LDX $00 ; JMP ($886B,X)    dispatch on the game-state word
+    $0000    = $000A in both engines at frame ~41   -> entry 5  -> $02:A251
+             = $001E in unko at frame ~46, $000A in ares -> entry 15 -> $02:A35E
+    $008133  LDA #$000A ; STA $00 ; JML $0087EF     boot entry
+    $0082EE  STX $00  (X = #$001E)                  mode-set helper at $82E7
+    $0082D2  LDA $9E ; BMI $82E7                    gate
+             unko $9E = $84 (bit 7 set), ares $9E = $03
+    $0087A1  LDA $39,X ; CMP #$01 ; else $9E |= $80 ; $9E |= $50
+             unko reads $3E=00 $3D=00 $3C=1E
+             ares reads $3E=01 $3D=01 $3C=00
+
+The $39,X array is the multitap identification the game builds at $86B8 from the
+auto-poll registers and the serial ports:
+
+    $3E = ($4218 & $0F), then ROL with $4016 bit 0   gameport 1 pin 5
+    $3D = ($421A & $0F), then ROL with $4017 bit 0   gameport 2 pin 5
+    $3C = ($421E & $0F), then ROL with $4017 bit 0   gameport 2 pin 5, 3rd/4th
+    $3B/$3A = 16 shifted bits of $4017
+
+Verdict: this is an oracle difference in the controller registers, not an unko
+PPU or DMA bug, and unko's side is the documented one.
+
+- $4218/$421A for a connected idle pad are $0000 in unko. fullsnes
+  50-controllers.md specifies bits 15-4 as 1=Low=Pressed and the four signature
+  bits 3-0 as 0, so an idle pad is $0000, not $FFF0. ares Gamepad::data()
+  produces the same (case 12..15 return 0, then 1 once the register is
+  exhausted). There is no polarity and no idle-value bug in unko's $4218.
+- $421C-$421F (the gameport pin 5 multitap lines) read $FFFF in unko: CpuIo::step
+  shifts a 1 into auto_joy3/auto_joy4 on every bit, so an absent device answers
+  with high lines. They read $0000 in ares, an all-zero reply that a plain
+  console without a multitap does not produce. That single difference is what
+  turns $3C from $00 (ares) into $1E (unko) and sends the game down its unusual
+  configuration path (bit 7 of $9E).
+- The remaining $4016/$4017 bit difference is serial shift phase: the game reads
+  the ports at $86D2/$86F4 without strobing, so the value depends on how far the
+  pad's shift register has advanced, and the two engines carry an ordinary phase
+  offset throughout the window (NMI entry and the S-SMP $2140 echo wait loops
+  differ by 1-4 instructions, and those are the only path differences the trace
+  diff finds between the two dispatches).
+
+Making unko return $0000 on the multitap lines to match ares would be fitting
+the core to the oracle, so the three rows stay geometry-unsupported and
+unscored. The measurement that would settle it is a hardware or third-core
+capture of $421C-$421F with no multitap attached; until one exists the ledger
+keeps the finding rather than inventing a score.
