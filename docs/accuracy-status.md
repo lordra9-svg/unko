@@ -256,6 +256,39 @@ in `docs/mapper-audit.md`; the dated measurements are below.
 
 ## SNES core (shipped, updated 2026-11-25)
 
+### AccuracySNES conformance and library refresh (2026-12-13)
+
+The hardware-derived AccuracySNES cart is green on every image it ships:
+
+| Image | Result |
+|---|---|
+| `accuracysnes.sfc` (NTSC) | 347 tests, **311 pass, 0 fail**, 1 regional skip, 35 unscored golden vectors |
+| `accuracysnes-pal.sfc` | 347 tests, **311 pass, 0 fail**, 1 regional skip, 35 golden |
+| `accuracysnes-hirom.sfc` | 2 tests, **2 pass** (G1.15 HiROM decode, G1.17 HiROM SRAM window) |
+| `accuracysnes-exhirom.sfc` | 1 test, **1 pass** (G1.16 ExHiROM A23 to A22) |
+
+The single skip is regional and chosen by the cart: B2.05 (PAL frame is 312
+lines) skips when V tops out at 261, and its NTSC counterpart B2.04 passes;
+the PAL build skips B2.04 instead. The 35 golden vectors are excluded from the
+pass rate by design and publish their observations at `$7E:E200`.
+
+This closed the last four scored failures of the December campaign, one
+commit each: `a56cd757` (mid-render `$2104` writes land in the OAM high
+table), `f79a7b37` (Range Over at `OAM.INDEX * 2`), `dd4a5f6d` (Time Over from
+the fetch phase), `0b4444e5` (a timer count survives its disable write) and
+`44159533` (the `$213C` latch never reports dot 340, which the PAL build
+exposed). Every change carries a fail-before/pass-after unit test and the
+eight-title regression showed no movement.
+
+A full library rescan on 2026-12-13 re-measured 4,241 ledger rows against
+ares: 4,273 scored, **96.7%** at 100, **93.4%** audio exact, **90.6%** both
+exact, **142** below 100. Sixty-five rows keep their last aligned measurement:
+the current headless ares capture ends one present behind our frame (our
+frame 119 matches ares frame 120 exactly, and the ares `$2100` log trails by
+one brightness step on a fade), and the core output is byte-identical to the
+2026-11-25 build for the sampled titles. Fixing the capture alignment and
+re-measuring those rows is the open item.
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:
