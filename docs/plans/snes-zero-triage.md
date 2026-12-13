@@ -3435,6 +3435,8 @@ DMA registers but its engine never targets 0x33, while unko DMA writes $2133=0x0
 The remaining candidate is the channel state at the $420B trigger (BBAD, DMAEN and
 line count), which needs an instrument on both sides rather than more CPU tracing.
 
+(Superseded by the mode-4 section below: the write was unko DMA offset bug, now fixed.)
+
 Verdict: keep the 11 rows `geometry-unsupported`. A general DMA to $2133 is legal
 hardware behaviour, the CPU stores agree, and nothing found shows unko is wrong, so
 unko is not changed to match the oracle.
@@ -3453,3 +3455,22 @@ hardware behaviour, so unko is not changed to match the oracle. The 11 rows stay
 `geometry-unsupported`, and this is the state the next investigation should start
 from: instrument ares's HDMA B-bus write for $2133 (the same writeB path, with the
 channel index and target) rather than the general-DMA trigger.
+
+### SETINI / DMA mode 4: the actual cause (2026-12-13)
+
+The $2133 divergence was an unko bug, not an oracle difference. A DmaTransfer
+step computed the B-bus address for mode 4 as channel.target + index_in_transfer
+and let the index grow across the whole transfer. Hardware increments the B
+address only within the 4-byte group (0,1,2,3, repeating), which ares models with
+a 2-bit index. A long mode-4 DMA with BBAD $16 therefore walked through $2117,
+$2118, $2119, ... and at byte 29 wrote $2133 = $0C, switching on hires and
+interlace that the game never asked for.
+
+Fix: mask the mode-4 offset to two bits, with a regression test that asserts the
+targets are 16,17,18,19,16,17,18,19 over an 8-byte transfer.
+
+Effect: the spurious SETINI writes disappear (the only $2133 write is the boot
+0x00), and 16 of the 19 affected rows now measure: 15 at 100.000, Nintama
+Rantarou 2 96.429, SD Hiryuu no Ken 98.439. Three rows stay geometry-unsupported
+(Smash Tennis Europe and Beta, Super Family Tennis) and need their own look at
+the final-frame mode mismatch.

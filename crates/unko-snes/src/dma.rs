@@ -498,7 +498,7 @@ impl DmaTransfer {
         let target = channel.target.wrapping_add(match mode {
             1 | 5 => (index_in_transfer & 1) as u8,
             3 | 7 => ((index_in_transfer >> 1) & 1) as u8,
-            4 => index_in_transfer as u8,
+            4 => (index_in_transfer & 3) as u8,
             _ => 0,
         });
         let address = (u32::from(channel.bank) << 16) | u32::from(channel.source);
@@ -634,5 +634,40 @@ mod tests {
         dma.hdma_line(&mut bus);
         dma.hdma_line(&mut bus);
         assert_eq!(bus.writes, vec![(0x00, 0x11), (0x00, 0x22)]);
+    }
+
+    #[test]
+    fn dma_mode4_b_address_stays_within_the_four_byte_group() {
+        // Mode 4 increments the B address 0,1,2,3 and starts over for the next
+        // group. Adding the whole transfer index instead drifts the address
+        // through the neighbouring PPU registers: a long mode-4 DMA to $2116
+        // reached $2133 (SETINI) and switched hires/interlace on.
+        let mut dma = Dma::new();
+        dma.write(0x4300, 0x04); // mode 4: A increment, B +0..+3
+        dma.write(0x4301, 0x16); // B-bus base
+        dma.write(0x4302, 0x00); // A1T low
+        dma.write(0x4303, 0x00); // A1T high
+        dma.write(0x4304, 0x7E); // source bank
+        dma.write(0x4305, 0x08); // 8 bytes
+        dma.write(0x4306, 0x00);
+        dma.start(0x01);
+
+        let mut bus = Bus {
+            ram: (0..0x10000u32).map(|value| value as u8).collect(),
+            writes: Vec::new(),
+        };
+        let mut transfer = dma.begin_transfer().expect("armed transfer");
+        let mut guard = 0;
+        while transfer.busy() && guard < 1000 {
+            transfer.step(&mut bus);
+            guard += 1;
+        }
+        let targets: Vec<u8> = bus.writes.iter().map(|(target, _)| *target).collect();
+        let values: Vec<u8> = bus.writes.iter().map(|(_, value)| *value).collect();
+        assert_eq!(
+            targets,
+            vec![0x16, 0x17, 0x18, 0x19, 0x16, 0x17, 0x18, 0x19]
+        );
+        assert_eq!(values, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

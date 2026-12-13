@@ -281,8 +281,8 @@ exposed). Every change carries a fail-before/pass-after unit test and the
 eight-title regression showed no movement.
 
 A full library rescan on 2026-12-13 re-measured 4,306 ledger rows against
-ares: 4,284 scored, **96.6%** at 100, **93.4%** audio exact, **90.5%** both
-exact, **146** below 100. Two capture corrections were needed: the headless
+ares: 4,292 scored, **96.6%** at 100, **93.4%** audio exact, **90.5%** both
+exact, **148** below 100. Two capture corrections were needed: the headless
 build used to fire once on a partial power-on frame our core never presents,
 and our presented frame N corresponds to the ares present that ends one frame
 later. The harness now skips the power-on present (`ARES_SKIP_POWERON`) and
@@ -292,18 +292,18 @@ real residuals (Hong Kong 97 88.390, Super Professional Baseball II 99.205,
 Super Cup Soccer 99.297, Super Goal! 99.416, Super Mario World 2 99.475,
 Sonic Blast Man II 99.841). A fade now scores 100 on the RGBA rule (Yam Yam),
 as does a content transition (Gokinjo Boukentai).
-All 49 rows that reported harness errors are resolved. The hires-interlaced
-comparator added on 2026-12-13 turns 8 hires rows into 100.000 (Bishoujo
-Wrestler Retsuden, GT Racing, Olivia no Mystery, Radical Psycho Machine Racing
-x3, Yu Yu Hakusho x2). Fourteen others measure (Tecmo Super NBA at 100, 100,
-99.257 and 90.332; Animaniacs 100; Zootto Mahjong 100; R.P.M. Racing 93.44;
-Blues Brothers USA 97.542, Japan 97.618, Europe 100 and Europe Beta 100; Tecmo
-Australia and Europe 97.754). The remainder carry a named unscored class: 11
-geometry-unsupported (the other 8 hires titles and 3 256-wide ones, where ares
-never applies the game mid-line $2133 writes and stays progressive while unko
-goes hires-interlaced), 15 unloadable or non-game images (8 KiB dumps, the
-headerless Satellaview program and the enhancement-chip images) and one oracle
-capture that dies (Aladdin 2000). The ledger has no error rows.
+All 49 rows that reported harness errors are resolved. The hires rows were
+recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
+transfer index to the B-bus address instead of the 2-bit position within the
+4-byte group, so a long transfer to $2116 drifted through $211A-$2133 and
+spuriously wrote SETINI (turning hires and interlace on). With the B offset
+masked, 16 of the 19 affected rows measure: 15 at 100.000, Nintama Rantarou 2 at
+96.429 and SD Hiryuu no Ken at 98.439. Three remain geometry-unsupported (Smash
+Tennis Europe and Beta, Super Family Tennis), where the engines still present
+different video modes at the final frame. The other unscored classes are
+unchanged: 15 unloadable or non-game images (8 KiB dumps, the headerless
+Satellaview program and the enhancement-chip images) and one oracle capture that
+dies (Aladdin 2000). The ledger has no error rows.
 
 ### SNES definition of done (recorded 2026-11-19)
 
