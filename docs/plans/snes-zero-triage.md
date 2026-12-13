@@ -3421,3 +3421,20 @@ and compare against the A register at the same instruction in unko trace.
 Until then the 11 rows stay `geometry-unsupported`. A DMA to $2133 is legal
 hardware behaviour and nothing found so far shows unko is wrong, so unko is not
 changed to match the oracle.
+
+Follow-up measurement (same day, ARES_BUSLOG2 given a value column):
+
+- ares writes $4301 (BBAD, channel 0) with 00, 04, 18 and 19; channel 6 gets 28
+  and channel 7 gets 26. No $43x1 write anywhere in 25 frames is 0x33.
+- The A register at those same stores in unko trace matches those values
+  (a=0000 at 80:9878, a=2104 at 80:987E, which stores 0x04), so the two engines
+  execute the same stores with the same data.
+
+So the difference is below the CPU store: ares applies the same BBAD values to its
+DMA registers but its engine never targets 0x33, while unko DMA writes $2133=0x0C.
+The remaining candidate is the channel state at the $420B trigger (BBAD, DMAEN and
+line count), which needs an instrument on both sides rather than more CPU tracing.
+
+Verdict: keep the 11 rows `geometry-unsupported`. A general DMA to $2133 is legal
+hardware behaviour, the CPU stores agree, and nothing found shows unko is wrong, so
+unko is not changed to match the oracle.
