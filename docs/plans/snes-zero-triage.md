@@ -3438,3 +3438,18 @@ line count), which needs an instrument on both sides rather than more CPU tracin
 Verdict: keep the 11 rows `geometry-unsupported`. A general DMA to $2133 is legal
 hardware behaviour, the CPU stores agree, and nothing found shows unko is wrong, so
 unko is not changed to match the oracle.
+
+Trigger snapshot (same day): with the channel state logged at every $420B write
+(79 triggers in unko, 81 in ares), no enabled general-DMA channel has BBAD = 0x33
+on either side; the targets are 04/18/19/16. So the $2133 write does not come from
+a general-DMA channel at all. It arrives through the other B-bus path (HDMA) in
+unko, and ares never produces it on either path: its writeB probe saw 90,612 DMA
+B-bus writes with no 0x33, and its PPU log has a single 0x00 SETINI write over the
+whole run.
+
+Conclusion: the divergence is in ares's B-bus DMA/HDMA handling or mapping for
+$2133, not in the game code and not in unko's CPU path. unko's write is legal
+hardware behaviour, so unko is not changed to match the oracle. The 11 rows stay
+`geometry-unsupported`, and this is the state the next investigation should start
+from: instrument ares's HDMA B-bus write for $2133 (the same writeB path, with the
+channel index and target) rather than the general-DMA trigger.
