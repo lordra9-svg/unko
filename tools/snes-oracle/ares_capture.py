@@ -74,6 +74,18 @@ def expected_idxseq_size(frame_bytes: int, frames: int) -> int:
     return index_bytes_per_frame(frame_bytes) * frames
 
 
+def index_sidecar_entries(path: str) -> list[tuple[int, int, int, int, int]]:
+    entries: list[tuple[int, int, int, int, int]] = []
+    with open(path, "r", encoding="ascii", errors="replace") as handle:
+        for line in handle:
+            if line.startswith("#") or not line.strip():
+                continue
+            parts = line.split()
+            if len(parts) != 5:
+                raise ValueError(f"{path}: unparsable index line {line.strip()!r}")
+            entries.append(tuple(int(p) for p in parts))
+    return entries
+
 def read_trace(path: str) -> tuple[int, list[int]]:
     """Return (declared frame count, frame indices) from a trace file.
 
@@ -160,19 +172,43 @@ def inspect(outdir: str, frames: int) -> dict:
 
     idxseq_bytes = os.path.getsize(idxseq_path)
     report["idxseq_bytes"] = idxseq_bytes
-    report["idxseq_frames"] = idxseq_bytes // per_frame
     expected = expected_idxseq_size(frame_bytes, frames)
     report["expected_idxseq_bytes"] = expected
-    if idxseq_bytes != expected:
-        whole, remainder = divmod(idxseq_bytes, per_frame)
-        if remainder:
-            detail = f"{whole} whole frames plus {remainder} bytes"
-        else:
-            detail = f"{whole} frames"
-        problems.append(
-            f"frame.raw.idxseq holds {idxseq_bytes} bytes ({detail}); a complete "
-            f"{frames}-frame stream is {expected} bytes ({per_frame} per frame)"
-        )
+    # A capture whose video geometry changes (interlace/hires) carries a
+    # per-frame sidecar, because one fixed stride no longer describes the
+    # stream. Validate offsets and sizes against it instead.
+    sidecar = idxseq_path + ".index"
+    if os.path.exists(sidecar):
+        entries = index_sidecar_entries(sidecar)
+        report["idxseq_frames"] = len(entries)
+        if len(entries) != frames:
+            problems.append(
+                f"frame.raw.idxseq.index lists {len(entries)} frames, {frames} were requested"
+            )
+        running = 0
+        for number, offset, width, height, _flags in entries:
+            if offset != running:
+                problems.append(
+                    f"frame.raw.idxseq.index frame {number} starts at {offset}, expected {running}"
+                )
+                break
+            running += width * height * INDEX_BYTES_PER_PIXEL
+        if running != idxseq_bytes:
+            problems.append(
+                f"frame.raw.idxseq holds {idxseq_bytes} bytes but its index accounts for {running}"
+            )
+    else:
+        report["idxseq_frames"] = idxseq_bytes // per_frame
+        if idxseq_bytes != expected:
+            whole, remainder = divmod(idxseq_bytes, per_frame)
+            if remainder:
+                detail = f"{whole} whole frames plus {remainder} bytes"
+            else:
+                detail = f"{whole} frames"
+            problems.append(
+                f"frame.raw.idxseq holds {idxseq_bytes} bytes ({detail}); a complete "
+                f"{frames}-frame stream is {expected} bytes ({per_frame} per frame)"
+            )
 
     idx_path = frame_path + IDX_SUFFIX
     if not os.path.exists(idx_path):

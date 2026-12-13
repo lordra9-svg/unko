@@ -3374,12 +3374,17 @@ keep real residuals (Donkey Kong Country 99.887, Hayazashi Nidan Morita Shougi 6
 Kong 97 87.441, Res Arcana 96.176, Sonic Blast Man II 99.997; the rest at or above 99.0).
 The ledger now reports 4,273 scored, 96.3% exact, 158 below 100.
 
-The capture offset is now fixed. A fade still exposes a separate one-frame INIDISP
-application difference: our core applies the vblank write one frame before ares, so a
-fade-frame RGBA comparison stays one brightness step apart (Yam Yam 0.0 on the RGBA rule,
-100.0 on native indices), while a content transition now aligns (Gokinjo Boukentai 100.0 on
-the RGBA rule where it previously compared against ares frame 120). Scoring fade rows on
-native indices is deliberate: the pixels match and the brightness register does not.
+The capture offset is fixed, and so is the fade. Our presented frame N corresponds to
+the ares present that ends one frame later: the Yam Yam turn-on appears at our frame 105
+and ares frame 106, and capturing one extra present makes the fade at 120 match ares at
+121. `run.py` now captures `FRAMES+1` presents and compares the last, so Yam Yam scores
+100.0 on the RGBA rule (it was 0.0) and Gokinjo Boukentai stays 100.0 through its
+transition. Under that rule 59 of the 65 held rows return to 100 and 6 keep real
+residuals (Hong Kong 97 88.390, Super Professional Baseball II 99.205, Super Cup Soccer
+99.297, Super Goal! 99.416, Super Mario World 2 99.475, Sonic Blast Man II 99.841).
 
-The 49 harness errors (ares capture overruns, 480/240-line geometry) likewise keep their
-previous measurements rather than being downgraded to unscored.
+The 49 harness-error rows are down to 26: 10 now measure under the corrected capture and
+were folded into the ledger. The rest are 11 with an interlaced final canvas (ares
+564x484, rejected by the region check), 8 hires (unko 512x448, unsupported by the
+canonical window), 4 loader refusals (8 KiB dumps and a headerless Satellaview program)
+and one Aladdin 2000 capture overrun.

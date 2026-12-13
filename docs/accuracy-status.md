@@ -281,18 +281,17 @@ exposed). Every change carries a fail-before/pass-after unit test and the
 eight-title regression showed no movement.
 
 A full library rescan on 2026-12-13 re-measured 4,306 ledger rows against
-ares: 4,273 scored, **96.3%** at 100, **93.4%** audio exact, **90.3%** both
-exact, **158** below 100. The headless ares capture used to fire once on a
-partial power-on frame our core never presents, leaving ares one frame ahead;
-the harness now skips that present (`ARES_SKIP_POWERON`, set by the SNES
-runner), and ares frame N is our frame N. Sixty-five rows were re-measured on
-the aligned capture: 46 return to 100 and 19 keep real residuals (Donkey Kong
-Country 99.887, Hayazashi Nidan Morita Shougi 67.955, Hong Kong 97 87.441,
-Res Arcana 96.176, Sonic Blast Man II 99.997, the rest at or above 99.0).
-On the aligned capture a content transition scores 100 on the RGBA rule
-(Gokinjo Boukentai, previously compared against ares frame 120). A fade still
-differs by one brightness step because the core applies the vblank INIDISP
-write one frame before ares, which is why fade rows use the index metric.
+ares: 4,273 scored, **96.6%** at 100, **93.4%** audio exact, **90.6%** both
+exact, **145** below 100. Two capture corrections were needed: the headless
+build used to fire once on a partial power-on frame our core never presents,
+and our presented frame N corresponds to the ares present that ends one frame
+later. The harness now skips the power-on present (`ARES_SKIP_POWERON`) and
+captures one extra present, so the last frame compared is the same frame.
+Re-measured under that rule, 59 of the 65 held rows return to 100 and 6 keep
+real residuals (Hong Kong 97 88.390, Super Professional Baseball II 99.205,
+Super Cup Soccer 99.297, Super Goal! 99.416, Super Mario World 2 99.475,
+Sonic Blast Man II 99.841). A fade now scores 100 on the RGBA rule (Yam Yam),
+as does a content transition (Gokinjo Boukentai).
 
 ### SNES definition of done (recorded 2026-11-19)
 
