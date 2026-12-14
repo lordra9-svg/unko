@@ -3564,3 +3564,43 @@ the core to the oracle, so the three rows stay geometry-unsupported and
 unscored. The measurement that would settle it is a hardware or third-core
 capture of $421C-$421F with no multitap attached; until one exists the ledger
 keeps the finding rather than inventing a score.
+
+### Deae Tonosama Appare Ichiban (Japan): the 0.000 row, reproduced (2026-12-13)
+
+This is the worst scored row: video_pct 0.0, audio_pct 98.6, 120 frames, default last-frame
+rule. It is not a rendering difference. The game boots about seventy frames later in unko,
+and the capture ends while unko is still black.
+
+    unko 120 frames   brightness=0  nmi_count=0    nonzero_pixels=0    rgb_sum=0
+    unko 240 frames   brightness=15 nmi_count=66   nonzero_pixels=31744
+    unko 600 frames   brightness=15 nmi_count=426  nonzero_pixels=43067
+    ares first non-black frame  104
+    unko first non-black frame  about 174 (66 NMIs by frame 240 dates the NMI enable)
+
+Both cores take over a hundred frames to show anything, so the 120-frame sample length is
+itself part of the score here.
+
+The first instruction divergence is at clock 15,382,750 (frame about 43):
+
+    ours  7F:20C7 .. 7F:20D3 p=37 -> 7F:20DA   (3-byte instruction)
+    ares  7F:20C7 .. 7F:20D3 p=B4 -> 7F:20D9   (2-byte instruction)
+
+Every register (D, B, A, X, Y, S) matches up to 7F:20D7, and the PC stream is identical
+before it, so the two cores hold different bytes at $7F:20D7: the game runs a
+self-modifying routine copied into work RAM and dispatches through it. A probe on the read
+at the loop body shows the fetched opcode at $7F:20D3 is $DF (CMP long,X); the differing
+flags at $7F:20D7 (P=37 against P=B4) are that compare's result, and the branch then sends
+unko round a fifteen-iteration loop that ares skips. ares' excursion from $7F:20D9 runs into
+$80:8044, which is inside the ROM jump table at $8031, and the two streams rejoin at
+$89:ECF3. Neither side is provably correct from the trace alone: the divergence is in the
+work-RAM image, not in the PPU.
+
+Next step for this row, and the reason not to guess at a fix yet: dump WRAM
+$7F:2000-$7F:2100 from both cores at frame 43 and diff the two images. A one-byte
+difference in the copied routine explains everything above. Find the copier first from the
+writes to $7F:20C7-$7F:20DD, then check where its source read comes from: this is a 1.5 MB
+LoROM cartridge, and reads in banks past the image are the most likely place for the two
+cores to disagree (unko returns no cartridge mapping for them, so the open-bus value applies).
+
+The two one-instruction probes used here (WRAM write log, read log) were reverted; the tree
+carries no probe.
