@@ -125,6 +125,27 @@ impl RomHeader {
         self.cartridge_type & 0x02 != 0
     }
 
+    /// Whether the header declares the NEC DSP coprocessor family.
+    ///
+    /// fullsnes 60-cartridge-header-and-mapping.md gives the chipset byte as:
+    /// 0xh means the coprocessor is a DSP (DSP1, DSP1A, DSP1B, DSP2, DSP3,
+    /// DSP4), with the concrete values 03h ROM+DSP, 04h ROM+DSP+RAM and 05h
+    /// ROM+DSP+RAM+battery. 1xh is the GSU, 2xh the OBC1, 3xh the SA-1 and Fxh
+    /// the Seta/Hitachi parts, so a "low nibble is three" test would wrongly
+    /// pull in the Cx4 (F3h) and the SA-1 (34h, 35h).
+    pub const fn uses_dsp_coprocessor(&self) -> bool {
+        matches!(self.cartridge_type, 0x03..=0x05)
+    }
+
+    /// Whether the header declares the Hitachi Cx4 coprocessor.
+    ///
+    /// The Cx4 carts (Mega Man X2/X3, Rockman X2/X3) carry chipset byte F3h;
+    /// fullsnes 60-cartridge-header-and-mapping.md reserves Fxh for the
+    /// Seta/Hitachi parts and puts the exact chip in the FFB Fh sub-type byte.
+    pub const fn uses_cx4_coprocessor(&self) -> bool {
+        self.cartridge_type == 0xF3
+    }
+
     /// Country/region name for the header code.
     pub fn country_name(&self) -> &'static str {
         country_name(self.country_code)
@@ -862,6 +883,55 @@ mod tests {
         rom[offset + 0x1C..offset + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
         rom[offset + 0x1E..offset + 0x20].copy_from_slice(&checksum.to_le_bytes());
         rom
+    }
+
+    #[test]
+    fn cx4_coprocessor_type_is_only_f3() {
+        for (cart_type, expected) in [
+            (0xF3u8, true),
+            (0x03, false),
+            (0x05, false),
+            (0x34, false),
+            (0xF5, false),
+            (0x02, false),
+        ] {
+            let mut rom = build_rom(Mapping::LoRom, 0x4_0000, "CX4 TYPE", 3, 0x20);
+            rom[0x7FC0 + 0x16] = cart_type;
+            let cartridge = Cartridge::from_bytes(&rom).expect("valid LoRom");
+            assert_eq!(
+                cartridge.header().uses_cx4_coprocessor(),
+                expected,
+                "cartridge type {cart_type:02X}"
+            );
+        }
+    }
+
+    #[test]
+    fn dsp_coprocessor_types_are_only_the_nec_family() {
+        // Installing the NEC DSP for a cart that does not have one is not
+        // inert: its window shadows the cartridge's own mapping. The predicate
+        // must therefore accept exactly the documented DSP chipset values.
+        for (cart_type, expected) in [
+            (0x03u8, true),
+            (0x04, true),
+            (0x05, true),
+            (0x23, false),
+            (0x34, false),
+            (0x35, false),
+            (0xF3, false),
+            (0xF5, false),
+            (0x02, false),
+            (0x00, false),
+        ] {
+            let mut rom = build_rom(Mapping::LoRom, 0x4_0000, "DSP TYPE", 3, 0x20);
+            rom[0x7FC0 + 0x16] = cart_type;
+            let cartridge = Cartridge::from_bytes(&rom).expect("valid LoRom");
+            assert_eq!(
+                cartridge.header().uses_dsp_coprocessor(),
+                expected,
+                "cartridge type {cart_type:02X}"
+            );
+        }
     }
 
     #[test]

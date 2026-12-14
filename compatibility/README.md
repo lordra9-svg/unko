@@ -88,7 +88,7 @@ or edited by hand:
 `accuracy-ares.jsonl` (**primary** ares NES, full 7,101-ROM pass),
 `accuracy.jsonl` (secondary RustyNES NES) and `accuracy-snes.jsonl`
 (ares SNES; the 2026-12-13 refresh re-measured 4,306 rows, 4,292 scored,
-148 below 100) are resumable per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
+133 below 100) are resumable per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
 trail for what a row said before and when it changed, and the page shows the

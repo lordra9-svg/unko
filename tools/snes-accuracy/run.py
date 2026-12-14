@@ -12,6 +12,23 @@ AUDIO_DIFF=os.path.join(ROOT,'tools/snes-oracle/diff-audio-raw.py')
 MANIFEST=os.environ.get('UNKO_MANIFEST','/tmp/opencode/compat-manifest.jsonl')
 DEFAULT_DIR=os.environ.get('UNKO_SNES_DIR','/var/home/Lordra/ai/refs/Minerva_Myrient/No-Intro/Nintendo - Super Nintendo Entertainment System')
 IPL=os.environ.get('UNKO_SNES_IPL','/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/ipl.rom')
+# Coprocessor firmware (the NEC DSP-1 and friends) is copyrighted and never
+# committed, so a DSP cart can only be measured when the operator has the image
+# locally. Resolve it explicitly instead of inheriting whatever the caller's
+# shell happened to export: a batch measured with the firmware and one measured
+# without it are not comparable, and the difference looks exactly like a
+# rendering regression (Deae Tonosama and both Indy Car Challenge images hang on
+# the DSP handshake and present black frames when it is missing).
+DSP1_ROM=os.environ.get('UNKO_DSP1_ROM','/var/home/Lordra/ai/refs/ares/mia/Firmware/Super Famicom/dsp1.rom')
+CX4_ROM=os.environ.get('UNKO_CX4_ROM','/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/cx4.rom')
+
+def firmware_env():
+    """Firmware images for the cores that need one, when they are available."""
+    env={}
+    for key, path in (('DSP1_ROM', DSP1_ROM), ('CX4_ROM', CX4_ROM)):
+        if path and os.path.exists(path):
+            env[key]=path
+    return env
 LEDGER=os.environ.get('UNKO_ACC_LEDGER',os.path.join(ROOT,'compatibility/accuracy-snes.jsonl'))
 FRAMES=int(os.environ.get('UNKO_ACC_FRAMES','120'))
 
@@ -160,7 +177,7 @@ def main(limit=None, frame_rule='last'):
     rows.sort(key=lambda r:r['title'].casefold())
     done, done_shas=done_keys(); ledger=open(LEDGER,'a')
     started=time.time(); processed=0; ok=0; failed=0
-    extra_env=input_env()
+    extra_env=input_env(); extra_env.update(firmware_env())
     for r in rows:
         if limit is not None and processed>=limit: break
         if r['path'] in done: continue
@@ -179,6 +196,10 @@ def main(limit=None, frame_rule='last'):
             env.update(extra_env)
             p=subprocess.run([INFO,rom,IPL],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ours: '+(p.stderr or p.stdout).strip()[:250])
+            if 'coprocessor' in p.stdout and not (env.get('DSP1_ROM') or env.get('CX4_ROM')):
+                print(f'warning: {r["title"]}: cartridge declares a coprocessor but no firmware image was '
+                      'resolved, so the frames measure a hung core, not a rendering difference',
+                      flush=True)
             m=re.search(r'region:\s+(.+)', p.stdout)
             country=m.group(1).strip() if m else ''
             region=region_for_country(country)

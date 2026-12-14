@@ -3616,3 +3616,55 @@ an oracle-side finding.
 
 The temporary probes used here (a read log on the loop body and the existing WRAM_WATCH
 facility) are reverted; the tree carries no probe.
+
+### Coprocessor firmware: a measurement defect and a coprocessor-attach bug (2026-12-14)
+
+Michael Andretti's Indy Car Challenge (Japan) 0.000 was not a rendering difference.
+The cart is a HiROM DSP-1 image (cartridge type 03h) and the game polls the DSP status
+at 80:7000 after writing the command byte to 80:6000:
+
+    A9C2  C2 10        REP #$10
+    A9C4  E2 20        SEP #$20
+    A9C6  A0 02 00     LDY #$0002
+    A9C9  A9 80        LDA #$80
+    A9CB  8D 00 60     STA $6000
+    A9CE  AD 00 70     LDA $7000
+    A9D1  10 FB        BPL $A9CE
+
+Without the DSP-1 image the core sits in that two-instruction loop forever: brightness 0,
+no NMI, no non-zero pixels. Four-way control through the documented runner:
+
+    JPN no firmware   brightness=0  nmi=0   nonzero_pixels=0
+    JPN +dsp1.rom     brightness=15 nmi=92  nonzero_pixels=57344
+    USA no firmware   brightness=0  nmi=0   nonzero_pixels=0
+    USA +dsp1.rom     brightness=15 nmi=92  nonzero_pixels=57344
+
+run.py copied os.environ, so whether a batch had the firmware depended on the operator
+shell. It now resolves DSP1_ROM and CX4_ROM explicitly (UNKO_DSP1_ROM / UNKO_CX4_ROM or
+the local ares paths), passes them only when the file exists, and warns when a
+coprocessor cart is measured without one. No firmware is committed.
+
+The first version of that change made three SA-1 rows move (Rin Kaihou 93.715 to 0.000,
+Super Bomberman Panic Bomber World 0.000 to 100.000), which exposed a core bug:
+set_dsp1_firmware and set_cx4_firmware attached the coprocessor for any cartridge, so
+its window shadowed the cartridge own mapping (the SA-1 exposes its ROM and registers at
+30-3F,B0-BF:8000-FFFF, the same place as the HiROM DSP window). Both now gate on the
+documented chipset byte (fullsnes 60-cartridge-header-and-mapping.md: 0xh is the DSP
+family with 03h-05h, F3h is the Cx4), with unit tests
+dsp_coprocessor_types_are_only_the_nec_family and cx4_coprocessor_type_is_only_f3.
+
+Re-measuring the 23 coprocessor rows below 100 with the firmware resolved and the attach
+gates in place:
+
+    13 Cx4 rows (Mega Man X2/X3, Rockman X2/X3)   87.7-91.1 -> 100.000
+    Soukou Kihei Votoms (DSP-1)                   91.272    -> 100.000
+    Power Rangers Zeo (SA-1)                      76.842    ->  97.393
+    Michael Andretti Indy Car (Japan)              0.000    ->   1.324 at 120 frames/last
+                                                              (100.000 at 400 frames or
+                                                               with first-both-rendered)
+    Rin Kaihou, Super Bomberman Panic Bomber       unchanged (SA-1, own issue)
+    Top Gear 3000, Planet's Champ, Morita Shougi    unchanged
+    Itoi 99.648 -> 98.978, Suzuka 98.798 -> 98.028  build drift, not the firmware
+
+Ledger after the re-measure: 4,292 scored, 4,159 exact (96.90%), 133 below 100, 0 errors.
+The eight-title regression is unchanged; the AccuracySNES gate is 311 pass / 0 fail.

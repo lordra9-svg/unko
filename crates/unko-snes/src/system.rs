@@ -702,6 +702,16 @@ impl Snes {
     /// length is rejected. Firmware is copyrighted chip data, so it is supplied
     /// by the host rather than embedded in this crate.
     pub fn set_dsp1_firmware(&mut self, firmware: &[u8]) -> Result<(), DspError> {
+        // Only attach the DSP to a cartridge that declares one. Attaching it
+        // regardless lets its window shadow the cartridge's own mapping: on an
+        // SA-1 cart the DSP window is 30-3F,B0-BF : 8000-FFFF, exactly where
+        // the SA-1 exposes its ROM and registers. Measured with the firmware
+        // supplied for every row, that made Rin Kaihou Kudan no Igo Taidou drop
+        // from 93.715 to 0.000 and Super Bomberman Panic Bomber World jump from
+        // 0.000 to 100.000.
+        if !self.cart.header().uses_dsp_coprocessor() {
+            return Ok(());
+        }
         let window = DspWindow::select(
             self.cart.header().mapping,
             self.cart.rom().len(),
@@ -720,6 +730,14 @@ impl Snes {
     /// instruction cache. The firmware is copyrighted chip data supplied by the
     /// host.
     pub fn set_cx4_firmware(&mut self, firmware: &[u8]) -> Result<(), Cx4Error> {
+        // Same reasoning as set_dsp1_firmware: attaching the coprocessor for a
+        // cart that does not have one is not inert. Supplying the Cx4 image for
+        // every row made Rin Kaihou Kudan no Igo Taidou (SA-1) drop from 93.715
+        // to 0.000 and Super Bomberman Panic Bomber World (SA-1) rise from
+        // 0.000 to 100.000, so the Cx4 was shadowing the SA-1's own window.
+        if !self.cart.header().uses_cx4_coprocessor() {
+            return Ok(());
+        }
         self.cx4 = Some(Cx4::from_firmware(firmware)?);
         self.cx4_clock = 0;
         Ok(())

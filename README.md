@@ -121,8 +121,8 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
 while ares matched Unko. Full SNES stage (2026-12-13 refresh, ares; 4,642 archives, one ledger row per
-unique content): **4,292 scored, no harness errors**, **96.6%** exact on the
-row own metric, **93.4%** raw-audio exact, **90.5%** both exact, **148** rows below 100.
+unique content): **4,292 scored, no harness errors**, **96.9%** exact on the
+row own metric, **93.4%** raw-audio exact, **90.8%** both exact, **133** rows below 100.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
 crop/alignment fixes and the index-metric rows; the ledger is the source of
 truth. Details:

@@ -281,8 +281,8 @@ exposed). Every change carries a fail-before/pass-after unit test and the
 eight-title regression showed no movement.
 
 A full library rescan on 2026-12-13 re-measured 4,306 ledger rows against
-ares: 4,292 scored, **96.6%** at 100, **93.4%** audio exact, **90.5%** both
-exact, **148** below 100. Two capture corrections were needed: the headless
+ares: 4,292 scored, **96.9%** at 100, **93.4%** audio exact, **90.8%** both
+exact, **133** below 100. Two capture corrections were needed: the headless
 build used to fire once on a partial power-on frame our core never presents,
 and our presented frame N corresponds to the ares present that ends one frame
 later. The harness now skips the power-on present (`ARES_SKIP_POWERON`) and
