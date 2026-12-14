@@ -946,7 +946,7 @@ impl Sa1 {
         let rom_conflict = |mar: u32| (mar & 0x408000) == 0x008000 || (mar & 0xC00000) == 0xC00000;
         let bwram_conflict =
             |mar: u32| (mar & 0x40E000) == 0x006000 || (mar & 0xF00000) == 0x400000;
-        let iram_conflict = |mar: u32| (mar & 0x40F800) == 0x003000 && self.snes_refresh;
+        let iram_conflict = |mar: u32| (mar & 0x40F800) == 0x003000 && !self.snes_refresh;
 
         if address & 0x40_FE00 == 0x00_2200 {
             return 1;
@@ -979,7 +979,7 @@ impl Sa1 {
             (self.snes_mar & 0x408000) == 0x008000 || (self.snes_mar & 0xC00000) == 0xC00000;
         let bwram_conflict =
             (self.snes_mar & 0x40E000) == 0x006000 || (self.snes_mar & 0xF00000) == 0x400000;
-        let iram_conflict = (self.snes_mar & 0x40F800) == 0x003000 && self.snes_refresh;
+        let iram_conflict = (self.snes_mar & 0x40F800) == 0x003000 && !self.snes_refresh;
 
         let count = self.io.dtc;
         for _ in 0..count {
@@ -1777,5 +1777,18 @@ mod tests {
         // Writes to SA-1-only registers from the S-CPU are ignored.
         sa1.write_cpu_io(0x2209, &rom, &mut bwram, 0xFF);
         assert_eq!(sa1.io.cmeg, 0x0A);
+    }
+
+    #[test]
+    fn iram_conflict_applies_when_the_snes_is_not_in_dram_refresh() {
+        // ares SA1::IRAM::conflict(): the extra step is taken when the S-CPU's
+        // MAR is in the I-RAM window and cpu.refresh() == 0, i.e. *outside* the
+        // DRAM refresh stall, not during it.
+        let mut sa1 = Sa1::new(Region::Ntsc);
+        sa1.snes_mar = 0x003100;
+        sa1.snes_refresh = false;
+        assert_eq!(sa1.access_steps(0x0000_0000), 3);
+        sa1.snes_refresh = true;
+        assert_eq!(sa1.access_steps(0x0000_0000), 1);
     }
 }
