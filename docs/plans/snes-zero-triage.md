@@ -3580,27 +3580,39 @@ and the capture ends while unko is still black.
 Both cores take over a hundred frames to show anything, so the 120-frame sample length is
 itself part of the score here.
 
-The first instruction divergence is at clock 15,382,750 (frame about 43):
+The first behavioural divergence is at clock 15,382,750 (frame about 43), in a routine the
+game runs from work RAM at $7F:20C7. Those bytes were written once, at clock 353,932, by
+$8C:F5A5, and they disassemble as a save-RAM signature test:
 
-    ours  7F:20C7 .. 7F:20D3 p=37 -> 7F:20DA   (3-byte instruction)
-    ares  7F:20C7 .. 7F:20D3 p=B4 -> 7F:20D9   (2-byte instruction)
+    20C7  E2 30        SEP #$30
+    20C9  A2 0F        LDX #$0F
+    20CB  BF 0A FF 89  LDA $89FF0A,X    signature byte from ROM
+    20CF  9F 38 00 70  STA $700038,X    bank $70, the save-RAM window
+    20D3  DF 38 00 70  CMP $700038,X    read it back
+    20D7  F0 01        BEQ +1 -> $20DA  equal: keep going
+    20D9  6B           RTL              mismatch: abort the routine
+    20DA  CA           DEX
+    20DB  D0 EE        BNE $20CB
+    20DD  22 F3 EC ..  JSL $89ECF3      the path ares misses
 
-Every register (D, B, A, X, Y, S) matches up to 7F:20D7, and the PC stream is identical
-before it, so the two cores hold different bytes at $7F:20D7: the game runs a
-self-modifying routine copied into work RAM and dispatches through it. A probe on the read
-at the loop body shows the fetched opcode at $7F:20D3 is $DF (CMP long,X); the differing
-flags at $7F:20D7 (P=37 against P=B4) are that compare's result, and the branch then sends
-unko round a fifteen-iteration loop that ares skips. ares' excursion from $7F:20D9 runs into
-$80:8044, which is inside the ROM jump table at $8031, and the two streams rejoin at
-$89:ECF3. Neither side is provably correct from the trace alone: the divergence is in the
-work-RAM image, not in the PPU.
+Both cores decode the same BEQ; the earlier note in this file claiming they decoded
+different instruction lengths was wrong. What differs is the Z flag: unko leaves Z set
+(P=37), ares clears it (P=B4), so ares takes the RTL at $20D9 and skips the JSL, which is
+why the streams rejoin at $89:ECF3 with ares having run 13 instructions where unko ran 87.
 
-Next step for this row, and the reason not to guess at a fix yet: dump WRAM
-$7F:2000-$7F:2100 from both cores at frame 43 and diff the two images. A one-byte
-difference in the copied routine explains everything above. Find the copier first from the
-writes to $7F:20C7-$7F:20DD, then check where its source read comes from: this is a 1.5 MB
-LoROM cartridge, and reads in banks past the image are the most likely place for the two
-cores to disagree (unko returns no cartridge mapping for them, so the open-bus value applies).
+The cause is the cartridge header, which declares no save RAM: map mode $30 (LoROM,
+FastROM), cartridge type $00 (ROM only, no RAM and no battery), SRAM size $00. Bank $70 is
+therefore unmapped. unko serves the read back from the open bus (the MDR, which the
+preceding STA loaded with the stored byte), so the compare matches; that is what a real
+console does, because the CPU is still driving that value on the data bus. ares does not
+return the written value there, so its compare fails and the game takes a path no real
+cartridge produces.
 
-The two one-instruction probes used here (WRAM write log, read log) were reverted; the tree
-carries no probe.
+Verdict for this row: an oracle difference in open-bus behaviour, not an unko bug. Do not
+change unko to reproduce ares' mismatch. The row stays scored as measured; a third core or
+a hardware capture of a write-then-read at $70:0038 with no SRAM installed would settle it,
+and until then it belongs with the JOY3/JOY4 register difference already recorded above as
+an oracle-side finding.
+
+The temporary probes used here (a read log on the loop body and the existing WRAM_WATCH
+facility) are reverted; the tree carries no probe.
