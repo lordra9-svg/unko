@@ -3668,3 +3668,41 @@ gates in place:
 
 Ledger after the re-measure: 4,292 scored, 4,159 exact (96.90%), 133 below 100, 0 errors.
 The eight-title regression is unchanged; the AccuracySNES gate is 311 pass / 0 fail.
+
+### Super Bomberman - Panic Bomber World: SA-1 I-RAM conflict condition (2026-12-14)
+
+The row scores 0.0 at 120 frames because ares is still black there while unko
+renders from frame 92. ares is not stuck: with 400 frames it renders first at
+frame 189 (unko 92), and at 400 frames both render but differ (video 0.0,
+audio 51.5). Both SA-1s run the same worker loop at $00:ACC1-$00:ACFB; the
+difference is rate: unko ~200 master clocks per loop visit, ares ~287.
+
+Per-instruction SA-1 cost (unko cumulative run_once cost versus ares
+Thread::clock()/scalar()) agrees exactly on most of the loop, and is half in
+unko on every instruction touching I-RAM/stack/direct page (PHX 8 vs 15.6,
+LDX $00 8 vs 15.6, PLX 10 vs 17.7, LDA $00 8 vs 15.6, STA $00 8 vs 15.6).
+ares cost distribution for $00:ACD5 is 8.0 master clocks 17 times and 16.0
+347 times.
+
+Root cause found: ares SA1::IRAM::conflict() is
+(cpu.r.mar & 0x40f800) == 0x003000 && cpu.refresh() == 0, i.e. the extra
+step is taken when the S-CPU is NOT in its DRAM refresh stall. unko tested
+self.snes_refresh instead of its negation, so it only charged the penalty
+during the 40-clock refresh window. Fixed in access_steps and dma_normal;
+fail-before test iram_conflict_applies_when_the_snes_is_not_in_dram_refresh
+failed left=1 right=3, passes after. unko-snes tests 369 pass, gate 311
+pass / 0 fail.
+
+This fix did not resolve the row: unko conflict hits rose but only to ~5% of
+SA-1 I-RAM accesses (about 120k hits in 120 frames), while ares fires it on
+~93% of them. An ares probe of IRAM::conflict() showed 2,455 of 2,646 sampled
+checks with cpu.r.mar = 0x003100, refresh=0 and cpu PC = 7f003d - ares runs the
+SA-1 while the S-CPU is inside the LDA $3100 data read. In unko the SA-1 credit
+is spent across every S-CPU access, so snes_mar at SA-1 access time is mostly
+the WRAM fetch address (7f003x). The residual gap is the SA-1/S-CPU
+synchronisation granularity, not the boolean condition.
+
+Status: the conflict-inversion fix is committed on fix/snes-sa1-iram-conflict.
+The row stays at 0.0 and its cause is recorded as an unresolved timing-model
+difference (ares synchronises the SA-1 while cpu.r.mar is the $3100 read
+address, unko spreads the same credit over all S-CPU accesses).
