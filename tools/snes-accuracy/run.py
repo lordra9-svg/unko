@@ -21,11 +21,12 @@ IPL=os.environ.get('UNKO_SNES_IPL','/var/home/Lordra/ai/refs/ares/ares/System/Su
 # the DSP handshake and present black frames when it is missing).
 DSP1_ROM=os.environ.get('UNKO_DSP1_ROM','/var/home/Lordra/ai/refs/ares/mia/Firmware/Super Famicom/dsp1.rom')
 CX4_ROM=os.environ.get('UNKO_CX4_ROM','/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/cx4.rom')
+ST018_ROM=os.environ.get('UNKO_ST018_ROM','/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/st018.rom')
 
 def firmware_env():
     """Firmware images for the cores that need one, when they are available."""
     env={}
-    for key, path in (('DSP1_ROM', DSP1_ROM), ('CX4_ROM', CX4_ROM)):
+    for key, path in (('DSP1_ROM', DSP1_ROM), ('CX4_ROM', CX4_ROM), ('ST018_ROM', ST018_ROM)):
         if path and os.path.exists(path):
             env[key]=path
     return env

@@ -3668,3 +3668,25 @@ gates in place:
 
 Ledger after the re-measure: 4,292 scored, 4,159 exact (96.90%), 133 below 100, 0 errors.
 The eight-title regression is unchanged; the AccuracySNES gate is 311 pass / 0 fail.
+
+### Hayazashi Nidan Morita Shougi 2: ST018 firmware (2026-12-14)
+
+The row scored 6.667 at 120 frames. The cartridge is type F5h with subtype 02h
+(byte at header+0x3F), which fullsnes 60-cartridge-header-and-mapping.md lists
+as ROM+Custom+RAM+Battery (ST018). unko already recognises and attaches the
+ST018, but the firmware has to be supplied through ST018_ROM, and run.py did
+not resolve it (the same gap that was fixed for DSP-1 and Cx4).
+
+Measured with the documented runner:
+
+    without ST018_ROM   6.667   audio 44.67
+    with ST018_ROM     93.215   audio 44.60
+
+run.py now resolves ST018_ROM alongside DSP1_ROM and CX4_ROM (UNKO_ST018_ROM
+override, else the local ares System path); no firmware is committed. The
+ledger row for the title was replaced in place with the 93.215 measurement.
+
+Residual: 93.215 is not 100, so there is a remaining ST018 accuracy gap (or a
+missing data ROM) to look at next. The sibling title Hayazashi Nidan Morita
+Shougi (Japan) is F6h.01h (ST010/ST011) and already measures 100.0 at 400
+frames; Shodan Morita Shougi (Japan) is a plain type-02 cart at 91.002.
