@@ -34,11 +34,14 @@ extend-exclude = [
 #  - 0CAF is the SPC700 address `$0CAF` in the Secret of Mana loader
 #    disassembly quoted in docs/plans/snes-zero-triage.md (2026-12-11 triage).
 #    It is a hex literal, not a word, so the pattern matches the address and
-#    leaves a real "caf" in prose a finding.
+#    leaves a real "caf" in prose a finding;
+#  - "Rin Kaihou" is a game title quoted in the SA-1/coprocessor notes
+#    (crates/unko-snes/src/system.rs, docs/plans/snes-zero-triage.md).
 extend-ignore-re = [
   "Immediate occurence should be after NEXT instruction",
   "\\bnmi_occured\\b",
   "\\b0CAF\\b",
+  "\\bRin Kaihou\\b",
 ]
 
 [default.extend-words]
