@@ -214,6 +214,9 @@ const HDMA_RUN_POSITION: u32 = 1104;
 /// and the `dmaActive` stage that must be observed once before a transfer runs.
 const HDMA_PENDING_SETUP: u16 = 0x4000;
 const HDMA_PENDING_ARMED: u16 = 0x8000;
+/// More than one HDMA completion is queued before the CPU pays; the
+/// calibrated single-line table cannot represent the combined cost.
+const HDMA_PENDING_MULTI: u16 = 0x2000;
 
 /// Dot within a scanline at which a line's pixels are rendered.
 ///
@@ -2837,10 +2840,7 @@ impl Snes {
                     wram_port: &mut self.wram_port,
                 };
                 let cost = self.dma.hdma_line(&mut bus);
-                if cost != 0 {
-                    self.hdma_pending_line = pending_line;
-                    self.hdma_pending_cost = cost;
-                }
+                self.queue_hdma_pending(cost, pending_line);
             }
             if let Some(line) = self.ppu.take_line_event() {
                 cx4_scanline = true;
@@ -2916,10 +2916,7 @@ impl Snes {
                         wram_port: &mut self.wram_port,
                     };
                     let cost = self.dma.hdma_setup(&mut bus);
-                    if cost != 0 {
-                        self.hdma_pending_line = HDMA_PENDING_SETUP;
-                        self.hdma_pending_cost = cost;
-                    }
+                    self.queue_hdma_pending(cost, HDMA_PENDING_SETUP);
                 }
             } else {
                 let hc_start = hc_before;
@@ -2947,10 +2944,7 @@ impl Snes {
                         wram_port: &mut self.wram_port,
                     };
                     let cost = self.dma.hdma_setup(&mut bus);
-                    if cost != 0 {
-                        self.hdma_pending_line = HDMA_PENDING_SETUP;
-                        self.hdma_pending_cost = cost;
-                    }
+                    self.queue_hdma_pending(cost, HDMA_PENDING_SETUP);
                 }
             }
         }
@@ -3123,6 +3117,27 @@ impl Snes {
 }
 
 impl Snes {
+    /// Queue one completed HDMA transfer's raw cost for the CPU payment edge.
+    ///
+    /// A long general-purpose DMA can span several HDMA lines before the CPU
+    /// reaches a payment edge; keep every completed transfer's cost instead of
+    /// replacing an earlier unpaid one. The latest trigger supplies the mode
+    /// and line for the payment timing/calibration, while `MULTI` marks that
+    /// the calibrated single-line table no longer describes the total.
+    fn queue_hdma_pending(&mut self, cost: u32, marker: u16) {
+        if cost == 0 {
+            return;
+        }
+        if self.hdma_pending_cost == 0 {
+            self.hdma_pending_line = marker;
+            self.hdma_pending_cost = cost;
+        } else {
+            self.hdma_pending_cost = self.hdma_pending_cost.saturating_add(cost);
+            let armed = self.hdma_pending_line & HDMA_PENDING_ARMED;
+            self.hdma_pending_line = marker | HDMA_PENDING_MULTI | armed;
+        }
+    }
+
     /// ares `CPU::dmaEdge` HDMA arbitration: a pending request must be seen
     /// once (setting `dmaActive`) after `hcounter` has moved past its trigger
     /// position, and transfers on the following access edge.
@@ -3144,6 +3159,7 @@ impl Snes {
             self.hdma_pending_line |= HDMA_PENDING_ARMED;
             return 0;
         }
+        let multi = self.hdma_pending_line & HDMA_PENDING_MULTI != 0;
         self.hdma_pending_line &= !HDMA_PENDING_ARMED;
         let pending = std::mem::take(&mut self.hdma_pending_cost);
         // ares `CPU::dmaEdge`: align the DMA counter to the 8-clock grid,
@@ -3158,10 +3174,18 @@ impl Snes {
             hdma_table(self.hdma_phase)
         };
         if let Some(table) = calibrated {
-            let raw_line = self.hdma_pending_line & !(HDMA_PENDING_SETUP | HDMA_PENDING_ARMED);
-            let line = usize::from(raw_line).min(table.len() - 1);
-            let is_setup = setup || (pending == 32 && self.ppu.line() == 0 && self.ppu.dot() < 100);
-            cost = if is_setup { table[0] } else { table[line] };
+            // The calibrated table is per single line and already includes its
+            // own alignment/rounding; with multiple pending transfers fall
+            // back to the accumulated raw total instead of dropping earlier
+            // completed costs.
+            if !multi {
+                let raw_line = self.hdma_pending_line
+                    & !(HDMA_PENDING_SETUP | HDMA_PENDING_ARMED | HDMA_PENDING_MULTI);
+                let line = usize::from(raw_line).min(table.len() - 1);
+                let is_setup =
+                    setup || (pending == 32 && self.ppu.line() == 0 && self.ppu.dot() < 100);
+                cost = if is_setup { table[0] } else { table[line] };
+            }
         }
         self.hdma_pending_line = 0;
         cost
@@ -6137,6 +6161,61 @@ mod tests {
         assert_eq!(system.take_hdma_pending(6), 36, "second edge runs");
         assert_eq!(system.hdma_pending_cost, 0);
         assert_eq!(system.hdma_pending_line, 0);
+    }
+
+    #[test]
+    fn hdma_pending_costs_accumulate_until_paid() {
+        // Two HDMA completions before the CPU reaches a payment edge (for
+        // example during a long general-purpose DMA stall) must both be paid.
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.counter_cpu = 0;
+        system.queue_hdma_pending(24, 5);
+        system.queue_hdma_pending(24, 6);
+        assert_eq!(system.hdma_pending_cost, 48);
+        assert_eq!(system.hdma_pending_line, 6 | HDMA_PENDING_MULTI);
+
+        system.ppu_hcounter = HDMA_RUN_POSITION;
+        assert_eq!(system.take_hdma_pending(6), 0, "age 0 must not arm");
+        system.ppu_hcounter = HDMA_RUN_POSITION + 14;
+        assert_eq!(system.take_hdma_pending(6), 0, "first edge arms only");
+        assert_eq!(
+            system.hdma_pending_line,
+            6 | HDMA_PENDING_MULTI | HDMA_PENDING_ARMED
+        );
+        // pending 48 -> dma_clock = 8 + 48 = 56; wait 6 -> 56 + 4 = 60.
+        assert_eq!(system.take_hdma_pending(6), 60);
+        assert_eq!(system.hdma_pending_cost, 0);
+        assert_eq!(system.hdma_pending_line, 0);
+    }
+
+    #[test]
+    fn calibrated_hdma_keeps_single_line_but_not_multi() {
+        let mut single = Snes::new(cartridge(&[0xDB]));
+        single.smw_calibrated = true;
+        single.hdma_phase = 0;
+        single.counter_cpu = 0;
+        single.queue_hdma_pending(24, 1);
+        single.ppu_hcounter = HDMA_RUN_POSITION + 14;
+        assert_eq!(single.take_hdma_pending(6), 0);
+        assert_eq!(
+            single.take_hdma_pending(6),
+            hdma_calibration::table(0)[1],
+            "single-line calibrated cost is preserved"
+        );
+
+        let mut multi = Snes::new(cartridge(&[0xDB]));
+        multi.smw_calibrated = true;
+        multi.hdma_phase = 0;
+        multi.counter_cpu = 0;
+        multi.queue_hdma_pending(24, 1);
+        multi.queue_hdma_pending(24, 2);
+        multi.ppu_hcounter = HDMA_RUN_POSITION + 14;
+        assert_eq!(multi.take_hdma_pending(6), 0);
+        assert_eq!(
+            multi.take_hdma_pending(6),
+            60,
+            "multi-pending falls back to the accumulated raw total"
+        );
     }
 
     #[test]
