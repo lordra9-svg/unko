@@ -313,6 +313,13 @@ impl Ppu {
         self.dot
     }
 
+    /// Test helper: place the PPU and its counter on a chosen line/dot.
+    #[cfg(test)]
+    pub(crate) fn set_test_position(&mut self, line: u16, dot: u16) {
+        self.line = line;
+        self.dot = dot;
+    }
+
     /// Current INIDISP brightness value.
     pub const fn display_brightness(&self) -> u8 {
         self.display_brightness

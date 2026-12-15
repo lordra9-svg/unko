@@ -2760,6 +2760,28 @@ impl Snes {
         let mut rem = i64::from(clocks);
         while rem >= 2 {
             rem -= 2;
+            let processed = clocks - u32::try_from(rem).unwrap_or(0);
+            let counter_now = counter_before + u64::from(processed);
+            if counter_now & 127 == 0 {
+                // ares `CPU::step`: `joypadEdge()` runs on every counter.cpu
+                // multiple of 128, after the 2-clock tick, and starts a new
+                // sequence only at vcounter == vdisp, counter.cpu multiple of
+                // 256, and hcounter 130..384.
+                let (hc_now, line_now) = if wrapped && processed >= line_len - hc_before {
+                    (hc_before + processed - line_len, self.ppu_hcounter_line)
+                } else {
+                    (hc_before + processed, counter_line_before)
+                };
+                if line_now == self.ppu.vdisp()
+                    && counter_now & 255 == 0
+                    && (130..=384).contains(&hc_now)
+                {
+                    self.auto_poll_started = true;
+                    self.io.begin_auto_poll();
+                } else {
+                    self.io.auto_poll_edge();
+                }
+            }
             phase += 2;
             if phase < 4 {
                 continue;
@@ -2811,12 +2833,6 @@ impl Snes {
             };
             let poll_clock = self.clock - u64::try_from(rem).unwrap_or(0);
             self.update_irq_line(delayed_line, u32::from(pre_dot) * 4 + 2, poll_clock);
-            if pre_dot == 64 && self.ppu.line() == 225 && !self.auto_poll_started {
-                // ares `CPU::joypadEdge` starts the sequence on line 225 at
-                // hcounter 130-384, not at the start of the line.
-                self.auto_poll_started = true;
-                self.io.begin_auto_poll();
-            }
             // ares `CPU::step`: HDMA triggers at hcounter 1104 (dot 276) of
             // every visible line, so its register writes land before the next
             // line is rendered but after the current line's CPU work.
@@ -2967,7 +2983,7 @@ impl Snes {
                 crate::cx4::DEBUG_CPU_LEAD.store(lead as i64, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        self.io.step(clocks);
+        self.io.step_math(clocks);
         let dot_now = self.ppu.dot();
         let line_now = self.ppu.line();
         let delayed_line = if dot_now <= 1 {
@@ -6117,6 +6133,38 @@ mod tests {
         assert!(crossing_seen, "the refresh position was never crossed");
         assert_eq!(refreshes, 6, "one 40-clock refresh per scanline");
         assert_eq!(system.cpu_stall, 0);
+    }
+
+    #[test]
+    fn joypad_auto_poll_starts_on_the_ares_counter_edge() {
+        // ares `CPU::joypadEdge` runs on every `counter.cpu & 127 == 0` tick
+        // and starts the sequence only at `vcounter == vdisp`, `counter.cpu &
+        // 255 == 0`, and `hcounter` in 130..384. Start the counter at phase 128
+        // so the first 256 boundary lands at hcounter 128 (outside the window)
+        // and the next at hcounter 384 (inside it). The old fixed pre-dot 64
+        // rule started much earlier, at hcounter ~256.
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.reset();
+        system.io.write(0x4200, 0x01);
+        system.ppu.set_test_position(225, 0);
+        system.ppu_hcounter_line = 225;
+        system.ppu_hcounter = 0;
+        system.counter_cpu = 128;
+        system.auto_poll_started = false;
+        system.clock = 0;
+        let mut start = None;
+        for _ in 0..300 {
+            system.advance_peripherals(2);
+            if start.is_none() && system.io.auto_poll_busy() {
+                start = Some((
+                    system.counter_cpu,
+                    system.ppu_hcounter_line,
+                    system.ppu_hcounter,
+                ));
+                break;
+            }
+        }
+        assert_eq!(start, Some((512, 225, 384)));
     }
 
     #[test]
