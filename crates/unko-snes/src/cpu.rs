@@ -68,6 +68,13 @@ pub trait CpuBus {
     /// an instruction is suspended mid-step (for example when a general-purpose
     /// DMA parks at a frame boundary). Ordinary buses can ignore it.
     fn note_cpu(&mut self, _cpu: &Cpu) {}
+
+    /// ares `lastCycle()`: take a pending NMI transition at an instruction's
+    /// last-cycle interrupt test. This is observed before `idleIRQ()` chooses
+    /// between an internal idle cycle and a bus read.
+    fn take_nmi_transition(&mut self) -> bool {
+        false
+    }
 }
 
 /// Processor status flags.
@@ -348,6 +355,9 @@ impl Cpu {
 
     fn read(&mut self, bus: &mut impl CpuBus, address: u32) -> u8 {
         bus.note_cpu(self);
+        if bus.take_nmi_transition() {
+            self.nmi_pending = true;
+        }
         let address = address & 0x00FF_FFFF;
         let clocks = bus.access_cycles(address);
         self.cycles += u64::from(clocks);
@@ -366,6 +376,9 @@ impl Cpu {
 
     fn write(&mut self, bus: &mut impl CpuBus, address: u32, value: u8) {
         bus.note_cpu(self);
+        if bus.take_nmi_transition() {
+            self.nmi_pending = true;
+        }
         let address = address & 0x00FF_FFFF;
         let clocks = bus.access_cycles(address);
         self.cycles += u64::from(clocks);
@@ -378,6 +391,9 @@ impl Cpu {
 
     fn idle(&mut self, bus: &mut impl CpuBus) {
         bus.note_cpu(self);
+        if bus.take_nmi_transition() {
+            self.nmi_pending = true;
+        }
         let edge_extra = bus.idle_edge();
         self.cycles += u64::from(edge_extra);
         let clocks = bus.idle_cycles();
@@ -387,6 +403,9 @@ impl Cpu {
     }
 
     fn idle_irq(&mut self, bus: &mut impl CpuBus) {
+        if bus.take_nmi_transition() {
+            self.nmi_pending = true;
+        }
         if self.interrupt_pending() {
             let address = self.pc_address();
             self.read(bus, address);

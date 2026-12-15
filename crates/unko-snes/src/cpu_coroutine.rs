@@ -48,6 +48,8 @@ pub enum BusRequest {
         /// Master clocks to advance.
         clocks: u32,
     },
+    /// ares `lastCycle()`: take a pending NMI transition if unlocked.
+    TakeNmiTransition,
 }
 
 /// The driver's answer to a [`BusRequest`].
@@ -206,6 +208,13 @@ impl CpuBus for CoroBus<'_> {
 
     fn note_cpu(&mut self, cpu: &Cpu) {
         *self.snapshot.borrow_mut() = Some(cpu.clone());
+    }
+
+    fn take_nmi_transition(&mut self) -> bool {
+        matches!(
+            self.request(BusRequest::TakeNmiTransition),
+            BusResponse::Byte(value) if value != 0
+        )
     }
 }
 
