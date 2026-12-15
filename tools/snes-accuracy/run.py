@@ -213,18 +213,16 @@ def main(limit=None, frame_rule='last'):
             # homebrew and can then pick PAL for an NTSC header. That mismatch
             # used to be scored as if the capture were 242 lines.
             env['ARES_REGION']=region
-            # The headless capture fires once on a partial power-on frame that our
-            # core never presents; skip it so ares frame N is our frame N.
-            if frame_rule=='last':
-                env['ARES_SKIP_POWERON']='1'
             env.update(extra_env)
-            # Capture the SAME frame index from ares. unko@N and ares@N are the
-            # same emulated frame (measured 2026-12-04: FRAMES=122 vs ares 122 and
-            # FRAMES=120 vs ares 120 both score 100.000%; 118..121 vs ares 122 all
-            # score 0.000%). Do not add an offset here; it compares frame N with N+2.
-            # Our presented frame N corresponds to the ares present that ends one
-            # frame later, so capture one extra present and compare the last.
-            capture_frames = FRAMES + 1 if frame_rule == 'last' else FRAMES
+            # Capture the SAME frame index from ares, without skipping its first
+            # present. ares' first present matches unko frame 0 (verified
+            # 2026-12-15: Gokinjo Boukentai at FRAMES=1 matches ares capture 1 at
+            # 100.000% with no ARES_SKIP_POWERON), so capture FRAMES presents and
+            # compare the last frame index N with N. The old skip + FRAMES+1 rule
+            # was compensating for the DMA frame-boundary overrun fixed in
+            # 8a4df685 and for the mistaken assumption that the first present was
+            # a power-on frame our core never shows.
+            capture_frames = FRAMES
             p=subprocess.run([CAPTURE,rom,str(capture_frames),ares_dir],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ares: '+(p.stderr or p.stdout).strip()[:250])
             ares_frame=os.path.join(ares_dir,'frame.raw')

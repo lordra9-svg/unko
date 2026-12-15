@@ -282,16 +282,24 @@ eight-title regression showed no movement.
 
 A full library rescan on 2026-12-13 re-measured 4,306 ledger rows against
 ares: 4,292 scored, **96.9%** at 100, **93.4%** audio exact, **90.8%** both
-exact, **133** below 100. Two capture corrections were needed: the headless
-build used to fire once on a partial power-on frame our core never presents,
-and our presented frame N corresponds to the ares present that ends one frame
-later. The harness now skips the power-on present (`ARES_SKIP_POWERON`) and
-captures one extra present, so the last frame compared is the same frame.
-Re-measured under that rule, 59 of the 65 held rows return to 100 and 6 keep
-real residuals (Hong Kong 97 88.390, Super Professional Baseball II 99.205,
-Super Cup Soccer 99.297, Super Goal! 99.416, Super Mario World 2 99.475,
-Sonic Blast Man II 99.841). A fade now scores 100 on the RGBA rule (Yam Yam),
-as does a content transition (Gokinjo Boukentai).
+exact, **133** below 100. Two capture changes were made for that pass: the
+headless build was thought to fire once on a partial power-on frame our core
+never presents, and our presented frame N was thought to correspond to the
+ares present that ends one frame later. The pass skipped the first present
+(`ARES_SKIP_POWERON`) and captured one extra present, comparing the last
+frame. Re-measured under that rule, 59 of the 65 held rows returned to 100 and
+6 kept real residuals (Hong Kong 97 88.390, Super Professional Baseball II
+99.205, Super Cup Soccer 99.297, Super Goal! 99.416, Super Mario World 2
+99.475, Sonic Blast Man II 99.841). A fade scored 100 on the RGBA rule (Yam
+Yam), as did a content transition (Gokinjo Boukentai).
+
+The skip/+1 rule was corrected on 2026-12-15, after the DMA frame-boundary
+overrun was fixed in `8a4df685`. ares' first present matches unko frame 0
+(Gokinjo Boukentai at `FRAMES=1` scores 100.000% with no skip), and with the
+fixed core and a no-skip capture at 120 frames both Gokinjo Boukentai and Yam
+Yam score 100.000%. The runner now captures `FRAMES` presents without
+`ARES_SKIP_POWERON` for both frame rules, comparing frame index N with N; the
+65 `frame_rule: last` rows are being re-measured under the corrected rule.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the

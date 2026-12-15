@@ -3728,3 +3728,24 @@ Residual: 93.215 is not 100, so there is a remaining ST018 accuracy gap (or a
 missing data ROM) to look at next. The sibling title Hayazashi Nidan Morita
 Shougi (Japan) is F6h.01h (ST010/ST011) and already measures 100.0 at 400
 frames; Shodan Morita Shougi (Japan) is a plain type-02 cart at 91.002.
+
+### Harness frame alignment correction (2026-12-15)
+
+The SNES accuracy harness had two compensating capture defects: it set
+`ARES_SKIP_POWERON=1` and captured `FRAMES+1` presents for the `last` frame
+rule. The skip was based on the mistaken assumption that ares' first callback
+was a partial power-on frame unko never presents, and the extra present
+compensated for the DMA frame-boundary overrun fixed in `8a4df685` (a long
+general-purpose DMA could cross a frame boundary inside one `Snes::step()`
+call without returning `frame_ready`, making presented frames depend on DMA
+timing). With that fix, ares' first present matches unko frame 0 at 100.000%
+(verified with Gokinjo Boukentai at `FRAMES=1`, captured without the skip).
+
+At 120 frames with no skip, the corrected core measures 100.000% against the
+120-frame ares capture for both Gokinjo Boukentai and Yam Yam; Morita Shougi 2
+measures 94.132% with ST018 firmware, a remaining real timing residual rather
+than harness alignment. The runner now captures `FRAMES` presents for both
+frame rules without setting `ARES_SKIP_POWERON`, so unko frame N and ares
+frame N are the same frame index again. The 65 `frame_rule: last` ledger rows
+will be re-measured under the corrected rule; historical sections above keep
+their interim-rule measurements.
