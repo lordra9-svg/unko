@@ -16,7 +16,7 @@ use corosensei::{Coroutine, Yielder};
 use crate::cpu::{Cpu, CpuBus};
 
 /// One bus operation requested by the suspended S-CPU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BusRequest {
     /// Read one byte.
     Read {
@@ -51,7 +51,7 @@ pub enum BusRequest {
 }
 
 /// The driver's answer to a [`BusRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BusResponse {
     /// Byte returned by a read.
     Byte(u8),
