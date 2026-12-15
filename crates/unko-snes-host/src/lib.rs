@@ -501,14 +501,27 @@ mod tests {
         rom[offset + 0x19] = 1;
         rom[offset + 0x1A] = 0x01;
         rom[offset + 0x3C..offset + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        stamp_checksum(&mut rom);
+        rom
+    }
 
-        let mut checksum_source = rom.clone();
+    /// Minimal LoROM image whose header declares the CX4 coprocessor.
+    fn build_cx4_lorom(len: usize) -> Vec<u8> {
+        let mut rom = build_lorom(len);
+        let offset = Mapping::LoRom.header_offset();
+        rom[offset + 0x16] = 0xF3; // CX4 (Hitachi) coprocessor
+        stamp_checksum(&mut rom);
+        rom
+    }
+
+    fn stamp_checksum(rom: &mut [u8]) {
+        let offset = Mapping::LoRom.header_offset();
+        let mut checksum_source = rom.to_vec();
         checksum_source[offset + 0x1C..offset + 0x20].fill(0);
         let base = checksum_source.iter().map(|&b| u32::from(b)).sum::<u32>();
         let checksum = ((base + 0x01FE) & 0xFFFF) as u16;
         rom[offset + 0x1C..offset + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
         rom[offset + 0x1E..offset + 0x20].copy_from_slice(&checksum.to_le_bytes());
-        rom
     }
 
     #[test]
@@ -612,7 +625,7 @@ mod tests {
         core.set_firmware(FirmwareKind::Cx4, &[0u8; 16])
             .expect("staged");
         let error = core
-            .load(&build_lorom(0x8000), &LoadOptions::default())
+            .load(&build_cx4_lorom(0x8000), &LoadOptions::default())
             .expect_err("bad CX4 firmware must be rejected");
         assert!(matches!(error, CoreError::Unsupported(_)), "{error:?}");
     }
