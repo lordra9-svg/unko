@@ -1515,6 +1515,21 @@ impl Snes {
                         apu_last_access = address;
                         self.handle_cpu_request(BusRequest::AccessCycles { address })
                     }
+                    BusRequest::IdleEdge => {
+                        let clock = self.clock;
+                        let extra = match self.handle_cpu_request(BusRequest::IdleEdge) {
+                            BusResponse::Clocks(extra) => extra,
+                            _ => unreachable!(),
+                        };
+                        if extra != 0 {
+                            if crate::apu::instr_sync() {
+                                peer.defer(extra);
+                            } else {
+                                peer.advance(extra, clock, rate);
+                            }
+                        }
+                        BusResponse::Clocks(extra)
+                    }
                     BusRequest::Advance { clocks } => {
                         // The APU is synchronized to the clock at the
                         // *start* of this access (ares `Thread`), with the
@@ -6122,6 +6137,34 @@ mod tests {
         assert_eq!(system.take_hdma_pending(6), 36, "second edge runs");
         assert_eq!(system.hdma_pending_cost, 0);
         assert_eq!(system.hdma_pending_line, 0);
+    }
+
+    #[test]
+    fn hdma_idle_edge_advances_apu_peer() {
+        // An HDMA steal paid on an internal idle cycle must also advance the
+        // S-SMP actor by those clocks; otherwise the APU falls behind the
+        // S-CPU clock at every idle-edge HDMA payment.
+        let mut baseline = Snes::new(cartridge(&[0xEA]));
+        baseline.reset();
+        let before = baseline.apu.units;
+        baseline.step();
+        let baseline_units = baseline.apu.units - before;
+
+        let mut system = Snes::new(cartridge(&[0xEA]));
+        system.reset();
+        system.hdma_run_done = true;
+        system.hdma_pending_cost = 24;
+        system.hdma_pending_line = 20;
+        system.ppu_hcounter = HDMA_RUN_POSITION + 14;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        let before = system.apu.units;
+        system.step();
+        let with_hdma = system.apu.units - before;
+        assert!(
+            with_hdma > baseline_units,
+            "IdleEdge HDMA clocks must advance the APU peer (baseline {baseline_units}, with HDMA {with_hdma})"
+        );
     }
 
     #[test]
