@@ -87,8 +87,8 @@ or edited by hand:
 
 `accuracy-ares.jsonl` (**primary** ares NES, full 7,101-ROM pass),
 `accuracy.jsonl` (secondary RustyNES NES) and `accuracy-snes.jsonl`
-(ares SNES; the 2026-12-13 refresh re-measured 4,306 rows, 4,292 scored,
-133 below 100) are resumable per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
+(ares SNES; the 2026-12-15 corrected-alignment re-measure updated 66 rows:
+4,292 scored, 4,158 exact, 134 below 100) are resumable per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
 trail for what a row said before and when it changed, and the page shows the
@@ -112,11 +112,16 @@ was a power-on frame our core never presents. Corrected on 2026-12-15: ares'
 first present matches unko frame 0 (Gokinjo Boukentai frame 0 at `FRAMES=1`
 scores 100.000%), so the runner captures `FRAMES` presents without
 `ARES_SKIP_POWERON` and compares the last frame index N with N. Under the
-interim rule, 59 of the 65 held rows returned to 100 and 6 kept residuals
-(Hong Kong 97 88.390, Super Professional Baseball II 99.205, Super Cup Soccer
-99.297, Super Goal! 99.416, Super Mario World 2 99.475, Sonic Blast Man II
-99.841); those 65 `frame_rule: last` rows are being re-measured under the
-corrected rule.
+interim rule, 59 of the 65 held rows returned to 100 and 6 kept residuals.
+Re-measured on 2026-12-15 under the corrected rule (capture `FRAMES`, no
+`ARES_SKIP_POWERON`), the 65 `frame_rule: last` rows plus Morita Shougi 2 were
+updated in place: 4,292 scored, 4,158 exact and 134 below 100. Hong Kong '97
+and Super Mario World 2 - Yoshi's Island (Europe) returned to 100.000%;
+Sonic Blast Man II (99.845), Super Professional Baseball II (99.003), Super
+Cup Soccer (99.297) and Super Goal! (99.416) remain below 100, while Donald in
+Maui Mallard (93.492), Hayazashi Nidan Morita Shougi (91.614), Res Arcana
+(96.221) and Morita Shougi 2 (94.132) are remaining core-timing residuals
+under the corrected alignment, not harness offsets.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the

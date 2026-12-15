@@ -3744,8 +3744,27 @@ timing). With that fix, ares' first present matches unko frame 0 at 100.000%
 At 120 frames with no skip, the corrected core measures 100.000% against the
 120-frame ares capture for both Gokinjo Boukentai and Yam Yam; Morita Shougi 2
 measures 94.132% with ST018 firmware, a remaining real timing residual rather
-than harness alignment. The runner now captures `FRAMES` presents for both
-frame rules without setting `ARES_SKIP_POWERON`, so unko frame N and ares
-frame N are the same frame index again. The 65 `frame_rule: last` ledger rows
-will be re-measured under the corrected rule; historical sections above keep
+than harness alignment. The runner captures `FRAMES` presents for both frame
+rules without setting `ARES_SKIP_POWERON`, so unko frame N and ares frame N
+are the same frame index again.
+
+The 65 `frame_rule: last` rows plus Morita Shougi 2 were re-measured under the
+corrected rule and updated in `compatibility/accuracy-snes.jsonl` (66 rows,
+`tested: 2026-12-15`):
+
+- Hong Kong '97 returned to 100.000% (audio also 100.0%); Super Mario World 2 -
+  Yoshi's Island (Europe) returned to 100.000% video with audio 100.0% ->
+  80.2954%.
+- Sonic Blast Man II moved 99.841% -> 99.845% and Super Professional Baseball
+  II 99.205% -> 99.003%; Super Cup Soccer 99.297% and Super Goal! 99.416%
+  stayed below 100.
+- Donald in Maui Mallard (Europe) 100.000% -> 93.492%, Hayazashi Nidan Morita
+  Shougi (Japan) 100.000% -> 91.614% (re-measured at 120 frames), Res Arcana -
+  Diana Ray - Uranai no Meikyuu 100.000% -> 96.221% and Hayazashi Nidan Morita
+  Shougi 2 93.215% -> 94.132% are remaining core-timing residuals under the
+  corrected alignment, not harness offsets.
+- Bishoujo Senshi Sailor Moon - Another Story audio moved 64.4894% -> 65.5647%.
+
+Ledger totals after the re-measure: **4,292 scored / 4,158 exact / 134 below
+100** (4,317 rows, 25 unscored, no error rows). Historical sections above keep
 their interim-rule measurements.

@@ -298,8 +298,13 @@ overrun was fixed in `8a4df685`. ares' first present matches unko frame 0
 (Gokinjo Boukentai at `FRAMES=1` scores 100.000% with no skip), and with the
 fixed core and a no-skip capture at 120 frames both Gokinjo Boukentai and Yam
 Yam score 100.000%. The runner now captures `FRAMES` presents without
-`ARES_SKIP_POWERON` for both frame rules, comparing frame index N with N; the
-65 `frame_rule: last` rows are being re-measured under the corrected rule.
+`ARES_SKIP_POWERON` for both frame rules, comparing frame index N with N. The
+65 `frame_rule: last` rows plus Morita Shougi 2 were re-measured on
+2026-12-15 under the corrected rule and updated in place: 4,292 scored, 4,158
+exact and 134 below 100. Donald in Maui Mallard (93.492), Hayazashi Nidan
+Morita Shougi (91.614), Res Arcana (96.221) and Morita Shougi 2 (94.132) are
+remaining core-timing residuals under the corrected alignment, not harness
+offsets.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the
