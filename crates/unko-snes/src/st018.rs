@@ -30,22 +30,58 @@ pub const WORK_RAM_SIZE: usize = 0x4000;
 /// Total firmware image size (`st018.rom`).
 pub const FIRMWARE_SIZE: usize = PRG_ROM_SIZE + DATA_ROM_SIZE;
 
+/// ST018 ARM clock, used by ares `loadARMDSP` when the board has no oscillator
+/// override (`armdsp.Frequency = 21'440'000`).
+const ARM_FREQUENCY: u64 = 21_440_000;
+/// ares `ARMDSP::boot` holds the core off for 65,536 ARM steps after reset.
+const BOOT_DELAY_STEPS: u64 = 65_536;
+/// ares `Thread::Second`: the fixed-point base for its thread clocks.
+const SCHEDULER_SECOND: u128 = (1u128 << 63) - 1;
+
+fn arm_scalar() -> u128 {
+    SCHEDULER_SECOND / u128::from(ARM_FREQUENCY)
+}
+
+fn ares_cpu_rate(rate: u64) -> u64 {
+    // ares `System::load` computes `315/88 * 1e6 * 6` (21,477,272.727...)
+    // and `Thread::setFrequency` rounds it to 21,477,273. unko stores the
+    // truncated 21,477,272 in `Region::master_clock`.
+    if rate == 21_477_272 {
+        21_477_273
+    } else {
+        rate
+    }
+}
+
+fn cpu_scalar(master_clock_rate: u64) -> u128 {
+    SCHEDULER_SECOND / u128::from(ares_cpu_rate(master_clock_rate))
+}
+
 /// ARMv3 (26-bit) core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ArmV3 {
     /// r0-r15; in 26-bit mode r15 holds the PC in bits 1..25 and the flags in
     /// bits 28..31.
     r: [u32; 16],
-    /// Retired cycles, matched against the S-CPU master clock.
-    cycles: u64,
+    /// ARM thread clock in the ares scheduler fixed-point base.
+    clock: u128,
+    /// ares `pipeline.reload`: a PC write flushes the two-stage prefetch, so
+    /// the next instruction's fetch performs three reads instead of one.
+    reload: bool,
 }
 
 impl ArmV3 {
     fn new() -> Self {
         Self {
             r: [0; 16],
-            cycles: 0,
+            clock: 0,
+            reload: true,
         }
+    }
+
+    /// Advance the ARM thread clock by whole ARM cycles (`step(1)` calls).
+    fn tick(&mut self, steps: u64) {
+        self.clock += arm_scalar() * u128::from(steps);
     }
 
     fn flag_n(&self) -> bool {
@@ -79,9 +115,15 @@ impl ArmV3 {
     fn pc(&self) -> u32 {
         self.r[15] & 0x03FF_FFFC
     }
-    fn set_pc(&mut self, value: u32) {
+    /// Sequential fetch advance; does not flush the prefetch pipeline.
+    fn advance_pc(&mut self, value: u32) {
         let flags = self.r[15] & 0xF000_0000;
         self.r[15] = (value & 0x03FF_FFFC) | flags;
+    }
+    /// Architectural PC write; ares `r15.modify` sets `pipeline.reload`.
+    fn set_pc(&mut self, value: u32) {
+        self.advance_pc(value);
+        self.reload = true;
     }
 }
 
@@ -126,6 +168,10 @@ pub struct St018 {
     data_arm: u8,
     arm_reset: bool,
     ack: bool,
+    /// ares `bridge.ready`: set after the post-reset 65,536-step boot delay.
+    ready: bool,
+    /// S-CPU master-clock frequency for the ares ARM/CPU scalar ratio.
+    master_clock_rate: u64,
     /// Master clock of the last `run_to`, used as the cycle base on power-on.
     now: u64,
     /// Instructions logged since the last power-on (debug).
@@ -147,21 +193,32 @@ impl St018 {
             // (128 KiB); the data ROM is then supplied separately.
             prg.copy_from_slice(&firmware[..PRG_ROM_SIZE]);
         }
+        let mut cpu = ArmV3::new();
+        // ares powers the ARM thread at boot and immediately consumes the
+        // 65,536-step reset-sequence delay before `bridge.ready` is set.
+        cpu.clock = arm_scalar() * u128::from(BOOT_DELAY_STEPS);
         Self {
             prg,
             data,
             ram: vec![0; WORK_RAM_SIZE],
-            cpu: ArmV3::new(),
+            cpu,
             has_data_for_snes: false,
             data_snes: 0,
             has_data_for_arm: false,
             data_arm: 0,
             arm_reset: false,
             ack: false,
+            ready: false,
+            master_clock_rate: 21_477_272,
             now: 0,
             traced: 0,
             recent: Vec::new(),
         }
+    }
+
+    /// Match the ares ARM/CPU thread clock ratio to the host region.
+    pub(crate) fn set_master_clock_rate(&mut self, rate: u64) {
+        self.master_clock_rate = rate;
     }
 
     /// Install the 32 KiB data ROM (split-firmware form).
@@ -197,22 +254,39 @@ impl St018 {
 
     /// Status byte as the S-CPU reads it (reference `GetStatus`):
     /// bit 0 = data for the S-CPU, bit 2 = ack, bit 3 = data for the ARM,
-    /// bit 7 = the ARM is running (reset released).
+    /// bit 7 = `bridge.ready` (set after the post-reset boot delay).
     pub fn status(&self) -> u8 {
         u8::from(self.has_data_for_snes)
             | (u8::from(self.ack) << 2)
             | (u8::from(self.has_data_for_arm) << 3)
-            | (u8::from(!self.arm_reset) << 7)
+            | (u8::from(self.ready) << 7)
     }
 
     /// Run the ARM until it reaches `target` master clocks.
+    ///
+    /// ares compares the ARM and S-CPU thread clocks in a shared fixed-point
+    /// base (`_scalar = Second / frequency`) and only runs the ARM while its
+    /// clock is strictly behind the S-CPU's. The ARM clock is kept in that same
+    /// base, so the 21.44 MHz ARM runs at 21.44/21.477272 of the master clock
+    /// (and at the PAL ratio on PAL systems).
     pub fn run_to(&mut self, target: u64) {
         self.now = target;
+        let target_clock = u128::from(target) * cpu_scalar(self.master_clock_rate);
         if self.arm_reset {
-            self.cpu.cycles = target;
+            // Held in reset: ares `ARMDSP::boot` spins with `step(1)` without
+            // executing instructions. Keep the thread clock caught up so the
+            // post-release base matches the S-CPU clock.
+            if self.cpu.clock < target_clock {
+                self.cpu.clock = target_clock;
+            }
             return;
         }
-        while self.cpu.cycles < target {
+        while self.cpu.clock < target_clock {
+            if !self.ready {
+                // The reset-sequence delay was advanced on power-on; resuming
+                // past it is what sets `bridge.ready` in ares.
+                self.ready = true;
+            }
             self.step();
         }
     }
@@ -243,6 +317,9 @@ impl St018 {
             0x3804 => {
                 let previous = self.arm_reset;
                 self.arm_reset = value != 0;
+                if !previous && self.arm_reset {
+                    self.ready = false;
+                }
                 if previous && !self.arm_reset {
                     self.power_on();
                 }
@@ -254,7 +331,9 @@ impl St018 {
     fn power_on(&mut self) {
         self.cpu = ArmV3::new();
         self.cpu.r[15] = 0x0000_0000;
-        self.cpu.cycles = self.now;
+        let cpu = cpu_scalar(self.master_clock_rate);
+        self.cpu.clock = u128::from(self.now) * cpu + arm_scalar() * u128::from(BOOT_DELAY_STEPS);
+        self.ready = false;
         self.traced = 0;
     }
 
@@ -270,7 +349,13 @@ impl St018 {
 
     // ---- ARM bus -------------------------------------------------------
 
-    fn arm_read8(&self, address: u32) -> u8 {
+    /// Every ARM bus access consumes one `step(1)` in ares `get`/`set`.
+    fn arm_read8(&mut self, address: u32) -> u8 {
+        self.cpu.tick(1);
+        self.arm_read8_raw(address)
+    }
+
+    fn arm_read8_raw(&mut self, address: u32) -> u8 {
         if std::env::var_os("ST018_MEM_LOG").is_some() && arm_region(address) != ArmRegion::Program
         {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -290,8 +375,14 @@ impl St018 {
                             self.has_data_for_arm
                         );
                     }
-                    // Reading the transfer register consumes the S-CPU byte.
-                    self.data_arm
+                    // Reading the transfer register consumes the S-CPU byte
+                    // for any access width (ares `get` checks the address).
+                    if self.has_data_for_arm {
+                        self.has_data_for_arm = false;
+                        self.data_arm
+                    } else {
+                        0
+                    }
                 }
                 0x20 => self.status(),
                 _ => 0,
@@ -304,18 +395,21 @@ impl St018 {
 
     fn arm_read32(&mut self, address: u32) -> u32 {
         let address = address & !3;
-        if arm_region(address) == ArmRegion::Io && address & 0x3F == 0x10 {
-            self.has_data_for_arm = false;
-        }
-        self.cpu.cycles += 1;
+        self.cpu.tick(1);
         let mut value = 0u32;
         for index in 0..4 {
-            value |= u32::from(self.arm_read8(address.wrapping_add(index))) << (index * 8);
+            value |= u32::from(self.arm_read8_raw(address.wrapping_add(index))) << (index * 8);
         }
         value
     }
 
+    /// Every ARM bus access consumes one `step(1)` in ares `get`/`set`.
     fn arm_write8(&mut self, address: u32, value: u8) {
+        self.cpu.tick(1);
+        self.arm_write8_raw(address, value);
+    }
+
+    fn arm_write8_raw(&mut self, address: u32, value: u8) {
         if std::env::var_os("ST018_MEM_LOG").is_some() && arm_region(address) != ArmRegion::Program
         {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -357,9 +451,9 @@ impl St018 {
 
     fn arm_write32(&mut self, address: u32, value: u32) {
         let address = address & !3;
-        self.cpu.cycles += 1;
+        self.cpu.tick(1);
         for index in 0..4 {
-            self.arm_write8(address.wrapping_add(index), (value >> (index * 8)) as u8);
+            self.arm_write8_raw(address.wrapping_add(index), (value >> (index * 8)) as u8);
         }
     }
 
@@ -449,10 +543,15 @@ impl St018 {
     }
 
     fn step(&mut self) {
-        self.cpu.cycles += 1;
+        if self.cpu.reload {
+            self.cpu.reload = false;
+            // ares `reload` + `fetch` perform two extra instruction fetches
+            // before the normal fetch below (three reads total, vs one).
+            self.cpu.tick(2);
+        }
         let pc = self.cpu.pc();
         let opcode = self.arm_read32(pc);
-        self.cpu.set_pc(pc.wrapping_add(4));
+        self.cpu.advance_pc(pc.wrapping_add(4));
         if std::env::var_os("ST018_CALL_LOG").is_some() {
             if pc == 0x2B4 && self.cpu.r[1] == 0 && self.recent.len() == 8 {
                 eprintln!(
@@ -559,7 +658,8 @@ impl St018 {
             if bits(4, 4) != 0 {
                 let rs = bits(8, 11) as usize;
                 let amount = self.reg(rs) & 0xFF;
-                self.cpu.cycles += 1;
+                // ares `armInstructionDataRegisterShift` calls `idle()` once.
+                self.cpu.tick(1);
                 self.shift_value(value, bits(5, 6), amount, false)
             } else {
                 self.shift_value(value, bits(5, 6), bits(7, 11), true)
@@ -650,11 +750,14 @@ impl St018 {
                 let rn = bits(12, 15) as usize;
                 let rs = bits(8, 11) as usize;
                 let rm = (opcode & 0xF) as usize;
+                // ares `armInstructionMultiply` calls `idle()` only for MLA.
+                if accumulate {
+                    self.cpu.tick(1);
+                }
                 let mut result = self.reg(rm).wrapping_mul(self.reg(rs));
                 if accumulate {
                     result = result.wrapping_add(self.reg(rn));
                 }
-                self.cpu.cycles += 3;
                 self.cpu.r[rd] = result;
                 if set {
                     self.cpu.set_flags(
@@ -750,12 +853,13 @@ impl St018 {
             } else {
                 self.arm_read32(address)
             };
+            // ares single-transfer loads call `idle()` before writing back.
+            self.cpu.tick(1);
             if rd == 15 {
                 self.cpu.set_pc(value);
             } else {
                 self.cpu.r[rd] = value;
             }
-            self.cpu.cycles += 1;
         } else {
             if byte {
                 self.arm_write8(address, self.cpu.r[rd] as u8);
@@ -784,8 +888,9 @@ impl St018 {
             self.cpu.r[14] = next;
         }
         // `pc()` is already the following instruction, so PC + 8 is `next + 4`.
+        // Writing r15 sets `reload`, charging the two-cycle prefetch refill
+        // on the next step (ares `armInstructionBranch`).
         self.cpu.set_pc(next.wrapping_add(4).wrapping_add(offset));
-        self.cpu.cycles += 1;
     }
 
     fn block_transfer(&mut self, opcode: u32) {
@@ -844,7 +949,10 @@ impl St018 {
                 self.arm_write32(address, value);
             }
             address = address.wrapping_add(4);
-            self.cpu.cycles += 1;
+        }
+        if load {
+            // ares `armInstructionMoveMultiple` calls `idle()` after LDM.
+            self.cpu.tick(1);
         }
         base = wb_value;
         let _ = base;
@@ -853,7 +961,7 @@ impl St018 {
     fn swi(&mut self) {
         // The ST018 board has no SWI handler in the program ROM's vector table
         // that this core models; treat it as a return-to-supervisor no-op.
-        self.cpu.cycles += 3;
+        // ares raises the exception without an `idle()` step.
     }
 }
 
@@ -905,6 +1013,9 @@ mod tests {
         assert_eq!(chip.status() & 0x80, 0);
         chip.write(0x00_3804, 0x00);
         assert_eq!(chip.arm_pc(), 0);
+        // The core is still in the post-reset boot delay until 65,536 ARM steps
+        // have elapsed (ares `ARMDSP::boot`).
+        assert_eq!(chip.status() & 0x80, 0);
     }
 
     #[test]
@@ -937,8 +1048,20 @@ mod tests {
         let mut chip = St018::new(&image);
         chip.write(0x00_3804, 0x80);
         chip.write(0x00_3804, 0x00); // falling edge: power on at PC 0
-        chip.run_to(4);
+        run_after_boot(&mut chip, 4);
         assert_eq!(chip.arm_register(0), 1);
+    }
+
+    /// First S-CPU master clock strictly past the post-reset boot delay.
+    fn first_master_clock_after_boot(chip: &St018) -> u64 {
+        let cpu = cpu_scalar(chip.master_clock_rate);
+        let boot = u128::from(chip.now) * cpu + arm_scalar() * u128::from(BOOT_DELAY_STEPS);
+        (boot / cpu) as u64 + 1
+    }
+
+    fn run_after_boot(chip: &mut St018, master_cycles: u64) {
+        let first = first_master_clock_after_boot(chip);
+        chip.run_to(first + master_cycles);
     }
 
     fn run_program(words: &[u32], cycles: u64) -> St018 {
@@ -949,7 +1072,7 @@ mod tests {
         let mut chip = St018::new(&image);
         chip.write(0x00_3804, 0x80);
         chip.write(0x00_3804, 0x00);
-        chip.run_to(cycles);
+        run_after_boot(&mut chip, cycles);
         chip
     }
 
@@ -1110,11 +1233,81 @@ mod tests {
     #[test]
     fn data_rom_maps_at_0x0a() {
         let image = firmware();
-        let chip = St018::new(&image);
+        let mut chip = St018::new(&image);
         assert_eq!(chip.arm_read8(0x0A00_0000), image[PRG_ROM_SIZE]);
         assert_eq!(
             chip.arm_read8(0x0A00_7FFF),
             image[PRG_ROM_SIZE + DATA_ROM_SIZE - 1]
         );
+    }
+
+    fn program_chip(words: &[u32]) -> St018 {
+        let mut image = vec![0u8; FIRMWARE_SIZE];
+        for (index, word) in words.iter().enumerate() {
+            image[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut chip = St018::new(&image);
+        chip.write(0x00_3804, 0x80);
+        chip.write(0x00_3804, 0x00);
+        chip
+    }
+
+    #[test]
+    fn arm_step_costs_match_ares_thread_model() {
+        // One instruction of each timing class, so every cycle count is tied to
+        // the ares ARM7TDMI thread: fetch 1; PC write reload +2; load data 1 and
+        // idle 1; store data 1; register shift idle 1; MUL 0, MLA idle 1; LDM
+        // N+1, STM N; branch fetch 1 then a 3-fetch target.
+        let mut chip = program_chip(&[
+            0xE3A0_0001, // 0  MOV r0,#1
+            0xE3A0_0002, // 4  MOV r0,#2
+            0xE591_0000, // 8  LDR r0,[r1]
+            0xE581_0000, // 12 STR r0,[r1]
+            0xE1A0_0050, // 16 MOV r0,r0,ASR r1 (register shift)
+            0xE000_0392, // 20 MUL r0,r2,r3
+            0xE020_0392, // 24 MLA r0,r2,r3,r0
+            0xE891_0003, // 28 LDMIA r1,{r0,r1}
+            0xE881_0003, // 32 STMIA r1,{r0,r1}
+            0xEAFF_FFFE, // 36 B .
+        ]);
+        chip.cpu.r[1] = 0xE000_0000;
+        let scalar = arm_scalar();
+        let mut steps = Vec::new();
+        for _ in 0..12 {
+            let before = chip.cpu.clock;
+            chip.step();
+            assert_eq!((chip.cpu.clock - before) % scalar, 0);
+            steps.push(((chip.cpu.clock - before) / scalar) as u64);
+        }
+        assert_eq!(
+            steps,
+            vec![3, 1, 3, 2, 2, 1, 2, 4, 3, 1, 3, 3],
+            "ares ARM step counts per instruction class"
+        );
+    }
+
+    #[test]
+    fn boot_delay_holds_status_ready_and_instructions() {
+        let mut chip = program_chip(&[0xE3A0_0001, 0xEAFF_FFFE]);
+        let cpu = cpu_scalar(chip.master_clock_rate);
+        let boot = arm_scalar() * u128::from(BOOT_DELAY_STEPS);
+        let before = (boot / cpu) as u64;
+        chip.run_to(before);
+        assert_eq!(chip.status() & 0x80, 0, "not ready before boot delay");
+        assert_eq!(chip.arm_register(0), 0, "ARM must not execute yet");
+        chip.run_to(before + 2);
+        assert_eq!(chip.status() & 0x80, 0x80, "ready after boot delay");
+        assert_eq!(chip.arm_register(0), 1, "first instruction runs");
+    }
+
+    #[test]
+    fn byte_load_consumes_cputoarm_byte() {
+        // MOV r0,#0x40000000 ; LDRB r1,[r0,#0x10] ; B .
+        let mut chip = program_chip(&[0xE3A0_0101, 0xE5D0_1010, 0xEAFF_FFFE]);
+        chip.write(0x00_3802, 0x5A);
+        assert_eq!(chip.status() & 0x08, 0x08);
+        run_after_boot(&mut chip, 32);
+        assert_eq!(chip.arm_register(1), 0x5A);
+        assert_eq!(chip.status() & 0x08, 0x00, "byte load clears ready");
     }
 }

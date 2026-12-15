@@ -3032,7 +3032,9 @@ impl Snes {
     /// Install ST018 coprocessor firmware (`st018.rom`, 0x28000 bytes, or the
     /// split `st018.program.rom`).
     pub fn load_st018_firmware(&mut self, image: &[u8]) {
-        self.st018 = Some(St018::new(image));
+        let mut chip = St018::new(image);
+        chip.set_master_clock_rate(self.region.master_clock());
+        self.st018 = Some(chip);
     }
 
     /// Install the ST018 data ROM (split-firmware form).
