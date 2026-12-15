@@ -3787,3 +3787,29 @@ Both rows were updated in place in `compatibility/accuracy-snes.jsonl`
 Donald in Maui Mallard (93.492) and Res Arcana (96.221) remain residuals, and
 the broader 2026-12-13 ledger rows still await a full corrected refresh; the
 historical dated totals above are unchanged.
+
+
+### Auto-joypad and NMI timing fixes (2026-12-15)
+
+The remaining Res Arcana - Diana Ray - Uranai no Meikyuu (Japan) one-frame
+lead came from CPU interrupt timing rather than HDMA/refresh. Auto-joypad
+start now matches ares `CPU::joypadEdge` exactly: it runs on the global
+`counter_cpu & 127 == 0` tick and starts only when `counter_cpu & 255 == 0`,
+the PPU counter is on `vdisp`, and `hcounter` is in 130..384, instead of a
+fixed pre-dot. NMI delivery now matches ares `lastCycle`/`nmiPoll`: the
+pending transition is latched on the CPU's next bus/last-cycle access (so
+`idleIRQ` chooses the 8-clock bus-read cycle when appropriate, not a 6-clock
+idle), and the transition is raised at hcounter 6, six clocks after the
+scanline edge, rather than by slice-end hold timing.
+
+Under the corrected 120-frame no-skip rule, Res Arcana now measures
+**100.000% video and 100.000% audio** (was 96.221/100.0). Donald in Maui
+Mallard (Europe) also now measures **100.000% video and 100.000% audio** (was
+93.492/100.0), so both ledger rows were updated in place. The 8-title
+regression has all 8 videos at 100.0; Super Metroid, Donkey Kong Country and
+Secret of Mana audio are all 100.0 (Super Metroid improved from 99.997).
+
+Current ledger totals are **4,292 scored / 4,162 exact / 130 below 100**
+(4,317 rows, 25 unscored, no error rows). The remaining below-100 rows are
+left for the broader corrected-alignment refresh, which is still pending; the
+historical dated totals above are unchanged.

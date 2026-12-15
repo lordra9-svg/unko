@@ -312,10 +312,19 @@ On 2026-12-15 a follow-up re-measure of the two Morita rows after the ST018
 ARM cycle-timing alignment, DRAM refresh/HDMA phase alignment and HDMA
 idle-edge APU peer synchronization put both Hayazashi Nidan Morita Shougi
 (Japan) and Hayazashi Nidan Morita Shougi 2 (Japan) at 100.000% video and
-audio at 120 frames under the corrected no-skip rule. The ledger now stands
-at 4,292 scored, 4,160 exact and 132 below 100; Donald in Maui Mallard
-(93.492) and Res Arcana (96.221) remain residuals, and the broader 2026-12-13
-rows still await the full corrected refresh.
+audio at 120 frames under the corrected no-skip rule. That pass left the
+ledger at 4,292 scored, 4,160 exact and 132 below 100, with Donald in Maui
+Mallard (93.492) and Res Arcana (96.221) remaining residuals.
+
+A further 2026-12-15 follow-up after the ares-exact auto-joypad start edge
+(`counter_cpu` edge, vdisp and hcounter range) and NMI latch/hold timing fixes
+re-measured Donald in Maui Mallard (Europe) and Res Arcana - Diana Ray -
+Uranai no Meikyuu (Japan) to 100.000% video and audio at 120 frames under the
+corrected no-skip rule. The 8-title regression is 100.0 video for all titles,
+with Super Metroid, Donkey Kong Country and Secret of Mana audio also 100.0.
+The ledger now stands at 4,292 scored, 4,162 exact (97.0%) and 130 below 100;
+130 rows remain below 100 across the ledger and the broader 2026-12-13 rows
+still await the full corrected refresh.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the
