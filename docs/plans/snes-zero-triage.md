@@ -3813,3 +3813,46 @@ Current ledger totals are **4,292 scored / 4,162 exact / 130 below 100**
 (4,317 rows, 25 unscored, no error rows). The remaining below-100 rows are
 left for the broader corrected-alignment refresh, which is still pending; the
 historical dated totals above are unchanged.
+
+### Full below-100 refresh (2026-12-15)
+
+All 130 rows below 100 in `compatibility/accuracy-snes.jsonl` on `main`
+(128 unique SHA-256 contents; two byte-identical duplicate-title pairs kept
+their rows) were re-measured on the current release core with the corrected
+no-skip alignment. 114 rows kept `frames: 120` and the 14 rows already on the
+400-frame rules stayed at 400. The harness captured `FRAMES` presents without
+`ARES_SKIP_POWERON` and compared unko frame N with ares frame N; every run
+reported `status: ok` (no harness errors). Evidence: the manifests and shard
+ledgers are under
+`/var/home/Lordra/.cache/opencode-work/below-refresh-2026-12-15/`.
+
+**Result: 62 rows moved to 100.000% video, 60 kept the same below-100 score,
+and 8 changed while staying below 100.** The 8 changed rows:
+
+| Title | Before | After | Frames |
+|---|---:|---:|---:|
+| Hameln no Violin Hiki (Japan) | 94.514 | 94.362 | 120 |
+| Itoi Shigesato no Bass Tsuri No. 1 (Japan) | 98.978 | 99.618 | 120 |
+| Power Rangers Zeo - Battle Racers (USA) | 97.393 | 92.892 | 120 |
+| Shodan Morita Shougi (Japan) | 91.002 | 91.445 | 120 |
+| Super Professional Baseball II (Japan) | 99.003 | 99.547 | 120 |
+| Super Siika (World) (Aftermarket) (Unl) | 49.152 | 60.915 | 120 |
+| World Class Rugby (Europe) (Beta) | 59.199 | 52.300 | 120 |
+| Young Merlin (USA) | 81.079 | 99.972 | 400 |
+
+Three of those moved lower (Hameln no Violin Hiki, Power Rangers Zeo and World
+Class Rugby), which is the honest corrected-alignment score rather than a
+regression from a perfect row: only below-100 rows were re-measured, so no
+perfect row changed. Notable recoveries include Adventures of the Rocketeer,
+The (Japan) 5.670 -> 100.000, Super Bomberman - Panic Bomber World (Japan)
+0.000 -> 100.000, Donkey Kong Country (Europe) 99.885 -> 100.000 and Sonic
+Blast Man II (Japan) 99.845 -> 100.000. The re-measure also refreshed
+`audio_pct` from the same captures (Donkey Kong Country Rev 2 Virtual Console
+now 100.000/100.000) and cleared that row's stale `error` field.
+
+Rows sharing a SHA-256 were updated together (both duplicate-title rows for
+Earthworm Jim 2 (Europe) (Beta 1) and Mr. Bloopy - Saves the World). Totals
+after the refresh: **4,292 scored / 4,224 exact (98.4%) / 4,018 audio exact
+(93.6%) / 3,958 both exact (92.2%) / 68 below 100 (66 unique contents)**;
+4,317 rows, all status `ok`. The remaining 4,114 rows tested 2026-12-13 still
+carry the earlier-rule measurements and await the full corrected refresh.

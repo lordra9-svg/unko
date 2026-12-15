@@ -322,9 +322,17 @@ re-measured Donald in Maui Mallard (Europe) and Res Arcana - Diana Ray -
 Uranai no Meikyuu (Japan) to 100.000% video and audio at 120 frames under the
 corrected no-skip rule. The 8-title regression is 100.0 video for all titles,
 with Super Metroid, Donkey Kong Country and Secret of Mana audio also 100.0.
-The ledger now stands at 4,292 scored, 4,162 exact (97.0%) and 130 below 100;
-130 rows remain below 100 across the ledger and the broader 2026-12-13 rows
-still await the full corrected refresh.
+A full below-100 refresh on 2026-12-15 re-measured all 130 below-100 rows on
+the current core under the corrected no-skip rule (114 rows at 120 frames, 14
+at their existing 400 frames): 62 rows moved to 100.000% video, 60 kept the
+same below-100 score, and 8 changed while staying below 100 (three of them
+lower: Hameln no Violin Hiki 94.514 -> 94.362, Power Rangers Zeo - Battle
+Racers 97.393 -> 92.892 and World Class Rugby (Europe) (Beta) 59.199 ->
+52.300; no row regressed from 100). The ledger now stands at 4,292 scored,
+4,224 exact (98.4%), 4,018 audio exact (93.6%), 3,958 both exact (92.2%) and
+68 below 100 (66 unique contents), all rows status ok. The remaining 4,114
+rows measured on 2026-12-13 still carry their earlier-rule measurements and
+await the full corrected refresh.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the
