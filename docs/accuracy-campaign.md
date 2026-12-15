@@ -582,11 +582,20 @@ The SNES oracle is the calibrated ares capture pipeline in
 > interim-rule measurement (skip + extra present). After the DMA frame-boundary
 > fix (`8a4df685`) and corrected runner (`e8107ff3`), the 65 `frame_rule: last`
 > rows plus Morita Shougi 2 were re-measured without `ARES_SKIP_POWERON` at
-> `FRAMES=120`. Current counts are 4,292 scored, 4,158 exact on the row own
-> metric (96.9%), 93.3% audio exact, 90.8% both exact and 134 below 100. Only
-> the 66 re-measured rows use the corrected no-skip rule; the remaining
-> 2026-12-13 rows have not yet been re-measured and still carry their
+> `FRAMES=120`. Counts after that re-measure were 4,292 scored, 4,158 exact on
+> the row own metric (96.9%), 93.3% audio exact, 90.8% both exact and 134 below
+> 100. Only the 66 re-measured rows use the corrected no-skip rule; the
+> remaining 2026-12-13 rows have not yet been re-measured and still carry their
 > earlier-rule measurements, so a full corrected refresh remains a follow-up.
+>
+> **Follow-up (2026-12-15):** after the ST018 ARM cycle-timing alignment, DRAM
+> refresh/HDMA phase alignment and HDMA idle-edge APU peer synchronization,
+> the two Morita rows were re-measured to 100.000% video and audio at 120
+> frames under the corrected no-skip rule. Current counts are 4,292 scored,
+> 4,160 exact on the row own metric (96.9%), 93.4% audio exact, 90.8% both
+> exact and 132 below 100; Donald in Maui Mallard (93.492) and Res Arcana
+> (96.221) remain residuals, and the broader 2026-12-13 rows still await a full
+> corrected refresh.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing
