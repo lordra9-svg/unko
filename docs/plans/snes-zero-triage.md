@@ -3766,5 +3766,8 @@ corrected rule and updated in `compatibility/accuracy-snes.jsonl` (66 rows,
 - Bishoujo Senshi Sailor Moon - Another Story audio moved 64.4894% -> 65.5647%.
 
 Ledger totals after the re-measure: **4,292 scored / 4,158 exact / 134 below
-100** (4,317 rows, 25 unscored, no error rows). Historical sections above keep
-their interim-rule measurements.
+100** (4,317 rows, 25 unscored, no error rows). The 66 re-measured rows use the
+corrected no-skip rule, while the remaining 2026-12-13 rows have not yet been
+re-measured and still carry their earlier-rule measurements; the totals
+therefore mix alignments and a full corrected refresh remains a follow-up.
+Historical sections above keep their interim-rule measurements.

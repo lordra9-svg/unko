@@ -304,7 +304,9 @@ Yam score 100.000%. The runner now captures `FRAMES` presents without
 exact and 134 below 100. Donald in Maui Mallard (93.492), Hayazashi Nidan
 Morita Shougi (91.614), Res Arcana (96.221) and Morita Shougi 2 (94.132) are
 remaining core-timing residuals under the corrected alignment, not harness
-offsets.
+offsets. Only those 66 rows use the corrected no-skip capture rule; the
+remaining 2026-12-13 rows have not yet been re-measured and still carry their
+earlier-rule measurements, so a full corrected refresh remains a follow-up.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the
