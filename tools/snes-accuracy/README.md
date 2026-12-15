@@ -13,8 +13,9 @@ Per ROM:
 - extract the first `.sfc`/`.smc` member and strip a 512-byte copier header
 - run `target/release/examples/snes-info` for the frame/audio capture
 - run `tools/snes-oracle/ares-capture.sh` at the **same** frame count as unko
-  (unko@N and ares@N are the same emulated frame; adding an offset compares N
-  against N+2 and collapses every animated screen to 0.000%)
+  without `ARES_SKIP_POWERON` (ares' first present matches unko frame 0;
+  capturing `FRAMES` presents compares unko@N with ares@N, while adding an
+  offset compares N against N+2 and collapses every animated screen to 0.000%)
 - compare the final RGBA frame with `diff-frame.py` (NTSC/PAL/hires flags)
 - compare raw S-DSP PCM with `diff-audio-raw.py`
 

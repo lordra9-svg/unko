@@ -51,17 +51,15 @@ The ares build in `refs/ares` carries local capture patches:
   Callers that compare canvases must pin the region: `ares-capture.sh` is
   shared with the NES harness and cannot infer a video region from the ROM, so
   it only validates that a set value is `NTSC` or `PAL`.
-- `ARES_SKIP_POWERON=1` drops the capture
-  first callback, a partial power-on frame the SNES core never presents.
-  Without it the headless build records one frame ahead of ours, which a fade
-  or a transition exposes as a one-frame difference. The SNES runner sets it;
-  the NES harness does not yet, so leave it unset there until that ledger is
-  re-validated on the same alignment.
-  With the offset removed a content transition aligns (Gokinjo Boukentai scores
-  100.0 on the last-frame RGBA rule, where it previously compared against frame
-  120), but a fade still differs by one brightness step: the core applies the
-  vblank INIDISP write one frame before ares. Fade rows are therefore scored on
-  native indices.
+- `ARES_SKIP_POWERON=1` drops the capture's first callback. The hook still
+  exists in the local ares build, but the SNES accuracy runner no longer sets
+  it: the first callback matches unko frame 0 at 100.000% (verified 2026-12-15,
+  Gokinjo Boukentai at `FRAMES=1`). With the DMA frame-boundary overrun fixed
+  in `8a4df685` and no skip, Yam Yam also matches at 100.000% at 120 frames;
+  the old note that the headless build records one frame ahead of ours, or
+  that a fade differs by one brightness step, is superseded. Leave
+  `ARES_SKIP_POWERON` unset for SNES captures; the NES harness alignment has
+  not been re-validated on this rule.
 - `ARES_CAPTURE_LOG=<path>` appends one line per captured present (index,
   master clock, geometry) for diagnosing capture timing.
 

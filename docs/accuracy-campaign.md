@@ -577,6 +577,16 @@ The SNES oracle is the calibrated ares capture pipeline in
 > same frame; 59 of the 65 affected rows return to 100. See
 > [`accuracy-status.md`](accuracy-status.md). The table above is the
 > 2026-11-25 measurement and stays as the historical record.
+>
+> **Correction (2026-12-15):** the 2026-12-13 block above is the historical
+> interim-rule measurement (skip + extra present). After the DMA frame-boundary
+> fix (`8a4df685`) and corrected runner (`e8107ff3`), the 65 `frame_rule: last`
+> rows plus Morita Shougi 2 were re-measured without `ARES_SKIP_POWERON` at
+> `FRAMES=120`. Current counts are 4,292 scored, 4,158 exact on the row own
+> metric (96.9%), 93.3% audio exact, 90.8% both exact and 134 below 100. Only
+> the 66 re-measured rows use the corrected no-skip rule; the remaining
+> 2026-12-13 rows have not yet been re-measured and still carry their
+> earlier-rule measurements, so a full corrected refresh remains a follow-up.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

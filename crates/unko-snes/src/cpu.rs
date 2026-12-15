@@ -57,6 +57,13 @@ pub trait CpuBus {
     fn advance(&mut self, _clocks: u32) -> u32 {
         0
     }
+
+    /// Record the CPU register state just before a bus access.
+    ///
+    /// The resumable S-CPU driver uses this to keep a readable CPU view while
+    /// an instruction is suspended mid-step (for example when a general-purpose
+    /// DMA parks at a frame boundary). Ordinary buses can ignore it.
+    fn note_cpu(&mut self, _cpu: &Cpu) {}
 }
 
 /// Processor status flags.
@@ -336,6 +343,7 @@ impl Cpu {
     }
 
     fn read(&mut self, bus: &mut impl CpuBus, address: u32) -> u8 {
+        bus.note_cpu(self);
         let address = address & 0x00FF_FFFF;
         let clocks = bus.access_cycles(address);
         self.cycles += u64::from(clocks);
@@ -353,6 +361,7 @@ impl Cpu {
     }
 
     fn write(&mut self, bus: &mut impl CpuBus, address: u32, value: u8) {
+        bus.note_cpu(self);
         let address = address & 0x00FF_FFFF;
         let clocks = bus.access_cycles(address);
         self.cycles += u64::from(clocks);
@@ -364,6 +373,7 @@ impl Cpu {
     }
 
     fn idle(&mut self, bus: &mut impl CpuBus) {
+        bus.note_cpu(self);
         bus.idle_edge();
         let clocks = bus.idle_cycles();
         self.cycles += u64::from(clocks);
