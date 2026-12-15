@@ -290,6 +290,10 @@ pub struct Snes {
     /// must not swallow a frame boundary: an unfinished transfer is parked here
     /// and resumed by the next step.
     dma_transfer: Option<crate::dma::DmaTransfer>,
+    /// A step suspended mid-instruction because a general-purpose DMA parked
+    /// at a frame boundary. The coroutine and APU actor stay parked until the
+    /// next step resumes the transfer.
+    dma_pause: Option<DmaStepPause>,
     /// Controller ports, auto-poll and the multiply/divide unit.
     pub io: CpuIo,
     wram: Vec<u8>,
@@ -361,6 +365,24 @@ pub struct Snes {
     /// Address of the instruction currently executing (debug; the CPU is taken
     /// out of `Snes` during `step`, so `cpu.pc` reads as power-on there).
     pub live_pc: u32,
+}
+
+/// State kept across a `Snes::step()` that returned at a DMA frame-boundary
+/// park in the middle of an S-CPU instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DmaStepPause {
+    /// The bus request whose response waits for the DMA tail to finish.
+    request: crate::cpu_coroutine::BusRequest,
+    /// S-SMP actor park state at the moment of the pause.
+    apu_waiting: Option<u64>,
+    apu_parked_clocks: u32,
+    /// DMA master clocks charged to the suspended instruction so far (they are
+    /// folded into `cpu.cycles` when the instruction completes).
+    dma_cpu_cycles: u32,
+    /// CPU clock counter at the start of the suspended instruction and the
+    /// portion of its CPU clocks already returned to the caller.
+    instruction_cpu_start: u64,
+    reported_cpu_in_instr: u64,
 }
 
 struct ApuPeer<'a> {
@@ -644,6 +666,7 @@ impl Snes {
             refresh_active: false,
             dma: Dma::new(),
             dma_transfer: None,
+            dma_pause: None,
             io: CpuIo::new(),
             // ares fills S-CPU work RAM with its structured low-entropy
             // pattern at power-on (`Random::array`), not with zeros; games that
@@ -1106,6 +1129,8 @@ impl Snes {
         self.snes_mar = 0;
         self.refresh_active = false;
         self.dma.hdma_reset();
+        self.dma_transfer = None;
+        self.dma_pause = None;
         self.io.reset();
         self.apu_credit = 0;
         self.ppu_credit = 0;
@@ -1176,10 +1201,10 @@ impl Snes {
     pub fn step(&mut self) -> u32 {
         // A general-purpose DMA in progress admits no S-CPU bus activity until
         // it completes. `run_dma` parks a transfer at a frame boundary so the
-        // frame can be presented; finish that tail before this step executes an
-        // instruction, and stay stalled if it crossed another boundary.
-        if self.dma_transfer.is_some() {
-            return self.run_dma_to_completion();
+        // frame can be presented; resume it once and stop again at the next
+        // boundary instead of swallowing the frame inside this step.
+        if self.dma_pause.is_none() && self.dma_transfer.is_some() {
+            return self.run_dma(0);
         }
         self.live_pc = self.cpu.pc_address();
         if wram_watch_enabled() {
@@ -1283,12 +1308,8 @@ impl Snes {
             sa1.snes_live_pc = self.cpu.pc_address();
             sa1.master_clock = self.clock;
         }
-        let cpu = std::mem::take(&mut self.cpu);
-        let mut coroutine = self
-            .cpu_coroutine
-            .0
-            .take()
-            .unwrap_or_else(crate::cpu_coroutine::new_coroutine);
+        let paused = self.dma_pause.take();
+        let mut coroutine = self.cpu_coroutine.take_or_new();
         let mut actor_coro = self
             .apu_actor
             .0
@@ -1297,143 +1318,204 @@ impl Snes {
         let mut peer = ApuPeer {
             coro: &mut actor_coro,
             apu: Some(Box::new(std::mem::take(&mut self.apu))),
-            waiting: None,
-            parked_clocks: 0,
+            waiting: paused.as_ref().and_then(|pause| pause.apu_waiting),
+            parked_clocks: paused.as_ref().map_or(0, |pause| pause.apu_parked_clocks),
         };
         // The actor owns the S-SMP for this step; `advance_peripherals` must
         // not tick it a second time.
         self.apu_actor_driven = true;
         let rate = self.region.master_clock();
-        let mut input = crate::cpu_coroutine::CpuInput::Start(cpu);
         let mut cycles = 0u32;
+        let mut dma_cpu_cycles = paused.as_ref().map_or(0, |pause| pause.dma_cpu_cycles);
+        let mut instruction_cpu_start = paused
+            .as_ref()
+            .map_or(0, |pause| pause.instruction_cpu_start);
+        let mut reported_cpu_in_instr = paused
+            .as_ref()
+            .map_or(0, |pause| pause.reported_cpu_in_instr);
         // Address of the S-CPU access currently in flight (`SNES_PORT_SYNC`).
         let mut apu_last_access: u32 = 0;
+
+        // Return from `step` with the current instruction suspended in its
+        // coroutine; the next step resumes the DMA tail and then this request.
+        macro_rules! park_dma_step {
+            ($request:expr) => {{
+                let snapshot = self.cpu_coroutine.snapshot_cpu();
+                let cpu_so_far = snapshot.as_ref().map_or(reported_cpu_in_instr, |cpu| {
+                    cpu.cycles.saturating_sub(instruction_cpu_start)
+                });
+                let cpu_new = cpu_so_far.saturating_sub(reported_cpu_in_instr);
+                let pause = DmaStepPause {
+                    request: $request,
+                    apu_waiting: peer.waiting,
+                    apu_parked_clocks: peer.parked_clocks,
+                    dma_cpu_cycles,
+                    instruction_cpu_start,
+                    reported_cpu_in_instr: cpu_so_far,
+                };
+                if let Some(mut cpu) = snapshot {
+                    cpu.cycles = cpu.cycles.saturating_add(u64::from(dma_cpu_cycles));
+                    self.cpu = cpu;
+                }
+                let apu = *peer.apu.take().expect("APU actor not idle");
+                self.apu = apu;
+                self.apu_actor_driven = false;
+                drop(peer);
+                self.cpu_coroutine.0 = Some(coroutine);
+                self.apu_actor.0 = Some(actor_coro);
+                self.dma_pause = Some(pause);
+                let extra = std::mem::take(&mut self.dma_extra_clocks);
+                let cpu_new = u32::try_from(cpu_new).unwrap_or(u32::MAX);
+                return cycles.saturating_add(cpu_new).saturating_add(extra);
+            }};
+        }
+
+        macro_rules! answer_request {
+            ($request:expr) => {{
+                use crate::cpu_coroutine::{BusRequest, BusResponse};
+                let request = $request;
+                let response = match request {
+                    BusRequest::Read { address, .. }
+                        if address & 0x40_FF00 == 0x2100
+                            && (0x2140..=0x2143).contains(&(address & 0xFFFF)) =>
+                    {
+                        let port = ((address & 0xFFFF) - 0x2140) as u8;
+                        if crate::apu::port_sync() {
+                            // ares `CPU::readAPU`: `synchronize(smp)` before
+                            // the port latch is sampled.
+                            peer.finish_access(self.clock, rate);
+                        }
+                        let value = peer.port_read(port);
+                        if let Some(apu) = peer.apu.as_mut() {
+                            apu.debug
+                                .record_cpu_read(self.clock, usize::from(port), value);
+                        }
+                        BusResponse::Byte(value)
+                    }
+                    BusRequest::Write { address, value }
+                        if address & 0x40_FF00 == 0x2100
+                            && (0x2140..=0x2143).contains(&(address & 0xFFFF)) =>
+                    {
+                        let port = ((address & 0xFFFF) - 0x2140) as u8;
+                        if crate::apu::port_sync() {
+                            // ares `CPU::writeAPU`: `synchronize(smp)` before
+                            // the write latches.
+                            peer.finish_access(self.clock, rate);
+                        }
+                        if crate::apu::write_access_stop() {
+                            peer.finish_access(self.clock, rate);
+                        }
+                        if crate::apu::port_lead()
+                            && (!crate::apu::lead_after_boot() || !peer.ipl_rom_enabled())
+                        {
+                            peer.finish_instruction(self.clock, rate);
+                        }
+                        if let Some(lead) = crate::apu::poll_lead() {
+                            peer.lead_smp(lead, self.clock, rate);
+                        }
+                        peer.port_write(port, value);
+                        if let Some(apu) = peer.apu.as_mut() {
+                            apu.debug
+                                .record_cpu_write(self.clock, usize::from(port), value);
+                        }
+                        BusResponse::None
+                    }
+                    BusRequest::AccessCycles { address } => {
+                        apu_last_access = address;
+                        self.handle_cpu_request(BusRequest::AccessCycles { address })
+                    }
+                    BusRequest::Advance { clocks } => {
+                        // The APU is synchronized to the clock at the
+                        // *start* of this access (ares `Thread`), with the
+                        // access's clocks as credit. A DRAM refresh stall
+                        // advances it again at the post-access clock.
+                        let clock = self.clock;
+                        let extra = match self.handle_cpu_request(BusRequest::Advance { clocks }) {
+                            BusResponse::Clocks(extra) => extra,
+                            _ => unreachable!(),
+                        };
+                        let port_access = {
+                            let a = apu_last_access;
+                            a & 0x40_FF00 == 0x2100 && (0x2140..=0x2143).contains(&(a & 0xFFFF))
+                        };
+                        if crate::apu::instr_sync() && !port_access {
+                            peer.defer(clocks);
+                            if extra != 0 {
+                                peer.defer(extra);
+                            }
+                        } else {
+                            peer.advance(clocks, clock, rate);
+                            if extra != 0 {
+                                peer.advance(extra, clock + u64::from(clocks), rate);
+                            }
+                        }
+                        BusResponse::Clocks(extra)
+                    }
+                    other => self.handle_cpu_request(other),
+                };
+                // Concurrent driver (`SNES_MUTUAL`): resume a parked
+                // `$F4-$F7` sample as soon as the S-CPU has reached its
+                // clock, at S-CPU *access* granularity rather than waiting
+                // for the instruction boundary.
+                if crate::apu::mutual_scheduler()
+                    || crate::apu::per_access_mutual()
+                    || crate::apu::access_flush()
+                {
+                    if let Some(target) = peer.waiting {
+                        if self.clock >= target {
+                            peer.flush_parked(self.clock, rate);
+                        }
+                    }
+                }
+                response
+            }};
+        }
+
+        let mut input = if let Some(pause) = paused {
+            // A previous step parked in the middle of this instruction. Resume
+            // the transfer once; if it crosses another boundary, park again so
+            // the caller can present that frame too.
+            let cost = self.dma_edge_run_with_peer(&mut peer, rate);
+            cycles = cycles.saturating_add(cost);
+            dma_cpu_cycles = dma_cpu_cycles.saturating_add(cost);
+            if self.dma_transfer.is_some() {
+                park_dma_step!(pause.request);
+            }
+            crate::cpu_coroutine::CpuInput::Response(answer_request!(pause.request))
+        } else {
+            instruction_cpu_start = self.cpu.cycles;
+            crate::cpu_coroutine::CpuInput::Start(std::mem::take(&mut self.cpu))
+        };
         loop {
             match coroutine.resume(input) {
                 corosensei::CoroutineResult::Yield(crate::cpu_coroutine::CpuOutput::Request(
                     request,
                 )) => {
-                    use crate::cpu_coroutine::{BusRequest, BusResponse};
                     if let Some(wait) = dma_edge_wait(request, self.fast_rom) {
                         if self.dma_edge_stage(wait) {
-                            let clock = self.clock;
-                            if peer.waiting.is_some() {
-                                let cost = self.dma_edge_run();
-                                peer.advance(cost, clock, rate);
-                                cycles += cost;
-                            } else {
-                                peer.flush_deferred(self.clock, rate);
-                                let apu = peer.apu.take().expect("APU actor idle");
-                                self.apu = *apu;
-                                self.apu_actor_driven = false;
-                                let cost = self.dma_edge_run();
-                                self.apu_actor_driven = true;
-                                peer.apu = Some(Box::new(std::mem::take(&mut self.apu)));
-                                cycles += cost;
+                            let cost = self.dma_edge_run_with_peer(&mut peer, rate);
+                            cycles = cycles.saturating_add(cost);
+                            dma_cpu_cycles = dma_cpu_cycles.saturating_add(cost);
+                            if self.dma_transfer.is_some() {
+                                park_dma_step!(request);
                             }
                         }
                     }
-                    input = crate::cpu_coroutine::CpuInput::Response(match request {
-                        BusRequest::Read { address, .. }
-                            if address & 0x40_FF00 == 0x2100
-                                && (0x2140..=0x2143).contains(&(address & 0xFFFF)) =>
-                        {
-                            let port = ((address & 0xFFFF) - 0x2140) as u8;
-                            if crate::apu::port_sync() {
-                                // ares `CPU::readAPU`: `synchronize(smp)` before
-                                // the port latch is sampled.
-                                peer.finish_access(self.clock, rate);
-                            }
-                            let value = peer.port_read(port);
-                            if let Some(apu) = peer.apu.as_mut() {
-                                apu.debug
-                                    .record_cpu_read(self.clock, usize::from(port), value);
-                            }
-                            BusResponse::Byte(value)
-                        }
-                        BusRequest::Write { address, value }
-                            if address & 0x40_FF00 == 0x2100
-                                && (0x2140..=0x2143).contains(&(address & 0xFFFF)) =>
-                        {
-                            let port = ((address & 0xFFFF) - 0x2140) as u8;
-                            if crate::apu::port_sync() {
-                                // ares `CPU::writeAPU`: `synchronize(smp)` before
-                                // the write latches.
-                                peer.finish_access(self.clock, rate);
-                            }
-                            if crate::apu::write_access_stop() {
-                                peer.finish_access(self.clock, rate);
-                            }
-                            if crate::apu::port_lead()
-                                && (!crate::apu::lead_after_boot() || !peer.ipl_rom_enabled())
-                            {
-                                peer.finish_instruction(self.clock, rate);
-                            }
-                            if let Some(lead) = crate::apu::poll_lead() {
-                                peer.lead_smp(lead, self.clock, rate);
-                            }
-                            peer.port_write(port, value);
-                            if let Some(apu) = peer.apu.as_mut() {
-                                apu.debug
-                                    .record_cpu_write(self.clock, usize::from(port), value);
-                            }
-                            BusResponse::None
-                        }
-                        BusRequest::AccessCycles { address } => {
-                            apu_last_access = address;
-                            self.handle_cpu_request(BusRequest::AccessCycles { address })
-                        }
-                        BusRequest::Advance { clocks } => {
-                            // The APU is synchronized to the clock at the
-                            // *start* of this access (ares `Thread`), with the
-                            // access's clocks as credit. A DRAM refresh stall
-                            // advances it again at the post-access clock.
-                            let clock = self.clock;
-                            let extra =
-                                match self.handle_cpu_request(BusRequest::Advance { clocks }) {
-                                    BusResponse::Clocks(extra) => extra,
-                                    _ => unreachable!(),
-                                };
-                            let port_access = {
-                                let a = apu_last_access;
-                                a & 0x40_FF00 == 0x2100 && (0x2140..=0x2143).contains(&(a & 0xFFFF))
-                            };
-                            if crate::apu::instr_sync() && !port_access {
-                                peer.defer(clocks);
-                                if extra != 0 {
-                                    peer.defer(extra);
-                                }
-                            } else {
-                                peer.advance(clocks, clock, rate);
-                                if extra != 0 {
-                                    peer.advance(extra, clock + u64::from(clocks), rate);
-                                }
-                            }
-                            BusResponse::Clocks(extra)
-                        }
-                        other => self.handle_cpu_request(other),
-                    });
-                    // Concurrent driver (`SNES_MUTUAL`): resume a parked
-                    // `$F4-$F7` sample as soon as the S-CPU has reached its
-                    // clock, at S-CPU *access* granularity rather than waiting
-                    // for the instruction boundary.
-                    if crate::apu::mutual_scheduler()
-                        || crate::apu::per_access_mutual()
-                        || crate::apu::access_flush()
-                    {
-                        if let Some(target) = peer.waiting {
-                            if self.clock >= target {
-                                peer.flush_parked(self.clock, rate);
-                            }
-                        }
-                    }
+                    input = crate::cpu_coroutine::CpuInput::Response(answer_request!(request));
                 }
                 corosensei::CoroutineResult::Yield(crate::cpu_coroutine::CpuOutput::Done(
-                    cpu,
+                    mut cpu,
                     instruction_cycles,
                 )) => {
+                    let remaining_cpu =
+                        u64::from(instruction_cycles).saturating_sub(reported_cpu_in_instr);
+                    cycles =
+                        cycles.saturating_add(u32::try_from(remaining_cpu).unwrap_or(u32::MAX));
+                    reported_cpu_in_instr = 0;
+                    cpu.cycles = cpu.cycles.saturating_add(u64::from(dma_cpu_cycles));
+                    dma_cpu_cycles = 0;
                     self.cpu = cpu;
-                    cycles += instruction_cycles;
+                    instruction_cpu_start = self.cpu.cycles;
                     self.apply_interrupts();
                     // ares runs the S-CPU forward while an S-SMP `$F4-$F7`
                     // sample is parked beyond the CPU clock, and resumes the
@@ -1586,11 +1668,7 @@ impl Snes {
         use crate::co_scheduler::{Thread, ThreadState};
         use crate::cpu_coroutine::{BusRequest, BusResponse, CpuInput, CpuOutput};
         let mut co = self.co.0.take().expect("co sched installed");
-        let mut coroutine = self
-            .cpu_coroutine
-            .0
-            .take()
-            .unwrap_or_else(crate::cpu_coroutine::new_coroutine);
+        let mut coroutine = self.cpu_coroutine.take_or_new();
         if !self.nested_cpu.at_done && self.nested_cpu.pending.is_none() {
             let cpu = std::mem::take(&mut self.cpu);
             self.nested_cpu.pending = Some(CpuInput::Start(cpu));
@@ -1809,11 +1887,7 @@ impl Snes {
     fn step_sym_sched_nested(&mut self) -> u32 {
         use crate::cpu_coroutine::{BusRequest, BusResponse, CpuInput, CpuOutput};
         use crate::sym_scheduler::StepOutcome;
-        let mut coroutine = self
-            .cpu_coroutine
-            .0
-            .take()
-            .unwrap_or_else(crate::cpu_coroutine::new_coroutine);
+        let mut coroutine = self.cpu_coroutine.take_or_new();
         self.apu_actor_driven = true;
         let mut ca = self.ca.0.take().expect("CA peer installed");
         let cpu_scalar = crate::apu::scheduler_cpu_scalar(self.region.master_clock());
@@ -1915,11 +1989,7 @@ impl Snes {
     fn step_sym_sched(&mut self) -> u32 {
         use crate::cpu_coroutine::{BusRequest, CpuInput, CpuOutput};
         let cpu = std::mem::take(&mut self.cpu);
-        let mut coroutine = self
-            .cpu_coroutine
-            .0
-            .take()
-            .unwrap_or_else(crate::cpu_coroutine::new_coroutine);
+        let mut coroutine = self.cpu_coroutine.take_or_new();
         self.apu_actor_driven = true;
         let use_ca = self.ca.0.is_some();
         let cpu_scalar = crate::apu::scheduler_cpu_scalar(self.region.master_clock());
@@ -2073,6 +2143,31 @@ impl Snes {
         self.run_dma_to_completion()
     }
 
+    /// Run one DMA edge until it completes or parks at a frame boundary.
+    fn dma_edge_run_once(&mut self) -> u32 {
+        self.dma.arm = 0;
+        self.run_dma(0)
+    }
+
+    /// Run one DMA edge, keeping the APU actor synchronized with its clocks.
+    fn dma_edge_run_with_peer(&mut self, peer: &mut ApuPeer<'_>, rate: u64) -> u32 {
+        let clock = self.clock;
+        if peer.waiting.is_some() {
+            let cost = self.dma_edge_run_once();
+            peer.advance(cost, clock, rate);
+            cost
+        } else {
+            peer.flush_deferred(self.clock, rate);
+            let apu = peer.apu.take().expect("APU actor idle");
+            self.apu = *apu;
+            self.apu_actor_driven = false;
+            let cost = self.dma_edge_run_once();
+            self.apu_actor_driven = true;
+            peer.apu = Some(Box::new(std::mem::take(&mut self.apu)));
+            cost
+        }
+    }
+
     /// Run a general-purpose DMA through to its last byte.
     ///
     /// Invariant: **a general-purpose DMA in progress admits no S-CPU bus
@@ -2119,7 +2214,7 @@ impl Snes {
                     self.dma_transfer = Some(transfer);
                     self.cpu.cycles += u64::from(dma_clocks);
                     self.apply_interrupts();
-                    return cycles + dma_clocks;
+                    return cycles;
                 }
                 let pre = if transfer.whole_charged {
                     0
@@ -5940,7 +6035,9 @@ mod tests {
             system.wram_mut()[..0x2000].fill(0xAA);
             system.wram_mut()[0x1_0000..].fill(0xAA);
             let mut steps = 0;
-            while !system.cpu.stp && steps < 100_000 {
+            while (!system.cpu.stp || system.dma_transfer.is_some() || system.dma_pause.is_some())
+                && steps < 100_000
+            {
                 system.step();
                 steps += 1;
             }
@@ -5956,9 +6053,10 @@ mod tests {
             system
         }
 
-        // The transfer runs inside the instruction that follows `$420B`, so it
-        // is complete before the next step: WMADD advanced by exactly the
-        // transfer length ($2000 + $DFFF) and the whole range was written.
+        // The transfer starts inside the instruction that follows `$420B` and
+        // stalls the CPU (parking at frame boundaries so each frame is
+        // presented): WMADD advanced by exactly the transfer length
+        // ($2000 + $DFFF) and the whole range was written.
         let system = run_program(&[
             0xA9, 0x00, // LDA #$00
             0xDB, // STP
@@ -6009,6 +6107,74 @@ mod tests {
         assert_eq!(
             system.wram_port, 0,
             "the two transfers did not write exactly their own ranges"
+        );
+    }
+
+    /// A DMA that crosses a frame boundary must return control to the caller
+    /// at that boundary with `frame_ready` set, not complete the transfer and
+    /// hide the completed frame inside a single `step()`.
+    ///
+    /// Yam Yam retargets long DMAs during its fade and used to lose whole
+    /// frame presentations this way, making the captured frame depend on DMA
+    /// timing (one brightness step ahead of ares at frame 119).
+    #[test]
+    fn dma_frame_boundary_park_is_visible_to_step() {
+        const SETUP: [u8; 57] = [
+            0xE2, 0x20, // SEP #$20
+            0xA9, 0x00, 0x8D, 0x83, 0x21, // WMADD high = 0
+            0xA9, 0x20, 0x8D, 0x82, 0x21, // WMADD mid = $20
+            0xA9, 0x00, 0x8D, 0x81, 0x21, // WMADD = $2000
+            0xA9, 0x08, 0x8D, 0x00, 0x43, // fixed-source, one byte
+            0xA9, 0x80, 0x8D, 0x01, 0x43, // target $2180
+            0xA9, 0xDE, 0x8D, 0x02, 0x43, 0xA9, 0xBB, 0x8D, 0x03, 0x43, 0xA9, 0x00, 0x8D, 0x04,
+            0x43, // bank 0
+            0xA9, 0xFF, 0x8D, 0x05, 0x43, // size = $DFFF
+            0xA9, 0xDF, 0x8D, 0x06, 0x43, 0xA9, 0x01, 0x8D, 0x0B, 0x42, // start DMA
+        ];
+        let mut code = SETUP.to_vec();
+        code.extend_from_slice(&[0xA9, 0x00, 0xDB]); // LDA #$00; STP
+        let mut system = Snes::new(cartridge(&code));
+        system.reset();
+        assert_eq!(system.cpu.cycles, system.clock);
+        let mut boundary_seen = false;
+        let mut steps = 0;
+        while !system.cpu.stp && steps < 100_000 {
+            let clock_before = system.clock;
+            let frame_before = system.ppu.debug_frame;
+            let cycles = system.step();
+            let frames = system.ppu.debug_frame - frame_before;
+            assert!(
+                frames <= 1,
+                "one step advanced the PPU across {frames} frame boundaries"
+            );
+            if frames == 1 {
+                boundary_seen = true;
+                assert!(
+                    system.ppu.frame_ready(),
+                    "frame boundary crossed without frame_ready"
+                );
+                assert!(
+                    system.dma_transfer.is_some(),
+                    "step ran the DMA past the frame boundary instead of parking it"
+                );
+                system.ppu.acknowledge_frame();
+            }
+            assert_eq!(
+                u64::from(cycles),
+                system.clock - clock_before,
+                "step cycles must equal the advanced master clock"
+            );
+            assert_eq!(
+                system.cpu.cycles, system.clock,
+                "cpu.cycles must track the system clock across a DMA park"
+            );
+            steps += 1;
+        }
+        assert!(system.cpu.stp, "program did not reach STP");
+        assert!(boundary_seen, "test program did not cross a frame boundary");
+        assert!(
+            system.dma_transfer.is_none(),
+            "a general-purpose DMA is still pending after STP"
         );
     }
 

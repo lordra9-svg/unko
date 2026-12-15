@@ -8,6 +8,9 @@
 //! resumes the interpreter with the result. The interpreter's call stack is
 //! preserved, so the scheduler can interleave S-CPU accesses at any point.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use corosensei::{Coroutine, Yielder};
 
 use crate::cpu::{Cpu, CpuBus};
@@ -79,15 +82,34 @@ pub enum CpuOutput {
 /// The S-CPU coroutine type.
 pub type CpuCoroutine = Coroutine<CpuInput, CpuOutput, ()>;
 
-/// A `Snes` field wrapper. The coroutine is transient execution machinery, so
-/// it is ignored by cloning/equality: a clone starts without one (it is
+/// A `Snes` field wrapper. The coroutine is transient execution machinery, so it
+/// is ignored by cloning/equality: a clone starts without one (it is
 /// recreated lazily) and two systems compare equal regardless of it.
+///
+/// The shared snapshot holds the S-CPU register state at the most recent bus
+/// access, so the driver can present a current `Snes::cpu` even while an
+/// instruction is suspended mid-step at a DMA frame-boundary park.
 #[derive(Default)]
-pub struct CpuCoroutineSlot(pub Option<CpuCoroutine>);
+pub struct CpuCoroutineSlot(pub Option<CpuCoroutine>, pub Rc<RefCell<Option<Cpu>>>);
+
+impl CpuCoroutineSlot {
+    /// Take the parked coroutine, creating one bound to this slot's snapshot.
+    pub fn take_or_new(&mut self) -> CpuCoroutine {
+        if let Some(coroutine) = self.0.take() {
+            return coroutine;
+        }
+        new_coroutine_with_snapshot(self.1.clone())
+    }
+
+    /// The CPU state recorded at the most recent bus access.
+    pub fn snapshot_cpu(&self) -> Option<Cpu> {
+        self.1.borrow().clone()
+    }
+}
 
 impl Clone for CpuCoroutineSlot {
     fn clone(&self) -> Self {
-        Self(None)
+        Self(None, Rc::new(RefCell::new(None)))
     }
 }
 
@@ -109,11 +131,18 @@ impl std::fmt::Debug for CpuCoroutineSlot {
 /// owns no CPU state while suspended, so a save-state restore can replace the
 /// CPU and continue.
 pub fn new_coroutine() -> CpuCoroutine {
-    Coroutine::new(|yielder, mut input| loop {
+    new_coroutine_with_snapshot(Rc::new(RefCell::new(None)))
+}
+
+fn new_coroutine_with_snapshot(snapshot: Rc<RefCell<Option<Cpu>>>) -> CpuCoroutine {
+    Coroutine::new(move |yielder, mut input| loop {
         let CpuInput::Start(mut cpu) = input else {
             unreachable!("S-CPU coroutine resumed without a CPU")
         };
-        let cycles = cpu.step(&mut CoroBus { yielder });
+        let cycles = cpu.step(&mut CoroBus {
+            yielder,
+            snapshot: &snapshot,
+        });
         input = yielder.suspend(CpuOutput::Done(cpu, cycles));
     })
 }
@@ -122,6 +151,7 @@ pub fn new_coroutine() -> CpuCoroutine {
 /// response as if it were a normal bus access.
 struct CoroBus<'a> {
     yielder: &'a Yielder<CpuInput, CpuOutput>,
+    snapshot: &'a RefCell<Option<Cpu>>,
 }
 
 impl CoroBus<'_> {
@@ -169,6 +199,10 @@ impl CpuBus for CoroBus<'_> {
             BusResponse::Clocks(extra) => extra,
             _ => unreachable!("advance resumed without clocks"),
         }
+    }
+
+    fn note_cpu(&mut self, cpu: &Cpu) {
+        *self.snapshot.borrow_mut() = Some(cpu.clone());
     }
 }
 
