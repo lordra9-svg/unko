@@ -591,11 +591,19 @@ The SNES oracle is the calibrated ares capture pipeline in
 > **Follow-up (2026-12-15):** after the ST018 ARM cycle-timing alignment, DRAM
 > refresh/HDMA phase alignment and HDMA idle-edge APU peer synchronization,
 > the two Morita rows were re-measured to 100.000% video and audio at 120
-> frames under the corrected no-skip rule. Current counts are 4,292 scored,
-> 4,160 exact on the row own metric (96.9%), 93.4% audio exact, 90.8% both
-> exact and 132 below 100; Donald in Maui Mallard (93.492) and Res Arcana
-> (96.221) remain residuals, and the broader 2026-12-13 rows still await a full
-> corrected refresh.
+> frames under the corrected no-skip rule. That pass left the ledger at 4,292
+> scored, 4,160 exact on the row own metric, 93.4% audio exact, 90.8% both
+> exact and 132 below 100.
+>
+> **Follow-up (2026-12-15):** after the ares-exact auto-joypad start edge
+> (`counter_cpu` edge, vdisp and hcounter range) and NMI latch/hold timing
+> fixes, Donald in Maui Mallard (Europe) and Res Arcana - Diana Ray - Uranai
+> no Meikyuu (Japan) were re-measured to 100.000% video and audio at 120
+> frames under the corrected no-skip rule. The 8-title regression is 100.0
+> video for all titles, with Super Metroid, Donkey Kong Country and Secret of
+> Mana audio also 100.0. Current counts are 4,292 scored, 4,162 exact on the
+> row own metric (97.0%), 93.4% audio exact, 90.8% both exact and 130 below
+> 100; the broader 2026-12-13 rows still await a full corrected refresh.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

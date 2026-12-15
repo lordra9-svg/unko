@@ -29,7 +29,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 19;
+pub const SAVE_STATE_VERSION: u32 = 20;
 
 /// A complete `unko-snes` snapshot.
 ///
@@ -150,6 +150,10 @@ pub struct SnesState {
     pub irq_assert_clock: u64,
     /// NMI edge waiting for an instruction boundary.
     pub nmi_line: bool,
+    /// ares `status.nmiHold`: remaining clocks before the NMI transition.
+    pub nmi_hold: u8,
+    /// Master clock at which the NMI hold started.
+    pub nmi_line_clock: u64,
     /// NMI edges delivered (debug).
     pub nmi_count: u64,
     /// Master clocks since reset (debug).
@@ -862,6 +866,8 @@ impl Snes {
             irq_line: self.irq_line,
             irq_assert_clock: self.irq_assert_clock,
             nmi_line: self.nmi_line,
+            nmi_hold: self.nmi_hold,
+            nmi_line_clock: self.nmi_line_clock,
             nmi_count: self.nmi_count,
             clock: self.clock,
         }
@@ -967,6 +973,8 @@ impl Snes {
         self.irq_line = state.irq_line;
         self.irq_assert_clock = state.irq_assert_clock;
         self.nmi_line = state.nmi_line;
+        self.nmi_hold = state.nmi_hold;
+        self.nmi_line_clock = state.nmi_line_clock;
         self.nmi_lock = false;
         self.nmi_count = state.nmi_count;
         self.clock = state.clock;
@@ -2526,31 +2534,6 @@ impl Snes {
         // against the assertion instant instead of feeding the live level.
         let irq = self.irq_line && self.irq_assert_clock <= self.clock.saturating_sub(6);
         self.cpu.set_irq(irq || gsu_irq || cx4_irq || sa1_irq);
-        // ares raises `nmiLine` at the vblank edge, holds `/NMI` for four
-        // clocks, and only then sets `nmiTransition`; `apply_interrupts` runs
-        // at the instruction boundary, so the edge that the PPU loop armed is
-        // taken here as soon as the hold has elapsed (no extra phase delay).
-        if self.nmi_line && !self.nmi_lock {
-            self.nmi_line = false;
-            self.cpu.trigger_nmi();
-            if std::env::var_os("NMI_LOG").is_some() {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/opencode/nmi.log")
-                {
-                    let _ = writeln!(
-                        f,
-                        "{} line={} dot={} r4210={:02X}",
-                        self.clock,
-                        self.ppu.line(),
-                        self.ppu.dot(),
-                        u8::from(self.nmi_flag) << 7
-                    );
-                }
-            }
-        }
     }
 
     /// Perform one bus request yielded by the resumable S-CPU.
@@ -2578,6 +2561,9 @@ impl Snes {
                 BusResponse::None
             }
             BusRequest::Advance { clocks } => BusResponse::Clocks(CpuBus::advance(self, clocks)),
+            BusRequest::TakeNmiTransition => {
+                BusResponse::Byte(u8::from(CpuBus::take_nmi_transition(self)))
+            }
         }
     }
 
@@ -2760,6 +2746,39 @@ impl Snes {
         let mut rem = i64::from(clocks);
         while rem >= 2 {
             rem -= 2;
+            let processed = clocks - u32::try_from(rem).unwrap_or(0);
+            let tick_clock = self.clock - u64::try_from(rem).unwrap_or(0);
+            // ares `nmiPoll` polls every four clocks at hcounter & 2; the
+            // vblank edge sets `nmiHold` at hcounter 2 and lowers it at the
+            // next poll hcounter 6, six clocks into the scanline.
+            if self.nmi_hold > 0 && tick_clock.saturating_sub(self.nmi_line_clock) >= 6 {
+                self.nmi_hold = 0;
+                if self.nmi_enable {
+                    self.nmi_line = true;
+                    self.nmi_count += 1;
+                }
+            }
+            let counter_now = counter_before + u64::from(processed);
+            if counter_now & 127 == 0 {
+                // ares `CPU::step`: `joypadEdge()` runs on every counter.cpu
+                // multiple of 128, after the 2-clock tick, and starts a new
+                // sequence only at vcounter == vdisp, counter.cpu multiple of
+                // 256, and hcounter 130..384.
+                let (hc_now, line_now) = if wrapped && processed >= line_len - hc_before {
+                    (hc_before + processed - line_len, self.ppu_hcounter_line)
+                } else {
+                    (hc_before + processed, counter_line_before)
+                };
+                if line_now == self.ppu.vdisp()
+                    && counter_now & 255 == 0
+                    && (130..=384).contains(&hc_now)
+                {
+                    self.auto_poll_started = true;
+                    self.io.begin_auto_poll();
+                } else {
+                    self.io.auto_poll_edge();
+                }
+            }
             phase += 2;
             if phase < 4 {
                 continue;
@@ -2791,7 +2810,7 @@ impl Snes {
                 }
                 self.nmi_flag = true;
                 self.nmi_line_clock = self.clock - u64::try_from(rem).unwrap_or(0);
-                self.nmi_hold = 4;
+                self.nmi_hold = 6;
             }
             // ares compares `vcounter(10)`/`hcounter(10)`: both counters are
             // sampled ten clocks in the past (the interrupt pipeline delay).
@@ -2811,12 +2830,6 @@ impl Snes {
             };
             let poll_clock = self.clock - u64::try_from(rem).unwrap_or(0);
             self.update_irq_line(delayed_line, u32::from(pre_dot) * 4 + 2, poll_clock);
-            if pre_dot == 64 && self.ppu.line() == 225 && !self.auto_poll_started {
-                // ares `CPU::joypadEdge` starts the sequence on line 225 at
-                // hcounter 130-384, not at the start of the line.
-                self.auto_poll_started = true;
-                self.io.begin_auto_poll();
-            }
             // ares `CPU::step`: HDMA triggers at hcounter 1104 (dot 276) of
             // every visible line, so its register writes land before the next
             // line is rendered but after the current line's CPU work.
@@ -2967,7 +2980,7 @@ impl Snes {
                 crate::cx4::DEBUG_CPU_LEAD.store(lead as i64, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        self.io.step(clocks);
+        self.io.step_math(clocks);
         let dot_now = self.ppu.dot();
         let line_now = self.ppu.line();
         let delayed_line = if dot_now <= 1 {
@@ -2988,16 +3001,6 @@ impl Snes {
             self.nmi_flag = false;
         }
         self.was_vblank = vblank;
-        // ares `nmiPoll`: the four-clock `/NMI` hold started at the rise in
-        // the PPU loop. Once it has elapsed the interrupt edge is available;
-        // `$4200` bit 7 still gates whether it is actually taken.
-        if self.nmi_hold > 0 && self.clock.saturating_sub(self.nmi_line_clock) >= 4 {
-            self.nmi_hold = 0;
-            if self.nmi_enable {
-                self.nmi_line = true;
-                self.nmi_count += 1;
-            }
-        }
     }
 
     /// Run until `max_cycles` master clocks have elapsed, the CPU stops, or an
@@ -3426,6 +3429,32 @@ impl CpuBus for Snes {
 
     fn advance(&mut self, clocks: u32) -> u32 {
         self.advance_peripherals(clocks)
+    }
+
+    fn take_nmi_transition(&mut self) -> bool {
+        if self.nmi_line && !self.nmi_lock {
+            self.nmi_line = false;
+            if std::env::var_os("NMI_LOG").is_some() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/opencode/nmi.log")
+                {
+                    let _ = writeln!(
+                        f,
+                        "{} line={} dot={} r4210={:02X}",
+                        self.clock,
+                        self.ppu.line(),
+                        self.ppu.dot(),
+                        u8::from(self.nmi_flag) << 7
+                    );
+                }
+            }
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -6120,6 +6149,38 @@ mod tests {
     }
 
     #[test]
+    fn joypad_auto_poll_starts_on_the_ares_counter_edge() {
+        // ares `CPU::joypadEdge` runs on every `counter.cpu & 127 == 0` tick
+        // and starts the sequence only at `vcounter == vdisp`, `counter.cpu &
+        // 255 == 0`, and `hcounter` in 130..384. Start the counter at phase 128
+        // so the first 256 boundary lands at hcounter 128 (outside the window)
+        // and the next at hcounter 384 (inside it). The old fixed pre-dot 64
+        // rule started much earlier, at hcounter ~256.
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.reset();
+        system.io.write(0x4200, 0x01);
+        system.ppu.set_test_position(225, 0);
+        system.ppu_hcounter_line = 225;
+        system.ppu_hcounter = 0;
+        system.counter_cpu = 128;
+        system.auto_poll_started = false;
+        system.clock = 0;
+        let mut start = None;
+        for _ in 0..300 {
+            system.advance_peripherals(2);
+            if start.is_none() && system.io.auto_poll_busy() {
+                start = Some((
+                    system.counter_cpu,
+                    system.ppu_hcounter_line,
+                    system.ppu_hcounter,
+                ));
+                break;
+            }
+        }
+        assert_eq!(start, Some((512, 225, 384)));
+    }
+
+    #[test]
     fn refresh_position_uses_cpu_phase_at_the_line_wrap_event() {
         // ares `CPU::scanline()` arms `dramRefreshPosition` from
         // `counter.cpu & 7` at the hcounter-0 wrap, which can happen partway
@@ -6836,17 +6897,17 @@ mod tests {
         assert!(header.has_battery());
     }
 
-    /// ares' NMI window, driven one two-clock slice at a time so the four-clock
-    /// hold is observable rather than swallowed by a longer bus access.
+    /// ares' NMI window, driven one two-clock slice at a time so the poll
+    /// cadence is observable rather than swallowed by a longer bus access.
     ///
-    /// ares `nmiPoll` sets the `$4210` latch (`nmiLine`) on the vblank edge and
-    /// arms `nmiHold` for four cycles; `nmiTransition` follows at the end of
-    /// that hold, and `rdnmi` only clears the latch once `nmiHold` is low.
+    /// ares `nmiPoll` runs on every `hcounter & 2` tick: the vblank edge sets
+    /// `nmiHold` at hcounter 2 and lowers it at hcounter 6, so `nmiTransition`
+    /// is asserted six clocks into the scanline. `rdnmi` only clears the latch
+    /// once `nmiHold` is low.
     #[test]
     fn nmi_hold_window_matches_ares_timing() {
-        use crate::cpu::CpuBus;
-
-        let mut system = Snes::new(cartridge(&[0x4C, 0x00, 0x80]));
+        let mut system = Snes::new(cartridge(&[0xEA; 64]));
+        system.reset();
         // Enable NMI directly; a `$4200` write also arms `nmi_lock`, which is
         // not what this test is about.
         system.nmi_enable = true;
@@ -6867,29 +6928,123 @@ mod tests {
             0x80,
             "$4210.r7 must read 1 from the rise"
         );
-        // (c) A read inside the four-clock hold returns 1 and leaves the latch
-        // set; ares `rdnmi` clears it only once `nmiHold` is low.
+        // (c) A read inside the hold returns 1 and leaves the latch set; ares
+        // `rdnmi` clears it only once `nmiHold` is low.
         assert_eq!(
             system.read(0x00_4210, 0) & 0x80,
             0x80,
             "$4210.r7 must stay 1 for a second read inside the hold"
         );
 
-        // (b) The CPU NMI edge is asserted at the end of the four-clock hold,
-        // not 22 clocks later.
-        let mut pending_at = None;
+        // (b) The NMI transition is raised at hcounter 6, six clocks after
+        // the scanline boundary. It is latched into `nmi_pending` on the CPU's
+        // next bus access (ares `lastCycle`), not by the PPU advance itself.
+        let mut transition_at = None;
         while system.clock < rise + 8 {
             system.advance_peripherals(2);
-            system.apply_interrupts();
-            if system.cpu.nmi_pending {
-                pending_at = Some(system.clock);
+            if system.nmi_line {
+                transition_at = Some(system.clock);
                 break;
             }
         }
+        assert_eq!(transition_at, Some(rise + 6));
+        assert!(!system.cpu.nmi_pending);
+        assert_eq!(system.step(), 16, "NOP takes the idleIRQ bus-read cycle");
+        assert_eq!(system.cpu.pc, 0x8001, "the pending NMI follows the NOP");
+        assert!(system.cpu.nmi_pending);
+    }
+
+    #[test]
+    fn save_state_preserves_the_nmi_hold_window() {
+        let mut system = Snes::new(cartridge(&[0xEA; 64]));
+        system.reset();
+        system.nmi_enable = true;
+        let mut guard = 0u32;
+        while !system.nmi_flag {
+            system.advance_peripherals(2);
+            guard += 1;
+            assert!(guard < 200_000, "vblank NMI never latched");
+        }
+        let rise = system.clock;
+        assert!(system.nmi_hold > 0, "save must be inside the NMI hold");
+        let saved = system.save_state();
+
+        let mut restored = Snes::new(cartridge(&[0xEA; 64]));
+        restored.reset();
+        restored.load_state(&saved).expect("load state");
+        assert_eq!(restored.snapshot(), system.snapshot());
+        assert_eq!(restored.nmi_hold, system.nmi_hold);
+        assert_eq!(restored.nmi_line_clock, system.nmi_line_clock);
+
+        let mut system_transition = None;
+        let mut restored_transition = None;
+        while system.clock < rise + 10 {
+            system.advance_peripherals(2);
+            restored.advance_peripherals(2);
+            if system.nmi_line {
+                system_transition = Some(system.clock);
+            }
+            if restored.nmi_line {
+                restored_transition = Some(restored.clock);
+            }
+            if system_transition.is_some() && restored_transition.is_some() {
+                break;
+            }
+        }
+        assert_eq!(system_transition, Some(rise + 6));
+        assert_eq!(restored_transition, system_transition);
+    }
+
+    #[test]
+    fn sta_4200_lock_defers_nmi_rising_during_the_instruction() {
+        // STA $4200; NOP; NOP. NMI is already enabled and the vblank hold
+        // expires during the STA's opcode/operand fetch, so the NMI line is
+        // pending when the final write sets ares `irqLock`. The transition
+        // must be left unconsumed at that locked boundary, the NOP must execute,
+        // and only then is the NMI taken.
+        let mut system = Snes::new(cartridge(&[0x8D, 0x00, 0x42, 0xEA, 0xEA, 0xEA]));
+        system.reset();
+        while !system.ppu.in_vblank() {
+            system.advance_peripherals(2);
+        }
+        system.nmi_enable = true;
+        system.nmi_line = false;
+        system.cpu.nmi_pending = false;
+        system.nmi_lock = false;
+        system.nmi_hold = 1;
+        system.nmi_line_clock = system.clock.saturating_sub(4);
+        assert_eq!(system.cpu.pc, 0x8000);
+
+        system.step(); // STA $4200
+        assert_eq!(system.cpu.pc, 0x8003);
+        assert!(system.nmi_line, "the NMI transition must stay pending");
+        assert!(system.nmi_lock, "the $4200 write must set irqLock");
         assert!(
-            pending_at.is_some(),
-            "CPU NMI must assert within the hold window (rise={rise}, now={})",
-            system.clock
+            !system.cpu.nmi_pending,
+            "the locked boundary must not consume it"
         );
+
+        system.step(); // NOP
+        assert_eq!(system.cpu.pc, 0x8004);
+        assert!(system.cpu.nmi_pending, "the NOP executes before the NMI");
+
+        system.step(); // NMI service
+        assert_ne!(system.cpu.pc, 0x8005);
+    }
+
+    #[test]
+    fn nmi_edge_latches_on_the_cpu_last_cycle_not_the_boundary() {
+        // ares `lastCycle` tests the NMI transition before an instruction's
+        // final cycle. A transition already waiting at the opcode fetch makes
+        // `idleIRQ` choose the bus-read cycle (8 clocks) instead of an internal
+        // idle (6), while the NMI itself is taken at the next boundary.
+        let mut system = Snes::new(cartridge(&[0xEA; 64]));
+        system.reset();
+        system.cpu.nmi_pending = false;
+        system.nmi_line = true;
+        system.nmi_lock = false;
+        assert_eq!(system.step(), 16);
+        assert_eq!(system.cpu.pc, 0x8001);
+        assert!(system.cpu.nmi_pending);
     }
 }

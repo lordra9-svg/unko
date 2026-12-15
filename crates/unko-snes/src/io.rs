@@ -263,6 +263,7 @@ impl CpuIo {
             return;
         }
         self.auto_counter = 0;
+        self.joy_clock_remainder = 0;
         self.auto_joy1 = 0;
         self.auto_joy2 = 0;
         self.auto_joy3 = 0;
@@ -271,14 +272,24 @@ impl CpuIo {
         self.auto_serial2 = self.joypad2;
     }
 
-    /// Advance the auto-poll and math counters by `clocks` master clocks.
-    pub fn step(&mut self, clocks: u32) {
+    /// Advance the hardware multiply/divide unit by `clocks` master clocks.
+    pub fn step_math(&mut self, clocks: u32) {
         self.math_clock_remainder += clocks;
         let cycles = self.math_clock_remainder / 6;
         self.math_clock_remainder %= 6;
         for _ in 0..cycles {
             self.math.step();
         }
+    }
+
+    /// Advance the auto-poll and math counters by `clocks` master clocks.
+    ///
+    /// The SNES system drives the auto-poll with `auto_poll_edge` on the exact
+    /// 128-clock CPU counter edges (`counter_cpu & 127 == 0`) and calls
+    /// `step_math` for the multiply/divide unit. This combined helper remains
+    /// for standalone `CpuIo` callers and unit tests.
+    pub fn step(&mut self, clocks: u32) {
+        self.step_math(clocks);
         if self.auto_counter >= 33 {
             self.joy_clock_remainder = 0;
             return;
@@ -290,24 +301,35 @@ impl CpuIo {
         let ticks = self.joy_clock_remainder / 128;
         self.joy_clock_remainder %= 128;
         for _ in 0..ticks {
-            self.auto_counter = self.auto_counter.saturating_add(1);
-            if self.auto_counter >= 33 {
-                return;
-            }
-            // Bits are shifted in from counter 2 onward, one per two ticks.
-            if self.auto_counter >= 2 && self.auto_counter & 1 == 0 {
-                self.auto_joy1 = (self.auto_joy1 << 1) | ((self.auto_serial1 >> 15) & 1);
-                self.auto_joy2 = (self.auto_joy2 << 1) | ((self.auto_serial2 >> 15) & 1);
-                self.auto_joy3 = (self.auto_joy3 << 1) | 1;
-                self.auto_joy4 = (self.auto_joy4 << 1) | 1;
-                // While $4016 bit 0 is held the ports reload their shift
-                // registers instead of shifting, so an auto-read taken across
-                // the strobe returns the same bit in every position
-                // (AccuracySNES F1.11).
-                if !self.latched {
-                    self.auto_serial1 <<= 1;
-                    self.auto_serial2 <<= 1;
-                }
+            self.auto_poll_edge();
+        }
+    }
+
+    /// One ares `CPU::joypadEdge` tick, called when `counter.cpu & 127 == 0`.
+    ///
+    /// Starting a new sequence is decided by the caller from the CPU counter
+    /// and PPU position; this drains an already-started poll.
+    pub fn auto_poll_edge(&mut self) {
+        if self.auto_counter >= 33 {
+            return;
+        }
+        self.auto_counter = self.auto_counter.saturating_add(1);
+        if self.auto_counter >= 33 {
+            return;
+        }
+        // Bits are shifted in from counter 2 onward, one per two ticks.
+        if self.auto_counter >= 2 && self.auto_counter & 1 == 0 {
+            self.auto_joy1 = (self.auto_joy1 << 1) | ((self.auto_serial1 >> 15) & 1);
+            self.auto_joy2 = (self.auto_joy2 << 1) | ((self.auto_serial2 >> 15) & 1);
+            self.auto_joy3 = (self.auto_joy3 << 1) | 1;
+            self.auto_joy4 = (self.auto_joy4 << 1) | 1;
+            // While $4016 bit 0 is held the ports reload their shift
+            // registers instead of shifting, so an auto-read taken across
+            // the strobe returns the same bit in every position
+            // (AccuracySNES F1.11).
+            if !self.latched {
+                self.auto_serial1 <<= 1;
+                self.auto_serial2 <<= 1;
             }
         }
     }

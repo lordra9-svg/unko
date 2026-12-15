@@ -68,6 +68,13 @@ pub trait CpuBus {
     /// an instruction is suspended mid-step (for example when a general-purpose
     /// DMA parks at a frame boundary). Ordinary buses can ignore it.
     fn note_cpu(&mut self, _cpu: &Cpu) {}
+
+    /// ares `lastCycle()`: take a pending NMI transition at an instruction's
+    /// last-cycle interrupt test. This is observed before `idleIRQ()` chooses
+    /// between an internal idle cycle and a bus read.
+    fn take_nmi_transition(&mut self) -> bool {
+        false
+    }
 }
 
 /// Processor status flags.
@@ -263,10 +270,12 @@ impl Cpu {
             // WAI wakes on either interrupt line even when IRQ is masked; the
             // masked IRQ is not serviced, but execution resumes.
             if !(self.nmi_pending || self.irq_line) {
+                self.last_cycle(bus);
                 self.idle(bus);
                 return (self.cycles - start) as u32;
             }
             self.wai = false;
+            self.last_cycle(bus);
             self.idle(bus);
             return (self.cycles - start) as u32;
         }
@@ -386,7 +395,18 @@ impl Cpu {
         bus.idle();
     }
 
+    /// ares `WDC65816::lastCycle()`: test a pending NMI transition at the
+    /// instruction's last-cycle point. Read/idle instructions test before
+    /// their final access; writes test after the final write so a `$4200`
+    /// write's `irq_lock` can defer an edge raised during that instruction.
+    fn last_cycle(&mut self, bus: &mut impl CpuBus) {
+        if bus.take_nmi_transition() {
+            self.nmi_pending = true;
+        }
+    }
+
     fn idle_irq(&mut self, bus: &mut impl CpuBus) {
+        self.last_cycle(bus);
         if self.interrupt_pending() {
             let address = self.pc_address();
             self.read(bus, address);
@@ -468,12 +488,26 @@ impl Cpu {
         u16::from_le_bytes([low, high])
     }
 
+    fn read_direct16_last(&mut self, bus: &mut impl CpuBus, base: u16) -> u16 {
+        let low = self.read_direct(bus, base);
+        self.last_cycle(bus);
+        let high = self.read_direct(bus, base.wrapping_add(1));
+        u16::from_le_bytes([low, high])
+    }
+
     fn read_bank(&mut self, bus: &mut impl CpuBus, offset: u16) -> u8 {
         self.read(bus, ((self.dbr as u32) << 16) | offset as u32)
     }
 
     fn read_bank16(&mut self, bus: &mut impl CpuBus, offset: u16) -> u16 {
         let low = self.read_bank(bus, offset);
+        let high = self.read_bank(bus, offset.wrapping_add(1));
+        u16::from_le_bytes([low, high])
+    }
+
+    fn read_bank16_last(&mut self, bus: &mut impl CpuBus, offset: u16) -> u16 {
+        let low = self.read_bank(bus, offset);
+        self.last_cycle(bus);
         let high = self.read_bank(bus, offset.wrapping_add(1));
         u16::from_le_bytes([low, high])
     }
@@ -493,8 +527,9 @@ impl Cpu {
             & 0x00FF_FFFF
     }
 
-    fn read_indexed16(&mut self, bus: &mut impl CpuBus, address: u32) -> u16 {
+    fn read_indexed16_last(&mut self, bus: &mut impl CpuBus, address: u32) -> u16 {
         let low = self.read(bus, address);
+        self.last_cycle(bus);
         let high = self.read(bus, address.wrapping_add(1) & 0x00FF_FFFF);
         u16::from_le_bytes([low, high])
     }
@@ -504,6 +539,12 @@ impl Cpu {
 
     fn read_stack16(&mut self, bus: &mut impl CpuBus, offset: u16) -> u16 {
         let low = self.read_stack(bus, offset);
+        let high = self.read_stack(bus, offset.wrapping_add(1));
+        u16::from_le_bytes([low, high])
+    }
+    fn read_stack16_last(&mut self, bus: &mut impl CpuBus, offset: u16) -> u16 {
+        let low = self.read_stack(bus, offset);
+        self.last_cycle(bus);
         let high = self.read_stack(bus, offset.wrapping_add(1));
         u16::from_le_bytes([low, high])
     }
@@ -591,6 +632,7 @@ impl Cpu {
         self.flags.irq_disable = true;
         self.flags.decimal = false;
         let low = self.read(bus, vector as u32);
+        self.last_cycle(bus);
         let high = self.read(bus, vector as u32 + 1);
         self.pc = u16::from_le_bytes([low, high]);
         self.pbr = 0;
@@ -959,10 +1001,12 @@ impl Cpu {
         let eight = self.flags.mem_8;
         let value = match mode {
             Mode::Immediate => {
-                let low = self.fetch(bus);
                 if eight {
-                    u16::from(low)
+                    self.last_cycle(bus);
+                    u16::from(self.fetch(bus))
                 } else {
+                    let low = self.fetch(bus);
+                    self.last_cycle(bus);
                     let high = self.fetch(bus);
                     u16::from_le_bytes([low, high])
                 }
@@ -971,9 +1015,10 @@ impl Cpu {
                 let base = self.fetch(bus);
                 self.idle2(bus);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_direct(bus, u16::from(base)))
                 } else {
-                    self.read_direct16(bus, u16::from(base))
+                    self.read_direct16_last(bus, u16::from(base))
                 }
             }
             Mode::DirectX | Mode::DirectY => {
@@ -986,18 +1031,20 @@ impl Cpu {
                 self.idle2(bus);
                 self.idle(bus);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_direct(bus, u16::from(base).wrapping_add(index)))
                 } else {
                     let offset = u16::from(base).wrapping_add(index);
-                    self.read_direct16(bus, offset)
+                    self.read_direct16_last(bus, offset)
                 }
             }
             Mode::Bank => {
                 let base = self.fetch16(bus);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_bank(bus, base))
                 } else {
-                    self.read_bank16(bus, base)
+                    self.read_bank16_last(bus, base)
                 }
             }
             Mode::BankX | Mode::BankY => {
@@ -1006,17 +1053,20 @@ impl Cpu {
                 self.idle4(bus, base, base.wrapping_add(index));
                 let address = self.bank_indexed(base, index);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read(bus, address))
                 } else {
-                    self.read_indexed16(bus, address)
+                    self.read_indexed16_last(bus, address)
                 }
             }
             Mode::Long => {
                 let address = self.fetch24(bus);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read(bus, address))
                 } else {
                     let low = self.read(bus, address);
+                    self.last_cycle(bus);
                     let high = self.read(bus, address.wrapping_add(1));
                     u16::from_le_bytes([low, high])
                 }
@@ -1024,9 +1074,11 @@ impl Cpu {
             Mode::LongX => {
                 let address = self.fetch24(bus).wrapping_add(self.x as u32);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read(bus, address))
                 } else {
                     let low = self.read(bus, address);
+                    self.last_cycle(bus);
                     let high = self.read(bus, address.wrapping_add(1));
                     u16::from_le_bytes([low, high])
                 }
@@ -1036,9 +1088,10 @@ impl Cpu {
                 self.idle2(bus);
                 let pointer = self.read_direct16(bus, u16::from(base));
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_bank(bus, pointer))
                 } else {
-                    self.read_bank16(bus, pointer)
+                    self.read_bank16_last(bus, pointer)
                 }
             }
             Mode::IndexedIndirect => {
@@ -1049,9 +1102,10 @@ impl Cpu {
                 let high = self.read_direct_x(bus, base, self.x, 1);
                 let pointer = u16::from_le_bytes([low, high]);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_bank(bus, pointer))
                 } else {
-                    self.read_bank16(bus, pointer)
+                    self.read_bank16_last(bus, pointer)
                 }
             }
             Mode::IndirectIndexed => {
@@ -1061,9 +1115,10 @@ impl Cpu {
                 self.idle4(bus, pointer, pointer.wrapping_add(self.y));
                 let address = self.bank_indexed(pointer, self.y);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read(bus, address))
                 } else {
-                    self.read_indexed16(bus, address)
+                    self.read_indexed16_last(bus, address)
                 }
             }
             Mode::IndirectLong | Mode::IndirectLongY => {
@@ -1077,9 +1132,11 @@ impl Cpu {
                     address = address.wrapping_add(self.y as u32);
                 }
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read(bus, address))
                 } else {
                     let low = self.read(bus, address);
+                    self.last_cycle(bus);
                     let high = self.read(bus, address.wrapping_add(1));
                     u16::from_le_bytes([low, high])
                 }
@@ -1088,9 +1145,10 @@ impl Cpu {
                 let base = u16::from(self.fetch(bus));
                 self.idle(bus);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_stack(bus, base))
                 } else {
-                    self.read_stack16(bus, base)
+                    self.read_stack16_last(bus, base)
                 }
             }
             Mode::IndirectStackY => {
@@ -1100,9 +1158,10 @@ impl Cpu {
                 self.idle(bus);
                 let address = self.bank_indexed(pointer, self.y);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read(bus, address))
                 } else {
-                    self.read_indexed16(bus, address)
+                    self.read_indexed16_last(bus, address)
                 }
             }
             Mode::Implied => unreachable!("implied read"),
@@ -1118,10 +1177,12 @@ impl Cpu {
         let eight = self.flags.index_8;
         let value = match mode {
             Mode::Immediate => {
-                let low = self.fetch(bus);
                 if eight {
-                    u16::from(low)
+                    self.last_cycle(bus);
+                    u16::from(self.fetch(bus))
                 } else {
+                    let low = self.fetch(bus);
+                    self.last_cycle(bus);
                     let high = self.fetch(bus);
                     u16::from_le_bytes([low, high])
                 }
@@ -1130,9 +1191,10 @@ impl Cpu {
                 let base = self.fetch(bus);
                 self.idle2(bus);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_direct(bus, u16::from(base)))
                 } else {
-                    self.read_direct16(bus, u16::from(base))
+                    self.read_direct16_last(bus, u16::from(base))
                 }
             }
             Mode::DirectX | Mode::DirectY => {
@@ -1146,17 +1208,19 @@ impl Cpu {
                 self.idle(bus);
                 let offset = u16::from(base).wrapping_add(index);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_direct(bus, offset))
                 } else {
-                    self.read_direct16(bus, offset)
+                    self.read_direct16_last(bus, offset)
                 }
             }
             Mode::Bank => {
                 let base = self.fetch16(bus);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read_bank(bus, base))
                 } else {
-                    self.read_bank16(bus, base)
+                    self.read_bank16_last(bus, base)
                 }
             }
             Mode::BankX | Mode::BankY => {
@@ -1165,9 +1229,10 @@ impl Cpu {
                 self.idle4(bus, base, base.wrapping_add(index));
                 let address = self.bank_indexed(base, index);
                 if eight {
+                    self.last_cycle(bus);
                     u16::from(self.read(bus, address))
                 } else {
-                    self.read_indexed16(bus, address)
+                    self.read_indexed16_last(bus, address)
                 }
             }
             _ => unreachable!("invalid index addressing mode"),
@@ -1200,6 +1265,7 @@ impl Cpu {
                 if !eight {
                     self.write_direct(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::DirectX | Mode::DirectY => {
                 let base = u16::from(self.fetch(bus));
@@ -1215,6 +1281,7 @@ impl Cpu {
                 if !eight {
                     self.write_direct(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::Bank => {
                 let base = self.fetch16(bus);
@@ -1222,6 +1289,7 @@ impl Cpu {
                 if !eight {
                     self.write_bank(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::BankX | Mode::BankY => {
                 let base = self.fetch16(bus);
@@ -1236,6 +1304,7 @@ impl Cpu {
                         (value >> 8) as u8,
                     );
                 }
+                self.last_cycle(bus);
             }
             Mode::Long | Mode::LongX => {
                 let mut address = self.fetch24(bus);
@@ -1246,6 +1315,7 @@ impl Cpu {
                 if !eight {
                     self.write(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::Indirect => {
                 let base = u16::from(self.fetch(bus));
@@ -1255,6 +1325,7 @@ impl Cpu {
                 if !eight {
                     self.write_bank(bus, pointer.wrapping_add(1), (value >> 8) as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::IndexedIndirect => {
                 let base = u16::from(self.fetch(bus));
@@ -1267,6 +1338,7 @@ impl Cpu {
                 if !eight {
                     self.write_bank(bus, pointer.wrapping_add(1), (value >> 8) as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::IndirectIndexed => {
                 let base = u16::from(self.fetch(bus));
@@ -1282,6 +1354,7 @@ impl Cpu {
                         (value >> 8) as u8,
                     );
                 }
+                self.last_cycle(bus);
             }
             Mode::IndirectLong | Mode::IndirectLongY => {
                 let base = u16::from(self.fetch(bus));
@@ -1297,6 +1370,7 @@ impl Cpu {
                 if !eight {
                     self.write(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::Stack => {
                 let base = u16::from(self.fetch(bus));
@@ -1305,6 +1379,7 @@ impl Cpu {
                 if !eight {
                     self.write_stack(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::IndirectStackY => {
                 let base = u16::from(self.fetch(bus));
@@ -1320,6 +1395,7 @@ impl Cpu {
                         (value >> 8) as u8,
                     );
                 }
+                self.last_cycle(bus);
             }
             Mode::Immediate => unreachable!("immediate write"),
             Mode::Implied => unreachable!("implied write"),
@@ -1358,6 +1434,7 @@ impl Cpu {
                     self.write_direct(bus, base.wrapping_add(1), (result >> 8) as u8);
                     self.write_direct(bus, base, result as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::DirectX => {
                 let base = u16::from(self.fetch(bus));
@@ -1376,6 +1453,7 @@ impl Cpu {
                     self.write_direct(bus, address.wrapping_add(1), (result >> 8) as u8);
                     self.write_direct(bus, address, result as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::Bank => {
                 let base = self.fetch16(bus);
@@ -1391,6 +1469,7 @@ impl Cpu {
                     self.write_bank(bus, base.wrapping_add(1), (result >> 8) as u8);
                     self.write_bank(bus, base, result as u8);
                 }
+                self.last_cycle(bus);
             }
             Mode::BankX => {
                 let base = self.fetch16(bus);
@@ -1408,6 +1487,7 @@ impl Cpu {
                     self.write_bank(bus, address.wrapping_add(1), (result >> 8) as u8);
                     self.write_bank(bus, address, result as u8);
                 }
+                self.last_cycle(bus);
             }
             _ => unreachable!("invalid modify addressing mode"),
         }
@@ -1415,21 +1495,27 @@ impl Cpu {
 
     fn bit_immediate(&mut self, bus: &mut impl CpuBus) {
         if self.flags.mem_8 {
+            self.last_cycle(bus);
             let value = self.fetch(bus);
             self.flags.zero = self.a8() & value == 0;
         } else {
-            let value = self.fetch16(bus);
+            let low = self.fetch(bus);
+            self.last_cycle(bus);
+            let high = self.fetch(bus);
+            let value = u16::from_le_bytes([low, high]);
             self.flags.zero = self.a & value == 0;
         }
     }
 
     fn branch(&mut self, bus: &mut impl CpuBus, take: bool) {
         if !take {
+            self.last_cycle(bus);
             self.fetch(bus);
         } else {
             let offset = self.fetch(bus) as i8;
             let target = self.pc.wrapping_add(offset as u16);
             self.idle6(bus, target);
+            self.last_cycle(bus);
             self.idle(bus);
             self.pc = target;
         }
@@ -1437,17 +1523,24 @@ impl Cpu {
 
     fn branch_long(&mut self, bus: &mut impl CpuBus) {
         let offset = self.fetch16(bus) as i16;
+        self.last_cycle(bus);
         self.idle(bus);
         self.pc = self.pc.wrapping_add(offset as u16);
     }
 
     fn jump_short(&mut self, bus: &mut impl CpuBus) {
-        let target = self.fetch16(bus);
-        self.pc = target;
+        let low = self.fetch(bus);
+        self.last_cycle(bus);
+        let high = self.fetch(bus);
+        self.pc = u16::from_le_bytes([low, high]);
     }
 
     fn jump_long(&mut self, bus: &mut impl CpuBus) {
-        let target = self.fetch24(bus);
+        let low = self.fetch(bus) as u32;
+        let high = self.fetch(bus) as u32;
+        self.last_cycle(bus);
+        let bank = self.fetch(bus) as u32;
+        let target = (bank << 16) | (high << 8) | low;
         self.pc = (target & 0xFFFF) as u16;
         self.pbr = (target >> 16) as u8;
     }
@@ -1455,6 +1548,7 @@ impl Cpu {
     fn jump_indirect(&mut self, bus: &mut impl CpuBus) {
         let pointer = self.fetch16(bus);
         let low = self.read(bus, pointer as u32);
+        self.last_cycle(bus);
         let high = self.read(bus, u32::from(pointer.wrapping_add(1)));
         self.pc = u16::from_le_bytes([low, high]);
     }
@@ -1464,6 +1558,7 @@ impl Cpu {
         self.idle(bus);
         let address = pointer.wrapping_add(self.x);
         let low = self.read(bus, self.pc_address().wrapping_replace_bank(address));
+        self.last_cycle(bus);
         let high = self.read(
             bus,
             self.pc_address()
@@ -1476,6 +1571,7 @@ impl Cpu {
         let pointer = self.fetch16(bus);
         let low = self.read(bus, pointer as u32);
         let high = self.read(bus, u32::from(pointer.wrapping_add(1)));
+        self.last_cycle(bus);
         let bank = self.read(bus, u32::from(pointer.wrapping_add(2)));
         self.pc = u16::from_le_bytes([low, high]);
         self.pbr = bank;
@@ -1486,6 +1582,7 @@ impl Cpu {
         self.idle(bus);
         self.pc = self.pc.wrapping_sub(1);
         self.push(bus, (self.pc >> 8) as u8);
+        self.last_cycle(bus);
         self.push(bus, self.pc as u8);
         self.pc = target;
     }
@@ -1498,6 +1595,7 @@ impl Cpu {
         let bank = self.fetch(bus);
         self.pc = self.pc.wrapping_sub(1);
         self.push_n(bus, (self.pc >> 8) as u8);
+        self.last_cycle(bus);
         self.push_n(bus, self.pc as u8);
         self.pc = u16::from_le_bytes([low, high]);
         self.pbr = bank;
@@ -1514,6 +1612,7 @@ impl Cpu {
         self.idle(bus);
         let pointer = u16::from_le_bytes([low, high]).wrapping_add(self.x);
         let low = self.read(bus, self.pc_address().wrapping_replace_bank(pointer));
+        self.last_cycle(bus);
         let high = self.read(
             bus,
             self.pc_address()
@@ -1532,11 +1631,13 @@ impl Cpu {
         self.set_p(p);
         let low = self.pull(bus);
         if self.emulation {
+            self.last_cycle(bus);
             let high = self.pull(bus);
             self.pc = u16::from_le_bytes([low, high]);
             self.pbr = 0;
         } else {
             let high = self.pull(bus);
+            self.last_cycle(bus);
             let bank = self.pull(bus);
             self.pc = u16::from_le_bytes([low, high]);
             self.pbr = bank;
@@ -1548,6 +1649,7 @@ impl Cpu {
         self.idle(bus);
         let low = self.pull(bus);
         let high = self.pull(bus);
+        self.last_cycle(bus);
         self.idle(bus);
         self.pc = u16::from_le_bytes([low, high]).wrapping_add(1);
     }
@@ -1557,6 +1659,7 @@ impl Cpu {
         self.idle(bus);
         let low = self.pull_n(bus);
         let high = self.pull_n(bus);
+        self.last_cycle(bus);
         let bank = self.pull_n(bus);
         self.pc = u16::from_le_bytes([low, high]).wrapping_add(1);
         self.pbr = bank;
@@ -1568,6 +1671,7 @@ impl Cpu {
     fn push_effective_address(&mut self, bus: &mut impl CpuBus) {
         let value = self.fetch16(bus);
         self.push_n(bus, (value >> 8) as u8);
+        self.last_cycle(bus);
         self.push_n(bus, value as u8);
         if self.emulation {
             self.s = 0x0100 | (self.s & 0x00FF);
@@ -1585,6 +1689,7 @@ impl Cpu {
         let high = self.read(bus, address.wrapping_add(1) as u32);
         let value = u16::from_le_bytes([low, high]);
         self.push_n(bus, (value >> 8) as u8);
+        self.last_cycle(bus);
         self.push_n(bus, value as u8);
         if self.emulation {
             self.s = 0x0100 | (self.s & 0x00FF);
@@ -1596,6 +1701,7 @@ impl Cpu {
         self.idle(bus);
         let value = self.pc.wrapping_add(offset as u16);
         self.push_n(bus, (value >> 8) as u8);
+        self.last_cycle(bus);
         self.push_n(bus, value as u8);
         if self.emulation {
             self.s = 0x0100 | (self.s & 0x00FF);
@@ -1604,18 +1710,21 @@ impl Cpu {
 
     fn push_byte(&mut self, bus: &mut impl CpuBus, value: u8) {
         self.idle(bus);
+        self.last_cycle(bus);
         self.push(bus, value);
     }
 
     fn push_word(&mut self, bus: &mut impl CpuBus, value: u16) {
         self.idle(bus);
         self.push(bus, (value >> 8) as u8);
+        self.last_cycle(bus);
         self.push(bus, value as u8);
     }
 
     fn pull_byte(&mut self, bus: &mut impl CpuBus) -> u8 {
         self.idle(bus);
         self.idle(bus);
+        self.last_cycle(bus);
         self.pull(bus)
     }
 
@@ -1623,12 +1732,14 @@ impl Cpu {
         self.idle(bus);
         self.idle(bus);
         let low = self.pull(bus);
+        self.last_cycle(bus);
         let high = self.pull(bus);
         u16::from_le_bytes([low, high])
     }
 
     fn exchange_ba(&mut self, bus: &mut impl CpuBus) {
         self.idle(bus);
+        self.last_cycle(bus);
         self.idle(bus);
         self.a = self.a.rotate_left(8);
         let low = self.a8();
@@ -1668,11 +1779,13 @@ impl Cpu {
     }
 
     fn reset_p(&mut self, bus: &mut impl CpuBus, mask: u8) {
+        self.last_cycle(bus);
         self.idle(bus);
         self.set_p(self.p() & !mask);
     }
 
     fn set_p_mask(&mut self, bus: &mut impl CpuBus, mask: u8) {
+        self.last_cycle(bus);
         self.idle(bus);
         self.set_p(self.p() | mask);
     }
@@ -1691,6 +1804,7 @@ impl Cpu {
             self.x = self.x.wrapping_add(adjust as u16);
             self.y = self.y.wrapping_add(adjust as u16);
         }
+        self.last_cycle(bus);
         self.idle(bus);
         let old_a = self.a;
         self.a = self.a.wrapping_sub(1);
