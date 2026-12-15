@@ -208,6 +208,12 @@ pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 /// Master clocks the 5A22 spends refreshing WRAM on every scanline
 /// (ares `CPU::step`: five stalls of 6 + 2 clocks).
 const DRAM_REFRESH_CLOCKS: u32 = 40;
+/// ares `CPU::hdmaPosition`: the scanline hcounter where HDMA runs.
+const HDMA_RUN_POSITION: u32 = 1104;
+/// `hdma_pending_line` markers for ares' HDMA setup mode (`hdmaMode == 0`)
+/// and the `dmaActive` stage that must be observed once before a transfer runs.
+const HDMA_PENDING_SETUP: u16 = 0x4000;
+const HDMA_PENDING_ARMED: u16 = 0x8000;
 
 /// Dot within a scanline at which a line's pixels are rendered.
 ///
@@ -1183,6 +1189,23 @@ impl Snes {
         self.nmi_count = 0;
         self.auto_poll_started = false;
         self.hdma_run_done = false;
+        self.cpu_stall = 0;
+        self.refresh_done = false;
+        self.refresh_position = 538;
+        self.counter_cpu = 0;
+        self.dma_extra_clocks = 0;
+        self.ppu_hcounter = 0;
+        self.ppu_hcounter_line = 0;
+        self.hdma_setup_position = 12;
+        self.hdma_setup_done = true;
+        self.refresh_pending = false;
+        self.hdma_pending_cost = 0;
+        self.hdma_pending_line = 0;
+        self.hdma_phase = 0;
+        self.irq_assert_clock = 0;
+        self.nmi_hold = 0;
+        self.nmi_line_clock = 0;
+        self.live_pc = 0;
         self.clock = 0;
         self.apu.debug.set_clock(0);
         let reset_cost = {
@@ -2530,7 +2553,7 @@ impl Snes {
             BusRequest::AccessCycles { address } => {
                 BusResponse::Clocks(self.access_cycles_inner(address))
             }
-            BusRequest::IdleEdge => BusResponse::None,
+            BusRequest::IdleEdge => BusResponse::Clocks(CpuBus::idle_edge(self)),
             BusRequest::IdleCycles => BusResponse::Clocks(CpuBus::idle_cycles(self)),
             BusRequest::Idle => {
                 CpuBus::idle(self);
@@ -2543,26 +2566,18 @@ impl Snes {
     /// Advance the APU, PPU, HDMA and IRQ comparators by `clocks` master
     /// clocks. NMI/IRQ edges are latched for the next instruction boundary.
     ///
-    /// Returns the extra master clocks the CPU must account for, which is
-    /// ares `CPU::step` tests the DRAM refresh at the **start** of the step:
-    /// a refresh point reached in the previous slice is paid here, before this
-    /// slice's clocks. Deferring it keeps the 40-clock stall inside the same
-    /// DMA byte/access in which ares charges it instead of at the end of the
-    /// preceding CPU access.
+    /// Returns the extra master clocks the CPU must account for. ares
+    /// `CPU::step` advances the CPU's own counters for the whole step first,
+    /// and only then tests `hcounter() >= dramRefreshPosition`; the 40-clock
+    /// refresh therefore lands inside the step/access that crossed the
+    /// position (before its data is sampled when the crossing is in the
+    /// pre-read slice).
     fn advance_peripherals(&mut self, clocks: u32) -> u32 {
-        // ares `CPU::step`: the refresh fires at the start of the first step
-        // whose hcounter has reached the line's refresh position, *including*
-        // a step inside a DMA. A crossing detected on the previous slice (or a
-        // multi-line slice) is carried in `refresh_pending`.
-        let due = !self.refresh_active
-            && !self.refresh_done
-            && self.ppu_hcounter >= self.refresh_position;
+        self.advance_peripherals_inner(clocks);
         let mut refresh = 0u32;
-        if due || self.refresh_pending {
-            if due {
-                self.refresh_done = true;
-            }
-            self.refresh_pending = false;
+        if !self.refresh_active && !self.refresh_done && self.ppu_hcounter >= self.refresh_position
+        {
+            self.refresh_done = true;
             self.refresh_active = true;
             // ares runs the refresh as five `step(6); step(2)` pairs, each of
             // which ends with `synchronize(smp, ppu)`. Advance in the same
@@ -2575,7 +2590,6 @@ impl Snes {
             self.refresh_active = false;
             refresh = DRAM_REFRESH_CLOCKS;
         }
-        self.advance_peripherals_inner(clocks);
         // The SPC7110's pending units stall the S-CPU for their latency
         // (20 clocks for a DCU transfer, 30/40 for multiply/divide).
         let spc7110 = if let Some(chip) = self.spc7110.as_mut() {
@@ -2683,6 +2697,7 @@ impl Snes {
         }
         let hc_before = self.ppu_hcounter;
         let counter_line_before = self.ppu_hcounter_line;
+        let counter_before = self.counter_cpu;
         let line_len = u32::from(self.ppu.line_dots()) * 4;
         self.clock += u64::from(clocks);
         // ares `counter.cpu` advances 2 clocks per `CPU::step` tick. Keep it
@@ -2789,7 +2804,7 @@ impl Snes {
             // line is rendered but after the current line's CPU work.
             if pre_dot == 275 && !self.ppu.in_vblank() && !self.hdma_run_done {
                 self.hdma_run_done = true;
-                self.hdma_pending_line = self.ppu.line();
+                let pending_line = self.ppu.line();
                 let mut bus = HdmaBus {
                     wram: &mut self.wram,
                     cart: &mut self.cart,
@@ -2806,7 +2821,11 @@ impl Snes {
                     snes_refresh: self.refresh_active,
                     wram_port: &mut self.wram_port,
                 };
-                self.hdma_pending_cost += self.dma.hdma_line(&mut bus);
+                let cost = self.dma.hdma_line(&mut bus);
+                if cost != 0 {
+                    self.hdma_pending_line = pending_line;
+                    self.hdma_pending_cost = cost;
+                }
             }
             if let Some(line) = self.ppu.take_line_event() {
                 cx4_scanline = true;
@@ -2844,22 +2863,13 @@ impl Snes {
             let hc_after = self.ppu_hcounter;
             if wrapped {
                 let next_zero = self.ppu_hcounter_line == 0;
-                // The refresh position can lie before the line wrap (only a
-                // synthetic multi-line advance crosses both); account for it
-                // before re-arming the new line.
-                let old_refresh = !self.refresh_done && hc_before <= self.refresh_position;
                 self.refresh_done = false;
-                // ares sets `dramRefreshPosition` **once per frame**, at
-                // `vcounter() == 0` (`CPU::scanline`): `530 + 8 - dmaCounter()`.
-                // Re-arming it on every scanline moved the 40-clock refresh to a
-                // different instruction each line, which is what made our S-CPU
-                // trace differ from ares by one +-40 stall per line.
-                if next_zero {
-                    self.refresh_position = 538 - (self.counter_cpu as u32 & 7);
-                }
-                if old_refresh {
-                    self.refresh_pending = true;
-                }
+                // ares `CPU::scanline()` runs on every hcounter-0 wrap and
+                // arms `dramRefreshPosition = 530 + 8 - dmaCounter()` there.
+                // The wrap can be partway through this slice, so use the
+                // counter phase at the event, not the end-of-slice phase.
+                let counter_at_event = counter_before + u64::from(line_len - hc_before);
+                self.refresh_position = 538 - (counter_at_event as u32 & 7);
                 self.hdma_run_done = false;
                 if next_zero {
                     self.auto_poll_started = false;
@@ -2890,7 +2900,11 @@ impl Snes {
                         snes_refresh: self.refresh_active,
                         wram_port: &mut self.wram_port,
                     };
-                    self.hdma_pending_cost += self.dma.hdma_setup(&mut bus);
+                    let cost = self.dma.hdma_setup(&mut bus);
+                    if cost != 0 {
+                        self.hdma_pending_line = HDMA_PENDING_SETUP;
+                        self.hdma_pending_cost = cost;
+                    }
                 }
             } else {
                 let hc_start = hc_before;
@@ -2917,7 +2931,11 @@ impl Snes {
                         snes_refresh: self.refresh_active,
                         wram_port: &mut self.wram_port,
                     };
-                    self.hdma_pending_cost += self.dma.hdma_setup(&mut bus);
+                    let cost = self.dma.hdma_setup(&mut bus);
+                    if cost != 0 {
+                        self.hdma_pending_line = HDMA_PENDING_SETUP;
+                        self.hdma_pending_cost = cost;
+                    }
                 }
             }
         }
@@ -3090,6 +3108,50 @@ impl Snes {
 }
 
 impl Snes {
+    /// ares `CPU::dmaEdge` HDMA arbitration: a pending request must be seen
+    /// once (setting `dmaActive`) after `hcounter` has moved past its trigger
+    /// position, and transfers on the following access edge.
+    fn take_hdma_pending(&mut self, wait: u32) -> u32 {
+        if self.hdma_pending_cost == 0 {
+            return 0;
+        }
+        let setup = self.hdma_pending_line & HDMA_PENDING_SETUP != 0;
+        let position = if setup {
+            self.hdma_setup_position
+        } else {
+            HDMA_RUN_POSITION
+        };
+        let age = self.ppu_hcounter.wrapping_sub(position);
+        if age == 0 {
+            return 0;
+        }
+        if self.hdma_pending_line & HDMA_PENDING_ARMED == 0 {
+            self.hdma_pending_line |= HDMA_PENDING_ARMED;
+            return 0;
+        }
+        self.hdma_pending_line &= !HDMA_PENDING_ARMED;
+        let pending = std::mem::take(&mut self.hdma_pending_cost);
+        // ares `CPU::dmaEdge`: align the DMA counter to the 8-clock grid,
+        // run the transfers, then round the steal up to this access's bus
+        // cycle (`status.clockCount`).
+        let dma_clock = (8 - (self.counter_cpu as u32 & 7)) + pending;
+        let wait = wait.max(1);
+        let mut cost = dma_clock + (wait - dma_clock % wait);
+        let calibrated = if self.smw_calibrated {
+            Some(&hdma_calibration::table(self.hdma_phase)[..])
+        } else {
+            hdma_table(self.hdma_phase)
+        };
+        if let Some(table) = calibrated {
+            let raw_line = self.hdma_pending_line & !(HDMA_PENDING_SETUP | HDMA_PENDING_ARMED);
+            let line = usize::from(raw_line).min(table.len() - 1);
+            let is_setup = setup || (pending == 32 && self.ppu.line() == 0 && self.ppu.dot() < 100);
+            cost = if is_setup { table[0] } else { table[line] };
+        }
+        self.hdma_pending_line = 0;
+        cost
+    }
+
     fn access_cycles_inner(&mut self, address: u32) -> u32 {
         if let Ok(path) = std::env::var("BUS_LOG") {
             use std::io::Write;
@@ -3116,27 +3178,7 @@ impl Snes {
         // both steal master clocks from the CPU (ares); the debt is paid on the
         // next access, which also advances the peripherals by the same amount.
         let mut stall = std::mem::take(&mut self.cpu_stall);
-        let pending = std::mem::take(&mut self.hdma_pending_cost);
-        if pending != 0 {
-            // ares `CPU::dmaEdge`: align the DMA counter to the 8-clock grid,
-            // run the transfers, then round the steal up to this access's bus
-            // cycle (`status.clockCount`). Without the rounding the CPU is a
-            // little early relative to HDMA on every line.
-            let dma_clock = (8 - (self.counter_cpu as u32 & 7)) + pending;
-            let wait = base.max(1);
-            let mut cost = dma_clock + (wait - dma_clock % wait);
-            let calibrated = if self.smw_calibrated {
-                Some(&hdma_calibration::table(self.hdma_phase)[..])
-            } else {
-                hdma_table(self.hdma_phase)
-            };
-            if let Some(table) = calibrated {
-                let line = usize::from(self.hdma_pending_line).min(table.len() - 1);
-                let setup = pending == 32 && self.ppu.line() == 0 && self.ppu.dot() < 100;
-                cost = if setup { table[0] } else { table[line] };
-            }
-            stall += cost;
-        }
+        stall += self.take_hdma_pending(base);
         base + stall
     }
 }
@@ -3149,8 +3191,14 @@ impl CpuBus for Snes {
         clocks
     }
 
-    fn idle_edge(&mut self) {
+    fn idle_edge(&mut self) -> u32 {
         self.dma_extra_clocks += self.dma_access_edge(6);
+        let hdma = self.take_hdma_pending(6);
+        if hdma == 0 {
+            return 0;
+        }
+        let extra = self.advance_peripherals(hdma);
+        hdma + extra
     }
 
     fn read(&mut self, address: u32, mdr: u8) -> u8 {
@@ -5993,17 +6041,120 @@ mod tests {
     fn dram_refresh_stalls_the_cpu_once_per_scanline() {
         // ares `CPU::step` refreshes WRAM once per scanline at the refresh
         // position as five 6+2 master-clock stalls, so the CPU loses 40 clocks
-        // per line while the rest of the machine keeps running. Without it the
-        // CPU executes ~2.9% more work per frame than the reference and the game
-        // loop drifts (Super Mario World's title screen ran two frames ahead).
+        // per line while the rest of the machine keeps running. ares tests
+        // `hcounter() >= dramRefreshPosition` *after* ticking the step's
+        // clocks, so the refresh belongs to the step that crosses the
+        // position (before a read in that step samples the bus), not the next
+        // access. Without it the CPU executes ~2.9% more work per frame than
+        // the reference and the game loop drifts (Super Mario World's title
+        // screen ran two frames ahead).
         let mut system = Snes::new(cartridge(&[0xDB]));
-        // 341 dots x 4 master clocks = one NTSC scanline. ares tests the
-        // refresh at the *start* of a step, so the first line only reaches the
-        // position; the 40-clock stall is paid at the next step and then once
-        // per line.
-        assert_eq!(system.advance_peripherals(1364), 0);
-        assert_eq!(system.advance_peripherals(1364), DRAM_REFRESH_CLOCKS);
-        assert_eq!(system.advance_peripherals(1364), DRAM_REFRESH_CLOCKS);
+        let mut refreshes = 0;
+        let mut crossing_seen = false;
+        // Six scanlines starting from the reset-advanced hcounter (line 0,
+        // hcounter 132 after `Cpu::reset`'s step(132)). Use two-clock slices
+        // like the real CPU steps so the crossing step is observable.
+        for _ in 0..(6 * 1364 / 2) {
+            let hc_before = system.ppu_hcounter;
+            let line_before = system.ppu_hcounter_line;
+            let position = system.refresh_position;
+            let extra = system.advance_peripherals(2);
+            let hc_after = system.ppu_hcounter;
+            if extra != 0 {
+                assert_eq!(extra, DRAM_REFRESH_CLOCKS);
+                refreshes += 1;
+            }
+            if system.ppu_hcounter_line == line_before
+                && hc_before < position
+                && hc_after >= position
+            {
+                assert_eq!(
+                    extra, DRAM_REFRESH_CLOCKS,
+                    "refresh must be charged in the step that crosses hcounter {position}"
+                );
+                crossing_seen = true;
+            }
+        }
+        assert!(crossing_seen, "the refresh position was never crossed");
+        assert_eq!(refreshes, 6, "one 40-clock refresh per scanline");
+        assert_eq!(system.cpu_stall, 0);
+    }
+
+    #[test]
+    fn refresh_position_uses_cpu_phase_at_the_line_wrap_event() {
+        // ares `CPU::scanline()` arms `dramRefreshPosition` from
+        // `counter.cpu & 7` at the hcounter-0 wrap, which can happen partway
+        // through a CPU step. Use a step that wraps 4 clocks before its end so
+        // the event phase and end-of-slice phase differ by 4.
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.ppu_hcounter_line = 261;
+        system.ppu_hcounter = line_len - 4;
+        system.counter_cpu = 10;
+        system.clock = 100;
+        system.refresh_done = true;
+        system.refresh_position = 999;
+        let extra = system.advance_peripherals(8);
+        assert_eq!(extra, 0);
+        assert_eq!(system.ppu_hcounter_line, 0);
+        assert_eq!(system.ppu_hcounter, 4);
+        // Event phase = 10 + 4 = 14 -> 14 & 7 = 6 -> 538 - 6 = 532.
+        // Slice-end phase would be 18 & 7 = 2 -> 536.
+        assert_eq!(system.refresh_position, 532);
+    }
+
+    #[test]
+    fn hdma_edge_arms_then_runs_past_trigger() {
+        // ares `CPU::dmaEdge`: at hcounter == hdmaPosition the request is not
+        // eligible yet (age 0); the first edge past the position only sets
+        // dmaActive, and the next edge transfers. The cost is rounded with
+        // the paying access's wait state.
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.counter_cpu = 0;
+        system.hdma_pending_cost = 24;
+        system.hdma_pending_line = 1;
+        system.ppu_hcounter = HDMA_RUN_POSITION;
+        assert_eq!(system.take_hdma_pending(6), 0);
+        assert_eq!(system.hdma_pending_line, 1, "age 0 must not arm");
+        system.ppu_hcounter = HDMA_RUN_POSITION + 14;
+        assert_eq!(system.take_hdma_pending(6), 0, "first edge arms only");
+        assert_eq!(system.hdma_pending_line, 1 | HDMA_PENDING_ARMED);
+        assert_eq!(system.take_hdma_pending(6), 36, "second edge runs");
+        assert_eq!(system.hdma_pending_cost, 0);
+        assert_eq!(system.hdma_pending_line, 0);
+    }
+
+    #[test]
+    fn reset_clears_timing_phase() {
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.counter_cpu = 123;
+        system.ppu_hcounter = 456;
+        system.ppu_hcounter_line = 7;
+        system.refresh_done = true;
+        system.refresh_position = 999;
+        system.refresh_pending = true;
+        system.nmi_hold = 3;
+        system.nmi_line_clock = 42;
+        system.hdma_pending_cost = 55;
+        system.hdma_pending_line = 9;
+        system.hdma_run_done = true;
+        system.hdma_phase = 6;
+        system.dma_extra_clocks = 77;
+        system.cpu_stall = 88;
+        system.reset();
+        assert_eq!(system.counter_cpu, system.clock);
+        assert_eq!(system.ppu_hcounter, system.clock as u32);
+        assert_eq!(system.ppu_hcounter_line, 0);
+        assert_eq!(system.refresh_position, 538);
+        assert!(!system.refresh_done);
+        assert!(!system.refresh_pending);
+        assert_eq!(system.nmi_hold, 0);
+        assert_eq!(system.nmi_line_clock, 0);
+        assert_eq!(system.hdma_pending_cost, 0);
+        assert_eq!(system.hdma_pending_line, 0);
+        assert!(!system.hdma_run_done);
+        assert_eq!(system.hdma_phase, 0);
+        assert_eq!(system.dma_extra_clocks, 0);
         assert_eq!(system.cpu_stall, 0);
     }
 
