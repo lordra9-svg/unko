@@ -29,7 +29,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 19;
+pub const SAVE_STATE_VERSION: u32 = 20;
 
 /// A complete `unko-snes` snapshot.
 ///
@@ -150,6 +150,10 @@ pub struct SnesState {
     pub irq_assert_clock: u64,
     /// NMI edge waiting for an instruction boundary.
     pub nmi_line: bool,
+    /// ares `status.nmiHold`: remaining clocks before the NMI transition.
+    pub nmi_hold: u8,
+    /// Master clock at which the NMI hold started.
+    pub nmi_line_clock: u64,
     /// NMI edges delivered (debug).
     pub nmi_count: u64,
     /// Master clocks since reset (debug).
@@ -862,6 +866,8 @@ impl Snes {
             irq_line: self.irq_line,
             irq_assert_clock: self.irq_assert_clock,
             nmi_line: self.nmi_line,
+            nmi_hold: self.nmi_hold,
+            nmi_line_clock: self.nmi_line_clock,
             nmi_count: self.nmi_count,
             clock: self.clock,
         }
@@ -967,6 +973,8 @@ impl Snes {
         self.irq_line = state.irq_line;
         self.irq_assert_clock = state.irq_assert_clock;
         self.nmi_line = state.nmi_line;
+        self.nmi_hold = state.nmi_hold;
+        self.nmi_line_clock = state.nmi_line_clock;
         self.nmi_lock = false;
         self.nmi_count = state.nmi_count;
         self.clock = state.clock;
@@ -6944,6 +6952,84 @@ mod tests {
         assert_eq!(system.step(), 16, "NOP takes the idleIRQ bus-read cycle");
         assert_eq!(system.cpu.pc, 0x8001, "the pending NMI follows the NOP");
         assert!(system.cpu.nmi_pending);
+    }
+
+    #[test]
+    fn save_state_preserves_the_nmi_hold_window() {
+        let mut system = Snes::new(cartridge(&[0xEA; 64]));
+        system.reset();
+        system.nmi_enable = true;
+        let mut guard = 0u32;
+        while !system.nmi_flag {
+            system.advance_peripherals(2);
+            guard += 1;
+            assert!(guard < 200_000, "vblank NMI never latched");
+        }
+        let rise = system.clock;
+        assert!(system.nmi_hold > 0, "save must be inside the NMI hold");
+        let saved = system.save_state();
+
+        let mut restored = Snes::new(cartridge(&[0xEA; 64]));
+        restored.reset();
+        restored.load_state(&saved).expect("load state");
+        assert_eq!(restored.snapshot(), system.snapshot());
+        assert_eq!(restored.nmi_hold, system.nmi_hold);
+        assert_eq!(restored.nmi_line_clock, system.nmi_line_clock);
+
+        let mut system_transition = None;
+        let mut restored_transition = None;
+        while system.clock < rise + 10 {
+            system.advance_peripherals(2);
+            restored.advance_peripherals(2);
+            if system.nmi_line {
+                system_transition = Some(system.clock);
+            }
+            if restored.nmi_line {
+                restored_transition = Some(restored.clock);
+            }
+            if system_transition.is_some() && restored_transition.is_some() {
+                break;
+            }
+        }
+        assert_eq!(system_transition, Some(rise + 6));
+        assert_eq!(restored_transition, system_transition);
+    }
+
+    #[test]
+    fn sta_4200_lock_defers_nmi_rising_during_the_instruction() {
+        // STA $4200; NOP; NOP. NMI is already enabled and the vblank hold
+        // expires during the STA's opcode/operand fetch, so the NMI line is
+        // pending when the final write sets ares `irqLock`. The transition
+        // must be left unconsumed at that locked boundary, the NOP must execute,
+        // and only then is the NMI taken.
+        let mut system = Snes::new(cartridge(&[0x8D, 0x00, 0x42, 0xEA, 0xEA, 0xEA]));
+        system.reset();
+        while !system.ppu.in_vblank() {
+            system.advance_peripherals(2);
+        }
+        system.nmi_enable = true;
+        system.nmi_line = false;
+        system.cpu.nmi_pending = false;
+        system.nmi_lock = false;
+        system.nmi_hold = 1;
+        system.nmi_line_clock = system.clock.saturating_sub(4);
+        assert_eq!(system.cpu.pc, 0x8000);
+
+        system.step(); // STA $4200
+        assert_eq!(system.cpu.pc, 0x8003);
+        assert!(system.nmi_line, "the NMI transition must stay pending");
+        assert!(system.nmi_lock, "the $4200 write must set irqLock");
+        assert!(
+            !system.cpu.nmi_pending,
+            "the locked boundary must not consume it"
+        );
+
+        system.step(); // NOP
+        assert_eq!(system.cpu.pc, 0x8004);
+        assert!(system.cpu.nmi_pending, "the NOP executes before the NMI");
+
+        system.step(); // NMI service
+        assert_ne!(system.cpu.pc, 0x8005);
     }
 
     #[test]
