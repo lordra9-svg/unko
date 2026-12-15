@@ -88,7 +88,7 @@ or edited by hand:
 `accuracy-ares.jsonl` (**primary** ares NES, full 7,101-ROM pass),
 `accuracy.jsonl` (secondary RustyNES NES) and `accuracy-snes.jsonl`
 (ares SNES; 2026-12-13 refresh plus the 2026-12-15 corrected-alignment
-re-measure of 66 rows: 4,292 scored, 4,158 exact, 134 below 100) are resumable
+re-measure of 66 rows: 4,292 scored, 4,160 exact, 132 below 100) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
@@ -126,6 +126,15 @@ under the corrected alignment, not harness offsets. Only those 66 rows use the
 corrected no-skip capture rule; the remaining 2026-12-13 rows have not yet
 been re-measured and still carry their earlier-rule measurements, so a full
 corrected refresh remains a follow-up.
+
+A later 2026-12-15 follow-up re-measured the two Morita rows after the ST018
+ARM cycle-timing alignment, DRAM refresh/HDMA phase alignment and HDMA
+idle-edge APU peer synchronization: Hayazashi Nidan Morita Shougi (Japan) and
+Hayazashi Nidan Morita Shougi 2 (Japan) now measure 100.000% video and audio
+at 120 frames under the corrected no-skip rule. The ledger now stands at
+4,292 scored, 4,160 exact and 132 below 100; Donald in Maui Mallard (93.492)
+and Res Arcana (96.221) remain residuals, and the remaining 2026-12-13 rows
+still await a full corrected refresh.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the

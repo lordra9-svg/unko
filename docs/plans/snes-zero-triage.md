@@ -3771,3 +3771,19 @@ corrected no-skip rule, while the remaining 2026-12-13 rows have not yet been
 re-measured and still carry their earlier-rule measurements; the totals
 therefore mix alignments and a full corrected refresh remains a follow-up.
 Historical sections above keep their interim-rule measurements.
+
+### Morita Shougi ST018/timing fixes (2026-12-15)
+
+The two remaining Morita rows were re-measured after aligning the ST018 ARM
+cycle timing with ares ARM7TDMI (`dee3b16b`), aligning DRAM refresh arming and
+HDMA phase with ares (`0aae0f0e`), and synchronising the APU peer for HDMA
+clocks paid on idle edges (`cd109433`). Under the corrected no-skip 120-frame
+rule, Hayazashi Nidan Morita Shougi (Japan) and Hayazashi Nidan Morita Shougi
+2 (Japan) now measure **100.000% video and 100.000% audio**.
+
+Both rows were updated in place in `compatibility/accuracy-snes.jsonl`
+(`frames: 120`, `tested: 2026-12-15`). Current ledger totals are **4,292 scored
+/ 4,160 exact / 132 below 100** (4,317 rows, 25 unscored, no error rows).
+Donald in Maui Mallard (93.492) and Res Arcana (96.221) remain residuals, and
+the broader 2026-12-13 ledger rows still await a full corrected refresh; the
+historical dated totals above are unchanged.

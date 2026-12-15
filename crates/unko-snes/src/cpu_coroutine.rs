@@ -190,8 +190,11 @@ impl CpuBus for CoroBus<'_> {
         self.request(BusRequest::Idle);
     }
 
-    fn idle_edge(&mut self) {
-        self.request(BusRequest::IdleEdge);
+    fn idle_edge(&mut self) -> u32 {
+        match self.request(BusRequest::IdleEdge) {
+            BusResponse::Clocks(clocks) => clocks,
+            _ => 0,
+        }
     }
 
     fn advance(&mut self, clocks: u32) -> u32 {

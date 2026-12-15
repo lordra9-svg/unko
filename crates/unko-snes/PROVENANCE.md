@@ -196,6 +196,18 @@ material used to implement it. No GPL emulator source is translated or copied.
 - The host-attached slot API and the save-state split (ROMs re-attached, RAM
   serialized) are original to this crate.
 
+## `src/st018.rs`
+
+- The ST018 register handshake and ARM address map follow the observed
+  contract in the module header; MesenCE was used only as a black-box oracle
+  for that interface.
+- ISC-licensed ares `ares/sfc/coprocessor/armdsp` (`armdsp.cpp`, `io.cpp`,
+  `memory.cpp`) and `ares/component/processor/arm7tdmi` (`instruction.cpp`,
+  `memory.cpp`, `instructions-arm.cpp`) for the ARM/CPU thread clock ratio,
+  per-memory-access `step(1)` accounting, prefetch-reload cycles and the
+  65,536-step boot delay. The ARMv3 instruction implementation is original
+  Rust.
+
 ## `src/cpu_coroutine.rs`
 
 - `corosensei` 0.3 (MIT OR Apache-2.0) provides the stackful coroutine that

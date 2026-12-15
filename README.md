@@ -122,10 +122,15 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 rendering defect
 while ares matched Unko. Full SNES stage (2026-12-13 refresh plus the 2026-12-15 corrected-alignment re-measure of 66 rows, ares; 4,642 archives, one ledger row per
 unique content): **4,292 scored, no harness errors**, **96.9%** exact on the
-row own metric, **93.3%** raw-audio exact, **90.8%** both exact, **134** rows below 100.
+row own metric, **93.4%** raw-audio exact, **90.8%** both exact, **132** rows below 100.
 Only the 66 re-measured rows use the corrected no-skip capture rule; the
 remaining 2026-12-13 rows have not yet been re-measured and still carry their
 earlier-rule measurements, so a full corrected refresh remains a follow-up.
+The two Morita rows were re-measured on 2026-12-15 to 100.000% video and audio
+at 120 frames under the corrected no-skip rule after the ST018 ARM
+cycle-timing alignment, DRAM refresh/HDMA phase alignment and HDMA idle-edge
+APU peer synchronization; Donald in Maui Mallard (93.492) and Res Arcana
+(96.221) remain residuals.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
 crop/alignment fixes and the index-metric rows; the ledger is the source of
 truth. Details:
