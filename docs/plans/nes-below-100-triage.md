@@ -5620,8 +5620,9 @@ a blinking background star, not a rendered sprite (OAM has no sprite on that
 row). The star's on/off frame schedule differs among unko, Nestopia and
 Mesen: against Nestopia frames 30..119 differ on 18 frames at shift -1, and
 against Mesen on 13 frames at shift 0. Re-running unko with explicit
-RamClear::Zero produced the exact same differing frame sets as the default
-Fill run (18 vs Nestopia, 13 vs Mesen), so this is not power-on RAM either.
+RamClear::Zero or RamClear::Random produced the exact same differing frame
+sets as the default Fill run (18 vs Nestopia, 13 vs Mesen; total 22 and 13
+pixels), so this is not power-on RAM either.
 The other starfield pixels and all static content are identical; the phase
 of the blink relative to frame capture remains an unresolved frame-boundary
 timing question, not a bounded renderer defect yet.
