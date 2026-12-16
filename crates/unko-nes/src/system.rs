@@ -2125,7 +2125,7 @@ impl System {
     #[cfg(feature = "save-states")]
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"UNKOST23");
+        out.extend_from_slice(b"UNKOST24");
         out.extend_from_slice(&self.cart.fingerprint().to_le_bytes());
         let mut cart_state = Vec::new();
         self.cart.save_state(&mut cart_state)?;
@@ -2179,7 +2179,7 @@ impl System {
         if data.len() > MAX_STATE_BYTES {
             return Err("save state is larger than the 64 MiB limit".into());
         }
-        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST23" {
+        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST24" {
             return Err("not an Unko state (bad magic/version)".into());
         }
         let fingerprint = u64::from_le_bytes(
@@ -5725,7 +5725,7 @@ mod tests {
     fn state_magic_is_current() {
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let state = system.save_state().expect("state");
-        assert_eq!(&state[..8], b"UNKOST23");
+        assert_eq!(&state[..8], b"UNKOST24");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         restored.load_state(&state).expect("restore");
     }
@@ -6888,6 +6888,45 @@ mod tests {
         assert_eq!(system.ppu.chr.len(), 4096);
         let traced = System::from_ines_traced(&rom, Box::new(Vec::new())).expect("traced load");
         assert_eq!(traced.ppu.chr.len(), 4096);
+    }
+
+    #[test]
+    fn sub_kib_chr_ram_mirrors_on_ppu_access() {
+        for (byte11, len) in [(1u8, 128usize), (2, 256), (3, 512)] {
+            let mut rom = synthetic_nes2_mapper(0, 16, 0x00);
+            rom[5] = 0; // no CHR-ROM
+            rom[11] = byte11;
+            let mut system = System::from_ines(&rom).expect("load");
+            assert_eq!(system.cart.header().chr_ram_size, len);
+            assert_eq!(system.ppu.chr.len(), len);
+            system.ppu.end_warmup();
+
+            let write_chr = |system: &mut System, addr: u16, value: u8| {
+                CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+                CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+                system.ppu.step_dots(3);
+                CpuBus::write(system, 0x2007, value);
+            };
+            let read_chr = |system: &mut System, addr: u16| -> u8 {
+                CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+                CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+                system.ppu.step_dots(3);
+                let _ = CpuBus::read(system, 0x2007);
+                system.ppu.step_dots(8);
+                CpuBus::read(system, 0x2007)
+            };
+
+            // A write at the buffer length (and beyond) mirrors to index 0.
+            let mirror = len as u16;
+            write_chr(&mut system, mirror, 0x5A);
+            assert_eq!(system.ppu.chr[0], 0x5A, "mirror write len {len}");
+            assert_eq!(read_chr(&mut system, 0), 0x5A, "read index 0 len {len}");
+            assert_eq!(read_chr(&mut system, mirror), 0x5A, "read mirror len {len}");
+            // A normal low-address write still lands at its own offset.
+            write_chr(&mut system, 1, 0xA5);
+            assert_eq!(system.ppu.chr[1], 0xA5, "low write len {len}");
+            assert_eq!(read_chr(&mut system, 1), 0xA5);
+        }
     }
 
     #[test]

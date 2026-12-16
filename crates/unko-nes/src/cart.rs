@@ -797,7 +797,7 @@ pub trait Mapper: fmt::Debug + MapperState {
     }
 
     /// Per-slot 1 KiB CHR-RAM bank map for boards that bank pattern RAM.
-    fn chr_ram_map(&self) -> Option<[u8; 8]> {
+    fn chr_ram_map(&self) -> Option<[u16; 8]> {
         None
     }
 
@@ -2048,7 +2048,7 @@ impl Cartridge {
 
     /// Per-slot CHR-RAM bank map, when the board banks pattern RAM.
     #[must_use]
-    pub fn chr_ram_map(&self) -> Option<[u8; 8]> {
+    pub fn chr_ram_map(&self) -> Option<[u16; 8]> {
         self.mapper.chr_ram_map()
     }
 
@@ -2648,25 +2648,25 @@ impl Mapper for Mmc1 {
         address >= 0x8000
     }
 
-    fn chr_ram_map(&self) -> Option<[u8; 8]> {
+    fn chr_ram_map(&self) -> Option<[u16; 8]> {
         if !self.chr_ram {
             return None;
         }
         let banks = (self.chr.len() / 0x1000).max(1);
         let mode = (self.control >> 4) & 1;
-        let mut map = [0u8; 8];
+        let mut map = [0u16; 8];
         if mode == 0 {
             // 8 KiB mode: one physical 8 KiB bank; the register's low bit is
             // ignored and the window is contiguous.
             let base = (usize::from(self.chr0 & 0x1E) % banks) * 4;
             for (slot, entry) in map.iter_mut().enumerate() {
-                *entry = (base + slot) as u8;
+                *entry = (base + slot) as u16;
             }
         } else {
             let b0 = (usize::from(self.chr0) % banks) * 4;
             let b1 = (usize::from(self.chr1) % banks) * 4;
             for (slot, entry) in map.iter_mut().enumerate() {
-                *entry = if slot < 4 { b0 + slot } else { b1 + slot - 4 } as u8;
+                *entry = if slot < 4 { b0 + slot } else { b1 + slot - 4 } as u16;
             }
         }
         Some(map)
@@ -22310,15 +22310,15 @@ impl Mapper for Mmc3 {
         ))
     }
 
-    fn chr_ram_map(&self) -> Option<[u8; 8]> {
+    fn chr_ram_map(&self) -> Option<[u16; 8]> {
         // CHR-RAM boards bank 1 KiB pattern slots through the MMC3 registers;
         // the PPU owns the CHR-RAM buffer, so it needs the resolved map.
         if !self.chr_is_ram || self.hybrid.is_some() {
             return None;
         }
-        let mut map = [0u8; 8];
+        let mut map = [0u16; 8];
         for (slot, entry) in map.iter_mut().enumerate() {
-            *entry = self.chr_bank(slot) as u8;
+            *entry = self.chr_bank(slot) as u16;
         }
         Some(map)
     }
@@ -28056,14 +28056,14 @@ impl Mapper for JyAsic {
         }
     }
 
-    fn chr_ram_map(&self) -> Option<[u8; 8]> {
+    fn chr_ram_map(&self) -> Option<[u16; 8]> {
         if !self.chr_is_ram {
             return None;
         }
         let banks = self.chr_bank_count();
-        let mut map = [0u8; 8];
+        let mut map = [0u16; 8];
         for (slot, entry) in map.iter_mut().enumerate() {
-            *entry = (self.chr_bank(slot as u16 * 0x400) % banks) as u8;
+            *entry = (self.chr_bank(slot as u16 * 0x400) % banks) as u16;
         }
         Some(map)
     }
@@ -30948,13 +30948,13 @@ impl Mapper for Coolboy {
         }
     }
 
-    fn chr_ram_map(&self) -> Option<[u8; 8]> {
+    fn chr_ram_map(&self) -> Option<[u16; 8]> {
         if self.chr.is_empty() {
             return None;
         }
-        let mut map = [0u8; 8];
+        let mut map = [0u16; 8];
         for (slot, entry) in map.iter_mut().enumerate() {
-            *entry = (self.chr_bank(slot) & 0xFF) as u8;
+            *entry = self.chr_bank(slot) as u16;
         }
         Some(map)
     }
@@ -38918,6 +38918,29 @@ pub(crate) mod tests {
             cart.clock_cpu();
         }
         assert!(cart.irq_line());
+    }
+
+    #[test]
+    fn jy_asic_512k_chr_ram_maps_bank_256() {
+        let mut rom = synth_banked(209, 128, 0);
+        rom[7] |= 0x08; // NES 2.0
+        rom[11] = 0x0D; // 64 << 13 = 512 KiB CHR-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.header().chr_ram_size, 512 * 1024);
+        // 1 KiB CHR mode, plain low/high pair: high byte 1 selects bank 256.
+        cart.cpu_write(0xD000, 0x18);
+        cart.cpu_write(0x9000, 0x00);
+        cart.cpu_write(0xA000, 0x01);
+        assert_eq!(
+            cart.chr_ram_map().map(|map| map.map(u16::from)),
+            Some([256, 0, 0, 0, 0, 0, 0, 0])
+        );
+        // Bank 256 is a distinct physical 1 KiB bank, not bank 0.
+        cart.ppu_write(0x0000, 0xA5);
+        cart.cpu_write(0xA000, 0x00);
+        assert_eq!(cart.ppu_read(0x0000), 0xFF);
+        cart.cpu_write(0xA000, 0x01);
+        assert_eq!(cart.ppu_read(0x0000), 0xA5);
     }
 
     use super::*;
