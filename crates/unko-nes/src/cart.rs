@@ -2649,17 +2649,18 @@ impl Mapper for Mmc1 {
     }
 
     fn chr_ram_map(&self) -> Option<[u8; 8]> {
-        if !self.chr_ram || self.chr.len() != 0x2000 {
+        if !self.chr_ram {
             return None;
         }
-        let banks = self.chr.len() / 0x1000;
+        let banks = (self.chr.len() / 0x1000).max(1);
         let mode = (self.control >> 4) & 1;
         let mut map = [0u8; 8];
         if mode == 0 {
             // 8 KiB mode: one physical 8 KiB bank; the register's low bit is
             // ignored and the window is contiguous.
+            let base = (usize::from(self.chr0 & 0x1E) % banks) * 4;
             for (slot, entry) in map.iter_mut().enumerate() {
-                *entry = slot as u8;
+                *entry = (base + slot) as u8;
             }
         } else {
             let b0 = (usize::from(self.chr0) % banks) * 4;
@@ -22201,7 +22202,10 @@ impl Mapper for Mmc3 {
         }
         let slot = usize::from(address) / 0x400;
         let bank = self.chr_bank(slot);
-        self.chr[bank * 0x400 + usize::from(address & 0x3FF)]
+        self.chr
+            .get(bank * 0x400 + usize::from(address & 0x3FF))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn chr_write(&mut self, address: u16, value: u8) {
@@ -22308,13 +22312,13 @@ impl Mapper for Mmc3 {
 
     fn chr_ram_map(&self) -> Option<[u8; 8]> {
         // CHR-RAM boards bank 1 KiB pattern slots through the MMC3 registers;
-        // the PPU owns the 8 KiB buffer, so it needs the resolved map.
-        if !self.chr_is_ram || self.hybrid.is_some() || self.chr.len() != 0x2000 {
+        // the PPU owns the CHR-RAM buffer, so it needs the resolved map.
+        if !self.chr_is_ram || self.hybrid.is_some() {
             return None;
         }
         let mut map = [0u8; 8];
         for (slot, entry) in map.iter_mut().enumerate() {
-            *entry = (self.chr_bank(slot) & 0x07) as u8;
+            *entry = self.chr_bank(slot) as u8;
         }
         Some(map)
     }
@@ -28056,9 +28060,10 @@ impl Mapper for JyAsic {
         if !self.chr_is_ram {
             return None;
         }
+        let banks = self.chr_bank_count();
         let mut map = [0u8; 8];
         for (slot, entry) in map.iter_mut().enumerate() {
-            *entry = (self.chr_bank(slot as u16 * 0x400) & 0x07) as u8;
+            *entry = (self.chr_bank(slot as u16 * 0x400) % banks) as u8;
         }
         Some(map)
     }
@@ -43591,6 +43596,39 @@ pub(crate) mod tests {
         assert_eq!(cart.mirroring(), Mirroring::Vertical);
         cart.cpu_write(0x8000, 0x01);
         assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+    }
+
+    #[test]
+    fn mmc3_16k_chr_ram_map_uses_full_bank_indices() {
+        let mut rom = synth_banked(4, 128, 0);
+        rom[7] |= 0x08; // NES 2.0
+        rom[11] = 0x08; // 16 KiB CHR-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.header().chr_ram_size, 0x4000);
+        assert_eq!(cart.mapper(), 4);
+        // R2 selects slot 4; bank 8 must not alias bank 0.
+        cart.cpu_write(0x8000, 0x02);
+        cart.cpu_write(0x8001, 0x08);
+        assert_eq!(cart.chr_ram_map(), Some([0, 1, 0, 1, 8, 0, 0, 0]));
+    }
+
+    #[test]
+    fn mmc1_16k_chr_ram_maps_4k_and_8k_windows() {
+        let mut rom = synth_banked(1, 128, 0);
+        rom[7] |= 0x08; // NES 2.0
+        rom[11] = 0x08; // 16 KiB CHR-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.header().chr_ram_size, 0x4000);
+        assert_eq!(cart.mapper(), 1);
+        // 4 KiB mode: CHR0 = 1 selects banks 4-7, CHR1 = 0 selects 0-3.
+        mmc1_serial(&mut cart, 0x8000, 0x1C);
+        mmc1_serial(&mut cart, 0xA000, 0x01);
+        mmc1_serial(&mut cart, 0xC000, 0x00);
+        assert_eq!(cart.chr_ram_map(), Some([4, 5, 6, 7, 0, 1, 2, 3]));
+        // 8 KiB mode: CHR0 = 2 selects the second 8 KiB window.
+        mmc1_serial(&mut cart, 0x8000, 0x0C);
+        mmc1_serial(&mut cart, 0xA000, 0x02);
+        assert_eq!(cart.chr_ram_map(), Some([8, 9, 10, 11, 12, 13, 14, 15]));
     }
 
     #[test]
