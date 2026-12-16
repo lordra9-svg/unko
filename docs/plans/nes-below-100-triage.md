@@ -5701,3 +5701,30 @@ Retesting the uniform-blank/unmeasured mapper 268 rows with the fixed core:
   uniform colour 14 with occasional pixels), still unreconciled.
 - **Exploding Fist (USA)** and **Metal Storm (World) (Retro-Bit)** (m268/s0)
   remain uniform at 400 frames in unko.
+
+### Remaining uniform-blank oracle rows sweep (2026-12-16)
+
+Ran the current unko core on all 25 remaining rows that still carry the
+uniform-blank oracle error. Unko renders >1 colour on 24 of 25 (the exception
+is Overlord Beta, already documented as Fill-0xFF power-on RAM). This alone
+shows the rows are mostly oracle-limitation entries, not unko blank renders.
+
+Second-oracle checks where Nestopia supports the board:
+
+| Row | Mapper | Unko vs Nestopia (frames 30-119) |
+|---|---|---|
+| 2-in-1 - Shuang Wang Ji (Asia) (Pirate) | 215 | 90/90 exact, shift -2 |
+| Mortal Kombat 3 - Extra 60 (Asia) (En) (Pirate) | 215 | 90/90 exact, shift -1 |
+| Mortal Kombat 3 - Extra 60 (Taiwan) (En) (Pirate) | 215 | 90/90 exact, shift -1 |
+| Nintendo Campus Challenge 1991 (USA) (Competition Cart) [b] | 555 | 90/90 exact, shift -8 |
+| Nintendo World Championships 1990 (USA) (Competition Cart) | 105 | 90/90 exact, shift -8 |
+| Thunderbolt Fighting Plane (World) (QUByte Classics) | 115 | 90/90 exact, shift -1 |
+
+Nestopia rejects the remaining boards: m272 (Akumajou Special pirate, Castlevania
+III pirate), m446 (A Boy and His Blob / Maniac Mansion / S.C.A.T. LRG), m470
+(Battletoads-Double Dragon Retro-Bit), m547 (Idemitsu, NHK Gakuen x3), m552
+(Kyuukyoku Harikiri x3, SD Keiji), m538 (Super Soccer Champion). Unko renders
+4-9 colours on all of them; no second oracle result was obtained in this pass
+(Mesen captures for these mappers take over 2 minutes per 120-frame capture
+with the Lua index decode). They remain oracle-blocked rows, not demonstrated
+unko defects.
