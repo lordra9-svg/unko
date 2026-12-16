@@ -5742,3 +5742,21 @@ not valid oracles:
   unko renders a stable 2-colour screen from frame ~270.
 - Nestopia rejects mapper 268. No valid second-oracle capture exists yet for
   these rows, so they remain oracle-blocked rather than unko defects.
+
+### FCEUX second-oracle sweep for custom boards (2026-12-16)
+
+A 120-frame FCEUX capture pass was run over the remaining uniform-blank
+custom-board rows:
+
+- **Battletoads-Double Dragon (USA, Europe) (Retro-Bit)** (m470): unko and
+  FCEUX match on **90/90 frames 30-119** at constant shift +1.
+- **Idemitsu - Space College** and the three **NHK Gakuen** rows (m547):
+  FCEUX captures complete, but differ from unko (at frame 119 unko has 4
+  colours while FCEUX shows mostly colours 15/32; ~5385 pixels differ per
+  frame). FCEUX's mapper 547 support may be partial; the discrepancy is not
+  resolved and no unko defect is claimed.
+- FCEUX failed or timed out loading/capturing the m272 (Akumajou Special
+  pirate, Castlevania III pirate), m446 (A Boy and His Blob / Maniac Mansion /
+  S.C.A.T. LRG) and m552 (Kyuukyoku Harikiri x3, SD Keiji) rows.
+  Super Soccer Champion (m538) was not reached before the batch timeout.
+  No leftover FCEUX/cage processes remain.
