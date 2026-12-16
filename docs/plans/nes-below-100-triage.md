@@ -5728,3 +5728,17 @@ III pirate), m446 (A Boy and His Blob / Maniac Mansion / S.C.A.T. LRG), m470
 (Mesen captures for these mappers take over 2 minutes per 120-frame capture
 with the Lua index decode). They remain oracle-blocked rows, not demonstrated
 unko defects.
+
+### Shadow of the Ninja / Rod Land mapper 268 captures are look invalid (2026-12-16)
+
+The 400-frame Mesen captures for the two remaining m268/s1 re-releases are
+not valid oracles:
+
+- Shadow of the Ninja (USA) (Limited Run Games): Mesen reports
+  unmatched_pixels=54396; sampled frames at 100 and 399 are uniform colour
+  14 (one index value, no 0xFFFF in the final sequence).
+- Rod Land (World) (Retro-Bit) (512KiB): Mesen reports unmatched_pixels=19658
+  and frames 100/399 contain 522/523 0xFFFF pixels plus colour 14, while
+  unko renders a stable 2-colour screen from frame ~270.
+- Nestopia rejects mapper 268. No valid second-oracle capture exists yet for
+  these rows, so they remain oracle-blocked rather than unko defects.
