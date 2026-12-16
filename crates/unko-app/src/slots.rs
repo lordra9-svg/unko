@@ -137,11 +137,26 @@ fn state_magic(state: &[u8]) -> Option<&str> {
 }
 
 /// Reads only the 8-byte magic header of an existing state file.
-fn read_state_magic(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
+fn read_state_magic(path: &Path) -> io::Result<Option<String>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let mut header = [0u8; 8];
-    file.read_exact(&mut header).ok()?;
-    state_magic(&header).map(str::to_owned)
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(state_magic(&header).map(str::to_owned))
 }
 
 fn is_backup_state_name(name: &str) -> bool {
@@ -198,8 +213,8 @@ impl SlotStore {
         )
     }
 
-    /// Writes `state` to a uniquely named temporary file in the store directory.
-    fn write_temp_state(&self, slot: u8, state: &[u8]) -> io::Result<PathBuf> {
+    /// Creates a uniquely named file in the store directory.
+    fn create_temp_file(&self, slot: u8, label: &str) -> io::Result<(PathBuf, fs::File)> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         let pid = std::process::id();
         let nanos = SystemTime::now()
@@ -208,7 +223,7 @@ impl SlotStore {
         for _ in 0..32 {
             let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let path = self.directory.join(format!(
-                "{}.slot{slot}.{pid}-{seq}-{nanos}.tmp",
+                "{}.slot{slot}.{pid}-{seq}-{nanos}.{label}.tmp",
                 self.prefix
             ));
             match fs::OpenOptions::new()
@@ -216,14 +231,7 @@ impl SlotStore {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(mut file) => {
-                    if let Err(err) = file.write_all(state) {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
-                        return Err(err);
-                    }
-                    return Ok(path);
-                }
+                Ok(file) => return Ok((path, file)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
             }
@@ -234,8 +242,19 @@ impl SlotStore {
         ))
     }
 
+    /// Writes `state` to a uniquely named temporary file in the store directory.
+    fn write_temp_state(&self, slot: u8, state: &[u8]) -> io::Result<PathBuf> {
+        let (path, mut file) = self.create_temp_file(slot, "state")?;
+        if let Err(err) = file.write_all(state) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
+        Ok(path)
+    }
+
     /// Preserves the live state as an exclusive backup without moving it.
-    fn preserve_backup(&self, live: &Path, backup: &Path) -> io::Result<()> {
+    fn preserve_backup(&self, slot: u8, live: &Path, backup: &Path) -> io::Result<()> {
         if backup_is_preserved(backup)? {
             return Ok(());
         }
@@ -250,7 +269,8 @@ impl SlotStore {
                 };
             }
             Err(_) => {
-                // Hard links unsupported: stream-copy into an exclusive file.
+                // Hard links unsupported: stream-copy into a temp file, then
+                // publish it exclusively so no partial backup is ever visible.
             }
         }
         let mut source = match fs::File::open(live) {
@@ -258,27 +278,33 @@ impl SlotStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(backup)
-        {
-            Ok(mut destination) => {
-                if let Err(err) = io::copy(&mut source, &mut destination) {
-                    let _ = fs::remove_file(backup);
-                    return Err(err);
-                }
-                Ok(())
-            }
+        let permissions = source.metadata()?.permissions();
+        let (temp_backup, mut destination) = self.create_temp_file(slot, "backup")?;
+        if let Err(err) = fs::set_permissions(&temp_backup, permissions) {
+            drop(destination);
+            let _ = fs::remove_file(&temp_backup);
+            return Err(err);
+        }
+        if let Err(err) = io::copy(&mut source, &mut destination) {
+            drop(destination);
+            let _ = fs::remove_file(&temp_backup);
+            return Err(err);
+        }
+        drop(destination);
+        drop(source);
+        let published = match fs::hard_link(&temp_backup, backup) {
+            Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if backup_is_preserved(backup)? {
-                    Ok(())
-                } else {
-                    Err(err)
+                match backup_is_preserved(backup) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(err),
+                    Err(meta_err) => Err(meta_err),
                 }
             }
             Err(err) => Err(err),
-        }
+        };
+        let _ = fs::remove_file(&temp_backup);
+        published
     }
 
     /// Writes a slot's state, preserving an older format in a backup sibling.
@@ -294,13 +320,25 @@ impl SlotStore {
     /// Returns the filesystem error when the backup or state write fails.
     pub fn write_state(&self, slot: u8, state: &[u8]) -> io::Result<()> {
         let live = self.state_path(slot);
-        let backup = match (read_state_magic(&live), state_magic(state)) {
-            (Some(old), Some(new)) if old != new => self.backup_path(slot, &old),
+        let live_permissions = match fs::metadata(&live) {
+            Ok(meta) => Some(meta.permissions()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        let old_magic = read_state_magic(&live)?;
+        let backup = match (old_magic.as_deref(), state_magic(state)) {
+            (Some(old), Some(new)) if old != new => self.backup_path(slot, old),
             _ => None,
         };
         let temp = self.write_temp_state(slot, state)?;
+        if let Some(permissions) = live_permissions {
+            if let Err(err) = fs::set_permissions(&temp, permissions) {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
+        }
         if let Some(backup) = backup {
-            if let Err(err) = self.preserve_backup(&live, &backup) {
+            if let Err(err) = self.preserve_backup(slot, &live, &backup) {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
             }
@@ -724,6 +762,12 @@ mod tests {
         store.write_state(2, &second).expect("overwrite raw");
         assert_eq!(fs::read(store.state_path(2)).expect("state"), second);
         assert_eq!(fs::read_dir(&dir).expect("dir").count(), 1);
+
+        // A short header (UnexpectedEof) is also treated as no known magic.
+        fs::write(store.state_path(2), b"tiny").expect("short state");
+        store.write_state(2, &second).expect("overwrite short");
+        assert_eq!(fs::read(store.state_path(2)).expect("state"), second);
+        assert_eq!(fs::read_dir(&dir).expect("dir").count(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -766,6 +810,58 @@ mod tests {
             2,
             "only live state and blocking dir should remain: {names:?}"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_state_propagates_unreadable_live_state_error() {
+        let (dir, store) = temp_store("write-live-dir");
+        let live = store.state_path(1);
+        fs::create_dir_all(&live).expect("live dir");
+        let new = state_with_version(4, b"new");
+        store
+            .write_state(1, &new)
+            .expect_err("directory live state must error");
+        assert!(live.is_dir(), "live directory must remain untouched");
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            names.len(),
+            1,
+            "no temp file should be left behind: {names:?}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_state_preserves_live_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("write-permissions");
+        let old = state_with_version(3, b"old");
+        let new = state_with_version(4, b"new");
+        let live = store.state_path(1);
+        fs::write(&live, &old).expect("old state");
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o600)).expect("chmod live");
+        store.write_state(1, &new).expect("replace old version");
+        assert_eq!(fs::read(&live).expect("live"), new);
+        let live_mode = fs::metadata(&live)
+            .expect("live metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(live_mode, 0o600);
+        let old_magic = state_magic(&old).expect("old magic");
+        let backup = store.backup_path(1, old_magic).expect("backup path");
+        let backup_mode = fs::metadata(&backup)
+            .expect("backup metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(backup_mode, 0o600);
         let _ = fs::remove_dir_all(dir);
     }
 }

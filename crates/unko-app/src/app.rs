@@ -856,11 +856,9 @@ impl App {
         }
     }
 
-    fn stop_game(&mut self) {
+    fn stop_game(&mut self) -> bool {
         self.flush_play_stats();
         self.persist_vs_config();
-        self.play_stem = None;
-        self.paused_by_focus = false;
         if self.settings.per_game_input {
             if let Some(player) = &self.player {
                 let path = self.settings.save_dir.join(format!("{}.pad", player.stem));
@@ -868,12 +866,24 @@ impl App {
             }
         }
         if let Some(mut player) = self.player.take() {
-            player.shutdown();
-            self.set_status(format!("Stopped {}", player.title));
+            match player.shutdown() {
+                Ok(()) => self.set_status(format!("Stopped {}", player.title)),
+                Err(err) => {
+                    let title = player.title.clone();
+                    self.player = Some(player);
+                    self.set_status(format!(
+                        "State not saved for {title}: {err}; player retained"
+                    ));
+                    return false;
+                }
+            }
         }
+        self.play_stem = None;
+        self.paused_by_focus = false;
         self.cheats.clear();
         self.cheats_open = false;
         self.cheat_error = None;
+        true
     }
 
     /// Writes the current Vs. DIP/primary choices for the running game.
@@ -3631,8 +3641,9 @@ impl App {
 
     fn reload_with_properties(&mut self, entry: &GameEntry) {
         self.save_game_properties(entry);
-        self.stop_game();
-        self.start_entry(entry.clone());
+        if self.stop_game() {
+            self.start_entry(entry.clone());
+        }
     }
 
     fn game_properties_window(&mut self, ctx: &egui::Context) {
@@ -4456,7 +4467,11 @@ impl App {
         self.flush_play_stats();
         self.persist_vs_config();
         if let Some(player) = &mut self.player {
-            player.shutdown();
+            if let Err(err) = player.shutdown() {
+                // The window is closing, so the player cannot be retained;
+                // surface the failed state save on stderr instead of dropping it.
+                eprintln!("state not saved during shutdown: {err}");
+            }
         }
         let _ = self.settings.save(&Settings::path());
     }

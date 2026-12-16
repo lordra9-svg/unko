@@ -2096,8 +2096,12 @@ impl Player {
         }
     }
 
-    /// Persists SRAM and a state, then drops the machine.
-    pub fn shutdown(&mut self) {
+    /// Persists SRAM, a state and the machine, reporting a failed state save.
+    ///
+    /// # Errors
+    ///
+    /// Returns the core save-state error or the slot write error.
+    pub fn shutdown(&mut self) -> Result<(), String> {
         self.recorder.stop();
         let sram = self.core.sram().to_vec();
         if !sram.is_empty() {
@@ -2114,9 +2118,12 @@ impl Player {
             }
         }
         let mut state = Vec::new();
-        if self.core.save_state(&mut state).is_ok() {
-            let _ = self.slots().write_state(self.slot, &state);
-        }
+        self.core
+            .save_state(&mut state)
+            .map_err(|err| err.to_string())?;
+        self.slots()
+            .write_state(self.slot, &state)
+            .map_err(|err| format!("state write: {err}"))
     }
 
     /// Starts a capture in the save folder's `recordings` directory.
@@ -2409,6 +2416,49 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_reports_unsaved_state_and_keeps_live_file() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-app-shutdown-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("shutdown.nes");
+        std::fs::write(&path, debug_nrom()).expect("write rom");
+        let entry = crate::library::probe_path(&path)
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            ..Settings::default()
+        };
+        let mut player =
+            Player::start_with(&entry, &settings, GameProperties::default()).expect("start");
+        std::fs::create_dir_all(&player.save_dir).expect("save dir");
+        player.slot = 2;
+
+        let live = player.state_path(2);
+        let old_magic = format!("UNKOST2{}", 3);
+        let old_state = {
+            let mut state = old_magic.clone().into_bytes();
+            state.extend_from_slice(b"old payload");
+            state
+        };
+        std::fs::write(&live, &old_state).expect("old state");
+        let backup = player.save_dir.join(format!(
+            "{}.{}.slot2.{}.state",
+            player.stem, player.core_id, old_magic
+        ));
+        std::fs::create_dir_all(&backup).expect("blocking backup dir");
+
+        let err = player.shutdown().expect_err("shutdown must report failure");
+        assert!(err.starts_with("state write:"), "err: {err}");
+        assert_eq!(std::fs::read(&live).expect("live intact"), old_state);
+        assert!(backup.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn breakpoints_stop_before_the_instruction() {
         let dir = std::env::temp_dir().join("unko-app-debug-test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2676,7 +2726,7 @@ mod tests {
             .expect("FDS starts");
         assert_eq!(player.disk_sides(), 1);
         assert_eq!(player.current_disk_side(), 0);
-        player.shutdown();
+        player.shutdown().expect("shutdown");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
