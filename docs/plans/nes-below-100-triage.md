@@ -5654,3 +5654,29 @@ toggle frames; only the timing of these mid-line writes does. A bounded
 hardware-correct fix cannot be justified from the software oracles because
 they disagree on the phase and ares cannot run this board; leave the row as a
 documented phase residual.
+
+### Capcom Classics Mini Mix dumps are broken/mispatched ROMs, not emulator defects (2026-12-16)
+
+The Bionic Commando and Strider \`(USA) (Capcom Classics Mini Mix)\` dumps are
+near-copies of the retail \`Bionic Commando (USA)\` / \`Strider (USA)\` PRGs
+with modified code in the fixed bank15 plus altered graphics-region bytes:
+
+- Bionic Commando: 246 payload bytes differ from retail, concentrated in
+  banks 7, 8, 11 and 15. In the fixed bank, the bank-switch routine changes
+  \`$DCAA: 8D 00 E0\` (STA $E000; MMC1 serial write) to \`FB 00 E0\` (illegal
+  ISC $E000,Y), the routine at \`$C123\` changes \`A5 39\` (LDA $39) to
+  \`FF 39\` (illegal ISC), and \`$C7BA\` replaces a DEY/BNE/DEX/BNE loop with
+  NOPs.
+- Strider: 628 payload bytes differ, concentrated in banks 7, 8, 13 and 15.
+  In bank15, \`$C130: 8D E1 FF\` (STA $FFE1) becomes \`FB E1 FF\` (illegal
+  ISC $FFE1,Y), and \`$C161: A5 4B\` (LDA $4B) becomes \`FF 4B\` (illegal ISC).
+- The retail ROMs render normally in unko (Bionic Commando 99.9993%, Strider
+  100%), while the Mini Mix copies render only a uniform frame in unko,
+  Nestopia, Mesen and ares. Unko's cycle trace enters the IRQ-vector/BRK loop
+  at the bank-switch/illegal-opcode sites and never enables a visible screen;
+  the same header originates from mapper 1 and the retail ROMs share the same
+  reset path.
+
+These are broken modified dumps (likely misapplied patches/multicart
+adaptive code), not an unko mapper defect; no bounded emulator fix is
+justified. Keep the rows unmeasured and exclude them from accuracy work.
