@@ -5631,3 +5631,26 @@ timing question, not a bounded renderer defect yet.
 for 400 frames with no input and with --press-start 30 (colours 1 and 38
 respectively); Nestopia and Mesen also capture only uniform frames at 120
 frames. These rows remain unmeasured; no emulator difference is demonstrated.
+
+### Total Recall star residual is a mid-scanline PPU write phase (2026-12-16)
+
+The unko PPU register-write log for frames 54-62 shows repeated mid-scanline
+writes on scanline 39 every frame: two $2006 writes followed by $2000, two
+$2005 writes and $2001 (the game programs a raster split at row 39). The
+residual pixels are on that same row at x=226/252. Comparing the same writes
+against Mesen's Lua write log shows unko lands them 2-3 dots earlier:
+
+| frame 58, scanline 39 | unko dot | Mesen dot |
+|---|---:|---:|
+| $2006 first write | 194 | 197 |
+| $2006 second write | 214 | 216 |
+| $2000 write | 226 | 229 |
+| $2001 write | 274 | 277 |
+
+That is a CPU/PPU phase registration difference (about one CPU cycle of PPU
+dots) at the raster split, matching the closed phase class, not a missing
+renderer feature or RAM policy. No memory/CHR/palette state differs at the
+toggle frames; only the timing of these mid-line writes does. A bounded
+hardware-correct fix cannot be justified from the software oracles because
+they disagree on the phase and ares cannot run this board; leave the row as a
+documented phase residual.
