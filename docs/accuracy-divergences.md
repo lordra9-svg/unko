@@ -583,17 +583,19 @@ models this deliberately instead of reproducing ares' convention.
   `$FF`. `Minna no Taabou no Nakayoshi Daisakusen (Japan)` scans work RAM for a
   `$FF` terminator, finds none, and scores **0.000** (its `(Rev 1)` release
   scores **100.000**).
-- `Super Pitfall (USA/Japan)` **41.5%** is CHR-RAM power-on fill (unko `0x00`,
-  ares reads `0xFF`); a controlled `0x00 → 0xFF` experiment reached
-  99.955/100.000 but was not kept.
+- `Super Pitfall (USA/Japan)` **41.5%** was CHR-RAM power-on fill under the
+  retired 2026-11-28 `0x00` default (ares reads `0xFF`); a controlled
+  `0x00 → 0xFF` experiment reached 99.955/100.000, and the shipped default
+  now seeds CHR-RAM `0xFF` (commit e5380e38).
 - `Mickey Mousecapade (USA)` and `Mickey Mouse - Fushigi no Kuni no Daibouken`
   **87.2–87.5%**, plus `Terminator 2` **75.5–75.9%**, were the same
   nonzero-RAM dependency class.
 - At the time of this 2026-11-28 section the default was `RamClear::Random`,
   a deterministic-per-ROM LCG fill (explicitly not ares' `$FF`); since
   d057da19 (2026-12-01) the shipped default is `RamClear::Fill` (0xFF),
-  matching ares. A soft reset leaves work RAM byte-identical; CHR-RAM stays
-  `0x00`.
+  matching ares. A soft reset leaves work RAM byte-identical; the current
+  shipped CHR-RAM fill is `0xFF` (commit e5380e38), not the retired `0x00`
+  of this 2026-11-28 section.
 - **Status: not an emulator defect.** These games rely on undefined behaviour,
   so matching ares would bake an oracle convention into truth. The post-`Random`
   measurements (Minna 100.000, Mickey 100.000, T2 99.99–100, Super Pitfall
@@ -645,7 +647,9 @@ warm-up fix; the rest is a real PAL content difference).
 
 The row previously carried the generic oracle error "ares capture is a uniform
 blank frame (board unsupported by the oracle)". Re-measured on 2026-12-15:
-the blank is power-on work-RAM policy, not the board or mapper. The prototype
+the blank is power-on work-RAM policy, not the board or mapper. The unko build
+for the 2026-12-15 measurements was commit `32cace4b` (branch base;
+`git diff 32cace4b..46e7ce6d -- crates/` is empty). The prototype
 restores an MMC1 PRG bank from uninitialised zero-page byte $69; with the
 shipped RamClear::Fill (0xFF) the serial writer's first write resets MMC1 and
 commits bank $1F, then the CPU halts on KIL at $8161. With RamClear::Zero or
@@ -663,7 +667,9 @@ boot-phase question shared by unko and ares. That premise is corrected: under
 RamClear::Zero the pose changes and unko matches Nestopia, Mesen and FCEUX at
 100.000% video over frames 30..119 (90/90 frames); under the shipped
 RamClear::Fill (0xFF) it shows the serving pose and matches ares. The earlier
-zero-WRAM refutation was a probe artefact. OAM, CHR, active nametables
+zero-WRAM refutation was a probe artefact. The unko build for the 2026-12-15
+measurements was commit `32cace4b` (branch base;
+`git diff 32cace4b..46e7ce6d -- crates/` is empty). OAM, CHR, active nametables
 (vertical mirroring) and ctrl/mask/scroll are identical at frame 35; the visual
 difference is game logic seeded from uninitialised work RAM from frame 2
 onward. Not an emulator defect; the row stays unresolved under the ares index

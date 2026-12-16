@@ -5497,6 +5497,9 @@ mapper limit; both unko and ares blank because they fill power-on work RAM
 with 0xFF (RamClear::Fill), and this prototype reads the uninitialised
 zero-page byte $69 as a saved MMC1 PRG bank.
 
+The unko build for the 2026-12-15 measurements was commit `32cace4b` (branch
+base; `git diff 32cace4b..46e7ce6d -- crates/` is empty).
+
 Boot evidence:
 
 - The boot path at $C4F9 selects bank $0B and calls $8000 with bank $0B. The
@@ -5548,7 +5551,9 @@ after. The generated report's ignored-error count moves 32 -> 31.
 Corrects the 2026-12-07 conclusion that the title-screen pose split was a
 boot-phase question and that a zero-WRAM rebuild did not change the frames.
 That probe result was an artefact (the earlier probe changed only one crate /
-did not reload the RAM policy). Re-running unko with an explicit
+did not reload the RAM policy). The unko build for the 2026-12-15 measurements
+was commit `32cace4b` (branch base; `git diff 32cace4b..46e7ce6d -- crates/`
+is empty). Re-running unko with an explicit
 RamClear::Zero and reload_work_ram() changes the player pose and matches all
 three non-ares oracles exactly:
 
