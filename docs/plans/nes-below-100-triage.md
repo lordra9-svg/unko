@@ -5729,7 +5729,7 @@ III pirate), m446 (A Boy and His Blob / Maniac Mansion / S.C.A.T. LRG), m470
 with the Lua index decode). They remain oracle-blocked rows, not demonstrated
 unko defects.
 
-### Shadow of the Ninja / Rod Land mapper 268 captures are look invalid (2026-12-16)
+### Shadow of the Ninja / Rod Land mapper 268 captures are not valid oracles (2026-12-16)
 
 The 400-frame Mesen captures for the two remaining m268/s1 re-releases are
 not valid oracles:
