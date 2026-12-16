@@ -121,6 +121,20 @@ pub struct SlotInfo {
     pub has_thumb: bool,
 }
 
+/// Eight-byte magic prefix of an Unko save state, when it is a safe filename
+/// component.
+fn state_magic(state: &[u8]) -> Option<&str> {
+    if state.len() < 8 || &state[..6] != b"UNKOST" {
+        return None;
+    }
+    let magic = std::str::from_utf8(&state[..8]).ok()?;
+    if magic.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        Some(magic)
+    } else {
+        None
+    }
+}
+
 /// Paths and sidecars for one game's slots.
 #[derive(Debug, Clone)]
 pub struct SlotStore {
@@ -143,6 +157,45 @@ impl SlotStore {
     pub fn state_path(&self, slot: u8) -> PathBuf {
         self.directory
             .join(format!("{}.slot{slot}.state", self.prefix))
+    }
+
+    /// Backup path for a state written in an older Unko format.
+    fn backup_path(&self, slot: u8, magic: &str) -> Option<PathBuf> {
+        if magic.is_empty() || !magic.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+            return None;
+        }
+        Some(
+            self.directory
+                .join(format!("{}.slot{slot}.{magic}.state", self.prefix)),
+        )
+    }
+
+    /// Writes a slot's state, preserving an older format in a backup sibling.
+    ///
+    /// When the slot already holds an Unko `UNKOST` state with a different
+    /// 8-byte format magic, the existing file is renamed to
+    /// `<stem>.<core>.slotN.<old_magic>.state` before the new state replaces
+    /// it. Same-format and non-Unko files are overwritten normally.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error when the backup rename or state write fails.
+    pub fn write_state(&self, slot: u8, state: &[u8]) -> io::Result<()> {
+        let path = self.state_path(slot);
+        match fs::read(&path) {
+            Ok(existing) => {
+                if let (Some(old), Some(new)) = (state_magic(&existing), state_magic(state)) {
+                    if old != new {
+                        if let Some(backup) = self.backup_path(slot, old) {
+                            fs::rename(&path, backup)?;
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        fs::write(&path, state)
     }
 
     /// Thumbnail sidecar path.
@@ -455,6 +508,54 @@ mod tests {
             assert!(!store.state_path(slot).exists());
             assert!(!store.thumb_path(slot).exists());
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn state_with_version(version: u8, payload: &[u8]) -> Vec<u8> {
+        let mut state = format!("UNKOST2{version}").into_bytes();
+        state.extend_from_slice(payload);
+        state
+    }
+
+    #[test]
+    fn write_state_backs_up_an_older_state_version() {
+        let (dir, store) = temp_store("write-backup");
+        let old = state_with_version(3, b"old payload");
+        let new = state_with_version(4, b"new payload");
+        store.write_state(1, &old).expect("first write");
+        assert_eq!(fs::read(store.state_path(1)).expect("old state"), old);
+
+        store.write_state(1, &new).expect("second write");
+        assert_eq!(fs::read(store.state_path(1)).expect("new state"), new);
+        let old_magic = state_magic(&old).expect("old magic");
+        let backup = store.backup_path(1, old_magic).expect("backup path");
+        let expected = format!("Contra (USA)-deadbeef.nes_accuracy_core.slot1.{old_magic}.state");
+        assert_eq!(
+            backup.file_name().and_then(|name| name.to_str()),
+            Some(expected.as_str())
+        );
+        assert_eq!(fs::read(&backup).expect("backup state"), old);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_state_overwrites_same_version_and_non_unko_states() {
+        let (dir, store) = temp_store("write-overwrite");
+        let first = state_with_version(4, b"first");
+        let second = state_with_version(4, b"second");
+        store.write_state(2, &first).expect("first write");
+        store.write_state(2, &second).expect("same version");
+        assert_eq!(fs::read(store.state_path(2)).expect("state"), second);
+        let magic = state_magic(&second).expect("magic");
+        let backup = store.backup_path(2, magic).expect("backup path");
+        assert!(!backup.exists());
+        assert_eq!(fs::read_dir(&dir).expect("dir").count(), 1);
+
+        // A non-Unko file is replaced normally with no backup.
+        fs::write(store.state_path(2), b"not a state").expect("raw state");
+        store.write_state(2, &second).expect("overwrite raw");
+        assert_eq!(fs::read(store.state_path(2)).expect("state"), second);
+        assert_eq!(fs::read_dir(&dir).expect("dir").count(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 }

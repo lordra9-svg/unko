@@ -1947,7 +1947,7 @@ impl Player {
         match self.core.save_state(&mut state) {
             Ok(()) => {
                 let store = self.slots();
-                match fs::write(store.state_path(slot), state) {
+                match store.write_state(slot, &state) {
                     Ok(()) => {
                         let thumb = self.thumbnail_bytes();
                         let _ = fs::write(store.thumb_path(slot), thumb);
@@ -2107,7 +2107,7 @@ impl Player {
         }
         let mut state = Vec::new();
         if self.core.save_state(&mut state).is_ok() {
-            let _ = fs::write(self.state_path(self.slot), state);
+            let _ = self.slots().write_state(self.slot, &state);
         }
     }
 
