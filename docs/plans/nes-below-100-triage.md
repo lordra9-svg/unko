@@ -5542,3 +5542,30 @@ rerun_index.build_record only touched error on failures. Fixed in
 tools/ares-nes-accuracy/rerun_index.py to drop `error` when the new status is
 ok; regression test in test_rerun_index.py fails before the change and passes
 after. The generated report's ignored-error count moves 32 -> 31.
+
+## Racket Attack (Europe): the boot pose is power-on work RAM (2026-12-15)
+
+Corrects the 2026-12-07 conclusion that the title-screen pose split was a
+boot-phase question and that a zero-WRAM rebuild did not change the frames.
+That probe result was an artefact (the earlier probe changed only one crate /
+did not reload the RAM policy). Re-running unko with an explicit
+RamClear::Zero and reload_work_ram() changes the player pose and matches all
+three non-ares oracles exactly:
+
+| Engine | vs Nestopia | vs Mesen | vs FCEUX |
+|---|---|---|---|
+| unko Fill (default) | 98.9766% (shift -1, 54/90 exact) | 98.9766% (shift -1, 54/90) | 98.9766% (shift +1, 54/90) |
+| unko Zero | **100.000%** (shift -1, 90/90) | **100.000%** (shift -1, 90/90) | **100.000%** (shift +1, 90/90) |
+
+Frame 35 state check between unko Zero and Mesen: OAM identical (256/256
+bytes), CHR window identical (8192/8192), active nametables identical under
+vertical mirroring (0 diffs), ctrl $90, mask $1E, fine Y 0, loopy v=$0002 and
+fine X 0. The palette difference is only the four sprite-backdrop mirror
+entries ($3F10/$14/$18/$1C), which does not affect rendered pixels. Work RAM
+first diverges at frame 2 (the Fill run has $FF where Zero has $00); the game
+then picks the serving pose under Fill and the crouched pose under Zero. So
+this is the undefined-power-on-RAM class again, not a PPU/CPU/MMC1 defect.
+
+The shipped default RamClear::Fill stays (d057da19, matching ares); the row
+stays unresolved in the ares index. Ledger arbitration note and top-level note
+updated with this correction.

@@ -655,3 +655,17 @@ boot-frame offsets). A fresh ares capture also blanks under its 0xFF fill, so
 the row stays unscored in the ares index. Full evidence is in
 docs/plans/nes-below-100-triage.md. Status: not an emulator defect; the
 default Fill policy (d057da19) is unchanged.
+
+### Racket Attack (Europe): pose residual is power-on work RAM (2026-12-15)
+
+The 2026-12-07 entry treated the title-screen serving/crouched pose split as a
+boot-phase question shared by unko and ares. That premise is corrected: under
+RamClear::Zero the pose changes and unko matches Nestopia, Mesen and FCEUX at
+100.000% video over frames 30..119 (90/90 frames); under the shipped
+RamClear::Fill (0xFF) it shows the serving pose and matches ares. The earlier
+zero-WRAM refutation was a probe artefact. OAM, CHR, active nametables
+(vertical mirroring) and ctrl/mask/scroll are identical at frame 35; the visual
+difference is game logic seeded from uninitialised work RAM from frame 2
+onward. Not an emulator defect; the row stays unresolved under the ares index
+because power-on RAM is undefined and the two oracle groups disagree. Evidence
+in docs/plans/nes-below-100-triage.md.
