@@ -30846,6 +30846,11 @@ impl Coolboy {
                 _ => usize::from(self.bank_data[1] & 0xFE) + (slot & 1),
             }
         };
+        let raw = if self.outer0 & 0x80 != 0 {
+            (raw & !0x80) | (usize::from((self.outer0 >> 3) & 1) << 7)
+        } else {
+            raw
+        };
         raw % banks
     }
 
@@ -39626,6 +39631,25 @@ pub(crate) mod tests {
         assert_eq!(cart.ppu_read(0x0000), 0x82);
         cart.cpu_write(0xA000, 1);
         assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+    }
+
+    #[test]
+    fn coolboy_outer_chr_mask_and_alternate_a17() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8 ($6000 register window)
+        rom[11] = 0x0C; // 64 << 12 = 256 KiB CHR-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.header().chr_ram_size, 256 * 1024);
+        cart.cpu_write(0x8000, 0x00);
+        cart.cpu_write(0x8001, 0x00); // MMC3 R0 = 0
+                                      // $6000 bit 7 enables the CHR mask and bit 3 supplies CHR A17.
+        cart.cpu_write(0x6000, 0x88);
+        assert_eq!(cart.chr_ram_map().expect("ram map")[0], 128);
+        // Mask clear ignores alternate bit 3 and keeps MMC3 selection.
+        cart.cpu_write(0x6000, 0x08);
+        assert_eq!(cart.chr_ram_map().expect("ram map")[0], 0);
+        cart.cpu_write(0x8001, 0x80);
+        assert_eq!(cart.chr_ram_map().expect("ram map")[0], 128);
     }
 
     #[test]

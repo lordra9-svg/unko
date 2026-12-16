@@ -6930,6 +6930,46 @@ mod tests {
     }
 
     #[test]
+    fn non_aligned_chr_ram_keeps_flat_byte_addresses() {
+        // NES 2.0 byte 11 = 0x41 declares 64 << 1 + 64 << 4 = 1152 bytes.
+        let mut rom = synthetic_nes2_mapper(0, 16, 0x00);
+        rom[5] = 0; // no CHR-ROM
+        rom[11] = 0x41;
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.header().chr_ram_size, 1152);
+        assert_eq!(system.ppu.chr.len(), 1152);
+        system.ppu.end_warmup();
+
+        let write_chr = |system: &mut System, addr: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let read_chr = |system: &mut System, addr: u16| -> u8 {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            let _ = CpuBus::read(system, 0x2007);
+            system.ppu.step_dots(8);
+            CpuBus::read(system, 0x2007)
+        };
+
+        // $0400 is physical byte 1024, not a 1 KiB-floored alias of byte 0.
+        write_chr(&mut system, 0x0000, 0x11);
+        write_chr(&mut system, 0x0400, 0x22);
+        assert_eq!(system.ppu.chr[0x000], 0x11);
+        assert_eq!(system.ppu.chr[0x400], 0x22);
+        // Byte offsets 0x30 and 0x430 must stay distinct too.
+        write_chr(&mut system, 0x0030, 0x33);
+        write_chr(&mut system, 0x0430, 0x44);
+        assert_eq!(system.ppu.chr[0x30], 0x33);
+        assert_eq!(system.ppu.chr[0x430], 0x44);
+        assert_eq!(read_chr(&mut system, 0x0030), 0x33);
+        assert_eq!(read_chr(&mut system, 0x0430), 0x44);
+    }
+
+    #[test]
     fn mmc3_16k_chr_ram_uploads_distinct_physical_banks() {
         let mut rom = crate::cart::tests::synth_banked(4, 128, 0);
         rom[7] |= 0x08; // NES 2.0

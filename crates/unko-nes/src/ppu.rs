@@ -936,18 +936,19 @@ impl Ppu {
     /// Physical index into the CHR-RAM buffer for a PPU address.
     ///
     /// Boards with banked CHR-RAM (the JY ASIC) map each 1 KiB slot through
-    /// their registers; flat boards keep the identity. The result is
-    /// normalised against the buffer length so sub-1-KiB CHR-RAM mirrors
-    /// uniformly for reads and writes.
+    /// their registers; flat boards mirror the full PPU address directly so
+    /// non-1-KiB-aligned CHR-RAM sizes keep their byte offsets. Both forms
+    /// are normalised against the buffer length for uniform reads and writes.
     fn chr_ram_index(&self, address: u16) -> usize {
+        let len = self.chr.len().max(1);
+        let Some(map) = self.chr_ram_map else {
+            return usize::from(address) % len;
+        };
         let slot = (usize::from(address) >> 10) & 0x07;
         let banks = (self.chr.len() / 0x400).max(1);
-        let bank = match self.chr_ram_map {
-            Some(map) => usize::from(map[slot]) % banks,
-            None => slot % banks,
-        };
+        let bank = usize::from(map[slot]) % banks;
         let index = bank * 0x400 + usize::from(address & 0x03FF);
-        index % self.chr.len().max(1)
+        index % len
     }
 
     /// Installs the mapper's CHR-RAM slot map (`None` = identity).
