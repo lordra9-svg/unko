@@ -5489,3 +5489,56 @@ wrong, so it stays `unresolved`.
 The brief's premise - that the Mesen/Nestopia/FCEUX residual was the same artefact - is **falsified** by the
 recovery measurement. The convention is now applied consistently: it resolves rows whose only residual is the
 ares artefact, and it does not launder a real difference.
+## Overlord (USA) (Beta): power-on work RAM, not a board limit (2026-12-15)
+
+The ledger row for Overlord (USA) (Beta) was recorded as "ares capture is a
+uniform blank frame (board unsupported by the oracle)". It is not a board or
+mapper limit; both unko and ares blank because they fill power-on work RAM
+with 0xFF (RamClear::Fill), and this prototype reads the uninitialised
+zero-page byte $69 as a saved MMC1 PRG bank.
+
+Boot evidence:
+
+- The boot path at $C4F9 selects bank $0B and calls $8000 with bank $0B. The
+  restore path at $C51A does LDA $69; JSR $D64A, and $D64A is the MMC1 serial
+  writer (STA $E000; LSR A; STA $E000; ... 5 writes).
+- With RamClear::Fill, $69 is $FF. The first write ($FF) resets the MMC1 shift
+  register and the remaining four writes commit the misaligned bank $1F; the
+  CPU then executes KIL at $8161 and halts (inspect at frames 27/60: halted,
+  mask $00, ctrl $00).
+- MMC1 tracing (temporary UNKO_MMC1_LOG probe) showed the commit sequence
+  prg=$0B then prg=$1F; the later bank changes never rescue the run.
+- With RamClear::Zero ($69 = $00) or RamClear::Random, unko runs the intended
+  path (mask $1E, ctrl $98) and renders the same 9-colour screen as the
+  non-ares oracles.
+
+Measured with RamClear explicit via reload_work_ram() and matching the
+captures by absolute frame number:
+
+| Mode | unko state | vs Nestopia | vs Mesen | vs FCEUX |
+|---|---|---|---|---|
+| Fill (default) | halted, 120/120 uniform | blank vs content | blank vs content | blank vs content |
+| Zero | running, 35/120 uniform | 100.000% (shift -1, 90/90) | 100.000% (shift 0, 90/90) | 100.000% (shift +1, 90/90) |
+| Random | running, 35/120 uniform | 100.000% (shift -1, 90/90) | 100.000% (shift 0, 90/90) | 100.000% (shift +1, 90/90) |
+
+The shift is only the emulators' different boot-frame counts. A fresh ares
+capture on 2026-12-15 is also uniform (colour 15), so the ares index cannot
+score this row under its 0xFF fill. This is the same undefined-power-on-RAM
+class as the CNROM section: not an emulator defect, and the default
+RamClear::Fill stays because it matches ares (d057da19). The ledger row is
+reclassified in its error/note text and left unscored.
+
+## New Ghostbusters II Proto: recovered with a fresh ares capture (2026-12-15)
+
+The row had been recorded on 2026-11-28 as "ares capture is a uniform blank
+frame (board unsupported by the oracle)". Re-running the ares capture on
+2026-12-15 renders the 7-colour title screen, and unko measures 100.000%
+video (90/90 frames, shift -1) against it; Nestopia and Mesen independently
+agree with unko at 100.000% on 90/90 frames. The row is now status ok in the
+ledger (tested 2026-12-15).
+
+A successful re-measure left the old `error` string on the row because
+rerun_index.build_record only touched error on failures. Fixed in
+tools/ares-nes-accuracy/rerun_index.py to drop `error` when the new status is
+ok; regression test in test_rerun_index.py fails before the change and passes
+after. The generated report's ignored-error count moves 32 -> 31.

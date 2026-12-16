@@ -158,10 +158,12 @@ evidence and the decisions.
   scans work RAM for a `$FF` terminator, finds none under the `$00` fill, stays
   in its PPU-stream loop, never enables rendering, and scores **0.000** at 120
   frames. Its **`(Rev 1)`** release scores **100.000**. **Superseded
-  (2026-11-28): the power-on default is now `RamClear::Random`,** a
+  (2026-11-28): the power-on default became `RamClear::Random`,** a
   deterministic-per-ROM LCG fill. NESdev documents the power-on state as
   unreliable and recommends a random start state, so Unko no longer commits to
-  `$00`; a soft reset leaves work RAM byte-identical. Re-measured with the
+  `$00`; a soft reset leaves work RAM byte-identical. **Superseded again
+  (2026-12-01, d057da19): the shipped default is now `RamClear::Fill` (0xFF),
+  matching ares; `Random` remains an explicit option.** Re-measured with the
   branch CLI: Terminator 2 USA/Japan/Europe
   75.5-75.9 -> 99.99-100, Minna no Taabou 0.000 -> 100.000, Mickey Mousecapade
   and Fushigi no Kuni 87.2-87.5 -> 100.000, and 20 sampled 100.000 controls
@@ -587,9 +589,11 @@ models this deliberately instead of reproducing ares' convention.
 - `Mickey Mousecapade (USA)` and `Mickey Mouse - Fushigi no Kuni no Daibouken`
   **87.2–87.5%**, plus `Terminator 2` **75.5–75.9%**, were the same
   nonzero-RAM dependency class.
-- The shipped default is `RamClear::Random`, a deterministic-per-ROM LCG fill
-  (explicitly not ares' `$FF`), with a soft reset leaving work RAM
-  byte-identical; CHR-RAM stays `0x00`.
+- At the time of this 2026-11-28 section the default was `RamClear::Random`,
+  a deterministic-per-ROM LCG fill (explicitly not ares' `$FF`); since
+  d057da19 (2026-12-01) the shipped default is `RamClear::Fill` (0xFF),
+  matching ares. A soft reset leaves work RAM byte-identical; CHR-RAM stays
+  `0x00`.
 - **Status: not an emulator defect.** These games rely on undefined behaviour,
   so matching ares would bake an oracle convention into truth. The post-`Random`
   measurements (Minna 100.000, Mickey 100.000, T2 99.99–100, Super Pitfall
@@ -636,3 +640,18 @@ warm-up fix; the rest is a real PAL content difference).
 2. Record the observed value and the expected value (answer key or capture).
 3. State the likely responsible module and any experiment already tried.
 4. Link the fixing commit when the entry is removed.
+
+## Overlord (USA) (Beta) and power-on work RAM (2026-12-15)
+
+The row previously carried the generic oracle error "ares capture is a uniform
+blank frame (board unsupported by the oracle)". Re-measured on 2026-12-15:
+the blank is power-on work-RAM policy, not the board or mapper. The prototype
+restores an MMC1 PRG bank from uninitialised zero-page byte $69; with the
+shipped RamClear::Fill (0xFF) the serial writer's first write resets MMC1 and
+commits bank $1F, then the CPU halts on KIL at $8161. With RamClear::Zero or
+RamClear::Random that does not happen, and unko matches Nestopia, Mesen and
+FCEUX at 100.000% video over frames 30..119 (90/90 frames; shifts -1/0/+1 are
+boot-frame offsets). A fresh ares capture also blanks under its 0xFF fill, so
+the row stays unscored in the ares index. Full evidence is in
+docs/plans/nes-below-100-triage.md. Status: not an emulator defect; the
+default Fill policy (d057da19) is unchanged.

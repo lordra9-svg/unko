@@ -20,7 +20,7 @@ Generated from `compatibility/accuracy-ares.jsonl` - **ares** primary, 120 frame
 - Below 100% by the relevant ares metric (unique contents): **97**
 - Ignored tagged dump rows below 100%: **1806**
 - No measurement / oracle error: **36**
-- Ignored tagged dumps with errors: **32**
+- Ignored tagged dumps with errors: **31**
 - Total needing attention: **133**
 
 | Band | Games |
