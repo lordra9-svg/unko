@@ -939,9 +939,10 @@ impl Ppu {
     /// their registers; flat boards keep the identity.
     fn chr_ram_index(&self, address: u16) -> usize {
         let slot = (usize::from(address) >> 10) & 0x07;
+        let banks = (self.chr.len() / 0x400).max(1);
         let bank = match self.chr_ram_map {
-            Some(map) => usize::from(map[slot]) & 0x07,
-            None => slot,
+            Some(map) => usize::from(map[slot]) % banks,
+            None => slot % banks,
         };
         bank * 0x400 + usize::from(address & 0x03FF)
     }

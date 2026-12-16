@@ -1296,7 +1296,22 @@ impl System {
         };
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
-        let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
+        let chr_buffer_size = if chr_ram {
+            let declared = cart.header().chr_ram_size;
+            if declared > 0 {
+                declared
+            } else {
+                0x2000
+            }
+        } else {
+            0x2000
+        };
+        let mut ppu = Ppu::new(
+            timing,
+            vec![if chr_ram { 0xFF } else { 0 }; chr_buffer_size],
+            mirroring,
+            chr_ram,
+        );
         // The full system models the console's power-on phase: the PPU starts
         // at the end of the pre-render line (matching the reference capture).
         ppu.scanline = timing.scanlines - 1;
@@ -6844,6 +6859,22 @@ mod tests {
             "current code lets $4016 update the open-bus latch"
         );
         assert_eq!(system.open_bus, pad, "and the latch holds the pad byte");
+    }
+
+    #[test]
+    fn nes2_chr_ram_size_allocates_the_ppu_buffer() {
+        let mut rom = vec![0u8; 16 + 0x8000];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 2; // 32 KiB PRG
+        rom[5] = 0; // CHR-RAM
+        rom[6] = 0xC0; // low mapper nibble 12
+        rom[7] = 0x08; // NES 2.0
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        rom[11] = 0x0B; // 128 KiB CHR-RAM
+        let system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 268);
+        assert_eq!(system.ppu.chr.len(), 128 * 1024);
     }
 
     #[cfg(feature = "save-states")]

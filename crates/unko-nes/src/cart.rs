@@ -1159,6 +1159,8 @@ pub struct Header {
     pub prg_ram_size: usize,
     /// Battery-backed PRG-NVRAM size in bytes (NES 2.0 byte 10 high nibble).
     pub prg_nvram_size: usize,
+    /// CHR-RAM size in bytes (NES 2.0 byte 11, volatile + battery nibbles).
+    pub chr_ram_size: usize,
     /// Initial nametable mirroring from the header.
     pub mirroring: Mirroring,
     /// Raw iNES flags-6 byte (some bootleg boards overload its bits).
@@ -1225,6 +1227,7 @@ impl Cartridge {
                 nes2: false,
                 prg_ram_size: 0,
                 prg_nvram_size: 0,
+                chr_ram_size: 0,
                 mirroring: Mirroring::Horizontal,
                 raw_flags6: 0,
                 console_type: 0,
@@ -1259,6 +1262,7 @@ impl Cartridge {
             let size = match header.mapper {
                 13 => 0x4000,
                 28 => 0x8000,
+                _ if header.chr_ram_size > 0 => header.chr_ram_size,
                 _ => 0x2000,
             };
             // Start the writable window from the ROM image where one exists
@@ -1553,10 +1557,15 @@ impl Cartridge {
             224 => Box::new(Coolboy::new(prg_rom, chr, prg_ram, header, 0x5000)),
             266 => Box::new(CityFighter266::new(prg_rom, chr, header)),
             268 => {
-                let base = if header.submapper == 0 {
-                    0x6000
-                } else {
+                // NES 2.0 submapper bit 0 selects the outer-register window:
+                // even submitters use $6000-$6FFF (submappers 2/3: $7000-$7FFF),
+                // odd submitters use $5000-$5FFF.
+                let base = if header.submapper & 1 != 0 {
                     0x5000
+                } else if header.submapper == 2 {
+                    0x7000
+                } else {
+                    0x6000
                 };
                 Box::new(Coolboy::new(prg_rom, chr, prg_ram, header, base))
             }
@@ -2101,6 +2110,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<Header, CartError> {
     let mut chr_size = usize::from(bytes[5]) * 8 * 1024;
     let mut prg_ram_size = 8 * 1024;
     let mut prg_nvram_size = 0;
+    let mut chr_ram_size = 0;
     let mut submapper = 0;
     if nes2 {
         mapper |= u16::from(bytes[8] & 0x0F) << 8;
@@ -2119,6 +2129,9 @@ pub fn parse_header(bytes: &[u8]) -> Result<Header, CartError> {
         };
         prg_ram_size = (ram_shift(bytes[10] & 0x0F) + ram_shift(bytes[10] >> 4)).max(0x2000);
         prg_nvram_size = ram_shift(bytes[10] >> 4);
+        // Byte 11: low nibble = volatile CHR-RAM, high nibble = battery
+        // CHR-NVRAM; the same 0/absent or 64 << shift encoding as byte 10.
+        chr_ram_size = ram_shift(bytes[11] & 0x0F) + ram_shift(bytes[11] >> 4);
     }
     // A cartridge with no PRG-ROM is malformed, not runnable. Reject it here
     // before any mapper is built: several boards index PRG with
@@ -2140,6 +2153,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<Header, CartError> {
         nes2,
         prg_ram_size,
         prg_nvram_size,
+        chr_ram_size,
         console_type,
         vs_ppu: if nes2 && console_type == 1 {
             bytes[13] & 0x0F
@@ -30831,7 +30845,16 @@ impl Coolboy {
     }
 
     fn is_outer(&self, address: u16) -> bool {
-        address & 0xF800 == self.base
+        // The ASIC decodes outer registers with mask $F007, so every 8-byte
+        // mirror across the whole selected 4 KiB window hits a register.
+        address & 0xF000 == self.base
+    }
+
+    /// `$xxx3` bit 7 lockout: in normal MMC3 mode (GNROM bit 4 clear) further
+    /// outer writes are ignored except `$xxx2`, so PRG-RAM traffic in the
+    /// overlaying window cannot corrupt the outer bank state.
+    fn outer_locked(&self) -> bool {
+        self.outer3 & 0x80 != 0 && self.outer3 & 0x10 == 0
     }
 }
 
@@ -30854,12 +30877,20 @@ impl Mapper for Coolboy {
 
     fn prg_write(&mut self, address: u16, value: u8) {
         if self.is_outer(address) {
-            match address & 0x07 {
-                0 => self.outer0 = value,
-                1 => self.outer1 = value,
-                3 => self.outer3 = value,
-                4 => self.outer4 = value,
-                _ => {}
+            let index = address & 0x07;
+            if !self.outer_locked() || index == 2 {
+                match index {
+                    0 => self.outer0 = value,
+                    1 => self.outer1 = value,
+                    3 => self.outer3 = value,
+                    4 => self.outer4 = value,
+                    _ => {}
+                }
+            }
+            // Registers overlay, but are independent of, PRG-RAM at
+            // $6000-$7FFF; a write in the register window still reaches RAM.
+            if address >= 0x6000 {
+                wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
             return;
         }
@@ -30910,6 +30941,21 @@ impl Mapper for Coolboy {
         if let Some(byte) = self.chr.get_mut(index) {
             *byte = value;
         }
+    }
+
+    fn chr_ram_map(&self) -> Option<[u8; 8]> {
+        if self.chr.is_empty() {
+            return None;
+        }
+        let mut map = [0u8; 8];
+        for (slot, entry) in map.iter_mut().enumerate() {
+            *entry = (self.chr_bank(slot) & 0xFF) as u8;
+        }
+        Some(map)
+    }
+
+    fn chr_mapping_write(&self, address: u16) -> bool {
+        (0x8000..=0x9FFF).contains(&address) || self.is_outer(address)
     }
 
     fn mirroring(&self) -> Mirroring {
@@ -39570,6 +39616,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nes2_chr_ram_size_uses_header_byte11() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0B; // 64 << 11 = 128 KiB CHR-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.header().chr_ram_size, 0x20_000);
+        // The default CHR bank 0 holds the first 1 KiB, mapped from slot 0.
+        cart.ppu_write(0x0000, 0xA5);
+        // Select CHR 1 KiB bank 64; with only 8 KiB it would alias bank 0.
+        cart.cpu_write(0x8000, 0x00);
+        cart.cpu_write(0x8001, 0x40);
+        assert_eq!(cart.chr_ram_map().expect("ram map")[0], 0x40);
+        assert_eq!(cart.chr_ram_map().expect("ram map")[1], 0x41);
+        assert_eq!(cart.ppu_read(0x0000), 0xFF);
+        cart.cpu_write(0x8001, 0x00);
+        assert_eq!(cart.ppu_read(0x0000), 0xA5);
+    }
+
+    #[test]
+    fn coolboy_submapper8_window_lockout_and_prg_ram_overlay() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        // Submapper 8 outer registers live at $6000-$6FFF (mirrored per $F007).
+        cart.cpu_write(0x6800, 0xC1); // PRG A17 offset = 1
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        // $5000 is not the register window for submapper 8.
+        cart.cpu_write(0x5000, 0x01);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        // Lockout bit in $xxx3 freezes the outer registers.
+        cart.cpu_write(0x6003, 0x80);
+        cart.cpu_write(0x6000, 0x00);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        // PRG-RAM writes in the overlay window reach RAM without changing banks.
+        cart.cpu_write(0x6040, 0x5A);
+        assert_eq!(cart.cpu_read(0x6040), 0x5A);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+    }
+
+    #[test]
     fn mmc3_176_modes_and_base_banks() {
         let rom = synth_banked(176, 512, 32);
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
@@ -47296,6 +47384,7 @@ mod bandai_fcg_tests {
             nes2: true,
             prg_ram_size: 0,
             prg_nvram_size: 0,
+            chr_ram_size: 0,
             mirroring: Mirroring::Vertical,
             raw_flags6: 0,
             console_type: 0,
