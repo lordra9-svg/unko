@@ -6,8 +6,9 @@
 //! three files of a slot in sync.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Number of slots offered by the frontend (0-9).
@@ -135,6 +136,33 @@ fn state_magic(state: &[u8]) -> Option<&str> {
     }
 }
 
+/// Reads only the 8-byte magic header of an existing state file.
+fn read_state_magic(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    state_magic(&header).map(str::to_owned)
+}
+
+fn is_backup_state_name(name: &str) -> bool {
+    let Some(magic) = name.strip_suffix(".state") else {
+        return false;
+    };
+    !magic.is_empty() && magic.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
+fn backup_is_preserved(backup: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(backup) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "state backup path exists and is not a regular file",
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Paths and sidecars for one game's slots.
 #[derive(Debug, Clone)]
 pub struct SlotStore {
@@ -170,32 +198,118 @@ impl SlotStore {
         )
     }
 
+    /// Writes `state` to a uniquely named temporary file in the store directory.
+    fn write_temp_state(&self, slot: u8, state: &[u8]) -> io::Result<PathBuf> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        for _ in 0..32 {
+            let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path = self.directory.join(format!(
+                "{}.slot{slot}.{pid}-{seq}-{nanos}.tmp",
+                self.prefix
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(state) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(err);
+                    }
+                    return Ok(path);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique state temporary file",
+        ))
+    }
+
+    /// Preserves the live state as an exclusive backup without moving it.
+    fn preserve_backup(&self, live: &Path, backup: &Path) -> io::Result<()> {
+        if backup_is_preserved(backup)? {
+            return Ok(());
+        }
+        match fs::hard_link(live, backup) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return if backup_is_preserved(backup)? {
+                    Ok(())
+                } else {
+                    Err(err)
+                };
+            }
+            Err(_) => {
+                // Hard links unsupported: stream-copy into an exclusive file.
+            }
+        }
+        let mut source = match fs::File::open(live) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(backup)
+        {
+            Ok(mut destination) => {
+                if let Err(err) = io::copy(&mut source, &mut destination) {
+                    let _ = fs::remove_file(backup);
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if backup_is_preserved(backup)? {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Writes a slot's state, preserving an older format in a backup sibling.
     ///
+    /// The new state is written to a temporary file and renamed into place.
     /// When the slot already holds an Unko `UNKOST` state with a different
-    /// 8-byte format magic, the existing file is renamed to
-    /// `<stem>.<core>.slotN.<old_magic>.state` before the new state replaces
-    /// it. Same-format and non-Unko files are overwritten normally.
+    /// 8-byte format magic, the existing file is preserved via an exclusive
+    /// backup at `<stem>.<core>.slotN.<old_magic>.state` before the rename.
+    /// Same-format and non-Unko files are overwritten normally.
     ///
     /// # Errors
     ///
-    /// Returns the filesystem error when the backup rename or state write fails.
+    /// Returns the filesystem error when the backup or state write fails.
     pub fn write_state(&self, slot: u8, state: &[u8]) -> io::Result<()> {
-        let path = self.state_path(slot);
-        match fs::read(&path) {
-            Ok(existing) => {
-                if let (Some(old), Some(new)) = (state_magic(&existing), state_magic(state)) {
-                    if old != new {
-                        if let Some(backup) = self.backup_path(slot, old) {
-                            fs::rename(&path, backup)?;
-                        }
-                    }
-                }
+        let live = self.state_path(slot);
+        let backup = match (read_state_magic(&live), state_magic(state)) {
+            (Some(old), Some(new)) if old != new => self.backup_path(slot, &old),
+            _ => None,
+        };
+        let temp = self.write_temp_state(slot, state)?;
+        if let Some(backup) = backup {
+            if let Err(err) = self.preserve_backup(&live, &backup) {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
         }
-        fs::write(&path, state)
+        if let Err(err) = fs::rename(&temp, &live) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Thumbnail sidecar path.
@@ -276,17 +390,42 @@ impl SlotStore {
         (0..SLOT_COUNT).map(|slot| self.info(slot)).collect()
     }
 
-    /// Removes a state and both sidecars. Missing files are ignored.
+    /// Versioned backup files owned by one slot.
+    fn backup_paths(&self, slot: u8) -> io::Result<Vec<PathBuf>> {
+        let prefix = format!("{}.slot{slot}.", self.prefix);
+        let entries = match fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if is_backup_state_name(rest) && entry.file_type()?.is_file() {
+                paths.push(entry.path());
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Removes a state, its versioned backups and both sidecars. Missing files
+    /// are ignored.
     ///
     /// # Errors
     ///
     /// Returns any filesystem error other than "not found".
     pub fn delete(&self, slot: u8) -> io::Result<()> {
-        for path in [
+        let mut paths = vec![
             self.state_path(slot),
             self.thumb_path(slot),
             self.meta_path(slot),
-        ] {
+        ];
+        paths.extend(self.backup_paths(slot)?);
+        for path in paths {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -296,7 +435,8 @@ impl SlotStore {
         Ok(())
     }
 
-    /// Deletes thumbnail and metadata sidecars whose state file is missing.
+    /// Deletes thumbnail/metadata sidecars and versioned backups whose live
+    /// state file is missing.
     ///
     /// Returns the number of removed files. Slots with a state are untouched.
     ///
@@ -318,7 +458,7 @@ impl SlotStore {
             let Some((slot, kind)) = rest.split_once('.') else {
                 continue;
             };
-            if kind != "thumb" && kind != "meta" {
+            if kind != "thumb" && kind != "meta" && !is_backup_state_name(kind) {
                 continue;
             }
             let Ok(slot) = slot.parse::<u8>() else {
@@ -453,13 +593,17 @@ mod tests {
     #[test]
     fn delete_removes_all_three_files() {
         let (dir, store) = temp_store("delete");
+        let magic = legacy_magic();
+        let backup = store.backup_path(1, &magic).expect("backup path");
         fs::write(store.state_path(1), b"state").expect("state");
         fs::write(store.thumb_path(1), b"thumb").expect("thumb");
         fs::write(store.meta_path(1), b"meta").expect("meta");
+        fs::write(&backup, b"backup").expect("backup");
         store.delete(1).expect("delete");
         assert!(!store.state_path(1).exists());
         assert!(!store.thumb_path(1).exists());
         assert!(!store.meta_path(1).exists());
+        assert!(!backup.exists());
         // A second delete is a no-op.
         store.delete(1).expect("repeat delete");
         let _ = fs::remove_dir_all(dir);
@@ -468,22 +612,32 @@ mod tests {
     #[test]
     fn prune_removes_only_orphaned_sidecars() {
         let (dir, store) = temp_store("prune");
-        // Complete slot 1.
+        let magic = legacy_magic();
+        let backup1 = store.backup_path(1, &magic).expect("backup path");
+        let backup2 = store.backup_path(2, &magic).expect("backup path");
+        let backup3 = store.backup_path(3, &magic).expect("backup path");
+        // Complete slot 1, with an older-format backup.
         fs::write(store.state_path(1), b"state").expect("state1");
         fs::write(store.thumb_path(1), b"thumb").expect("thumb1");
         fs::write(store.meta_path(1), b"meta").expect("meta1");
-        // Slot 2 has sidecars but no state.
+        fs::write(&backup1, b"backup1").expect("backup1");
+        // Slot 2 has sidecars and a backup but no state.
         fs::write(store.thumb_path(2), b"thumb").expect("thumb2");
         fs::write(store.meta_path(2), b"meta").expect("meta2");
-        // Slot 3 has a state but no sidecars (not an orphan).
+        fs::write(&backup2, b"backup2").expect("backup2");
+        // Slot 3 has a state and backup but no sidecars.
         fs::write(store.state_path(3), b"state").expect("state3");
-        assert_eq!(store.prune_orphans().expect("prune"), 2);
+        fs::write(&backup3, b"backup3").expect("backup3");
+        assert_eq!(store.prune_orphans().expect("prune"), 3);
         assert!(store.state_path(1).exists());
         assert!(store.thumb_path(1).exists());
         assert!(store.meta_path(1).exists());
+        assert!(backup1.exists());
         assert!(!store.thumb_path(2).exists());
         assert!(!store.meta_path(2).exists());
+        assert!(!backup2.exists());
         assert!(store.state_path(3).exists());
+        assert!(backup3.exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -499,14 +653,22 @@ mod tests {
     #[test]
     fn clear_removes_every_frontend_slot() {
         let (dir, store) = temp_store("clear");
+        let magic = legacy_magic();
+        let mut backups = Vec::new();
         for slot in [0u8, 5, 9] {
             fs::write(store.state_path(slot), b"state").expect("state");
             fs::write(store.thumb_path(slot), b"thumb").expect("thumb");
+            let backup = store.backup_path(slot, &magic).expect("backup path");
+            fs::write(&backup, b"backup").expect("backup");
+            backups.push(backup);
         }
         store.clear().expect("clear");
         for slot in 0..SLOT_COUNT {
             assert!(!store.state_path(slot).exists());
             assert!(!store.thumb_path(slot).exists());
+        }
+        for backup in backups {
+            assert!(!backup.exists());
         }
         let _ = fs::remove_dir_all(dir);
     }
@@ -515,6 +677,12 @@ mod tests {
         let mut state = format!("UNKOST2{version}").into_bytes();
         state.extend_from_slice(payload);
         state
+    }
+
+    fn legacy_magic() -> String {
+        state_magic(&state_with_version(3, b""))
+            .expect("magic")
+            .to_owned()
     }
 
     #[test]
@@ -556,6 +724,48 @@ mod tests {
         store.write_state(2, &second).expect("overwrite raw");
         assert_eq!(fs::read(store.state_path(2)).expect("state"), second);
         assert_eq!(fs::read_dir(&dir).expect("dir").count(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_state_keeps_an_existing_regular_backup() {
+        let (dir, store) = temp_store("write-existing-backup");
+        let old = state_with_version(3, b"live old");
+        let new = state_with_version(4, b"new");
+        store.write_state(1, &old).expect("first write");
+        let old_magic = state_magic(&old).expect("old magic");
+        let backup = store.backup_path(1, old_magic).expect("backup path");
+        fs::write(&backup, b"earlier preserved state").expect("existing backup");
+        store.write_state(1, &new).expect("replace old version");
+        assert_eq!(
+            fs::read(&backup).expect("backup"),
+            b"earlier preserved state"
+        );
+        assert_eq!(fs::read(store.state_path(1)).expect("live"), new);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_state_errors_when_backup_path_is_a_directory() {
+        let (dir, store) = temp_store("write-backup-dir");
+        let old = state_with_version(3, b"old");
+        let new = state_with_version(4, b"new");
+        store.write_state(1, &old).expect("first write");
+        let old_magic = state_magic(&old).expect("old magic");
+        let backup = store.backup_path(1, old_magic).expect("backup path");
+        fs::create_dir_all(&backup).expect("blocking dir");
+        let err = store.write_state(1, &new).expect_err("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(store.state_path(1)).expect("live intact"), old);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "only live state and blocking dir should remain: {names:?}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

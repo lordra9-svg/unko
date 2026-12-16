@@ -1942,7 +1942,9 @@ impl Player {
     }
 
     /// Saves a state into `slot`, preserving an existing custom name.
-    pub fn save_state(&mut self, slot: u8) {
+    ///
+    /// Returns `true` only when the state was persisted.
+    pub fn save_state(&mut self, slot: u8) -> bool {
         let mut state = Vec::new();
         match self.core.save_state(&mut state) {
             Ok(()) => {
@@ -1957,18 +1959,24 @@ impl Player {
                         let _ = store.write_meta(slot, &meta);
                         self.slot = slot;
                         self.message = format!("Saved state slot {slot} ({})", meta.name);
+                        true
                     }
-                    Err(err) => self.message = format!("state write: {err}"),
+                    Err(err) => {
+                        self.message = format!("state write: {err}");
+                        false
+                    }
                 }
             }
-            Err(err) => self.message = err.to_string(),
+            Err(err) => {
+                self.message = err.to_string();
+                false
+            }
         }
     }
 
     /// Saves a state into `slot` with a new name.
     pub fn save_state_named(&mut self, slot: u8, name: &str) {
-        self.save_state(slot);
-        if self.slots().state_path(slot).is_file() {
+        if self.save_state(slot) {
             self.rename_slot(slot, name);
         }
     }
@@ -2347,6 +2355,57 @@ mod tests {
         rom[vector] = 0x00;
         rom[vector + 1] = 0x80;
         rom
+    }
+
+    #[test]
+    fn save_state_named_keeps_write_error_message() {
+        let dir = std::env::temp_dir().join(format!("unko-app-save-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("fail.nes");
+        std::fs::write(&path, debug_nrom()).expect("write rom");
+        let entry = crate::library::probe_path(&path)
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            ..Settings::default()
+        };
+        let mut player =
+            Player::start_with(&entry, &settings, GameProperties::default()).expect("start");
+        std::fs::create_dir_all(&player.save_dir).expect("save dir");
+
+        let live = player.state_path(1);
+        let old_magic = format!("UNKOST2{}", 3);
+        let old_state = {
+            let mut state = old_magic.clone().into_bytes();
+            state.extend_from_slice(b"old payload");
+            state
+        };
+        std::fs::write(&live, &old_state).expect("old state");
+        let backup = player.save_dir.join(format!(
+            "{}.{}.slot1.{}.state",
+            player.stem, player.core_id, old_magic
+        ));
+        std::fs::create_dir_all(&backup).expect("blocking backup dir");
+
+        assert!(!player.save_state(1), "write must report failure");
+        assert!(
+            player.message.starts_with("state write:"),
+            "message: {}",
+            player.message
+        );
+        player.save_state_named(1, "Boss");
+        assert!(
+            player.message.starts_with("state write:"),
+            "message: {}",
+            player.message
+        );
+        assert!(!player.message.contains("Renamed slot"));
+        assert_eq!(std::fs::read(&live).expect("live intact"), old_state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
