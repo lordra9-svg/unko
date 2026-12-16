@@ -5612,3 +5612,21 @@ content). Unit tests added:
 
 ares still cannot run mapper 268, so the row stays unscored in the ares
 ledger; the ledger note records the fix and the Mesen cross-check.
+
+## Total Recall star residual and Capcom Mini Mix captures (2026-12-16)
+
+**Total Recall (Europe).** The 22-pixel residual at (252,39) and (226,39) is
+a blinking background star, not a rendered sprite (OAM has no sprite on that
+row). The star's on/off frame schedule differs among unko, Nestopia and
+Mesen: against Nestopia frames 30..119 differ on 18 frames at shift -1, and
+against Mesen on 13 frames at shift 0. Re-running unko with explicit
+RamClear::Zero produced the exact same differing frame sets as the default
+Fill run (18 vs Nestopia, 13 vs Mesen), so this is not power-on RAM either.
+The other starfield pixels and all static content are identical; the phase
+of the blink relative to frame capture remains an unresolved frame-boundary
+timing question, not a bounded renderer defect yet.
+
+**Bionic Commando / Strider (Capcom Classics Mini Mix).** Both stay uniform
+for 400 frames with no input and with --press-start 30 (colours 1 and 38
+respectively); Nestopia and Mesen also capture only uniform frames at 120
+frames. These rows remain unmeasured; no emulator difference is demonstrated.
