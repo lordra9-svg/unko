@@ -5680,3 +5680,24 @@ with modified code in the fixed bank15 plus altered graphics-region bytes:
 These are broken modified dumps (likely misapplied patches/multicart
 adaptive code), not an unko mapper defect; no bounded emulator fix is
 justified. Keep the rows unmeasured and exclude them from accuracy work.
+
+#### Other mapper 268 deferred rows after the Coolboy fix (2026-12-16)
+
+Retesting the uniform-blank/unmeasured mapper 268 rows with the fixed core:
+
+- **8 Eyes (USA, Europe) (Pixel Heart)** (m268/s0, CHR-RAM byte11 $0B =
+  128 KiB): unko now renders a 7-colour screen from frame 93; Mesen's
+  400-frame capture shows the same image from frame 91. Frames 93-399 are
+  pixel-identical after normalising the black alias (unko 0x3F vs Mesen
+  0x0F); only a 2-frame boot-transition lead remains.
+- **Data East All-Star Collection (USA) (Retro-Bit)** (m268/s0): unko's
+  400-frame capture matches Mesen exactly on all 370 scored frames 30-399 at
+  constant shift -1.
+- **Shadow of the Ninja (USA) (Limited Run Games)** (m268/s1): unko now
+  renders 4-7 colours (from frame 82); the Mesen 400-frame capture is mostly
+  uniform colour 14, so the two engines are not yet reconciled.
+- **Rod Land (World) (Retro-Bit)** 256/512 KiB (m268/s1): unko now renders
+  the 2-colour screen from ~frame 270; the Mesen capture differs (mostly
+  uniform colour 14 with occasional pixels), still unreconciled.
+- **Exploding Fist (USA)** and **Metal Storm (World) (Retro-Bit)** (m268/s0)
+  remain uniform at 400 frames in unko.
