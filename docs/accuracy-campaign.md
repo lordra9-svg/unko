@@ -606,12 +606,13 @@ The SNES oracle is the calibrated ares capture pipeline in
 > 100; the broader 2026-12-13 rows still await a full corrected refresh.
 >
 > **Full below-100 refresh (2026-12-15):** all 130 below-100 rows were
-> re-measured on the current core under the corrected no-skip rule (114 rows
+> re-measured on the current core under the corrected no-skip rule (116 rows
 > at 120 frames, 14 at their existing 400 frames). 62 rows moved to 100.000%
 > video, 60 kept the same below-100 score and 8 changed while staying below
 > 100 (Hameln no Violin Hiki 94.514 -> 94.362, Power Rangers Zeo - Battle
 > Racers 97.393 -> 92.892 and World Class Rugby (Europe) (Beta) 59.199 ->
-> 52.300 moved lower; no row regressed from 100). Current counts are 4,292
+> 52.300 moved lower; only below-100 rows were selected, so no previously
+> perfect ledger row was altered and perfect rows were not re-measured). Current counts are 4,292
 > scored, 4,224 exact on the row own metric (98.4%), 93.6% audio exact, 92.2%
 > both exact and 68 below 100 (66 unique contents). The remaining 4,114 rows
 > measured on 2026-12-13 still carry their earlier-rule measurements and await

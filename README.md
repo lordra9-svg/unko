@@ -136,10 +136,11 @@ APU peer synchronization, ares-exact auto-joypad start edge and NMI latch/hold
 timing fixes. The 8-title regression is 100.0 video for all titles, with
 Super Metroid, Donkey Kong Country and Secret of Mana audio also 100.0. The
 full below-100 refresh on 2026-12-15 then re-measured all 130 below-100 rows
-(114 at 120 frames, 14 at 400): 62 moved to 100.000% video, 60 kept the same
-below-100 score and 8 changed while staying below 100 (three lower; no
-perfect row regressed). The remaining 2026-12-13 rows still await the full
-corrected refresh.
+(116 at 120 frames, 14 at 400): 62 moved to 100.000% video, 60 kept the same
+below-100 score and 8 changed while staying below 100 (three lower; only
+below-100 rows were selected, so no previously perfect ledger row was altered,
+and perfect rows were not re-measured). The remaining 2026-12-13 rows still
+await the full corrected refresh.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
 crop/alignment fixes and the index-metric rows; the ledger is the source of
 truth. Details:

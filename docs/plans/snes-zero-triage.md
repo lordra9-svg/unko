@@ -3819,11 +3819,14 @@ historical dated totals above are unchanged.
 All 130 rows below 100 in `compatibility/accuracy-snes.jsonl` on `main`
 (128 unique SHA-256 contents; two byte-identical duplicate-title pairs kept
 their rows) were re-measured on the current release core with the corrected
-no-skip alignment. 114 rows kept `frames: 120` and the 14 rows already on the
+no-skip alignment. 116 rows kept `frames: 120` (114 unique 120-frame
+contents plus both duplicate-title rows) and the 14 rows already on the
 400-frame rules stayed at 400. The harness captured `FRAMES` presents without
 `ARES_SKIP_POWERON` and compared unko frame N with ares frame N; every run
-reported `status: ok` (no harness errors). Evidence: the manifests and shard
-ledgers are under
+reported `status: ok` (no harness errors). Evidence: the per-row before/after
+values are the committed ledger diff
+(`git show 4bf92640 -- compatibility/accuracy-snes.jsonl`); the
+local run manifests and shard ledgers are retained under
 `/var/home/Lordra/.cache/opencode-work/below-refresh-2026-12-15/`.
 
 **Result: 62 rows moved to 100.000% video, 60 kept the same below-100 score,
@@ -3842,8 +3845,9 @@ and 8 changed while staying below 100.** The 8 changed rows:
 
 Three of those moved lower (Hameln no Violin Hiki, Power Rangers Zeo and World
 Class Rugby), which is the honest corrected-alignment score rather than a
-regression from a perfect row: only below-100 rows were re-measured, so no
-perfect row changed. Notable recoveries include Adventures of the Rocketeer,
+regression from a perfect row: only below-100 rows were selected, so no
+previously perfect ledger row was altered (perfect rows were not
+re-measured). Notable recoveries include Adventures of the Rocketeer,
 The (Japan) 5.670 -> 100.000, Super Bomberman - Panic Bomber World (Japan)
 0.000 -> 100.000, Donkey Kong Country (Europe) 99.885 -> 100.000 and Sonic
 Blast Man II (Japan) 99.845 -> 100.000. The re-measure also refreshed

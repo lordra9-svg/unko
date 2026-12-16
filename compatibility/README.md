@@ -142,11 +142,13 @@ Arcana - Diana Ray - Uranai no Meikyuu (Japan) to 100.000% video and audio at
 120 frames under the corrected no-skip rule. The 8-title regression has all
 videos at 100.0, with Super Metroid, Donkey Kong Country and Secret of Mana
 audio at 100.0. A full 2026-12-15 below-100 refresh re-measured all 130
-below-100 rows under the corrected no-skip rule (114 at 120 frames, 14 at 400
+below-100 rows under the corrected no-skip rule (116 at 120 frames, 14 at 400
 frames): 62 moved to 100.000% video, 60 kept the same below-100 score and 8
 changed while staying below 100 (Hameln no Violin Hiki 94.514 -> 94.362,
 Power Rangers Zeo - Battle Racers 97.393 -> 92.892 and World Class Rugby
-(Europe) (Beta) 59.199 -> 52.300 moved lower; no row regressed from 100). The
+(Europe) (Beta) 59.199 -> 52.300 moved lower; only below-100 rows were
+selected, so no previously perfect ledger row was altered and perfect rows
+were not re-measured). The
 ledger now stands at 4,292 scored, 4,224 exact (98.4%), 4,018 audio exact
 (93.6%), 3,958 both exact (92.2%) and 68 below 100 (66 unique contents); the
 remaining 2026-12-13 rows still await a full corrected refresh.
