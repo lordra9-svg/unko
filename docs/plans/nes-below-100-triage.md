@@ -5569,3 +5569,46 @@ this is the undefined-power-on-RAM class again, not a PPU/CPU/MMC1 defect.
 The shipped default RamClear::Fill stays (d057da19, matching ares); the row
 stays unresolved in the ares index. Ledger arbitration note and top-level note
 updated with this correction.
+
+## Star Wars (USA) (Limited Run Games): mapper 268 Coolboy fixes (2026-12-16)
+
+The row's 400-frame divergence from Mesen was three concrete unko bugs in
+mapper 268 (Coolboy / MINDKIDS AA6023, NES 2.0 submapper 8):
+
+1. **Outer-register window.** Unko used $5000-$5FFF for every submapper except
+   0; the NES 2.0 submapper bit 0 selects $6000-$6FFF (submappers 0/4/6/8/10,
+   with submapper 2 at $7000-$7FFF) vs $5000-$5FFF (odd submitters). Mesen's
+   write log shows this ROM programming $6000-$6003. The decode also used a
+   half-window mask ($F800); the ASIC mask is $F007, so the whole selected
+   4 KiB range mirrors every 8 bytes.
+2. **Lockout and PRG-RAM overlay.** `$xxx3` bit 7 sets lockout in normal MMC3
+   mode; after the game wrote $6003=$80 it wrote $6040=$0F as PRG-RAM in the
+   overlaying window. Unko had no lockout and treated $6040 as outer register
+   $0, corrupting the PRG mapping. Implemented the lockout (allowing $xxx2
+   writes) and routed overlay writes to PRG-RAM while still updating
+   registers when unlocked. Before this, unko ended in a BRK loop at $DC2A
+   (PC repeating every 7 cycles, all-zero bank); after it reached the same
+   path as Mesen.
+3. **NES 2.0 CHR-RAM size and banked CHR-RAM mapping.** Header byte 11 is
+   $0B (volatile CHR-RAM shift 11 = 64 << 11 = 128 KiB), but unko ignored
+   byte 11 and gave every generic CHR-RAM board 8 KiB in both the mapper and
+   the PPU. Parsed byte 11 into `Header::chr_ram_size`, sized the PPU CHR-RAM
+   buffer from it, taught PPU `chr_ram_index` to honor maps beyond 7 banks,
+   and added Coolboy `chr_ram_map` + `chr_mapping_write` so the 8 1 KiB PPU
+   slots follow the MMC3/outer bank registers. Star Wars content uses the
+   128 KiB CHR-RAM banks.
+
+Result: before the fixes unko rendered uniform colour 14 for all 400 frames
+while Mesen shows content by frame 399 (9 colours). After the fixes, the
+400-frame unko capture matches the Mesen capture at 61440/61440 pixels on all
+steady content frames 386-399; over frames 30-399 there are 358/370 exact
+frames at constant shift +1, with the remaining 12 only at the boot update and
+the scene-transition frames 369-382 (one-frame boundary timing, not steady
+content). Unit tests added:
+`cart::tests::nes2_chr_ram_size_uses_header_byte11`,
+`cart::tests::coolboy_submapper8_window_lockout_and_prg_ram_overlay`,
+`system::tests::nes2_chr_ram_size_allocates_the_ppu_buffer`. Full
+`cargo test -p unko-nes` exit 0, clippy/fmt clean.
+
+ares still cannot run mapper 268, so the row stays unscored in the ares
+ledger; the ledger note records the fix and the Mesen cross-check.
