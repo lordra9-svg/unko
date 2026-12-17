@@ -900,10 +900,16 @@ impl App {
                     Err(message) => {
                         let title = player.title.clone();
                         self.player = Some(player);
-                        self.stop_failed = true;
-                        self.set_status(format!(
-                            "State not saved for {title}: {message}; press Stop again to stop without saving"
-                        ));
+                        self.stop_failed = allow_force;
+                        if allow_force {
+                            self.set_status(format!(
+                                "State not saved for {title}: {message}; press Stop again to stop without saving"
+                            ));
+                        } else {
+                            self.set_status(format!(
+                                "Switch cancelled for {title}: {message}; game retained"
+                            ));
+                        }
                         return false;
                     }
                 }
@@ -4028,6 +4034,7 @@ impl App {
         let reset_textures = matches!(action, Some((SlotAction::Save | SlotAction::Delete, _, _)));
         let mut state_loaded = false;
         let mut state_saved = false;
+        let mut slot_files_changed = false;
         if let Some(player) = &mut self.player {
             for (slot, name) in renames {
                 player.rename_slot(slot, &name);
@@ -4036,13 +4043,22 @@ impl App {
                 match action {
                     SlotAction::Save => state_saved = player.save_state_named(slot, &name),
                     SlotAction::Load => state_loaded = player.load_state(slot),
-                    SlotAction::Delete => player.delete_state(slot),
-                    SlotAction::Prune => player.prune_slots(),
-                    SlotAction::ClearAll => player.clear_slots(),
+                    SlotAction::Delete => {
+                        player.delete_state(slot);
+                        slot_files_changed = true;
+                    }
+                    SlotAction::Prune => {
+                        player.prune_slots();
+                        slot_files_changed = true;
+                    }
+                    SlotAction::ClearAll => {
+                        player.clear_slots();
+                        slot_files_changed = true;
+                    }
                 }
             }
         }
-        if state_loaded || state_saved {
+        if state_loaded || state_saved || slot_files_changed {
             self.stop_failed = false;
         }
         if reset_textures {

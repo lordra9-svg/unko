@@ -273,12 +273,18 @@ retried. Pressing Stop a second time forces the stop without writing a state
 when the checkpoint write fails; automatic switch or reload paths do not
 consume that retry, so an explicit Stop must be used first. If battery or disk
 data cannot be flushed before switching games, the switch is refused with an
-error. On app exit, if the active slot is legacy, the app tries to save the
+error. Replacing an existing NES state slot requires both read and write
+permission: the header is read to verify its format, and unreadable existing
+files are preserved as conflicts; non-NES saves keep write-only behavior.
+On app exit, if the active slot is legacy, the app tries to save the
 in-memory checkpoint to the first empty slot without overwriting any existing
-slot, and otherwise reports the error; the legacy slot is preserved. A failed
-replacement load leaves the running game intact. Rolling back requires moving
-the current `UNKOST24` slot file aside (preserve it) before placing the copied
-legacy slot back at the live `<rom>.<core>.slotN.state` path; there is no
-automatic backup. Older input movies that embed legacy NES start states are
-also not playable in the new build, and GGRS sessions need both peers on
-matching builds.
+slot (a slot with orphaned sidecars is treated as occupied), and otherwise
+reports the error; the legacy slot is preserved. A failed replacement load
+leaves the running game intact. Rolling back requires moving the current
+`UNKOST24` slot file aside (preserve it) before placing the copied legacy slot
+back at the live `<rom>.<core>.slotN.state` path; there is no automatic
+backup. For FDS games the slot checkpoint's fingerprint depends on the disk
+image, so preserve the accompanying FDS disk image with the slot when rolling
+back. Older input movies that embed legacy NES start states are also not
+playable in the new build, and GGRS sessions need both peers on matching
+builds.

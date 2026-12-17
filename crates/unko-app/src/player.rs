@@ -190,6 +190,39 @@ fn create_new_slot_state(path: &Path, state: &[u8]) -> Result<(), CreateSlotErro
     }
 }
 
+/// Attempts each independent persistent-data write, collecting all errors.
+fn write_persistent_data(
+    save_dir: &Path,
+    stem: &str,
+    sram: &[u8],
+    eeprom: &[u8],
+    fds: Option<(&Path, &[u8])>,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if !sram.is_empty() {
+        if let Err(err) = fs::write(save_dir.join(format!("{stem}.sav")), sram) {
+            errors.push(format!("SRAM write: {err}"));
+        }
+    }
+    if !eeprom.is_empty() {
+        if let Err(err) = fs::write(save_dir.join("datach.eeprom"), eeprom) {
+            errors.push(format!("Datach EEPROM write: {err}"));
+        }
+    }
+    if let Some((path, image)) = fds {
+        if !image.is_empty() {
+            if let Err(err) = fs::write(path, image) {
+                errors.push(format!("FDS disk write: {err}"));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// Fixed-timestep frame clock for the desktop shell.
 ///
 /// Uses integer `Duration` arithmetic so a long session cannot drift by
@@ -2161,7 +2194,9 @@ impl Player {
         let mut last_error = None;
         for slot in 0..SLOT_COUNT {
             let path = store.state_path(slot);
-            if path.exists() {
+            let occupied =
+                path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
+            if occupied {
                 continue;
             }
             match create_new_slot_state(&path, &state) {
@@ -2309,25 +2344,13 @@ impl Player {
     ///
     /// # Errors
     ///
-    /// Returns the first filesystem write error.
+    /// Returns every filesystem write error, joined with `"; "`.
     pub fn flush_persistent(&mut self) -> Result<(), String> {
         let sram = self.core.sram().to_vec();
-        if !sram.is_empty() {
-            fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram)
-                .map_err(|err| format!("SRAM write: {err}"))?;
-        }
         let eeprom = self.core.datach_eeprom();
-        if !eeprom.is_empty() {
-            fs::write(self.save_dir.join("datach.eeprom"), eeprom)
-                .map_err(|err| format!("Datach EEPROM write: {err}"))?;
-        }
-        if let Some(path) = &self.fds_disk {
-            let image = self.core.disk_image();
-            if !image.is_empty() {
-                fs::write(path, image).map_err(|err| format!("FDS disk write: {err}"))?;
-            }
-        }
-        Ok(())
+        let fds_image = self.fds_disk.as_ref().map(|_| self.core.disk_image());
+        let fds = self.fds_disk.as_deref().zip(fds_image.as_deref());
+        write_persistent_data(&self.save_dir, &self.stem, &sram, &eeprom, fds)
     }
 
     /// Stops capture after a shutdown path has finished without writing state
@@ -2772,6 +2795,62 @@ mod tests {
             .map(|slot| std::fs::read(player.state_path(slot)).expect("state"))
             .collect();
         assert_eq!(before, after, "all slot files must remain unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_new_slot_skips_orphan_sidecars() {
+        let (dir, mut player) = debug_player("save-new-slot-orphans");
+        assert!(player.save_state(0), "occupy slot 0");
+        let store = player.slots();
+        let orphan_meta = store.meta_path(1);
+        let orphan_thumb = store.thumb_path(1);
+        store
+            .write_meta(
+                1,
+                &SlotMeta {
+                    name: "Orphan".into(),
+                    frame: 7,
+                    saved_unix: 1,
+                },
+            )
+            .expect("orphan meta");
+        fs::write(&orphan_thumb, b"orphan thumb").expect("orphan thumb");
+        assert!(!store.state_path(1).exists());
+        let meta_bytes = fs::read(&orphan_meta).expect("meta bytes");
+
+        assert!(player.save_state_new_slot(), "recover into slot 2");
+        assert_eq!(player.slot, 2);
+        assert!(fs::read(player.state_path(2))
+            .expect("slot 2 state")
+            .starts_with(b"UNKOST24"));
+        assert_eq!(fs::read(&orphan_meta).expect("meta after"), meta_bytes);
+        assert_eq!(
+            fs::read(&orphan_thumb).expect("thumb after"),
+            b"orphan thumb"
+        );
+        assert!(!player.state_path(1).exists(), "slot 1 stays untouched");
+        assert_eq!(player.message, "Saved state slot 2");
+        assert!(!player.message.contains("Orphan"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_persistent_attempts_all_destinations_after_failures() {
+        let dir = std::env::temp_dir().join(format!("unko-flush-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::create_dir_all(dir.join("game.sav")).expect("blocking SRAM dir");
+        std::fs::create_dir_all(dir.join("datach.eeprom")).expect("blocking EEPROM dir");
+        let fds = dir.join("disk.fds");
+        let err =
+            write_persistent_data(&dir, "game", b"sram", b"eeprom", Some((&fds, b"fds image")))
+                .expect_err("directory destinations must fail");
+        assert!(err.contains("SRAM write"), "err: {err}");
+        assert!(err.contains("Datach EEPROM write"), "err: {err}");
+        assert!(err.contains("; "), "errors should be joined: {err}");
+        assert!(!err.contains("FDS disk write"), "FDS write must succeed");
+        assert_eq!(fs::read(&fds).expect("fds"), b"fds image");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
