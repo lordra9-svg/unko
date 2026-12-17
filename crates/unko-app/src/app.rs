@@ -618,7 +618,7 @@ impl App {
                 }
             }
             ControllerAction::Stop => {
-                self.stop_game();
+                let _ = self.stop_game();
             }
             ControllerAction::PlaySelected => {
                 self.play_selected();
@@ -784,6 +784,9 @@ impl App {
     }
 
     fn start_entry(&mut self, entry: GameEntry) {
+        if self.player.is_some() && !self.stop_game() {
+            return;
+        }
         self.persist_vs_config();
         let mut settings = self.settings.clone();
         if let Some(audio) = &self.audio {
@@ -856,11 +859,9 @@ impl App {
         }
     }
 
-    fn stop_game(&mut self) {
+    fn stop_game(&mut self) -> bool {
         self.flush_play_stats();
         self.persist_vs_config();
-        self.play_stem = None;
-        self.paused_by_focus = false;
         if self.settings.per_game_input {
             if let Some(player) = &self.player {
                 let path = self.settings.save_dir.join(format!("{}.pad", player.stem));
@@ -870,12 +871,22 @@ impl App {
         if let Some(mut player) = self.player.take() {
             match player.shutdown() {
                 Ok(()) => self.set_status(format!("Stopped {}", player.title)),
-                Err(message) => self.set_status(format!("Stopped {} ({message})", player.title)),
+                Err(message) => {
+                    let title = player.title.clone();
+                    self.player = Some(player);
+                    self.set_status(format!(
+                        "State not saved for {title}: {message}; player retained"
+                    ));
+                    return false;
+                }
             }
         }
+        self.play_stem = None;
+        self.paused_by_focus = false;
         self.cheats.clear();
         self.cheats_open = false;
         self.cheat_error = None;
+        true
     }
 
     /// Writes the current Vs. DIP/primary choices for the running game.
@@ -1160,7 +1171,7 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
-                        self.stop_game();
+                        let _ = self.stop_game();
                         ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
@@ -1676,7 +1687,7 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
-                        self.stop_game();
+                        let _ = self.stop_game();
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Reset"))
@@ -3633,8 +3644,9 @@ impl App {
 
     fn reload_with_properties(&mut self, entry: &GameEntry) {
         self.save_game_properties(entry);
-        self.stop_game();
-        self.start_entry(entry.clone());
+        if self.stop_game() {
+            self.start_entry(entry.clone());
+        }
     }
 
     fn game_properties_window(&mut self, ctx: &egui::Context) {
@@ -4459,7 +4471,16 @@ impl App {
         self.persist_vs_config();
         if let Some(player) = &mut self.player {
             if let Err(err) = player.shutdown() {
-                eprintln!("state not auto-saved during shutdown: {err}");
+                // If Stop refused a legacy active slot, try to preserve the
+                // in-memory checkpoint in the first empty slot before exiting.
+                let free_slot = (0..SLOT_COUNT).find(|&slot| !player.state_path(slot).exists());
+                if free_slot.is_some_and(|slot| player.save_state(slot)) {
+                    if let Err(err) = player.shutdown() {
+                        eprintln!("state not auto-saved during shutdown: {err}");
+                    }
+                } else {
+                    eprintln!("state not auto-saved during shutdown: {err}");
+                }
             }
         }
         let _ = self.settings.save(&Settings::path());
