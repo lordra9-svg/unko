@@ -264,8 +264,13 @@ between machines; see `docs/platforms.md` for the resolution order and the
 
 The NES state format prefix changed from `UNKOST22`/`UNKOST23` to
 `UNKOST24`, so newer builds reject legacy slots with a bad magic/version
-error. Rolling back requires moving the current `UNKOST24` slot file aside
-(preserve it) before placing the legacy `UNKOST22`/`UNKOST23` slot back at
+error. Before opening a game in this build, copy any legacy
+`UNKOST22`/`UNKOST23` slot file you may want to roll back to. The new build
+never overwrites an older-format slot from a manual save (it refuses and asks
+for another slot) or from automatic shutdown saving (it skips auto-save and
+reports the preserved legacy slot), so save new progress to another slot if
+the legacy file is kept. Rolling back requires moving the current `UNKOST24`
+slot file aside (preserve it) before placing the copied legacy slot back at
 the live `<rom>.<core>.slotN.state` path; there is no automatic backup.
 Older input movies that embed legacy NES start states are also not playable in
 the new build, and GGRS sessions need both peers on matching builds.

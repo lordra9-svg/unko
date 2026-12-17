@@ -868,8 +868,10 @@ impl App {
             }
         }
         if let Some(mut player) = self.player.take() {
-            player.shutdown();
-            self.set_status(format!("Stopped {}", player.title));
+            match player.shutdown() {
+                Ok(()) => self.set_status(format!("Stopped {}", player.title)),
+                Err(message) => self.set_status(format!("Stopped {} ({message})", player.title)),
+            }
         }
         self.cheats.clear();
         self.cheats_open = false;
@@ -4456,7 +4458,9 @@ impl App {
         self.flush_play_stats();
         self.persist_vs_config();
         if let Some(player) = &mut self.player {
-            player.shutdown();
+            if let Err(err) = player.shutdown() {
+                eprintln!("state not auto-saved during shutdown: {err}");
+            }
         }
         let _ = self.settings.save(&Settings::path());
     }
