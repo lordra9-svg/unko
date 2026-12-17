@@ -620,7 +620,7 @@ impl App {
                 }
             }
             ControllerAction::Stop => {
-                let _ = self.stop_game(true);
+                let _ = self.stop_game(true, false);
             }
             ControllerAction::PlaySelected => {
                 self.play_selected();
@@ -801,7 +801,7 @@ impl App {
         let game_props = GameProperties::load(&self.game_props_path(&entry));
         match Player::start_with(&entry, &settings, game_props) {
             Ok(player) => {
-                if self.player.is_some() && !self.stop_game(false) {
+                if self.player.is_some() && !self.stop_game(false, true) {
                     return;
                 }
                 self.stop_failed = false;
@@ -870,7 +870,7 @@ impl App {
         }
     }
 
-    fn stop_game(&mut self, allow_force: bool) -> bool {
+    fn stop_game(&mut self, allow_force: bool, preflushed: bool) -> bool {
         self.flush_play_stats();
         self.persist_vs_config();
         if self.settings.per_game_input {
@@ -880,7 +880,7 @@ impl App {
             }
         }
         if let Some(mut player) = self.player.take() {
-            if self.stop_failed && allow_force {
+            if stop_attempt(self.stop_failed, allow_force) == StopAttempt::ForceDiscard {
                 // Explicit force Stop discards the checkpoint; still try to
                 // persist battery/disk data and surface any flush error.
                 let flush_error = player.flush_persistent().err();
@@ -892,7 +892,12 @@ impl App {
                 }
                 self.set_status(status);
             } else {
-                match player.shutdown() {
+                let result = if preflushed {
+                    player.shutdown_preflushed()
+                } else {
+                    player.shutdown()
+                };
+                match result {
                     Ok(()) => {
                         self.stop_failed = false;
                         self.set_status(format!("Stopped {}", player.title));
@@ -900,7 +905,7 @@ impl App {
                     Err(message) => {
                         let title = player.title.clone();
                         self.player = Some(player);
-                        self.stop_failed = allow_force;
+                        self.stop_failed = stop_failure_arms_force(allow_force);
                         if allow_force {
                             self.set_status(format!(
                                 "State not saved for {title}: {message}; press Stop again to stop without saving"
@@ -1211,7 +1216,7 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
-                        let _ = self.stop_game(true);
+                        let _ = self.stop_game(true, false);
                         ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
@@ -1735,7 +1740,7 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
-                        let _ = self.stop_game(true);
+                        let _ = self.stop_game(true, false);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Reset"))
@@ -3692,7 +3697,7 @@ impl App {
 
     fn reload_with_properties(&mut self, entry: &GameEntry) {
         self.save_game_properties(entry);
-        if self.stop_game(false) {
+        if self.stop_game(false, false) {
             self.start_entry(entry.clone());
         }
     }
@@ -4032,9 +4037,12 @@ impl App {
         self.slot_manager_open = open;
         self.slot_thumbnails = textures;
         let reset_textures = matches!(action, Some((SlotAction::Save | SlotAction::Delete, _, _)));
+        let clears_stop_failed = matches!(
+            &action,
+            Some((action, _, _)) if slot_action_clears_stop_failed(*action)
+        );
         let mut state_loaded = false;
         let mut state_saved = false;
-        let mut slot_files_changed = false;
         if let Some(player) = &mut self.player {
             for (slot, name) in renames {
                 player.rename_slot(slot, &name);
@@ -4043,22 +4051,13 @@ impl App {
                 match action {
                     SlotAction::Save => state_saved = player.save_state_named(slot, &name),
                     SlotAction::Load => state_loaded = player.load_state(slot),
-                    SlotAction::Delete => {
-                        player.delete_state(slot);
-                        slot_files_changed = true;
-                    }
-                    SlotAction::Prune => {
-                        player.prune_slots();
-                        slot_files_changed = true;
-                    }
-                    SlotAction::ClearAll => {
-                        player.clear_slots();
-                        slot_files_changed = true;
-                    }
+                    SlotAction::Delete => player.delete_state(slot),
+                    SlotAction::Prune => player.prune_slots(),
+                    SlotAction::ClearAll => player.clear_slots(),
                 }
             }
         }
-        if state_loaded || state_saved || slot_files_changed {
+        if state_loaded || state_saved || clears_stop_failed {
             self.stop_failed = false;
         }
         if reset_textures {
@@ -6745,6 +6744,35 @@ enum SlotAction {
     ClearAll,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopAttempt {
+    Normal,
+    ForceDiscard,
+}
+
+/// Whether a Stop attempt should take the explicit force-discard path.
+fn stop_attempt(stop_failed: bool, allow_force: bool) -> StopAttempt {
+    if stop_failed && allow_force {
+        StopAttempt::ForceDiscard
+    } else {
+        StopAttempt::Normal
+    }
+}
+
+/// Only an explicit Stop failure arms the second-Stop force retry.
+fn stop_failure_arms_force(allow_force: bool) -> bool {
+    allow_force
+}
+
+/// Slot-manager actions that change on-disk slot contents and therefore clear
+/// an armed stop retry.
+fn slot_action_clears_stop_failed(action: SlotAction) -> bool {
+    matches!(
+        action,
+        SlotAction::Delete | SlotAction::Prune | SlotAction::ClearAll
+    )
+}
+
 fn slot_placeholder(ui: &mut egui::Ui, label: &str) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 60.0), egui::Sense::hover());
     ui.painter()
@@ -6850,6 +6878,46 @@ mod tests {
         // "@" is row 1, half 0, third key -> bit 1, plus the 2 key and shift.
         assert_eq!(keys[1] & (1 << 1), 1 << 1);
         assert_eq!(keys[7] & (1 << 4), 1 << 4, "LSHIFT is held");
+    }
+
+    #[test]
+    fn implicit_stop_failure_does_not_authorize_force_discard() {
+        let stop_failed = stop_failure_arms_force(false);
+        assert!(!stop_failed, "implicit switch failure must not arm force");
+        assert_eq!(
+            stop_attempt(stop_failed, true),
+            StopAttempt::Normal,
+            "first explicit Stop retries save instead of discarding"
+        );
+        let stop_failed = stop_failure_arms_force(true);
+        assert!(stop_failed, "explicit Stop failure arms the retry");
+        assert_eq!(stop_attempt(stop_failed, true), StopAttempt::ForceDiscard);
+        assert_eq!(
+            stop_attempt(stop_failed, false),
+            StopAttempt::Normal,
+            "automatic transition must not consume the armed retry"
+        );
+    }
+
+    #[test]
+    fn slot_delete_clears_armed_stop_failure() {
+        let stop_failed = stop_failure_arms_force(true);
+        assert_eq!(stop_attempt(stop_failed, true), StopAttempt::ForceDiscard);
+        let stop_failed = if slot_action_clears_stop_failed(SlotAction::Delete) {
+            false
+        } else {
+            stop_failed
+        };
+        assert!(!stop_failed);
+        assert_eq!(
+            stop_attempt(stop_failed, true),
+            StopAttempt::Normal,
+            "next Stop saves normally after deleting the legacy slot"
+        );
+        assert!(slot_action_clears_stop_failed(SlotAction::Prune));
+        assert!(slot_action_clears_stop_failed(SlotAction::ClearAll));
+        assert!(!slot_action_clears_stop_failed(SlotAction::Save));
+        assert!(!slot_action_clears_stop_failed(SlotAction::Load));
     }
 }
 

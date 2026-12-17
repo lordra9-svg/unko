@@ -278,13 +278,16 @@ permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
 On app exit, if the active slot is legacy, the app tries to save the
 in-memory checkpoint to the first empty slot without overwriting any existing
-slot (a slot with orphaned sidecars is treated as occupied), and otherwise
-reports the error; the legacy slot is preserved. A failed replacement load
-leaves the running game intact. Rolling back requires moving the current
-`UNKOST24` slot file aside (preserve it) before placing the copied legacy slot
-back at the live `<rom>.<core>.slotN.state` path; there is no automatic
-backup. For FDS games the slot checkpoint's fingerprint depends on the disk
-image, so preserve the accompanying FDS disk image with the slot when rolling
-back. Older input movies that embed legacy NES start states are also not
+slot (a slot with orphaned sidecars is treated as occupied); if no slot can be
+created, the fallback error is recorded internally and stderr reports only
+the original shutdown error, with no separate visible notice that every slot
+was occupied. The legacy slot is preserved. A failed replacement load leaves
+the running game intact. Rolling back requires moving the current `UNKOST24`
+slot file aside (preserve it) before placing the copied legacy slot back at
+the live `<rom>.<core>.slotN.state` path; there is no automatic backup. For
+FDS games the slot checkpoint's fingerprint depends on the disk image, so
+preserve the accompanying FDS disk image as it was at session start (not a
+copy taken after shutdown) with the slot; rollback also requires the same FDS
+BIOS. Older input movies that embed legacy NES start states are also not
 playable in the new build, and GGRS sessions need both peers on matching
 builds.

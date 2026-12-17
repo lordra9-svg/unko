@@ -2363,10 +2363,27 @@ impl Player {
     ///
     /// # Errors
     ///
-    /// Returns a notice when the active slot holds an older-format state and
-    /// automatic saving was skipped, or when the state could not be written.
+    /// Returns a persistent-data write error, a notice when the active slot
+    /// holds an older-format state, or a state write error.
     pub fn shutdown(&mut self) -> Result<(), String> {
-        let _ = self.flush_persistent();
+        self.shutdown_impl(true)
+    }
+
+    /// Like shutdown() when persistent data was already flushed by the caller
+    /// (for example before constructing its replacement).
+    ///
+    /// # Errors
+    ///
+    /// Returns a notice when the active slot holds an older-format state, or a
+    /// state write error.
+    pub fn shutdown_preflushed(&mut self) -> Result<(), String> {
+        self.shutdown_impl(false)
+    }
+
+    fn shutdown_impl(&mut self, flush: bool) -> Result<(), String> {
+        if flush {
+            self.flush_persistent()?;
+        }
         let path = self.state_path(self.slot);
         let mut state = Vec::new();
         let save_state = match self.core.save_state(&mut state) {
