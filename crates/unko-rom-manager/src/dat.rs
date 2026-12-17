@@ -116,27 +116,27 @@ pub fn parse_dat_str(text: &str) -> Result<Dat> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => match local_name(event.name().as_ref()) {
-                b"header" => in_header = true,
-                b"game" | b"machine" => {
+                "header" => in_header = true,
+                "game" | "machine" => {
                     game = Some(game_from(&event)?);
                     in_header = false;
                 }
-                b"rom" => {
+                "rom" => {
                     if let Some(game) = game.as_mut() {
                         if let Some(rom) = rom_from(&event)? {
                             game.roms.push(rom);
                         }
                     }
                 }
-                b"name" if in_header => capture = Some(Capture::HeaderName),
-                b"description" if in_header => capture = Some(Capture::HeaderDescription),
-                b"version" if in_header => capture = Some(Capture::HeaderVersion),
-                b"description" if game.is_some() => capture = Some(Capture::GameDescription),
-                b"category" if game.is_some() => capture = Some(Capture::GameCategory),
+                "name" if in_header => capture = Some(Capture::HeaderName),
+                "description" if in_header => capture = Some(Capture::HeaderDescription),
+                "version" if in_header => capture = Some(Capture::HeaderVersion),
+                "description" if game.is_some() => capture = Some(Capture::GameDescription),
+                "category" if game.is_some() => capture = Some(Capture::GameCategory),
                 _ => {}
             },
             Ok(Event::Empty(event)) => {
-                if local_name(event.name().as_ref()) == b"rom" {
+                if local_name(event.name().as_ref()) == "rom" {
                     if let Some(game) = game.as_mut() {
                         if let Some(rom) = rom_from(&event)? {
                             game.roms.push(rom);
@@ -146,9 +146,7 @@ pub fn parse_dat_str(text: &str) -> Result<Dat> {
             }
             Ok(Event::Text(text)) => {
                 if let Some(capture) = capture {
-                    let raw = text
-                        .decode()
-                        .map_err(|err| Error::Dat(format!("text decode: {err}")))?;
+                    let raw = text.into_inner();
                     let value = unescape(&raw)
                         .map_err(|err| Error::Dat(format!("text escape: {err}")))?
                         .into_owned();
@@ -175,7 +173,7 @@ pub fn parse_dat_str(text: &str) -> Result<Dat> {
             }
             Ok(Event::CData(text)) => {
                 if let Some(capture) = capture {
-                    let value = String::from_utf8_lossy(&text).trim().to_string();
+                    let value = text.trim().to_string();
                     match capture {
                         Capture::HeaderName => dat.name = value,
                         Capture::HeaderDescription => dat.description = value,
@@ -194,13 +192,13 @@ pub fn parse_dat_str(text: &str) -> Result<Dat> {
                 }
             }
             Ok(Event::End(event)) => match local_name(event.name().as_ref()) {
-                b"header" => in_header = false,
-                b"game" | b"machine" => {
+                "header" => in_header = false,
+                "game" | "machine" => {
                     if let Some(game) = game.take() {
                         dat.games.push(game);
                     }
                 }
-                b"name" | b"description" | b"version" | b"category" => capture = None,
+                "name" | "description" | "version" | "category" => capture = None,
                 _ => {}
             },
             Ok(Event::Eof) => break,
@@ -242,8 +240,8 @@ enum Capture {
     GameCategory,
 }
 
-fn local_name(name: &[u8]) -> &[u8] {
-    match name.iter().rposition(|byte| *byte == b':') {
+fn local_name(name: &str) -> &str {
+    match name.rfind(':') {
         Some(index) => &name[index + 1..],
         None => name,
     }
@@ -253,7 +251,7 @@ fn attr(event: &BytesStart, key: &str) -> Option<String> {
     event
         .attributes()
         .flatten()
-        .find(|attribute| local_name(attribute.key.as_ref()) == key.as_bytes())
+        .find(|attribute| local_name(attribute.key.as_ref()) == key)
         .and_then(|attribute| attribute.normalized_value(XmlVersion::Explicit1_0).ok())
         .map(|value| value.into_owned())
 }
