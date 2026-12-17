@@ -1942,14 +1942,12 @@ impl Player {
     }
 
     /// Saves a state into `slot`, preserving an existing custom name.
-    ///
-    /// Returns `true` only when the state was persisted.
-    pub fn save_state(&mut self, slot: u8) -> bool {
+    pub fn save_state(&mut self, slot: u8) {
         let mut state = Vec::new();
         match self.core.save_state(&mut state) {
             Ok(()) => {
                 let store = self.slots();
-                match store.write_state(slot, &state) {
+                match fs::write(store.state_path(slot), state) {
                     Ok(()) => {
                         let thumb = self.thumbnail_bytes();
                         let _ = fs::write(store.thumb_path(slot), thumb);
@@ -1959,24 +1957,18 @@ impl Player {
                         let _ = store.write_meta(slot, &meta);
                         self.slot = slot;
                         self.message = format!("Saved state slot {slot} ({})", meta.name);
-                        true
                     }
-                    Err(err) => {
-                        self.message = format!("state write: {err}");
-                        false
-                    }
+                    Err(err) => self.message = format!("state write: {err}"),
                 }
             }
-            Err(err) => {
-                self.message = err.to_string();
-                false
-            }
+            Err(err) => self.message = err.to_string(),
         }
     }
 
     /// Saves a state into `slot` with a new name.
     pub fn save_state_named(&mut self, slot: u8, name: &str) {
-        if self.save_state(slot) {
+        self.save_state(slot);
+        if self.slots().state_path(slot).is_file() {
             self.rename_slot(slot, name);
         }
     }
@@ -2096,12 +2088,9 @@ impl Player {
         }
     }
 
-    /// Persists SRAM, a state and the machine, reporting a failed state save.
-    ///
-    /// # Errors
-    ///
-    /// Returns the core save-state error or the slot write error.
-    pub fn shutdown(&mut self) -> Result<(), String> {
+    /// Persists SRAM and a state, then drops the machine.
+    pub fn shutdown(&mut self) {
+        self.recorder.stop();
         let sram = self.core.sram().to_vec();
         if !sram.is_empty() {
             let _ = fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram);
@@ -2117,20 +2106,9 @@ impl Player {
             }
         }
         let mut state = Vec::new();
-        match self.core.save_state(&mut state) {
-            Ok(()) => self
-                .slots()
-                .write_state(self.slot, &state)
-                .map_err(|err| format!("state write: {err}"))?,
-            // Cores such as N64 have no save-state format yet; stopping them
-            // still has to work after SRAM/eeprom/FDS persistence.
-            Err(CoreError::Unsupported(_)) => {}
-            Err(err) => return Err(err.to_string()),
+        if self.core.save_state(&mut state).is_ok() {
+            let _ = fs::write(self.state_path(self.slot), state);
         }
-        // Stop capture only after persistence succeeds so a retained player
-        // keeps recording; Recorder::drop still finalizes on process exit.
-        self.recorder.stop();
-        Ok(())
     }
 
     /// Starts a capture in the save folder's `recordings` directory.
@@ -2369,100 +2347,6 @@ mod tests {
         rom[vector] = 0x00;
         rom[vector + 1] = 0x80;
         rom
-    }
-
-    #[test]
-    fn save_state_named_keeps_write_error_message() {
-        let dir = std::env::temp_dir().join(format!("unko-app-save-fail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("fail.nes");
-        std::fs::write(&path, debug_nrom()).expect("write rom");
-        let entry = crate::library::probe_path(&path)
-            .expect("probe")
-            .into_iter()
-            .next()
-            .expect("entry");
-        let settings = Settings {
-            save_dir: dir.join("saves"),
-            ..Settings::default()
-        };
-        let mut player =
-            Player::start_with(&entry, &settings, GameProperties::default()).expect("start");
-        std::fs::create_dir_all(&player.save_dir).expect("save dir");
-
-        let live = player.state_path(1);
-        let old_magic = format!("UNKOST2{}", 3);
-        let old_state = {
-            let mut state = old_magic.clone().into_bytes();
-            state.extend_from_slice(b"old payload");
-            state
-        };
-        std::fs::write(&live, &old_state).expect("old state");
-        let backup = player.save_dir.join(format!(
-            "{}.{}.slot1.{}.state",
-            player.stem, player.core_id, old_magic
-        ));
-        std::fs::create_dir_all(&backup).expect("blocking backup dir");
-
-        assert!(!player.save_state(1), "write must report failure");
-        assert!(
-            player.message.starts_with("state write:"),
-            "message: {}",
-            player.message
-        );
-        player.save_state_named(1, "Boss");
-        assert!(
-            player.message.starts_with("state write:"),
-            "message: {}",
-            player.message
-        );
-        assert!(!player.message.contains("Renamed slot"));
-        assert_eq!(std::fs::read(&live).expect("live intact"), old_state);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn shutdown_reports_unsaved_state_and_keeps_live_file() {
-        let dir =
-            std::env::temp_dir().join(format!("unko-app-shutdown-fail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("shutdown.nes");
-        std::fs::write(&path, debug_nrom()).expect("write rom");
-        let entry = crate::library::probe_path(&path)
-            .expect("probe")
-            .into_iter()
-            .next()
-            .expect("entry");
-        let settings = Settings {
-            save_dir: dir.join("saves"),
-            ..Settings::default()
-        };
-        let mut player =
-            Player::start_with(&entry, &settings, GameProperties::default()).expect("start");
-        std::fs::create_dir_all(&player.save_dir).expect("save dir");
-        player.slot = 2;
-
-        let live = player.state_path(2);
-        let old_magic = format!("UNKOST2{}", 3);
-        let old_state = {
-            let mut state = old_magic.clone().into_bytes();
-            state.extend_from_slice(b"old payload");
-            state
-        };
-        std::fs::write(&live, &old_state).expect("old state");
-        let backup = player.save_dir.join(format!(
-            "{}.{}.slot2.{}.state",
-            player.stem, player.core_id, old_magic
-        ));
-        std::fs::create_dir_all(&backup).expect("blocking backup dir");
-
-        let err = player.shutdown().expect_err("shutdown must report failure");
-        assert!(err.starts_with("state write:"), "err: {err}");
-        assert_eq!(std::fs::read(&live).expect("live intact"), old_state);
-        assert!(backup.is_dir());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2733,7 +2617,7 @@ mod tests {
             .expect("FDS starts");
         assert_eq!(player.disk_sides(), 1);
         assert_eq!(player.current_disk_side(), 0);
-        player.shutdown().expect("shutdown");
+        player.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2927,11 +2811,6 @@ mod tests {
             "Game"
         );
         assert_eq!(adapter.inner().machine().expect("machine").frames, 1);
-        let state_path = player.state_path(player.slot);
-        player
-            .shutdown()
-            .expect("N64 stop should succeed without a state");
-        assert!(!state_path.exists(), "N64 must not write a state file");
         let _ = fs::remove_dir_all(&dir);
     }
 

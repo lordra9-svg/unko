@@ -261,3 +261,11 @@ between machines; see `docs/platforms.md` for the resolution order and the
   dropped samples. The queue is primed on the first frame, trimmed after a
   stall, and an underrun repeats the last sample with a short decay instead
   of inserting a hard zero.
+
+The NES state format prefix changed from `UNKOST22`/`UNKOST23` to
+`UNKOST24`, so newer builds reject legacy slots with a bad magic/version
+error. Rolling back requires moving the current `UNKOST24` slot file aside
+(preserve it) before placing the legacy `UNKOST22`/`UNKOST23` slot back at
+the live `<rom>.<core>.slotN.state` path; there is no automatic backup.
+Older input movies that embed legacy NES start states are also not playable in
+the new build, and GGRS sessions need both peers on matching builds.
