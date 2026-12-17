@@ -2102,7 +2102,6 @@ impl Player {
     ///
     /// Returns the core save-state error or the slot write error.
     pub fn shutdown(&mut self) -> Result<(), String> {
-        self.recorder.stop();
         let sram = self.core.sram().to_vec();
         if !sram.is_empty() {
             let _ = fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram);
@@ -2118,12 +2117,20 @@ impl Player {
             }
         }
         let mut state = Vec::new();
-        self.core
-            .save_state(&mut state)
-            .map_err(|err| err.to_string())?;
-        self.slots()
-            .write_state(self.slot, &state)
-            .map_err(|err| format!("state write: {err}"))
+        match self.core.save_state(&mut state) {
+            Ok(()) => self
+                .slots()
+                .write_state(self.slot, &state)
+                .map_err(|err| format!("state write: {err}"))?,
+            // Cores such as N64 have no save-state format yet; stopping them
+            // still has to work after SRAM/eeprom/FDS persistence.
+            Err(CoreError::Unsupported(_)) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        // Stop capture only after persistence succeeds so a retained player
+        // keeps recording; Recorder::drop still finalizes on process exit.
+        self.recorder.stop();
+        Ok(())
     }
 
     /// Starts a capture in the save folder's `recordings` directory.
@@ -2920,6 +2927,11 @@ mod tests {
             "Game"
         );
         assert_eq!(adapter.inner().machine().expect("machine").frames, 1);
+        let state_path = player.state_path(player.slot);
+        player
+            .shutdown()
+            .expect("N64 stop should succeed without a state");
+        assert!(!state_path.exists(), "N64 must not write a state file");
         let _ = fs::remove_dir_all(&dir);
     }
 

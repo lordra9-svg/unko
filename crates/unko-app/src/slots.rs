@@ -166,14 +166,14 @@ fn is_backup_state_name(name: &str) -> bool {
     !magic.is_empty() && magic.chars().all(|ch| ch.is_ascii_alphanumeric())
 }
 
-fn backup_is_preserved(backup: &Path) -> io::Result<bool> {
+fn validate_backup_destination(backup: &Path) -> io::Result<()> {
     match fs::symlink_metadata(backup) {
-        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "state backup path exists and is not a regular file",
         )),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -253,26 +253,20 @@ impl SlotStore {
         Ok(path)
     }
 
-    /// Preserves the live state as an exclusive backup without moving it.
-    fn preserve_backup(&self, slot: u8, live: &Path, backup: &Path) -> io::Result<()> {
-        if backup_is_preserved(backup)? {
-            return Ok(());
-        }
-        match fs::hard_link(live, backup) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                return if backup_is_preserved(backup)? {
-                    Ok(())
-                } else {
-                    Err(err)
-                };
-            }
-            Err(_) => {
-                // Hard links unsupported: stream-copy into a temp file, then
-                // publish it exclusively so no partial backup is ever visible.
-            }
-        }
+    /// Copies the live old-format state into the backup path atomically.
+    ///
+    /// The copy goes through a uniquely named temporary file and is published
+    /// with fs::rename, so it works without hard-link support and never exposes
+    /// a partial backup. A regular existing backup is replaced with the latest
+    /// old-format checkpoint; a non-file destination is an error.
+    fn preserve_backup(
+        &self,
+        slot: u8,
+        live: &Path,
+        backup: &Path,
+        expected_magic: &str,
+    ) -> io::Result<()> {
+        validate_backup_destination(backup)?;
         let mut source = match fs::File::open(live) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -292,28 +286,37 @@ impl SlotStore {
         }
         drop(destination);
         drop(source);
-        let published = match fs::hard_link(&temp_backup, backup) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                match backup_is_preserved(backup) {
-                    Ok(true) => Ok(()),
-                    Ok(false) => Err(err),
-                    Err(meta_err) => Err(meta_err),
-                }
+        let copied_magic = match read_state_magic(&temp_backup) {
+            Ok(magic) => magic,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_backup);
+                return Err(err);
             }
-            Err(err) => Err(err),
         };
-        let _ = fs::remove_file(&temp_backup);
-        published
+        if copied_magic.as_deref() != Some(expected_magic) {
+            // Another writer replaced the live file with a different format;
+            // that writer owns the backup for the new format.
+            let _ = fs::remove_file(&temp_backup);
+            return Ok(());
+        }
+        if let Err(err) = validate_backup_destination(backup) {
+            let _ = fs::remove_file(&temp_backup);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&temp_backup, backup) {
+            let _ = fs::remove_file(&temp_backup);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Writes a slot's state, preserving an older format in a backup sibling.
     ///
     /// The new state is written to a temporary file and renamed into place.
     /// When the slot already holds an Unko `UNKOST` state with a different
-    /// 8-byte format magic, the existing file is preserved via an exclusive
-    /// backup at `<stem>.<core>.slotN.<old_magic>.state` before the rename.
-    /// Same-format and non-Unko files are overwritten normally.
+    /// 8-byte format magic, the existing file is copied to the latest backup at
+    /// `<stem>.<core>.slotN.<old_magic>.state` before the rename. Same-format
+    /// and non-Unko files are overwritten normally.
     ///
     /// # Errors
     ///
@@ -327,7 +330,9 @@ impl SlotStore {
         };
         let old_magic = read_state_magic(&live)?;
         let backup = match (old_magic.as_deref(), state_magic(state)) {
-            (Some(old), Some(new)) if old != new => self.backup_path(slot, old),
+            (Some(old), Some(new)) if old != new => self
+                .backup_path(slot, old)
+                .map(|path| (path, old.to_owned())),
             _ => None,
         };
         let temp = self.write_temp_state(slot, state)?;
@@ -337,8 +342,8 @@ impl SlotStore {
                 return Err(err);
             }
         }
-        if let Some(backup) = backup {
-            if let Err(err) = self.preserve_backup(slot, &live, &backup) {
+        if let Some((backup, expected_magic)) = backup {
+            if let Err(err) = self.preserve_backup(slot, &live, &backup, &expected_magic) {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
             }
@@ -772,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn write_state_keeps_an_existing_regular_backup() {
+    fn write_state_replaces_existing_regular_backup_with_live_old_state() {
         let (dir, store) = temp_store("write-existing-backup");
         let old = state_with_version(3, b"live old");
         let new = state_with_version(4, b"new");
@@ -781,11 +786,42 @@ mod tests {
         let backup = store.backup_path(1, old_magic).expect("backup path");
         fs::write(&backup, b"earlier preserved state").expect("existing backup");
         store.write_state(1, &new).expect("replace old version");
-        assert_eq!(
-            fs::read(&backup).expect("backup"),
-            b"earlier preserved state"
-        );
+        assert_eq!(fs::read(&backup).expect("backup"), old);
         assert_eq!(fs::read(store.state_path(1)).expect("live"), new);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_state_propagates_permission_denied_live_state_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("write-live-permission");
+        let live = store.state_path(1);
+        let old = state_with_version(3, b"old");
+        fs::write(&live, &old).expect("old state");
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        if fs::File::open(&live).is_ok() {
+            // Root (or a process with equivalent capabilities) can still read
+            // a mode-000 file, so this test cannot observe PermissionDenied.
+            let _ = fs::set_permissions(&live, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let new = state_with_version(4, b"new");
+        let err = store.write_state(1, &new).expect_err("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o600)).expect("restore mode");
+        assert_eq!(fs::read(&live).expect("live unchanged"), old);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            names.len(),
+            1,
+            "no temp file should be left behind: {names:?}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
