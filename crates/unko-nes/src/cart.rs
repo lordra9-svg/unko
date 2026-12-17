@@ -25594,7 +25594,7 @@ pub struct Nina {
 
 impl Nina {
     fn new(prg: Vec<u8>, chr: Vec<u8>, header: Header) -> Self {
-        let nina001 = chr.len() > 0x2000;
+        let nina001 = header.chr_size > 0x2000;
         Self {
             prg,
             chr,
@@ -46883,6 +46883,26 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), 0);
         cart.cpu_write(0x8001, 2);
         assert_eq!(cart.cpu_read(0x8000), 8);
+    }
+
+    #[test]
+    fn mapper34_nes2_chr_ram_uses_bnrom_protocol() {
+        // NES 2.0 mapper 34 with 32 KiB CHR-RAM (byte 11 = 0x09) is BNROM,
+        // not NINA-001: only CHR-ROM > 8 KiB selects the NINA protocol.
+        let mut rom = synth_banked(34, 128, 0);
+        rom[7] |= 0x08; // NES 2.0
+        rom[11] = 0x09; // 64 << 9 = 32 KiB CHR-RAM
+        rom[17] = 0xFF; // readable byte for BNROM bus-conflict AND
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.header().chr_ram_size, 32 * 1024);
+        assert_eq!(cart.chr_ram_map(), None, "BNROM keeps flat CHR-RAM");
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        cart.cpu_write(0x8001, 2);
+        assert_eq!(cart.cpu_read(0x8000), 8);
+        // NINA CHR bank registers must not remap flat BNROM CHR-RAM.
+        cart.ppu_write(0x0000, 0xAB);
+        cart.cpu_write(0x7FFE, 1);
+        assert_eq!(cart.ppu_read(0x0000), 0xAB);
     }
 
     #[test]
