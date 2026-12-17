@@ -2139,10 +2139,13 @@ impl Player {
         }
     }
 
-    /// Saves a state into `slot` with a new name.
-    pub fn save_state_named(&mut self, slot: u8, name: &str) {
+    /// Saves a state into `slot` with a new name, returning save success.
+    pub fn save_state_named(&mut self, slot: u8, name: &str) -> bool {
         if self.save_state(slot) {
             self.rename_slot(slot, name);
+            true
+        } else {
+            false
         }
     }
 
@@ -2163,14 +2166,10 @@ impl Player {
             }
             match create_new_slot_state(&path, &state) {
                 Ok(()) => {
-                    let thumb = self.thumbnail_bytes();
-                    let _ = fs::write(store.thumb_path(slot), thumb);
-                    let mut meta = store.read_meta(slot);
-                    meta.frame = self.frames;
-                    meta.saved_unix = now_unix();
-                    let _ = store.write_meta(slot, &meta);
+                    // Exit recovery suppresses sidecars so a later slot owner
+                    // cannot inherit metadata describing our checkpoint.
                     self.slot = slot;
-                    self.message = format!("Saved state slot {slot} ({})", meta.name);
+                    self.message = format!("Saved state slot {slot}");
                     return true;
                 }
                 Err(CreateSlotError::Taken) => continue,
@@ -2307,21 +2306,28 @@ impl Player {
     }
 
     /// Flushes battery SRAM, Datach EEPROM and FDS disk data to their files.
-    pub fn flush_persistent(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns the first filesystem write error.
+    pub fn flush_persistent(&mut self) -> Result<(), String> {
         let sram = self.core.sram().to_vec();
         if !sram.is_empty() {
-            let _ = fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram);
+            fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram)
+                .map_err(|err| format!("SRAM write: {err}"))?;
         }
         let eeprom = self.core.datach_eeprom();
         if !eeprom.is_empty() {
-            let _ = fs::write(self.save_dir.join("datach.eeprom"), eeprom);
+            fs::write(self.save_dir.join("datach.eeprom"), eeprom)
+                .map_err(|err| format!("Datach EEPROM write: {err}"))?;
         }
         if let Some(path) = &self.fds_disk {
             let image = self.core.disk_image();
             if !image.is_empty() {
-                let _ = fs::write(path, image);
+                fs::write(path, image).map_err(|err| format!("FDS disk write: {err}"))?;
             }
         }
+        Ok(())
     }
 
     /// Stops capture after a shutdown path has finished without writing state
@@ -2337,7 +2343,7 @@ impl Player {
     /// Returns a notice when the active slot holds an older-format state and
     /// automatic saving was skipped, or when the state could not be written.
     pub fn shutdown(&mut self) -> Result<(), String> {
-        self.flush_persistent();
+        let _ = self.flush_persistent();
         let path = self.state_path(self.slot);
         let mut state = Vec::new();
         let save_state = match self.core.save_state(&mut state) {
@@ -2713,6 +2719,24 @@ mod tests {
     }
 
     #[test]
+    fn save_state_named_returns_save_success() {
+        let (dir, mut player) = debug_player("save-named-bool");
+        std::fs::write(player.state_path(0), legacy_state()).expect("legacy state");
+        assert!(
+            !player.save_state_named(0, "Legacy"),
+            "legacy slot save must fail"
+        );
+        assert!(
+            player.save_state_named(1, "Boss"),
+            "free slot save must pass"
+        );
+        let saved = std::fs::read(player.state_path(1)).expect("saved state");
+        assert!(saved.starts_with(b"UNKOST24"));
+        assert_eq!(player.slot_infos()[1].name, "Boss");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_state_new_slot_never_overwrites_existing_slots() {
         let (dir, mut player) = debug_player("save-new-slot");
         assert!(player.save_state(0), "occupy slot 0");
@@ -2728,6 +2752,10 @@ mod tests {
         );
         let slot1 = std::fs::read(player.state_path(1)).expect("slot1");
         assert!(slot1.starts_with(b"UNKOST24"));
+        assert!(
+            player.thumbnail(1).is_none(),
+            "new-slot recovery must not write a thumbnail sidecar"
+        );
 
         for slot in 2..SLOT_COUNT {
             std::fs::write(player.state_path(slot), b"occupied").expect("fill slot");

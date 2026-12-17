@@ -620,7 +620,7 @@ impl App {
                 }
             }
             ControllerAction::Stop => {
-                let _ = self.stop_game();
+                let _ = self.stop_game(true);
             }
             ControllerAction::PlaySelected => {
                 self.play_selected();
@@ -786,8 +786,13 @@ impl App {
     }
 
     fn start_entry(&mut self, entry: GameEntry) {
-        if let Some(player) = &mut self.player {
-            player.flush_persistent();
+        let flush = match &mut self.player {
+            Some(player) => player.flush_persistent(),
+            None => Ok(()),
+        };
+        if let Err(err) = flush {
+            self.set_status(format!("Cannot switch games: {err}"));
+            return;
         }
         let mut settings = self.settings.clone();
         if let Some(audio) = &self.audio {
@@ -796,7 +801,7 @@ impl App {
         let game_props = GameProperties::load(&self.game_props_path(&entry));
         match Player::start_with(&entry, &settings, game_props) {
             Ok(player) => {
-                if self.player.is_some() && !self.stop_game() {
+                if self.player.is_some() && !self.stop_game(false) {
                     return;
                 }
                 self.stop_failed = false;
@@ -865,7 +870,7 @@ impl App {
         }
     }
 
-    fn stop_game(&mut self) -> bool {
+    fn stop_game(&mut self, allow_force: bool) -> bool {
         self.flush_play_stats();
         self.persist_vs_config();
         if self.settings.per_game_input {
@@ -875,10 +880,17 @@ impl App {
             }
         }
         if let Some(mut player) = self.player.take() {
-            if self.stop_failed {
+            if self.stop_failed && allow_force {
+                // Explicit force Stop discards the checkpoint; still try to
+                // persist battery/disk data and surface any flush error.
+                let flush_error = player.flush_persistent().err();
                 player.finish_shutdown();
                 self.stop_failed = false;
-                self.set_status(format!("Stopped {} (state not saved)", player.title));
+                let mut status = format!("Stopped {} (state not saved)", player.title);
+                if let Some(err) = flush_error {
+                    status.push_str(&format!("; persistent data not flushed: {err}"));
+                }
+                self.set_status(status);
             } else {
                 match player.shutdown() {
                     Ok(()) => {
@@ -1133,9 +1145,10 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
         let mut state_loaded = false;
+        let mut state_saved = false;
         if let Some(player) = &mut self.player {
             if save {
-                player.save_state(player.slot);
+                state_saved = player.save_state(player.slot);
             }
             if load {
                 state_loaded = player.load_state(player.slot);
@@ -1150,7 +1163,7 @@ impl App {
                 player.reset();
             }
         }
-        if state_loaded {
+        if state_loaded || state_saved {
             self.stop_failed = false;
         }
     }
@@ -1192,7 +1205,7 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
-                        let _ = self.stop_game();
+                        let _ = self.stop_game(true);
                         ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
@@ -1410,9 +1423,13 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Save state (F5)"))
                         .clicked()
                     {
+                        let mut saved = false;
                         if let Some(player) = &mut self.player {
                             let slot = player.slot;
-                            player.save_state(slot);
+                            saved = player.save_state(slot);
+                        }
+                        if saved {
+                            self.stop_failed = false;
                         }
                         ui.close_kind(egui::UiKind::Menu);
                     }
@@ -1712,7 +1729,7 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
-                        let _ = self.stop_game();
+                        let _ = self.stop_game(true);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Reset"))
@@ -3669,7 +3686,7 @@ impl App {
 
     fn reload_with_properties(&mut self, entry: &GameEntry) {
         self.save_game_properties(entry);
-        if self.stop_game() {
+        if self.stop_game(false) {
             self.start_entry(entry.clone());
         }
     }
@@ -4010,13 +4027,14 @@ impl App {
         self.slot_thumbnails = textures;
         let reset_textures = matches!(action, Some((SlotAction::Save | SlotAction::Delete, _, _)));
         let mut state_loaded = false;
+        let mut state_saved = false;
         if let Some(player) = &mut self.player {
             for (slot, name) in renames {
                 player.rename_slot(slot, &name);
             }
             if let Some((action, slot, name)) = action {
                 match action {
-                    SlotAction::Save => player.save_state_named(slot, &name),
+                    SlotAction::Save => state_saved = player.save_state_named(slot, &name),
                     SlotAction::Load => state_loaded = player.load_state(slot),
                     SlotAction::Delete => player.delete_state(slot),
                     SlotAction::Prune => player.prune_slots(),
@@ -4024,7 +4042,7 @@ impl App {
                 }
             }
         }
-        if state_loaded {
+        if state_loaded || state_saved {
             self.stop_failed = false;
         }
         if reset_textures {
