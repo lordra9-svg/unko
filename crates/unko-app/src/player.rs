@@ -20,7 +20,7 @@ use crate::library::GameEntry;
 use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
-    default_slot_name, now_unix, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore,
+    default_slot_name, now_unix, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore, SLOT_COUNT,
 };
 use unko_netplay::{
     DesyncInfo, DesyncMonitor, GgrsNetplay, HolePunchTransport, InputFrame, PredictionMode,
@@ -134,6 +134,32 @@ fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
         .map_err(SlotWriteError::Io)?;
     file.set_len(0).map_err(SlotWriteError::Io)?;
     file.write_all(state).map_err(SlotWriteError::Io)
+}
+
+enum CreateSlotError {
+    Taken,
+    Io(std::io::Error),
+}
+
+/// Creates a brand-new state file, never opening or overwriting an existing
+/// one. `AlreadyExists` is reported separately so callers can try the next slot.
+fn create_new_slot_state(path: &Path, state: &[u8]) -> Result<(), CreateSlotError> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => match file.write_all(state) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                drop(file);
+                let _ = fs::remove_file(path);
+                Err(CreateSlotError::Io(err))
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(CreateSlotError::Taken),
+        Err(err) => Err(CreateSlotError::Io(err)),
+    }
 }
 
 /// Fixed-timestep frame clock for the desktop shell.
@@ -2092,6 +2118,44 @@ impl Player {
         }
     }
 
+    /// Saves the current state into the first free slot without overwriting
+    /// any existing (same-format or legacy) slot file.
+    pub fn save_state_new_slot(&mut self) -> bool {
+        let mut state = Vec::new();
+        if let Err(err) = self.core.save_state(&mut state) {
+            self.message = err.to_string();
+            return false;
+        }
+        let store = self.slots();
+        let mut last_error = None;
+        for slot in 0..SLOT_COUNT {
+            let path = store.state_path(slot);
+            if path.exists() {
+                continue;
+            }
+            match create_new_slot_state(&path, &state) {
+                Ok(()) => {
+                    let thumb = self.thumbnail_bytes();
+                    let _ = fs::write(store.thumb_path(slot), thumb);
+                    let mut meta = store.read_meta(slot);
+                    meta.frame = self.frames;
+                    meta.saved_unix = now_unix();
+                    let _ = store.write_meta(slot, &meta);
+                    self.slot = slot;
+                    self.message = format!("Saved state slot {slot} ({})", meta.name);
+                    return true;
+                }
+                Err(CreateSlotError::Taken) => continue,
+                Err(CreateSlotError::Io(err)) => last_error = Some(err),
+            }
+        }
+        self.message = match last_error {
+            Some(err) => format!("state write: {err}"),
+            None => "No empty state slot; state not saved".into(),
+        };
+        false
+    }
+
     /// Renames a saved slot. Empty or whitespace-only names reset the default.
     pub fn rename_slot(&mut self, slot: u8, name: &str) {
         let store = self.slots();
@@ -2214,6 +2278,20 @@ impl Player {
     /// Returns a notice when the active slot holds an older-format state and
     /// automatic saving was skipped, or when the state could not be written.
     pub fn shutdown(&mut self) -> Result<(), String> {
+        let sram = self.core.sram().to_vec();
+        if !sram.is_empty() {
+            let _ = fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram);
+        }
+        let eeprom = self.core.datach_eeprom();
+        if !eeprom.is_empty() {
+            let _ = fs::write(self.save_dir.join("datach.eeprom"), eeprom);
+        }
+        if let Some(path) = &self.fds_disk {
+            let image = self.core.disk_image();
+            if !image.is_empty() {
+                let _ = fs::write(path, image);
+            }
+        }
         let path = self.state_path(self.slot);
         let mut state = Vec::new();
         let save_state = match self.core.save_state(&mut state) {
@@ -2229,26 +2307,15 @@ impl Player {
             Err(CoreError::Unsupported(_)) => false,
             Err(_) => false,
         };
-        self.recorder.stop();
-        let sram = self.core.sram().to_vec();
-        if !sram.is_empty() {
-            let _ = fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram);
-        }
-        let eeprom = self.core.datach_eeprom();
-        if !eeprom.is_empty() {
-            let _ = fs::write(self.save_dir.join("datach.eeprom"), eeprom);
-        }
-        if let Some(path) = &self.fds_disk {
-            let image = self.core.disk_image();
-            if !image.is_empty() {
-                let _ = fs::write(path, image);
-            }
-        }
         if !save_state {
+            self.recorder.stop();
             return Ok(());
         }
         match write_slot_state(&path, &state) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.recorder.stop();
+                Ok(())
+            }
             Err(SlotWriteError::Conflict) => Err(format!(
                 "slot {} holds an older-format state; state not auto-saved",
                 self.slot
@@ -2581,9 +2648,56 @@ mod tests {
 
         let (dir, mut player) = debug_player("shutdown-empty-slot");
         player.slot = 0;
+        player
+            .start_recording(RecordModes {
+                wav: true,
+                png: false,
+                gif: false,
+            })
+            .expect("start capture");
+        assert!(player.recording());
         player.shutdown().expect("empty slot shutdown saves");
+        assert!(
+            !player.recording(),
+            "successful shutdown stops the recorder"
+        );
         let saved = std::fs::read(player.state_path(0)).expect("saved state");
         assert!(saved.starts_with(b"UNKOST24"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_new_slot_never_overwrites_existing_slots() {
+        let (dir, mut player) = debug_player("save-new-slot");
+        assert!(player.save_state(0), "occupy slot 0");
+        let slot0 = std::fs::read(player.state_path(0)).expect("slot0");
+        assert!(slot0.starts_with(b"UNKOST24"));
+
+        assert!(player.save_state_new_slot(), "free slot 1 must be used");
+        assert_eq!(player.slot, 1);
+        assert_eq!(
+            std::fs::read(player.state_path(0)).expect("slot0 after"),
+            slot0,
+            "occupied slot 0 must remain unchanged"
+        );
+        let slot1 = std::fs::read(player.state_path(1)).expect("slot1");
+        assert!(slot1.starts_with(b"UNKOST24"));
+
+        for slot in 2..SLOT_COUNT {
+            std::fs::write(player.state_path(slot), b"occupied").expect("fill slot");
+        }
+        let before: Vec<Vec<u8>> = (0..SLOT_COUNT)
+            .map(|slot| std::fs::read(player.state_path(slot)).expect("state"))
+            .collect();
+        assert!(
+            !player.save_state_new_slot(),
+            "no free slot must fail without writing"
+        );
+        assert_eq!(player.slot, 1, "slot selection unchanged on failure");
+        let after: Vec<Vec<u8>> = (0..SLOT_COUNT)
+            .map(|slot| std::fs::read(player.state_path(slot)).expect("state"))
+            .collect();
+        assert_eq!(before, after, "all slot files must remain unchanged");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

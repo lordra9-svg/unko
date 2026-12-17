@@ -784,10 +784,6 @@ impl App {
     }
 
     fn start_entry(&mut self, entry: GameEntry) {
-        if self.player.is_some() && !self.stop_game() {
-            return;
-        }
-        self.persist_vs_config();
         let mut settings = self.settings.clone();
         if let Some(audio) = &self.audio {
             settings.sample_rate = audio.sample_rate();
@@ -795,6 +791,10 @@ impl App {
         let game_props = GameProperties::load(&self.game_props_path(&entry));
         match Player::start_with(&entry, &settings, game_props) {
             Ok(player) => {
+                if self.player.is_some() && !self.stop_game() {
+                    return;
+                }
+                self.persist_vs_config();
                 self.flush_play_stats();
                 self.play_pending = Duration::ZERO;
                 self.play_tick = Some(Instant::now());
@@ -4472,9 +4472,8 @@ impl App {
         if let Some(player) = &mut self.player {
             if let Err(err) = player.shutdown() {
                 // If Stop refused a legacy active slot, try to preserve the
-                // in-memory checkpoint in the first empty slot before exiting.
-                let free_slot = (0..SLOT_COUNT).find(|&slot| !player.state_path(slot).exists());
-                if free_slot.is_some_and(|slot| player.save_state(slot)) {
+                // in-memory checkpoint in a brand-new slot before exiting.
+                if player.save_state_new_slot() {
                     if let Err(err) = player.shutdown() {
                         eprintln!("state not auto-saved during shutdown: {err}");
                     }
