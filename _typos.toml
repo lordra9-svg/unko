@@ -36,12 +36,16 @@ extend-exclude = [
 #    It is a hex literal, not a word, so the pattern matches the address and
 #    leaves a real "caf" in prose a finding;
 #  - "Rin Kaihou" is a game title quoted in the SA-1/coprocessor notes
-#    (crates/unko-snes/src/system.rs, docs/plans/snes-zero-triage.md).
+#    (crates/unko-snes/src/system.rs, docs/plans/snes-zero-triage.md);
+#  - 32cace4b is a git commit hash recorded for the 2026-12-15 NES
+#    measurements in docs/accuracy-divergences.md and
+#    docs/plans/nes-below-100-triage.md ("cace" is part of the hash).
 extend-ignore-re = [
   "Immediate occurence should be after NEXT instruction",
   "\\bnmi_occured\\b",
   "\\b0CAF\\b",
   "\\bRin Kaihou\\b",
+  "\\b32cace4b\\b",
 ]
 
 [default.extend-words]

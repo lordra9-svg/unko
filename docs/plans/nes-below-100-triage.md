@@ -5489,3 +5489,279 @@ wrong, so it stays `unresolved`.
 The brief's premise - that the Mesen/Nestopia/FCEUX residual was the same artefact - is **falsified** by the
 recovery measurement. The convention is now applied consistently: it resolves rows whose only residual is the
 ares artefact, and it does not launder a real difference.
+## Overlord (USA) (Beta): power-on work RAM, not a board limit (2026-12-15)
+
+The ledger row for Overlord (USA) (Beta) was recorded as "ares capture is a
+uniform blank frame (board unsupported by the oracle)". It is not a board or
+mapper limit; both unko and ares blank because they fill power-on work RAM
+with 0xFF (RamClear::Fill), and this prototype reads the uninitialised
+zero-page byte $69 as a saved MMC1 PRG bank.
+
+The unko build for the 2026-12-15 measurements was commit `32cace4b` (branch
+base; `git diff 32cace4b..46e7ce6d -- crates/` is empty).
+
+Boot evidence:
+
+- The boot path at $C4F9 selects bank $0B and calls $8000 with bank $0B. The
+  restore path at $C51A does LDA $69; JSR $D64A, and $D64A is the MMC1 serial
+  writer (STA $E000; LSR A; STA $E000; ... 5 writes).
+- With RamClear::Fill, $69 is $FF. The first write ($FF) resets the MMC1 shift
+  register and the remaining four writes commit the misaligned bank $1F; the
+  CPU then executes KIL at $8161 and halts (inspect at frames 27/60: halted,
+  mask $00, ctrl $00).
+- MMC1 tracing (temporary UNKO_MMC1_LOG probe) showed the commit sequence
+  prg=$0B then prg=$1F; the later bank changes never rescue the run.
+- With RamClear::Zero ($69 = $00) or RamClear::Random, unko runs the intended
+  path (mask $1E, ctrl $98) and renders the same 9-colour screen as the
+  non-ares oracles.
+
+Measured with RamClear explicit via reload_work_ram() and matching the
+captures by absolute frame number:
+
+| Mode | unko state | vs Nestopia | vs Mesen | vs FCEUX |
+|---|---|---|---|---|
+| Fill (default) | halted, 120/120 uniform | blank vs content | blank vs content | blank vs content |
+| Zero | running, 35/120 uniform | 100.000% (shift -1, 90/90) | 100.000% (shift 0, 90/90) | 100.000% (shift +1, 90/90) |
+| Random | running, 35/120 uniform | 100.000% (shift -1, 90/90) | 100.000% (shift 0, 90/90) | 100.000% (shift +1, 90/90) |
+
+The shift is only the emulators' different boot-frame counts. A fresh ares
+capture on 2026-12-15 is also uniform (colour 15), so the ares index cannot
+score this row under its 0xFF fill. This is the same undefined-power-on-RAM
+class as the CNROM section: not an emulator defect, and the default
+RamClear::Fill stays because it matches ares (d057da19). The ledger row is
+reclassified in its error/note text and left unscored.
+
+## New Ghostbusters II Proto: recovered with a fresh ares capture (2026-12-15)
+
+The row had been recorded on 2026-11-28 as "ares capture is a uniform blank
+frame (board unsupported by the oracle)". Re-running the ares capture on
+2026-12-15 renders the 7-colour title screen, and unko measures 100.000%
+video (90/90 frames, shift -1) against it; Nestopia and Mesen independently
+agree with unko at 100.000% on 90/90 frames. The row is now status ok in the
+ledger (tested 2026-12-15).
+
+A successful re-measure left the old `error` string on the row because
+rerun_index.build_record only touched error on failures. Fixed in
+tools/ares-nes-accuracy/rerun_index.py to drop `error` when the new status is
+ok; regression test in test_rerun_index.py fails before the change and passes
+after. The generated report's ignored-error count moves 32 -> 31.
+
+## Racket Attack (Europe): the boot pose is power-on work RAM (2026-12-15)
+
+Corrects the 2026-12-07 conclusion that the title-screen pose split was a
+boot-phase question and that a zero-WRAM rebuild did not change the frames.
+That probe result was an artefact (the earlier probe changed only one crate /
+did not reload the RAM policy). The unko build for the 2026-12-15 measurements
+was commit `32cace4b` (branch base; `git diff 32cace4b..46e7ce6d -- crates/`
+is empty). Re-running unko with an explicit
+RamClear::Zero and reload_work_ram() changes the player pose and matches all
+three non-ares oracles exactly:
+
+| Engine | vs Nestopia | vs Mesen | vs FCEUX |
+|---|---|---|---|
+| unko Fill (default) | 98.9766% (shift -1, 54/90 exact) | 98.9766% (shift -1, 54/90) | 98.9766% (shift +1, 54/90) |
+| unko Zero | **100.000%** (shift -1, 90/90) | **100.000%** (shift -1, 90/90) | **100.000%** (shift +1, 90/90) |
+
+Frame 35 state check between unko Zero and Mesen: OAM identical (256/256
+bytes), CHR window identical (8192/8192), active nametables identical under
+vertical mirroring (0 diffs), ctrl $90, mask $1E, fine Y 0, loopy v=$0002 and
+fine X 0. The palette difference is only the four sprite-backdrop mirror
+entries ($3F10/$14/$18/$1C), which does not affect rendered pixels. Work RAM
+first diverges at frame 2 (the Fill run has $FF where Zero has $00); the game
+then picks the serving pose under Fill and the crouched pose under Zero. So
+this is the undefined-power-on-RAM class again, not a PPU/CPU/MMC1 defect.
+
+The shipped default RamClear::Fill stays (d057da19, matching ares); the row
+stays unresolved in the ares index. Ledger arbitration note and top-level note
+updated with this correction.
+
+## Star Wars (USA) (Limited Run Games): mapper 268 Coolboy fixes (2026-12-16)
+
+The row's 400-frame divergence from Mesen was three concrete unko bugs in
+mapper 268 (Coolboy / MINDKIDS AA6023, NES 2.0 submapper 8):
+
+1. **Outer-register window.** Unko used $5000-$5FFF for every submapper except
+   0; the NES 2.0 submapper bit 0 selects $6000-$6FFF (submappers 0/4/6/8/10,
+   with submapper 2 at $7000-$7FFF) vs $5000-$5FFF (odd submitters). Mesen's
+   write log shows this ROM programming $6000-$6003. The decode also used a
+   half-window mask ($F800); the ASIC mask is $F007, so the whole selected
+   4 KiB range mirrors every 8 bytes.
+2. **Lockout and PRG-RAM overlay.** `$xxx3` bit 7 sets lockout in normal MMC3
+   mode; after the game wrote $6003=$80 it wrote $6040=$0F as PRG-RAM in the
+   overlaying window. Unko had no lockout and treated $6040 as outer register
+   $0, corrupting the PRG mapping. Implemented the lockout (allowing $xxx2
+   writes) and routed overlay writes to PRG-RAM while still updating
+   registers when unlocked. Before this, unko ended in a BRK loop at $DC2A
+   (PC repeating every 7 cycles, all-zero bank); after it reached the same
+   path as Mesen.
+3. **NES 2.0 CHR-RAM size and banked CHR-RAM mapping.** Header byte 11 is
+   $0B (volatile CHR-RAM shift 11 = 64 << 11 = 128 KiB), but unko ignored
+   byte 11 and gave every generic CHR-RAM board 8 KiB in both the mapper and
+   the PPU. Parsed byte 11 into `Header::chr_ram_size`, sized the PPU CHR-RAM
+   buffer from it, taught PPU `chr_ram_index` to honor maps beyond 7 banks,
+   and added Coolboy `chr_ram_map` + `chr_mapping_write` so the 8 1 KiB PPU
+   slots follow the MMC3/outer bank registers. Star Wars content uses the
+   128 KiB CHR-RAM banks.
+
+Result: before the fixes unko rendered uniform colour 14 for all 400 frames
+while Mesen shows content by frame 399 (9 colours). After the fixes, the
+400-frame unko capture matches the Mesen capture at 61440/61440 pixels on all
+steady content frames 386-399; over frames 30-399 there are 358/370 exact
+frames at constant shift +1, with the remaining 12 only at the boot update and
+the scene-transition frames 369-382 (one-frame boundary timing, not steady
+content). Unit tests added:
+`cart::tests::nes2_chr_ram_size_uses_header_byte11`,
+`cart::tests::coolboy_submapper8_window_lockout_and_prg_ram_overlay`,
+`system::tests::nes2_chr_ram_size_allocates_the_ppu_buffer`. Full
+`cargo test -p unko-nes` exit 0, clippy/fmt clean.
+
+ares still cannot run mapper 268, so the row stays unscored in the ares
+ledger; the ledger note records the fix and the Mesen cross-check.
+
+## Total Recall star residual and Capcom Mini Mix captures (2026-12-16)
+
+**Total Recall (Europe).** The 22-pixel residual at (252,39) and (226,39) is
+a blinking background star, not a rendered sprite (OAM has no sprite on that
+row). The star's on/off frame schedule differs among unko, Nestopia and
+Mesen: against Nestopia frames 30..119 differ on 18 frames at shift -1, and
+against Mesen on 13 frames at shift 0. Re-running unko with explicit
+RamClear::Zero or RamClear::Random produced the exact same differing frame
+sets as the default Fill run (18 vs Nestopia, 13 vs Mesen; total 22 and 13
+pixels), so this is not power-on RAM either.
+The other starfield pixels and all static content are identical; the phase
+of the blink relative to frame capture remains an unresolved frame-boundary
+timing question, not a bounded renderer defect yet.
+
+**Bionic Commando / Strider (Capcom Classics Mini Mix).** Both stay uniform
+for 400 frames with no input and with --press-start 30 (colours 1 and 38
+respectively); Nestopia and Mesen also capture only uniform frames at 120
+frames. These rows remain unmeasured; no emulator difference is demonstrated.
+
+### Total Recall star residual is a mid-scanline PPU write phase (2026-12-16)
+
+The unko PPU register-write log for frames 54-62 shows repeated mid-scanline
+writes on scanline 39 every frame: two $2006 writes followed by $2000, two
+$2005 writes and $2001 (the game programs a raster split at row 39). The
+residual pixels are on that same row at x=226/252. Comparing the same writes
+against Mesen's Lua write log shows unko lands them 2-3 dots earlier:
+
+| frame 58, scanline 39 | unko dot | Mesen dot |
+|---|---:|---:|
+| $2006 first write | 194 | 197 |
+| $2006 second write | 214 | 216 |
+| $2000 write | 226 | 229 |
+| $2001 write | 274 | 277 |
+
+That is a CPU/PPU phase registration difference (about one CPU cycle of PPU
+dots) at the raster split, matching the closed phase class, not a missing
+renderer feature or RAM policy. No memory/CHR/palette state differs at the
+toggle frames; only the timing of these mid-line writes does. A bounded
+hardware-correct fix cannot be justified from the software oracles because
+they disagree on the phase and ares cannot run this board; leave the row as a
+documented phase residual.
+
+### Capcom Classics Mini Mix dumps are broken/mispatched ROMs, not emulator defects (2026-12-16)
+
+The Bionic Commando and Strider `(USA) (Capcom Classics Mini Mix)` dumps are
+near-copies of the retail `Bionic Commando (USA)` / `Strider (USA)` PRGs
+with modified code in the fixed bank15 plus altered graphics-region bytes:
+
+- Bionic Commando: 246 payload bytes differ from retail, concentrated in
+  banks 7, 8, 11 and 15. In the fixed bank, the bank-switch routine changes
+  `$DCAA: 8D 00 E0` (STA $E000; MMC1 serial write) to `FB 00 E0` (illegal
+  ISC $E000,Y), the routine at `$C123` changes `A5 39` (LDA $39) to
+  `FF 39` (illegal ISC), and `$C7BA` replaces a DEY/BNE/DEX/BNE loop with
+  NOPs.
+- Strider: 628 payload bytes differ, concentrated in banks 7, 8, 13 and 15.
+  In bank15, `$C130: 8D E1 FF` (STA $FFE1) becomes `FB E1 FF` (illegal
+  ISC $FFE1,Y), and `$C161: A5 4B` (LDA $4B) becomes `FF 4B` (illegal ISC).
+- The retail ROMs render normally in unko (Bionic Commando 99.9993%, Strider
+  100%), while the Mini Mix copies render only a uniform frame in unko,
+  Nestopia, Mesen and ares. Unko's cycle trace enters the IRQ-vector/BRK loop
+  at the bank-switch/illegal-opcode sites and never enables a visible screen;
+  the same header originates from mapper 1 and the retail ROMs share the same
+  reset path.
+
+These are broken modified dumps (likely misapplied patches/multicart
+adaptive code), not an unko mapper defect; no bounded emulator fix is
+justified. Keep the rows unmeasured and exclude them from accuracy work.
+
+#### Other mapper 268 deferred rows after the Coolboy fix (2026-12-16)
+
+Retesting the uniform-blank/unmeasured mapper 268 rows with the fixed core:
+
+- **8 Eyes (USA, Europe) (Pixel Heart)** (m268/s0, CHR-RAM byte11 $0B =
+  128 KiB): unko now renders a 7-colour screen from frame 93; Mesen's
+  400-frame capture shows the same image from frame 91. Frames 93-399 are
+  pixel-identical after normalising the black alias (unko 0x3F vs Mesen
+  0x0F); only a 2-frame boot-transition lead remains.
+- **Data East All-Star Collection (USA) (Retro-Bit)** (m268/s0): unko's
+  400-frame capture matches Mesen exactly on all 370 scored frames 30-399 at
+  constant shift -1.
+- **Shadow of the Ninja (USA) (Limited Run Games)** (m268/s1): unko now
+  renders 4-7 colours (from frame 82); the Mesen 400-frame capture is mostly
+  uniform colour 14, so the two engines are not yet reconciled.
+- **Rod Land (World) (Retro-Bit)** 256/512 KiB (m268/s1): unko now renders
+  the 2-colour screen from ~frame 270; the Mesen capture differs (mostly
+  uniform colour 14 with occasional pixels), still unreconciled.
+- **Exploding Fist (USA)** and **Metal Storm (World) (Retro-Bit)** (m268/s0)
+  remain uniform at 400 frames in unko.
+
+### Remaining uniform-blank oracle rows sweep (2026-12-16)
+
+Ran the current unko core on all 25 remaining rows that still carry the
+uniform-blank oracle error. Unko renders >1 colour on 24 of 25 (the exception
+is Overlord Beta, already documented as Fill-0xFF power-on RAM). This alone
+shows the rows are mostly oracle-limitation entries, not unko blank renders.
+
+Second-oracle checks where Nestopia supports the board:
+
+| Row | Mapper | Unko vs Nestopia (frames 30-119) |
+|---|---|---|
+| 2-in-1 - Shuang Wang Ji (Asia) (Pirate) | 215 | 90/90 exact, shift -2 |
+| Mortal Kombat 3 - Extra 60 (Asia) (En) (Pirate) | 215 | 90/90 exact, shift -1 |
+| Mortal Kombat 3 - Extra 60 (Taiwan) (En) (Pirate) | 215 | 90/90 exact, shift -1 |
+| Nintendo Campus Challenge 1991 (USA) (Competition Cart) [b] | 555 | 90/90 exact, shift -8 |
+| Nintendo World Championships 1990 (USA) (Competition Cart) | 105 | 90/90 exact, shift -8 |
+| Thunderbolt Fighting Plane (World) (QUByte Classics) | 115 | 90/90 exact, shift -1 |
+
+Nestopia rejects the remaining boards: m272 (Akumajou Special pirate, Castlevania
+III pirate), m446 (A Boy and His Blob / Maniac Mansion / S.C.A.T. LRG), m470
+(Battletoads-Double Dragon Retro-Bit), m547 (Idemitsu, NHK Gakuen x3), m552
+(Kyuukyoku Harikiri x3, SD Keiji), m538 (Super Soccer Champion). Unko renders
+4-9 colours on all of them; no second oracle result was obtained in this pass
+(Mesen captures for these mappers take over 2 minutes per 120-frame capture
+with the Lua index decode). They remain oracle-blocked rows, not demonstrated
+unko defects.
+
+### Shadow of the Ninja / Rod Land mapper 268 captures are not valid oracles (2026-12-16)
+
+The 400-frame Mesen captures for the two remaining m268/s1 re-releases are
+not valid oracles:
+
+- Shadow of the Ninja (USA) (Limited Run Games): Mesen reports
+  unmatched_pixels=54396; sampled frames at 100 and 399 are uniform colour
+  14 (one index value, no 0xFFFF in the final sequence).
+- Rod Land (World) (Retro-Bit) (512KiB): Mesen reports unmatched_pixels=19658
+  and frames 100/399 contain 522/523 0xFFFF pixels plus colour 14, while
+  unko renders a stable 2-colour screen from frame ~270.
+- Nestopia rejects mapper 268. No valid second-oracle capture exists yet for
+  these rows, so they remain oracle-blocked rather than unko defects.
+
+### FCEUX second-oracle sweep for custom boards (2026-12-16)
+
+A 120-frame FCEUX capture pass was run over the remaining uniform-blank
+custom-board rows:
+
+- **Battletoads-Double Dragon (USA, Europe) (Retro-Bit)** (m470): unko and
+  FCEUX match on **90/90 frames 30-119** at constant shift +1.
+- **Idemitsu - Space College** and the three **NHK Gakuen** rows (m547):
+  FCEUX captures complete, but differ from unko (at frame 119 unko has 4
+  colours while FCEUX shows mostly colours 15/32; ~5385 pixels differ per
+  frame). FCEUX's mapper 547 support may be partial; the discrepancy is not
+  resolved and no unko defect is claimed.
+- FCEUX failed or timed out loading/capturing the m272 (Akumajou Special
+  pirate, Castlevania III pirate), m446 (A Boy and His Blob / Maniac Mansion /
+  S.C.A.T. LRG) and m552 (Kyuukyoku Harikiri x3, SD Keiji) rows.
+  Super Soccer Champion (m538) was not reached before the batch timeout.
+  No leftover FCEUX/cage processes remain.

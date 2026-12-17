@@ -1296,15 +1296,31 @@ impl System {
         };
         let mirroring = matches!(cart.mirroring(), Mirroring::Vertical);
         let chr_ram = cart.chr_is_ram();
-        let mut ppu = Ppu::new(timing, vec![0; 0x2000], mirroring, chr_ram);
+        let chr_buffer_size = if chr_ram {
+            let declared = cart.header().chr_ram_size;
+            if declared > 0 {
+                declared
+            } else {
+                0x2000
+            }
+        } else {
+            0x2000
+        };
+        let mut ppu = Ppu::new(
+            timing,
+            vec![if chr_ram { 0xFF } else { 0 }; chr_buffer_size],
+            mirroring,
+            chr_ram,
+        );
         // The full system models the console's power-on phase: the PPU starts
         // at the end of the pre-render line (matching the reference capture).
         ppu.scanline = timing.scanlines - 1;
         ppu.dot = 340;
         ppu.mirroring = cart.mirroring();
         ppu.phase_locked = phase_locked;
-        for address in 0..0x2000u16 {
-            ppu.chr[usize::from(address)] = cart.ppu_read(address);
+        let copy_len = 0x2000usize.min(ppu.chr.len());
+        for (address, byte) in ppu.chr.iter_mut().enumerate().take(copy_len) {
+            *byte = cart.ppu_read(address as u16);
         }
         // MMC2/MMC4 swap 4 KiB pattern banks during rendering, so the PPU
         // keeps the full CHR ROM and drives the latches itself.
@@ -2109,7 +2125,7 @@ impl System {
     #[cfg(feature = "save-states")]
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"UNKOST22");
+        out.extend_from_slice(b"UNKOST24");
         out.extend_from_slice(&self.cart.fingerprint().to_le_bytes());
         let mut cart_state = Vec::new();
         self.cart.save_state(&mut cart_state)?;
@@ -2163,7 +2179,7 @@ impl System {
         if data.len() > MAX_STATE_BYTES {
             return Err("save state is larger than the 64 MiB limit".into());
         }
-        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST22" {
+        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST24" {
             return Err("not an Unko state (bad magic/version)".into());
         }
         let fingerprint = u64::from_le_bytes(
@@ -5709,7 +5725,7 @@ mod tests {
     fn state_magic_is_current() {
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let state = system.save_state().expect("state");
-        assert_eq!(&state[..8], b"UNKOST22");
+        assert_eq!(&state[..8], b"UNKOST24");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         restored.load_state(&state).expect("restore");
     }
@@ -6844,6 +6860,155 @@ mod tests {
             "current code lets $4016 update the open-bus latch"
         );
         assert_eq!(system.open_bus, pad, "and the latch holds the pad byte");
+    }
+
+    #[test]
+    fn nes2_chr_ram_size_allocates_the_ppu_buffer() {
+        let mut rom = vec![0u8; 16 + 0x8000];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 2; // 32 KiB PRG
+        rom[5] = 0; // CHR-RAM
+        rom[6] = 0xC0; // low mapper nibble 12
+        rom[7] = 0x08; // NES 2.0
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        rom[11] = 0x0B; // 128 KiB CHR-RAM
+        let system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 268);
+        assert_eq!(system.ppu.chr.len(), 128 * 1024);
+    }
+
+    #[test]
+    fn nes2_small_chr_ram_loads_without_panic() {
+        // NES 2.0 byte 11 = 0x06 declares 64 << 6 = 4 KiB CHR-RAM.
+        let mut rom = synthetic_nes2_mapper(0, 16, 0x00);
+        rom[5] = 0; // no CHR-ROM
+        rom[11] = 0x06;
+        let system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.ppu.chr.len(), 4096);
+        let traced = System::from_ines_traced(&rom, Box::new(Vec::new())).expect("traced load");
+        assert_eq!(traced.ppu.chr.len(), 4096);
+    }
+
+    #[test]
+    fn sub_kib_chr_ram_mirrors_on_ppu_access() {
+        for (byte11, len) in [(1u8, 128usize), (2, 256), (3, 512)] {
+            let mut rom = synthetic_nes2_mapper(0, 16, 0x00);
+            rom[5] = 0; // no CHR-ROM
+            rom[11] = byte11;
+            let mut system = System::from_ines(&rom).expect("load");
+            assert_eq!(system.cart.header().chr_ram_size, len);
+            assert_eq!(system.ppu.chr.len(), len);
+            system.ppu.end_warmup();
+
+            let write_chr = |system: &mut System, addr: u16, value: u8| {
+                CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+                CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+                system.ppu.step_dots(3);
+                CpuBus::write(system, 0x2007, value);
+            };
+            let read_chr = |system: &mut System, addr: u16| -> u8 {
+                CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+                CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+                system.ppu.step_dots(3);
+                let _ = CpuBus::read(system, 0x2007);
+                system.ppu.step_dots(8);
+                CpuBus::read(system, 0x2007)
+            };
+
+            // A write at the buffer length (and beyond) mirrors to index 0.
+            let mirror = len as u16;
+            write_chr(&mut system, mirror, 0x5A);
+            assert_eq!(system.ppu.chr[0], 0x5A, "mirror write len {len}");
+            assert_eq!(read_chr(&mut system, 0), 0x5A, "read index 0 len {len}");
+            assert_eq!(read_chr(&mut system, mirror), 0x5A, "read mirror len {len}");
+            // A normal low-address write still lands at its own offset.
+            write_chr(&mut system, 1, 0xA5);
+            assert_eq!(system.ppu.chr[1], 0xA5, "low write len {len}");
+            assert_eq!(read_chr(&mut system, 1), 0xA5);
+        }
+    }
+
+    #[test]
+    fn non_aligned_chr_ram_keeps_flat_byte_addresses() {
+        // NES 2.0 byte 11 = 0x41 declares 64 << 1 + 64 << 4 = 1152 bytes.
+        let mut rom = synthetic_nes2_mapper(0, 16, 0x00);
+        rom[5] = 0; // no CHR-ROM
+        rom[11] = 0x41;
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.header().chr_ram_size, 1152);
+        assert_eq!(system.ppu.chr.len(), 1152);
+        system.ppu.end_warmup();
+
+        let write_chr = |system: &mut System, addr: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let read_chr = |system: &mut System, addr: u16| -> u8 {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            let _ = CpuBus::read(system, 0x2007);
+            system.ppu.step_dots(8);
+            CpuBus::read(system, 0x2007)
+        };
+
+        // $0400 is physical byte 1024, not a 1 KiB-floored alias of byte 0.
+        write_chr(&mut system, 0x0000, 0x11);
+        write_chr(&mut system, 0x0400, 0x22);
+        assert_eq!(system.ppu.chr[0x000], 0x11);
+        assert_eq!(system.ppu.chr[0x400], 0x22);
+        // Byte offsets 0x30 and 0x430 must stay distinct too.
+        write_chr(&mut system, 0x0030, 0x33);
+        write_chr(&mut system, 0x0430, 0x44);
+        assert_eq!(system.ppu.chr[0x30], 0x33);
+        assert_eq!(system.ppu.chr[0x430], 0x44);
+        assert_eq!(read_chr(&mut system, 0x0030), 0x33);
+        assert_eq!(read_chr(&mut system, 0x0430), 0x44);
+    }
+
+    #[test]
+    fn mmc3_16k_chr_ram_uploads_distinct_physical_banks() {
+        let mut rom = crate::cart::tests::synth_banked(4, 128, 0);
+        rom[7] |= 0x08; // NES 2.0
+        rom[11] = 0x08; // 16 KiB CHR-RAM
+        let mut system = System::from_ines(&rom).expect("load");
+        system.ppu.end_warmup();
+        assert_eq!(system.ppu.chr.len(), 0x4000);
+
+        let set_r2 = |system: &mut System, bank: u8| {
+            CpuBus::write(system, 0x8000, 0x02);
+            CpuBus::write(system, 0x8001, bank);
+        };
+        let write_chr = |system: &mut System, addr: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let read_chr = |system: &mut System, addr: u16| -> u8 {
+            CpuBus::write(system, 0x2006, (addr >> 8) as u8);
+            CpuBus::write(system, 0x2006, (addr & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            let _ = CpuBus::read(system, 0x2007);
+            system.ppu.step_dots(8);
+            CpuBus::read(system, 0x2007)
+        };
+
+        // R2 = 0 maps $1000 to physical bank 0; R2 = 4 maps it to bank 4.
+        set_r2(&mut system, 0);
+        write_chr(&mut system, 0x1000, 0x11);
+        set_r2(&mut system, 4);
+        write_chr(&mut system, 0x1000, 0x22);
+        assert_eq!(read_chr(&mut system, 0x1000), 0x22);
+        // Switching back recovers the first upload, so the banks are distinct.
+        set_r2(&mut system, 0);
+        assert_eq!(read_chr(&mut system, 0x1000), 0x11);
+        // R2 = 8 is outside the first 8 KiB and still resolves to its own bank.
+        set_r2(&mut system, 8);
+        assert_eq!(system.cart.chr_ram_map().expect("ram map")[4], 8);
     }
 
     #[cfg(feature = "save-states")]

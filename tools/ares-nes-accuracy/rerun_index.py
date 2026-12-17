@@ -408,9 +408,11 @@ def build_record(base, metrics):
     """Merge *metrics* into *base*, never keeping a score from a failed run.
 
     On a non-``ok`` status every score-bearing field is written as ``None`` so
-    a failed measurement cannot inherit a value from an earlier run. Metadata
-    (``title``, ``sha256``, ``frames``, ``tested``, ``status``, ``error``) is
-    preserved. A successful measurement is merged exactly as before.
+    a failed measurement cannot inherit a value from an earlier run, and the
+    error text is kept. Metadata (``title``, ``sha256``, ``frames``,
+    ``tested``, ``status``) is preserved. On ``ok`` a stale ``error`` from an
+    earlier failed capture is removed, since an ok row has no failure to
+    describe.
     """
     record = dict(base)
     for key in LEGACY_SCORE_FIELDS:
@@ -427,6 +429,8 @@ def build_record(base, metrics):
             record['uncorrected_video_pct'] = None
         record.pop('sprite_aware', None)
         record.pop('sprite_aware_oam', None)
+    else:
+        record.pop('error', None)
     return record
 
 

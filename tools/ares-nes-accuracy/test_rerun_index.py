@@ -92,6 +92,14 @@ class BuildRecordTests(unittest.TestCase):
         self.assertEqual(record['tested'], '2026-11-30')
         self.assertEqual(record['status'], 'ok')
 
+    def test_ok_record_clears_stale_error_from_a_recovered_row(self):
+        base = base_record()
+        base['status'] = 'error'
+        base['error'] = 'ares capture is a uniform blank frame (board unsupported by the oracle)'
+        record = rerun_index.build_record(base, ok_metrics())
+        self.assertEqual(record['status'], 'ok')
+        self.assertNotIn('error', record)
+
     def test_ok_record_still_drops_legacy_score_fields(self):
         # The successful path drops legacy fields before merging new metrics.
         base = base_record()

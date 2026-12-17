@@ -1,7 +1,8 @@
 //! One running console, owned by the frontend.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use unko_core::{
@@ -19,7 +20,7 @@ use crate::library::GameEntry;
 use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
-    default_slot_name, now_unix, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore,
+    default_slot_name, now_unix, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore, SLOT_COUNT,
 };
 use unko_netplay::{
     DesyncInfo, DesyncMonitor, GgrsNetplay, HolePunchTransport, InputFrame, PredictionMode,
@@ -31,6 +32,196 @@ use unko_netplay::{
 /// process, the pacer drops the excess backlog instead of fast-forwarding,
 /// so the app returns to real time immediately.
 const MAX_CATCH_UP: usize = 4;
+
+fn unko_magic(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() >= 8 && &bytes[..6] == b"UNKOST" {
+        Some(&bytes[..8])
+    } else {
+        None
+    }
+}
+
+/// Whether writing `new_state` to `path` would displace a different Unko
+/// state format. Reads only the existing 8-byte magic; unreadable existing
+/// data is treated as a conflict so it is preserved.
+fn slot_state_conflicts(path: &Path, new_state: &[u8]) -> bool {
+    let Some(new_magic) = unko_magic(new_state) else {
+        return false;
+    };
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let mut header = [0u8; 8];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            return false;
+        }
+        Err(_) => return true,
+    }
+    let Some(old_magic) = unko_magic(&header) else {
+        return false;
+    };
+    old_magic != new_magic
+}
+
+enum SlotWriteError {
+    Conflict,
+    Io(std::io::Error),
+}
+
+/// Writes a state without blindly replacing a concurrently created or legacy
+/// slot. New files are created exclusively; existing files are validated and
+/// rewritten through the same opened handle.
+fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
+    let Some(new_magic) = unko_magic(state) else {
+        // Non-UNKOST formats (e.g. SNES states) keep merge-base write-only
+        // behavior so targets writable but not readable still succeed.
+        return fs::write(path, state).map_err(SlotWriteError::Io);
+    };
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(state) {
+                return Err(SlotWriteError::Io(err));
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            match fs::OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return match fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                    {
+                        Ok(mut file) => file.write_all(state).map_err(SlotWriteError::Io),
+                        Err(err) => Err(SlotWriteError::Io(err)),
+                    };
+                }
+                Err(err) => return Err(SlotWriteError::Io(err)),
+            }
+        }
+        Err(err) => return Err(SlotWriteError::Io(err)),
+    };
+
+    let mut header = [0u8; 8];
+    match file.read_exact(&mut header) {
+        Ok(()) => {
+            if let Some(old) = unko_magic(&header) {
+                if old != new_magic {
+                    return Err(SlotWriteError::Conflict);
+                }
+            }
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+            ) => {}
+        Err(_) => return Err(SlotWriteError::Conflict),
+    }
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(SlotWriteError::Io)?;
+    file.set_len(0).map_err(SlotWriteError::Io)?;
+    file.write_all(state).map_err(SlotWriteError::Io)
+}
+
+enum CreateSlotError {
+    Taken,
+    Io(std::io::Error),
+}
+
+/// Removes a half-written newly created file only if the path still names
+/// the same file we opened; a successor at the path must be left alone.
+fn remove_created_file_if_same(file: &fs::File, path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(opened) = file.metadata() else {
+            return;
+        };
+        let Ok(current) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if opened.dev() == current.dev() && opened.ino() == current.ino() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Without a stable file-identity check, skip unlinking on failure
+        // rather than risk deleting a successor's checkpoint at the path.
+        let _ = (file, path);
+    }
+}
+
+/// Creates a brand-new state file, never opening or overwriting an existing
+/// one. `AlreadyExists` is reported separately so callers can try the next slot.
+fn create_new_slot_state(path: &Path, state: &[u8]) -> Result<(), CreateSlotError> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => match file.write_all(state) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                remove_created_file_if_same(&file, path);
+                drop(file);
+                Err(CreateSlotError::Io(err))
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(CreateSlotError::Taken),
+        Err(err) => Err(CreateSlotError::Io(err)),
+    }
+}
+
+/// Attempts each independent persistent-data write, collecting all errors.
+fn write_persistent_data(
+    save_dir: &Path,
+    stem: &str,
+    sram: &[u8],
+    eeprom: &[u8],
+    fds: Option<(&Path, &[u8])>,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if !sram.is_empty() {
+        if let Err(err) = fs::write(save_dir.join(format!("{stem}.sav")), sram) {
+            errors.push(format!("SRAM write: {err}"));
+        }
+    }
+    if !eeprom.is_empty() {
+        if let Err(err) = fs::write(save_dir.join("datach.eeprom"), eeprom) {
+            errors.push(format!("Datach EEPROM write: {err}"));
+        }
+    }
+    if let Some((path, image)) = fds {
+        if !image.is_empty() {
+            if let Err(err) = fs::write(path, image) {
+                errors.push(format!("FDS disk write: {err}"));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
 
 /// Fixed-timestep frame clock for the desktop shell.
 ///
@@ -1942,12 +2133,15 @@ impl Player {
     }
 
     /// Saves a state into `slot`, preserving an existing custom name.
-    pub fn save_state(&mut self, slot: u8) {
+    ///
+    /// Returns `true` only when the state was persisted.
+    pub fn save_state(&mut self, slot: u8) -> bool {
         let mut state = Vec::new();
         match self.core.save_state(&mut state) {
             Ok(()) => {
                 let store = self.slots();
-                match fs::write(store.state_path(slot), state) {
+                let path = store.state_path(slot);
+                match write_slot_state(&path, &state) {
                     Ok(()) => {
                         let thumb = self.thumbnail_bytes();
                         let _ = fs::write(store.thumb_path(slot), thumb);
@@ -1957,20 +2151,71 @@ impl Player {
                         let _ = store.write_meta(slot, &meta);
                         self.slot = slot;
                         self.message = format!("Saved state slot {slot} ({})", meta.name);
+                        true
                     }
-                    Err(err) => self.message = format!("state write: {err}"),
+                    Err(SlotWriteError::Conflict) => {
+                        self.message = format!(
+                            "slot {slot} holds an older-format state; choose another slot or move it aside"
+                        );
+                        false
+                    }
+                    Err(SlotWriteError::Io(err)) => {
+                        self.message = format!("state write: {err}");
+                        false
+                    }
                 }
             }
-            Err(err) => self.message = err.to_string(),
+            Err(err) => {
+                self.message = err.to_string();
+                false
+            }
         }
     }
 
-    /// Saves a state into `slot` with a new name.
-    pub fn save_state_named(&mut self, slot: u8, name: &str) {
-        self.save_state(slot);
-        if self.slots().state_path(slot).is_file() {
+    /// Saves a state into `slot` with a new name, returning save success.
+    pub fn save_state_named(&mut self, slot: u8, name: &str) -> bool {
+        if self.save_state(slot) {
             self.rename_slot(slot, name);
+            true
+        } else {
+            false
         }
+    }
+
+    /// Saves the current state into the first free slot without overwriting
+    /// any existing (same-format or legacy) slot file.
+    pub fn save_state_new_slot(&mut self) -> bool {
+        let mut state = Vec::new();
+        if let Err(err) = self.core.save_state(&mut state) {
+            self.message = err.to_string();
+            return false;
+        }
+        let store = self.slots();
+        let mut last_error = None;
+        for slot in 0..SLOT_COUNT {
+            let path = store.state_path(slot);
+            let occupied =
+                path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
+            if occupied {
+                continue;
+            }
+            match create_new_slot_state(&path, &state) {
+                Ok(()) => {
+                    // Exit recovery suppresses sidecars so a later slot owner
+                    // cannot inherit metadata describing our checkpoint.
+                    self.slot = slot;
+                    self.message = format!("Saved state slot {slot}");
+                    return true;
+                }
+                Err(CreateSlotError::Taken) => continue,
+                Err(CreateSlotError::Io(err)) => last_error = Some(err),
+            }
+        }
+        self.message = match last_error {
+            Some(err) => format!("state write: {err}"),
+            None => "No empty state slot; state not saved".into(),
+        };
+        false
     }
 
     /// Renames a saved slot. Empty or whitespace-only names reset the default.
@@ -2012,8 +2257,8 @@ impl Player {
         }
     }
 
-    /// Loads a state from `slot`.
-    pub fn load_state(&mut self, slot: u8) {
+    /// Loads a state from `slot`, returning whether it was accepted.
+    pub fn load_state(&mut self, slot: u8) -> bool {
         let path = self.state_path(slot);
         match fs::read(&path) {
             Ok(state) => match self.core.load_state(&state) {
@@ -2024,10 +2269,17 @@ impl Player {
                     self.rewind.clear();
                     self.push_rewind_keyframe();
                     self.message = format!("Loaded state slot {slot}");
+                    true
                 }
-                Err(err) => self.message = err.to_string(),
+                Err(err) => {
+                    self.message = err.to_string();
+                    false
+                }
             },
-            Err(err) => self.message = format!("state read: {err}"),
+            Err(err) => {
+                self.message = format!("state read: {err}");
+                false
+            }
         }
     }
 
@@ -2088,26 +2340,79 @@ impl Player {
         }
     }
 
-    /// Persists SRAM and a state, then drops the machine.
-    pub fn shutdown(&mut self) {
-        self.recorder.stop();
+    /// Flushes battery SRAM, Datach EEPROM and FDS disk data to their files.
+    ///
+    /// # Errors
+    ///
+    /// Returns every filesystem write error, joined with `"; "`.
+    pub fn flush_persistent(&mut self) -> Result<(), String> {
         let sram = self.core.sram().to_vec();
-        if !sram.is_empty() {
-            let _ = fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram);
-        }
         let eeprom = self.core.datach_eeprom();
-        if !eeprom.is_empty() {
-            let _ = fs::write(self.save_dir.join("datach.eeprom"), eeprom);
+        let fds_image = self.fds_disk.as_ref().map(|_| self.core.disk_image());
+        let fds = self.fds_disk.as_deref().zip(fds_image.as_deref());
+        write_persistent_data(&self.save_dir, &self.stem, &sram, &eeprom, fds)
+    }
+
+    /// Stops capture after a shutdown path has finished without writing state
+    /// again (for example after a recovered checkpoint was created).
+    pub fn finish_shutdown(&mut self) {
+        self.recorder.stop();
+    }
+
+    /// Persists SRAM and a state, then drops the machine.
+    ///
+    /// # Errors
+    ///
+    /// Returns a persistent-data write error, a notice when the active slot
+    /// holds an older-format state, or a state write error.
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        self.shutdown_impl(true)
+    }
+
+    /// Like shutdown() when persistent data was already flushed by the caller
+    /// (for example before constructing its replacement).
+    ///
+    /// # Errors
+    ///
+    /// Returns a notice when the active slot holds an older-format state, or a
+    /// state write error.
+    pub fn shutdown_preflushed(&mut self) -> Result<(), String> {
+        self.shutdown_impl(false)
+    }
+
+    fn shutdown_impl(&mut self, flush: bool) -> Result<(), String> {
+        if flush {
+            self.flush_persistent()?;
         }
-        if let Some(path) = &self.fds_disk {
-            let image = self.core.disk_image();
-            if !image.is_empty() {
-                let _ = fs::write(path, image);
-            }
-        }
+        let path = self.state_path(self.slot);
         let mut state = Vec::new();
-        if self.core.save_state(&mut state).is_ok() {
-            let _ = fs::write(self.state_path(self.slot), state);
+        let save_state = match self.core.save_state(&mut state) {
+            Ok(()) => {
+                if slot_state_conflicts(&path, &state) {
+                    return Err(format!(
+                        "slot {} holds an older-format state; state not auto-saved",
+                        self.slot
+                    ));
+                }
+                true
+            }
+            Err(CoreError::Unsupported(_)) => false,
+            Err(_) => false,
+        };
+        if !save_state {
+            self.recorder.stop();
+            return Ok(());
+        }
+        match write_slot_state(&path, &state) {
+            Ok(()) => {
+                self.recorder.stop();
+                Ok(())
+            }
+            Err(SlotWriteError::Conflict) => Err(format!(
+                "slot {} holds an older-format state; state not auto-saved",
+                self.slot
+            )),
+            Err(SlotWriteError::Io(err)) => Err(format!("state write: {err}")),
         }
     }
 
@@ -2332,6 +2637,312 @@ mod tests {
         assert_eq!(wait, frame);
         let (ran, _, _) = pacer.advance(start + frame * 11, 100);
         assert_eq!(ran, 1);
+    }
+
+    fn debug_player(name: &str) -> (PathBuf, Player) {
+        let dir = std::env::temp_dir().join(format!("unko-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("debug.nes");
+        std::fs::write(&path, debug_nrom()).expect("write rom");
+        let entry = crate::library::probe_path(&path)
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            ..Settings::default()
+        };
+        let player =
+            Player::start_with(&entry, &settings, GameProperties::default()).expect("start");
+        std::fs::create_dir_all(&player.save_dir).expect("save dir");
+        (dir, player)
+    }
+
+    fn legacy_state() -> Vec<u8> {
+        let mut state = format!("UNKOST2{}", 3).into_bytes();
+        state.extend_from_slice(b"legacy payload");
+        state
+    }
+
+    #[test]
+    fn save_state_refuses_to_overwrite_legacy_slot() {
+        let (dir, mut player) = debug_player("save-legacy-slot");
+        let legacy_path = player.state_path(0);
+        let legacy = legacy_state();
+        std::fs::write(&legacy_path, &legacy).expect("legacy state");
+
+        assert!(!player.save_state(0), "legacy slot must be refused");
+        assert!(
+            player.message.contains("older-format"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(std::fs::read(&legacy_path).expect("legacy read"), legacy);
+
+        assert!(player.save_state(1), "empty slot must save");
+        let slot1 = player.state_path(1);
+        let saved = std::fs::read(&slot1).expect("new state");
+        assert!(saved.starts_with(b"UNKOST24"));
+        #[cfg(unix)]
+        let first_inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&slot1).expect("meta").ino()
+        };
+        player.core.run_frame().expect("frame");
+        assert!(player.save_state(1), "same-format slot must overwrite");
+        let resaved = std::fs::read(&slot1).expect("resaved state");
+        assert!(resaved.starts_with(b"UNKOST24"));
+        assert_ne!(saved, resaved, "second save must update state bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&slot1).expect("meta").ino(),
+                first_inode,
+                "same-format save must rewrite in place"
+            );
+        }
+
+        // An unreadable existing path is also preserved rather than replaced.
+        let blocked = player.state_path(2);
+        std::fs::create_dir_all(&blocked).expect("blocking dir");
+        assert!(!player.save_state(2), "directory slot must be refused");
+        assert!(blocked.is_dir(), "blocking directory must remain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_skips_legacy_slot_and_saves_empty_slot() {
+        let (dir, mut player) = debug_player("shutdown-legacy-slot");
+        player.slot = 0;
+        let legacy_path = player.state_path(0);
+        let legacy = legacy_state();
+        std::fs::write(&legacy_path, &legacy).expect("legacy state");
+        player
+            .start_recording(RecordModes {
+                wav: true,
+                png: false,
+                gif: false,
+            })
+            .expect("start capture");
+        assert!(player.recording());
+        let err = player.shutdown().expect_err("legacy active slot must warn");
+        assert!(err.contains("older-format"), "err: {err}");
+        assert_eq!(std::fs::read(&legacy_path).expect("legacy read"), legacy);
+        assert!(
+            player.recording(),
+            "legacy conflict must leave the recorder running"
+        );
+        player.stop_recording();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, mut player) = debug_player("shutdown-empty-slot");
+        player.slot = 0;
+        player
+            .start_recording(RecordModes {
+                wav: true,
+                png: false,
+                gif: false,
+            })
+            .expect("start capture");
+        assert!(player.recording());
+        player.shutdown().expect("empty slot shutdown saves");
+        assert!(
+            !player.recording(),
+            "successful shutdown stops the recorder"
+        );
+        let saved = std::fs::read(player.state_path(0)).expect("saved state");
+        assert!(saved.starts_with(b"UNKOST24"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_named_returns_save_success() {
+        let (dir, mut player) = debug_player("save-named-bool");
+        std::fs::write(player.state_path(0), legacy_state()).expect("legacy state");
+        assert!(
+            !player.save_state_named(0, "Legacy"),
+            "legacy slot save must fail"
+        );
+        assert!(
+            player.save_state_named(1, "Boss"),
+            "free slot save must pass"
+        );
+        let saved = std::fs::read(player.state_path(1)).expect("saved state");
+        assert!(saved.starts_with(b"UNKOST24"));
+        assert_eq!(player.slot_infos()[1].name, "Boss");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_new_slot_never_overwrites_existing_slots() {
+        let (dir, mut player) = debug_player("save-new-slot");
+        assert!(player.save_state(0), "occupy slot 0");
+        let slot0 = std::fs::read(player.state_path(0)).expect("slot0");
+        assert!(slot0.starts_with(b"UNKOST24"));
+
+        assert!(player.save_state_new_slot(), "free slot 1 must be used");
+        assert_eq!(player.slot, 1);
+        assert_eq!(
+            std::fs::read(player.state_path(0)).expect("slot0 after"),
+            slot0,
+            "occupied slot 0 must remain unchanged"
+        );
+        let slot1 = std::fs::read(player.state_path(1)).expect("slot1");
+        assert!(slot1.starts_with(b"UNKOST24"));
+        assert!(
+            player.thumbnail(1).is_none(),
+            "new-slot recovery must not write a thumbnail sidecar"
+        );
+
+        for slot in 2..SLOT_COUNT {
+            std::fs::write(player.state_path(slot), b"occupied").expect("fill slot");
+        }
+        let before: Vec<Vec<u8>> = (0..SLOT_COUNT)
+            .map(|slot| std::fs::read(player.state_path(slot)).expect("state"))
+            .collect();
+        assert!(
+            !player.save_state_new_slot(),
+            "no free slot must fail without writing"
+        );
+        assert_eq!(player.slot, 1, "slot selection unchanged on failure");
+        let after: Vec<Vec<u8>> = (0..SLOT_COUNT)
+            .map(|slot| std::fs::read(player.state_path(slot)).expect("state"))
+            .collect();
+        assert_eq!(before, after, "all slot files must remain unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_new_slot_skips_orphan_sidecars() {
+        let (dir, mut player) = debug_player("save-new-slot-orphans");
+        assert!(player.save_state(0), "occupy slot 0");
+        let store = player.slots();
+        let orphan_meta = store.meta_path(1);
+        let orphan_thumb = store.thumb_path(1);
+        store
+            .write_meta(
+                1,
+                &SlotMeta {
+                    name: "Orphan".into(),
+                    frame: 7,
+                    saved_unix: 1,
+                },
+            )
+            .expect("orphan meta");
+        fs::write(&orphan_thumb, b"orphan thumb").expect("orphan thumb");
+        assert!(!store.state_path(1).exists());
+        let meta_bytes = fs::read(&orphan_meta).expect("meta bytes");
+
+        assert!(player.save_state_new_slot(), "recover into slot 2");
+        assert_eq!(player.slot, 2);
+        assert!(fs::read(player.state_path(2))
+            .expect("slot 2 state")
+            .starts_with(b"UNKOST24"));
+        assert_eq!(fs::read(&orphan_meta).expect("meta after"), meta_bytes);
+        assert_eq!(
+            fs::read(&orphan_thumb).expect("thumb after"),
+            b"orphan thumb"
+        );
+        assert!(!player.state_path(1).exists(), "slot 1 stays untouched");
+        assert_eq!(player.message, "Saved state slot 2");
+        assert!(!player.message.contains("Orphan"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_persistent_attempts_all_destinations_after_failures() {
+        let dir = std::env::temp_dir().join(format!("unko-flush-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::create_dir_all(dir.join("game.sav")).expect("blocking SRAM dir");
+        std::fs::create_dir_all(dir.join("datach.eeprom")).expect("blocking EEPROM dir");
+        let fds = dir.join("disk.fds");
+        let err =
+            write_persistent_data(&dir, "game", b"sram", b"eeprom", Some((&fds, b"fds image")))
+                .expect_err("directory destinations must fail");
+        assert!(err.contains("SRAM write"), "err: {err}");
+        assert!(err.contains("Datach EEPROM write"), "err: {err}");
+        assert!(err.contains("; "), "errors should be joined: {err}");
+        assert!(!err.contains("FDS disk write"), "FDS write must succeed");
+        assert_eq!(fs::read(&fds).expect("fds"), b"fds image");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_shutdown_stops_recorder_without_rewriting_recovered_state() {
+        let (dir, mut player) = debug_player("finish-shutdown");
+        player.slot = 0;
+        player
+            .start_recording(RecordModes {
+                wav: true,
+                png: false,
+                gif: false,
+            })
+            .expect("start capture");
+        assert!(player.recording());
+        assert!(player.save_state_new_slot(), "create a recovered slot");
+        let saved_path = player.state_path(player.slot);
+        let saved = std::fs::read(&saved_path).expect("saved state");
+        assert!(saved.starts_with(b"UNKOST24"));
+        player.core.run_frame().expect("advance");
+        player.finish_shutdown();
+        assert!(!player.recording(), "finish_shutdown stops the recorder");
+        assert_eq!(
+            std::fs::read(&saved_path).expect("state after finish"),
+            saved,
+            "finish_shutdown must not rewrite the recovered checkpoint"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_new_cleanup_keeps_replacement_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("unko-create-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("slot.state");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create A");
+        fs::remove_file(&path).expect("remove A path");
+        fs::write(&path, b"successor").expect("create B");
+        remove_created_file_if_same(&file, &path);
+        assert!(path.exists(), "successor checkpoint must remain");
+        assert_eq!(fs::read(&path).expect("read B"), b"successor");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_slot_state_allows_write_only_non_unko_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unko-write-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("slot.state");
+        fs::write(&path, b"old").expect("old state");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).expect("chmod 200");
+        if fs::File::open(&path).is_ok() {
+            // Root or an equivalent capability can still read a write-only
+            // file, so this test cannot observe the write-only path.
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(
+            write_slot_state(&path, b"SNES state").is_ok(),
+            "write-only non-UNKOST target must be writable"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore mode");
+        assert_eq!(fs::read(&path).expect("read"), b"SNES state");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn debug_nrom() -> Vec<u8> {
@@ -2617,7 +3228,7 @@ mod tests {
             .expect("FDS starts");
         assert_eq!(player.disk_sides(), 1);
         assert_eq!(player.current_disk_side(), 0);
-        player.shutdown();
+        player.shutdown().expect("shutdown");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2811,6 +3422,11 @@ mod tests {
             "Game"
         );
         assert_eq!(adapter.inner().machine().expect("machine").frames, 1);
+        let state_path = player.state_path(player.slot);
+        player
+            .shutdown()
+            .expect("N64 stop should succeed without a state");
+        assert!(!state_path.exists(), "N64 must not write a state file");
         let _ = fs::remove_dir_all(&dir);
     }
 

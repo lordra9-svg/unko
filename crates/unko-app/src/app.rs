@@ -198,6 +198,7 @@ pub struct App {
     hotkey_capture: Option<HotkeyAction>,
     active_mapping: PadMapping,
     paused_by_focus: bool,
+    stop_failed: bool,
     debug_on_start: bool,
     open_props_on_start: bool,
     devices_open: bool,
@@ -368,6 +369,7 @@ impl App {
             hotkey_capture: None,
             active_mapping,
             paused_by_focus: false,
+            stop_failed: false,
             debug_on_start: args.debug,
             open_props_on_start: args.properties,
             devices_open: false,
@@ -618,7 +620,7 @@ impl App {
                 }
             }
             ControllerAction::Stop => {
-                self.stop_game();
+                let _ = self.stop_game(true, false);
             }
             ControllerAction::PlaySelected => {
                 self.play_selected();
@@ -784,7 +786,14 @@ impl App {
     }
 
     fn start_entry(&mut self, entry: GameEntry) {
-        self.persist_vs_config();
+        let flush = match &mut self.player {
+            Some(player) => player.flush_persistent(),
+            None => Ok(()),
+        };
+        if let Err(err) = flush {
+            self.set_status(format!("Cannot switch games: {err}"));
+            return;
+        }
         let mut settings = self.settings.clone();
         if let Some(audio) = &self.audio {
             settings.sample_rate = audio.sample_rate();
@@ -792,6 +801,11 @@ impl App {
         let game_props = GameProperties::load(&self.game_props_path(&entry));
         match Player::start_with(&entry, &settings, game_props) {
             Ok(player) => {
+                if self.player.is_some() && !self.stop_game(false, true) {
+                    return;
+                }
+                self.stop_failed = false;
+                self.persist_vs_config();
                 self.flush_play_stats();
                 self.play_pending = Duration::ZERO;
                 self.play_tick = Some(Instant::now());
@@ -856,11 +870,9 @@ impl App {
         }
     }
 
-    fn stop_game(&mut self) {
+    fn stop_game(&mut self, allow_force: bool, preflushed: bool) -> bool {
         self.flush_play_stats();
         self.persist_vs_config();
-        self.play_stem = None;
-        self.paused_by_focus = false;
         if self.settings.per_game_input {
             if let Some(player) = &self.player {
                 let path = self.settings.save_dir.join(format!("{}.pad", player.stem));
@@ -868,12 +880,53 @@ impl App {
             }
         }
         if let Some(mut player) = self.player.take() {
-            player.shutdown();
-            self.set_status(format!("Stopped {}", player.title));
+            if stop_attempt(self.stop_failed, allow_force) == StopAttempt::ForceDiscard {
+                // Explicit force Stop discards the checkpoint; still try to
+                // persist battery/disk data and surface any flush error.
+                let flush_error = player.flush_persistent().err();
+                player.finish_shutdown();
+                self.stop_failed = false;
+                let mut status = format!("Stopped {} (state not saved)", player.title);
+                if let Some(err) = flush_error {
+                    status.push_str(&format!("; persistent data not flushed: {err}"));
+                }
+                self.set_status(status);
+            } else {
+                let result = if preflushed {
+                    player.shutdown_preflushed()
+                } else {
+                    player.shutdown()
+                };
+                match result {
+                    Ok(()) => {
+                        self.stop_failed = false;
+                        self.set_status(format!("Stopped {}", player.title));
+                    }
+                    Err(message) => {
+                        let title = player.title.clone();
+                        self.player = Some(player);
+                        self.stop_failed = stop_failure_arms_force(allow_force);
+                        if allow_force {
+                            self.set_status(format!(
+                                "State not saved for {title}: {message}; press Stop again to stop without saving"
+                            ));
+                        } else {
+                            self.set_status(format!(
+                                "Switch cancelled for {title}: {message}; game retained"
+                            ));
+                        }
+                        return false;
+                    }
+                }
+            }
         }
+        self.play_stem = None;
+        self.paused_by_focus = false;
         self.cheats.clear();
         self.cheats_open = false;
         self.cheat_error = None;
+        self.stop_failed = false;
+        true
     }
 
     /// Writes the current Vs. DIP/primary choices for the running game.
@@ -1102,12 +1155,14 @@ impl App {
             self.fullscreen = !self.fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
+        let mut state_loaded = false;
+        let mut state_saved = false;
         if let Some(player) = &mut self.player {
             if save {
-                player.save_state(player.slot);
+                state_saved = player.save_state(player.slot);
             }
             if load {
-                player.load_state(player.slot);
+                state_loaded = player.load_state(player.slot);
             }
             if pause {
                 player.toggle_pause();
@@ -1118,6 +1173,9 @@ impl App {
             if reset {
                 player.reset();
             }
+        }
+        if state_loaded || state_saved {
+            self.stop_failed = false;
         }
     }
 
@@ -1158,7 +1216,7 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
-                        self.stop_game();
+                        let _ = self.stop_game(true, false);
                         ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui
@@ -1376,9 +1434,13 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Save state (F5)"))
                         .clicked()
                     {
+                        let mut saved = false;
                         if let Some(player) = &mut self.player {
                             let slot = player.slot;
-                            player.save_state(slot);
+                            saved = player.save_state(slot);
+                        }
+                        if saved {
+                            self.stop_failed = false;
                         }
                         ui.close_kind(egui::UiKind::Menu);
                     }
@@ -1386,9 +1448,13 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Load state (F8)"))
                         .clicked()
                     {
+                        let mut loaded = false;
                         if let Some(player) = &mut self.player {
                             let slot = player.slot;
-                            player.load_state(slot);
+                            loaded = player.load_state(slot);
+                        }
+                        if loaded {
+                            self.stop_failed = false;
                         }
                         ui.close_kind(egui::UiKind::Menu);
                     }
@@ -1674,7 +1740,7 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Stop"))
                         .clicked()
                     {
-                        self.stop_game();
+                        let _ = self.stop_game(true, false);
                     }
                     if ui
                         .add_enabled(has_game, egui::Button::new("Reset"))
@@ -3631,8 +3697,9 @@ impl App {
 
     fn reload_with_properties(&mut self, entry: &GameEntry) {
         self.save_game_properties(entry);
-        self.stop_game();
-        self.start_entry(entry.clone());
+        if self.stop_game(false, false) {
+            self.start_entry(entry.clone());
+        }
     }
 
     fn game_properties_window(&mut self, ctx: &egui::Context) {
@@ -3970,19 +4037,28 @@ impl App {
         self.slot_manager_open = open;
         self.slot_thumbnails = textures;
         let reset_textures = matches!(action, Some((SlotAction::Save | SlotAction::Delete, _, _)));
+        let clears_stop_failed = matches!(
+            &action,
+            Some((action, _, _)) if slot_action_clears_stop_failed(*action)
+        );
+        let mut state_loaded = false;
+        let mut state_saved = false;
         if let Some(player) = &mut self.player {
             for (slot, name) in renames {
                 player.rename_slot(slot, &name);
             }
             if let Some((action, slot, name)) = action {
                 match action {
-                    SlotAction::Save => player.save_state_named(slot, &name),
-                    SlotAction::Load => player.load_state(slot),
+                    SlotAction::Save => state_saved = player.save_state_named(slot, &name),
+                    SlotAction::Load => state_loaded = player.load_state(slot),
                     SlotAction::Delete => player.delete_state(slot),
                     SlotAction::Prune => player.prune_slots(),
                     SlotAction::ClearAll => player.clear_slots(),
                 }
             }
+        }
+        if state_loaded || state_saved || clears_stop_failed {
+            self.stop_failed = false;
         }
         if reset_textures {
             self.slot_thumbnails.clear();
@@ -4456,7 +4532,21 @@ impl App {
         self.flush_play_stats();
         self.persist_vs_config();
         if let Some(player) = &mut self.player {
-            player.shutdown();
+            let flush_error = player.flush_persistent().err();
+            let checkpoint_error = player.shutdown_preflushed().err();
+            let recovered = checkpoint_error.is_some() && player.save_state_new_slot();
+            player.finish_shutdown();
+            let messages = exit_shutdown_messages(
+                flush_error.as_deref(),
+                checkpoint_error.as_deref(),
+                recovered,
+            );
+            if let Some(message) = messages.persistent {
+                eprintln!("{message}");
+            }
+            if let Some(message) = messages.checkpoint {
+                eprintln!("{message}");
+            }
         }
         let _ = self.settings.save(&Settings::path());
     }
@@ -6563,7 +6653,7 @@ fn advanced_tab(ui: &mut egui::Ui, settings: &mut Settings) {
     ui.heading("Advanced");
     ui.add_space(8.0);
     ui.label("Core: Unko NES accuracy core");
-    ui.label("State format: UNKOST22, ROM-fingerprinted and core-tagged");
+    ui.label("State format: UNKOST24, ROM-fingerprinted and core-tagged");
     ui.label("Settings file: unko.conf");
     ui.add_space(10.0);
     ui.separator();
@@ -6658,6 +6748,60 @@ enum SlotAction {
     Delete,
     Prune,
     ClearAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopAttempt {
+    Normal,
+    ForceDiscard,
+}
+
+/// Whether a Stop attempt should take the explicit force-discard path.
+fn stop_attempt(stop_failed: bool, allow_force: bool) -> StopAttempt {
+    if stop_failed && allow_force {
+        StopAttempt::ForceDiscard
+    } else {
+        StopAttempt::Normal
+    }
+}
+
+/// Only an explicit Stop failure arms the second-Stop force retry.
+fn stop_failure_arms_force(allow_force: bool) -> bool {
+    allow_force
+}
+
+/// Slot-manager actions that change on-disk slot contents and therefore clear
+/// an armed stop retry.
+fn slot_action_clears_stop_failed(action: SlotAction) -> bool {
+    matches!(
+        action,
+        SlotAction::Delete | SlotAction::Prune | SlotAction::ClearAll
+    )
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExitShutdownMessages {
+    persistent: Option<String>,
+    checkpoint: Option<String>,
+}
+
+/// Formats stderr messages for an exit attempt. Persistent-data flush errors
+/// are always reported; a checkpoint error is reported only when recovery did
+/// not save the checkpoint somewhere else.
+fn exit_shutdown_messages(
+    flush_error: Option<&str>,
+    checkpoint_error: Option<&str>,
+    recovered: bool,
+) -> ExitShutdownMessages {
+    ExitShutdownMessages {
+        persistent: flush_error
+            .map(|err| format!("persistent data not saved during shutdown: {err}")),
+        checkpoint: if recovered {
+            None
+        } else {
+            checkpoint_error.map(|err| format!("state not auto-saved during shutdown: {err}"))
+        },
+    }
 }
 
 fn slot_placeholder(ui: &mut egui::Ui, label: &str) {
@@ -6765,6 +6909,80 @@ mod tests {
         // "@" is row 1, half 0, third key -> bit 1, plus the 2 key and shift.
         assert_eq!(keys[1] & (1 << 1), 1 << 1);
         assert_eq!(keys[7] & (1 << 4), 1 << 4, "LSHIFT is held");
+    }
+
+    #[test]
+    fn implicit_stop_failure_does_not_authorize_force_discard() {
+        let stop_failed = stop_failure_arms_force(false);
+        assert!(!stop_failed, "implicit switch failure must not arm force");
+        assert_eq!(
+            stop_attempt(stop_failed, true),
+            StopAttempt::Normal,
+            "first explicit Stop retries save instead of discarding"
+        );
+        let stop_failed = stop_failure_arms_force(true);
+        assert!(stop_failed, "explicit Stop failure arms the retry");
+        assert_eq!(stop_attempt(stop_failed, true), StopAttempt::ForceDiscard);
+        assert_eq!(
+            stop_attempt(stop_failed, false),
+            StopAttempt::Normal,
+            "automatic transition must not consume the armed retry"
+        );
+    }
+
+    #[test]
+    fn slot_delete_clears_armed_stop_failure() {
+        let stop_failed = stop_failure_arms_force(true);
+        assert_eq!(stop_attempt(stop_failed, true), StopAttempt::ForceDiscard);
+        let stop_failed = if slot_action_clears_stop_failed(SlotAction::Delete) {
+            false
+        } else {
+            stop_failed
+        };
+        assert!(!stop_failed);
+        assert_eq!(
+            stop_attempt(stop_failed, true),
+            StopAttempt::Normal,
+            "next Stop saves normally after deleting the legacy slot"
+        );
+        assert!(slot_action_clears_stop_failed(SlotAction::Prune));
+        assert!(slot_action_clears_stop_failed(SlotAction::ClearAll));
+        assert!(!slot_action_clears_stop_failed(SlotAction::Save));
+        assert!(!slot_action_clears_stop_failed(SlotAction::Load));
+    }
+
+    #[test]
+    fn exit_messages_report_flush_error_with_recovered_checkpoint() {
+        let messages = exit_shutdown_messages(
+            Some("FDS disk write: denied"),
+            Some("slot 0 holds an older-format state; state not auto-saved"),
+            true,
+        );
+        assert_eq!(
+            messages.persistent.as_deref(),
+            Some("persistent data not saved during shutdown: FDS disk write: denied")
+        );
+        assert_eq!(messages.checkpoint, None);
+    }
+
+    #[test]
+    fn exit_messages_report_flush_error_with_saved_active_checkpoint() {
+        let messages = exit_shutdown_messages(Some("SRAM write: denied"), None, false);
+        assert_eq!(
+            messages.persistent.as_deref(),
+            Some("persistent data not saved during shutdown: SRAM write: denied")
+        );
+        assert_eq!(messages.checkpoint, None);
+    }
+
+    #[test]
+    fn exit_messages_report_original_checkpoint_error_when_recovery_fails() {
+        let messages = exit_shutdown_messages(None, Some("state write: denied"), false);
+        assert_eq!(messages.persistent, None);
+        assert_eq!(
+            messages.checkpoint.as_deref(),
+            Some("state not auto-saved during shutdown: state write: denied")
+        );
     }
 }
 

@@ -141,7 +141,7 @@ pub struct Ppu {
     /// CHR memory (8 KiB window; mappers can replace this later).
     pub chr: Vec<u8>,
     /// Per-slot 1 KiB CHR-RAM bank map for banked boards (JY ASIC).
-    chr_ram_map: Option<[u8; 8]>,
+    chr_ram_map: Option<[u16; 8]>,
     /// MMC2/MMC4 latch-banked CHR, when the cartridge uses it.
     mmc2: Option<Mmc2Chr>,
     /// Shared hybrid CHR state (mappers 165/195).
@@ -933,21 +933,26 @@ impl Ppu {
         [r, g, b, 255]
     }
 
-    /// Physical index into the 8 KiB CHR-RAM buffer for a PPU address.
+    /// Physical index into the CHR-RAM buffer for a PPU address.
     ///
     /// Boards with banked CHR-RAM (the JY ASIC) map each 1 KiB slot through
-    /// their registers; flat boards keep the identity.
+    /// their registers; flat boards mirror the full PPU address directly so
+    /// non-1-KiB-aligned CHR-RAM sizes keep their byte offsets. Both forms
+    /// are normalised against the buffer length for uniform reads and writes.
     fn chr_ram_index(&self, address: u16) -> usize {
-        let slot = (usize::from(address) >> 10) & 0x07;
-        let bank = match self.chr_ram_map {
-            Some(map) => usize::from(map[slot]) & 0x07,
-            None => slot,
+        let len = self.chr.len().max(1);
+        let Some(map) = self.chr_ram_map else {
+            return usize::from(address) % len;
         };
-        bank * 0x400 + usize::from(address & 0x03FF)
+        let slot = (usize::from(address) >> 10) & 0x07;
+        let banks = (self.chr.len() / 0x400).max(1);
+        let bank = usize::from(map[slot]) % banks;
+        let index = bank * 0x400 + usize::from(address & 0x03FF);
+        index % len
     }
 
     /// Installs the mapper's CHR-RAM slot map (`None` = identity).
-    pub fn set_chr_ram_map(&mut self, map: Option<[u8; 8]>) {
+    pub fn set_chr_ram_map(&mut self, map: Option<[u16; 8]>) {
         self.chr_ram_map = map;
     }
 
@@ -1034,7 +1039,7 @@ impl Ppu {
         }
         match &self.mmc2 {
             Some(mmc2) => mmc2.read(address),
-            None if self.chr_ram && self.chr_ram_map.is_some() => {
+            None if self.chr_ram => {
                 let index = self.chr_ram_index(address);
                 self.chr.get(index).copied().unwrap_or(0)
             }
