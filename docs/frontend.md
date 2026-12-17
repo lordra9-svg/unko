@@ -269,10 +269,12 @@ error. Before opening a game in this build, copy any legacy
 never overwrites an older-format slot: it refuses and suggests another slot.
 Automatic shutdown saving also refuses a legacy active slot; Stop keeps the
 game open with a notice so new progress can be saved to another slot and Stop
-retried. On app exit, if the active slot is legacy, the app tries to save the
-in-memory checkpoint to the first empty slot without overwriting any existing
-slot, and otherwise reports the error; the legacy slot is preserved. A failed
-replacement load leaves the running game intact. Rolling back requires moving
+retried. Pressing Stop a second time forces the stop or switch without writing
+a state when the checkpoint write fails. On app exit, if the active slot is
+legacy, the app tries to save the in-memory checkpoint to the first empty slot
+without overwriting any existing slot, and otherwise reports the error; the
+legacy slot is preserved. A failed replacement load leaves the running game
+intact. Rolling back requires moving
 the current `UNKOST24` slot file aside (preserve it) before placing the copied
 legacy slot back at the live `<rom>.<core>.slotN.state` path; there is no
 automatic backup. Older input movies that embed legacy NES start states are

@@ -81,7 +81,11 @@ enum SlotWriteError {
 /// slot. New files are created exclusively; existing files are validated and
 /// rewritten through the same opened handle.
 fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
-    let new_magic = unko_magic(state);
+    let Some(new_magic) = unko_magic(state) else {
+        // Non-UNKOST formats (e.g. SNES states) keep merge-base write-only
+        // behavior so targets writable but not readable still succeed.
+        return fs::write(path, state).map_err(SlotWriteError::Io);
+    };
     let mut file = match fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -117,8 +121,8 @@ fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
     let mut header = [0u8; 8];
     match file.read_exact(&mut header) {
         Ok(()) => {
-            if let (Some(old), Some(new)) = (unko_magic(&header), new_magic) {
-                if old != new {
+            if let Some(old) = unko_magic(&header) {
+                if old != new_magic {
                     return Err(SlotWriteError::Conflict);
                 }
             }
@@ -141,6 +145,30 @@ enum CreateSlotError {
     Io(std::io::Error),
 }
 
+/// Removes a half-written newly created file only if the path still names
+/// the same file we opened; a successor at the path must be left alone.
+fn remove_created_file_if_same(file: &fs::File, path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(opened) = file.metadata() else {
+            return;
+        };
+        let Ok(current) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if opened.dev() == current.dev() && opened.ino() == current.ino() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Without a stable file-identity check, skip unlinking on failure
+        // rather than risk deleting a successor's checkpoint at the path.
+        let _ = (file, path);
+    }
+}
+
 /// Creates a brand-new state file, never opening or overwriting an existing
 /// one. `AlreadyExists` is reported separately so callers can try the next slot.
 fn create_new_slot_state(path: &Path, state: &[u8]) -> Result<(), CreateSlotError> {
@@ -152,8 +180,8 @@ fn create_new_slot_state(path: &Path, state: &[u8]) -> Result<(), CreateSlotErro
         Ok(mut file) => match file.write_all(state) {
             Ok(()) => Ok(()),
             Err(err) => {
+                remove_created_file_if_same(&file, path);
                 drop(file);
-                let _ = fs::remove_file(path);
                 Err(CreateSlotError::Io(err))
             }
         },
@@ -2195,8 +2223,8 @@ impl Player {
         }
     }
 
-    /// Loads a state from `slot`.
-    pub fn load_state(&mut self, slot: u8) {
+    /// Loads a state from `slot`, returning whether it was accepted.
+    pub fn load_state(&mut self, slot: u8) -> bool {
         let path = self.state_path(slot);
         match fs::read(&path) {
             Ok(state) => match self.core.load_state(&state) {
@@ -2207,10 +2235,17 @@ impl Player {
                     self.rewind.clear();
                     self.push_rewind_keyframe();
                     self.message = format!("Loaded state slot {slot}");
+                    true
                 }
-                Err(err) => self.message = err.to_string(),
+                Err(err) => {
+                    self.message = err.to_string();
+                    false
+                }
             },
-            Err(err) => self.message = format!("state read: {err}"),
+            Err(err) => {
+                self.message = format!("state read: {err}");
+                false
+            }
         }
     }
 
@@ -2271,13 +2306,8 @@ impl Player {
         }
     }
 
-    /// Persists SRAM and a state, then drops the machine.
-    ///
-    /// # Errors
-    ///
-    /// Returns a notice when the active slot holds an older-format state and
-    /// automatic saving was skipped, or when the state could not be written.
-    pub fn shutdown(&mut self) -> Result<(), String> {
+    /// Flushes battery SRAM, Datach EEPROM and FDS disk data to their files.
+    pub fn flush_persistent(&mut self) {
         let sram = self.core.sram().to_vec();
         if !sram.is_empty() {
             let _ = fs::write(self.save_dir.join(format!("{}.sav", self.stem)), sram);
@@ -2292,6 +2322,22 @@ impl Player {
                 let _ = fs::write(path, image);
             }
         }
+    }
+
+    /// Stops capture after a shutdown path has finished without writing state
+    /// again (for example after a recovered checkpoint was created).
+    pub fn finish_shutdown(&mut self) {
+        self.recorder.stop();
+    }
+
+    /// Persists SRAM and a state, then drops the machine.
+    ///
+    /// # Errors
+    ///
+    /// Returns a notice when the active slot holds an older-format state and
+    /// automatic saving was skipped, or when the state could not be written.
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        self.flush_persistent();
         let path = self.state_path(self.slot);
         let mut state = Vec::new();
         let save_state = match self.core.save_state(&mut state) {
@@ -2699,6 +2745,80 @@ mod tests {
             .collect();
         assert_eq!(before, after, "all slot files must remain unchanged");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_shutdown_stops_recorder_without_rewriting_recovered_state() {
+        let (dir, mut player) = debug_player("finish-shutdown");
+        player.slot = 0;
+        player
+            .start_recording(RecordModes {
+                wav: true,
+                png: false,
+                gif: false,
+            })
+            .expect("start capture");
+        assert!(player.recording());
+        assert!(player.save_state_new_slot(), "create a recovered slot");
+        let saved_path = player.state_path(player.slot);
+        let saved = std::fs::read(&saved_path).expect("saved state");
+        assert!(saved.starts_with(b"UNKOST24"));
+        player.core.run_frame().expect("advance");
+        player.finish_shutdown();
+        assert!(!player.recording(), "finish_shutdown stops the recorder");
+        assert_eq!(
+            std::fs::read(&saved_path).expect("state after finish"),
+            saved,
+            "finish_shutdown must not rewrite the recovered checkpoint"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_new_cleanup_keeps_replacement_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("unko-create-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("slot.state");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create A");
+        fs::remove_file(&path).expect("remove A path");
+        fs::write(&path, b"successor").expect("create B");
+        remove_created_file_if_same(&file, &path);
+        assert!(path.exists(), "successor checkpoint must remain");
+        assert_eq!(fs::read(&path).expect("read B"), b"successor");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_slot_state_allows_write_only_non_unko_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unko-write-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("slot.state");
+        fs::write(&path, b"old").expect("old state");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).expect("chmod 200");
+        if fs::File::open(&path).is_ok() {
+            // Root or an equivalent capability can still read a write-only
+            // file, so this test cannot observe the write-only path.
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(
+            write_slot_state(&path, b"SNES state").is_ok(),
+            "write-only non-UNKOST target must be writable"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore mode");
+        assert_eq!(fs::read(&path).expect("read"), b"SNES state");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn debug_nrom() -> Vec<u8> {

@@ -198,6 +198,7 @@ pub struct App {
     hotkey_capture: Option<HotkeyAction>,
     active_mapping: PadMapping,
     paused_by_focus: bool,
+    stop_failed: bool,
     debug_on_start: bool,
     open_props_on_start: bool,
     devices_open: bool,
@@ -368,6 +369,7 @@ impl App {
             hotkey_capture: None,
             active_mapping,
             paused_by_focus: false,
+            stop_failed: false,
             debug_on_start: args.debug,
             open_props_on_start: args.properties,
             devices_open: false,
@@ -784,6 +786,9 @@ impl App {
     }
 
     fn start_entry(&mut self, entry: GameEntry) {
+        if let Some(player) = &mut self.player {
+            player.flush_persistent();
+        }
         let mut settings = self.settings.clone();
         if let Some(audio) = &self.audio {
             settings.sample_rate = audio.sample_rate();
@@ -794,6 +799,7 @@ impl App {
                 if self.player.is_some() && !self.stop_game() {
                     return;
                 }
+                self.stop_failed = false;
                 self.persist_vs_config();
                 self.flush_play_stats();
                 self.play_pending = Duration::ZERO;
@@ -869,15 +875,25 @@ impl App {
             }
         }
         if let Some(mut player) = self.player.take() {
-            match player.shutdown() {
-                Ok(()) => self.set_status(format!("Stopped {}", player.title)),
-                Err(message) => {
-                    let title = player.title.clone();
-                    self.player = Some(player);
-                    self.set_status(format!(
-                        "State not saved for {title}: {message}; player retained"
-                    ));
-                    return false;
+            if self.stop_failed {
+                player.finish_shutdown();
+                self.stop_failed = false;
+                self.set_status(format!("Stopped {} (state not saved)", player.title));
+            } else {
+                match player.shutdown() {
+                    Ok(()) => {
+                        self.stop_failed = false;
+                        self.set_status(format!("Stopped {}", player.title));
+                    }
+                    Err(message) => {
+                        let title = player.title.clone();
+                        self.player = Some(player);
+                        self.stop_failed = true;
+                        self.set_status(format!(
+                            "State not saved for {title}: {message}; press Stop again to stop without saving"
+                        ));
+                        return false;
+                    }
                 }
             }
         }
@@ -886,6 +902,7 @@ impl App {
         self.cheats.clear();
         self.cheats_open = false;
         self.cheat_error = None;
+        self.stop_failed = false;
         true
     }
 
@@ -1115,12 +1132,13 @@ impl App {
             self.fullscreen = !self.fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
+        let mut state_loaded = false;
         if let Some(player) = &mut self.player {
             if save {
                 player.save_state(player.slot);
             }
             if load {
-                player.load_state(player.slot);
+                state_loaded = player.load_state(player.slot);
             }
             if pause {
                 player.toggle_pause();
@@ -1131,6 +1149,9 @@ impl App {
             if reset {
                 player.reset();
             }
+        }
+        if state_loaded {
+            self.stop_failed = false;
         }
     }
 
@@ -1399,9 +1420,13 @@ impl App {
                         .add_enabled(has_game, egui::Button::new("Load state (F8)"))
                         .clicked()
                     {
+                        let mut loaded = false;
                         if let Some(player) = &mut self.player {
                             let slot = player.slot;
-                            player.load_state(slot);
+                            loaded = player.load_state(slot);
+                        }
+                        if loaded {
+                            self.stop_failed = false;
                         }
                         ui.close_kind(egui::UiKind::Menu);
                     }
@@ -3984,6 +4009,7 @@ impl App {
         self.slot_manager_open = open;
         self.slot_thumbnails = textures;
         let reset_textures = matches!(action, Some((SlotAction::Save | SlotAction::Delete, _, _)));
+        let mut state_loaded = false;
         if let Some(player) = &mut self.player {
             for (slot, name) in renames {
                 player.rename_slot(slot, &name);
@@ -3991,12 +4017,15 @@ impl App {
             if let Some((action, slot, name)) = action {
                 match action {
                     SlotAction::Save => player.save_state_named(slot, &name),
-                    SlotAction::Load => player.load_state(slot),
+                    SlotAction::Load => state_loaded = player.load_state(slot),
                     SlotAction::Delete => player.delete_state(slot),
                     SlotAction::Prune => player.prune_slots(),
                     SlotAction::ClearAll => player.clear_slots(),
                 }
             }
+        }
+        if state_loaded {
+            self.stop_failed = false;
         }
         if reset_textures {
             self.slot_thumbnails.clear();
@@ -4474,9 +4503,7 @@ impl App {
                 // If Stop refused a legacy active slot, try to preserve the
                 // in-memory checkpoint in a brand-new slot before exiting.
                 if player.save_state_new_slot() {
-                    if let Err(err) = player.shutdown() {
-                        eprintln!("state not auto-saved during shutdown: {err}");
-                    }
+                    player.finish_shutdown();
                 } else {
                     eprintln!("state not auto-saved during shutdown: {err}");
                 }
