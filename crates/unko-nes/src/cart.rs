@@ -12101,17 +12101,25 @@ impl Mapper for LatchAddr585 {
 /// The name table byte at the current fetch position (`qt`) selects either a
 /// CHR-ROM page (bit 6) or a 4 KiB CHR-RAM bank, and the mapper keeps a
 /// private 2 KiB shadow name table that the game writes instead of CIRAM.
+/// The 128 KiB Kanji CHR-ROM and the separate 8 KiB CHR-RAM live here so the
+/// PPU can resolve per-tile background banks during rendering.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Qtram {
     /// Private shadow name table (`$D010` bit 0 set routes writes here).
     #[serde(with = "serde_big_array::BigArray")]
     pub ram: [u8; 0x800],
+    /// 128 KiB Kanji CHR-ROM.
+    pub chr_rom: Vec<u8>,
+    /// Separate 8 KiB CHR-RAM (two 4 KiB banks).
+    pub chr_ram: Vec<u8>,
     /// Last tile byte read from the shadow table.
     pub qt: u8,
     /// Last nametable offset fetched (sprite-fetch heuristic).
     pub last_offset: u16,
     /// Whether the current pattern fetch belongs to a sprite.
     pub sprite: bool,
+    /// `$D500` bit 0: CHR-RAM bank for PPU `$0000-$0FFF` sprite fetches.
+    pub sprite_bank: u8,
     /// `$D010` bit 0: name table writes go to [`Qtram::ram`].
     pub write_exram: bool,
     /// `$D010` bit 1 selects horizontal pairing of the shadow pages.
@@ -12119,12 +12127,15 @@ pub struct Qtram {
 }
 
 impl Qtram {
-    fn new() -> Self {
+    fn new(chr_rom: Vec<u8>) -> Self {
         Self {
             ram: [0; 0x800],
+            chr_rom,
+            chr_ram: vec![0xFF; 0x2000],
             qt: 0,
             last_offset: 0,
             sprite: false,
+            sprite_bank: 0,
             write_exram: false,
             horizontal: false,
         }
@@ -12146,6 +12157,66 @@ impl Qtram {
         }
         self.last_offset = offset;
     }
+
+    /// Reads a pattern byte. Sprite fetches always use the 8 KiB CHR-RAM
+    /// with PPU A12; background fetches use the QTRAM shadow byte (`qt`) to
+    /// select either a CHR-ROM page or a 4 KiB CHR-RAM bank and ignore A12.
+    pub fn chr_read(&self, address: u16) -> u8 {
+        if self.sprite {
+            let bank = if address < 0x1000 {
+                usize::from(self.sprite_bank & 1)
+            } else {
+                1
+            };
+            let banks = (self.chr_ram.len() / 0x1000).max(1);
+            return self
+                .chr_ram
+                .get((bank % banks) * 0x1000 + usize::from(address & 0x0FFF))
+                .copied()
+                .unwrap_or(0);
+        }
+        if self.qt & 0x40 != 0 {
+            if address & 0x08 != 0 {
+                return if self.qt & 0x80 != 0 { 0xFF } else { 0x00 };
+            }
+            if self.chr_rom.len() == 128 * 1024 {
+                // The 128 KiB Q-Ta CHR-ROM dump has A0/A4 swapped and is
+                // otherwise halved.
+                let mut full = (u32::from(self.qt & 0x3F) << 12)
+                    | (u32::from(address >> 10 & 0x03) << 10)
+                    | u32::from(address & 0x3FF);
+                full = ((full & 0x000_0007) << 1)
+                    | ((full & 0x000_0010) >> 4)
+                    | ((full & 0x003_FFE0) >> 1);
+                return self.chr_rom.get(full as usize).copied().unwrap_or(0);
+            }
+            let full = (usize::from(self.qt & 0x3F) << 12)
+                | (usize::from(address >> 10 & 0x03) << 10)
+                | usize::from(address & 0x3FF);
+            return self.chr_rom.get(full).copied().unwrap_or(0);
+        }
+        let bank = usize::from(self.qt & 1);
+        let banks = (self.chr_ram.len() / 0x1000).max(1);
+        self.chr_ram
+            .get((bank % banks) * 0x1000 + usize::from(address & 0x0FFF))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Writes a byte to the 8 KiB CHR-RAM. The low bank follows `$D500`;
+    /// `$1000-$1FFF` is fixed to bank 1.
+    pub fn chr_write(&mut self, address: u16, value: u8) {
+        let bank = if address < 0x1000 {
+            usize::from(self.sprite_bank & 1)
+        } else {
+            1
+        };
+        let banks = (self.chr_ram.len() / 0x1000).max(1);
+        let index = (bank % banks) * 0x1000 + usize::from(address & 0x0FFF);
+        if let Some(byte) = self.chr_ram.get_mut(index) {
+            *byte = value;
+        }
+    }
 }
 
 /// Konami Q-Ta educational computer (mapper 547): VRC5-style PRG/CHR
@@ -12155,7 +12226,6 @@ impl Qtram {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mapper547 {
     prg: Vec<u8>,
-    chr: Vec<u8>,
     prg_ram: Vec<u8>,
     reg: [u8; 16],
     qt: Rc<RefCell<Qtram>>,
@@ -12165,13 +12235,14 @@ pub struct Mapper547 {
 
 impl Mapper547 {
     fn new(prg: Vec<u8>, chr: Vec<u8>, mut prg_ram: Vec<u8>, _header: Header) -> Self {
-        prg_ram.resize(0x40000, 0);
+        // Q-Ta has 8 KiB battery-backed external WRAM and 8 KiB internal
+        // WRAM: four 4 KiB banks selected by $D000/$D100.
+        prg_ram.resize(0x4000, 0);
         Self {
             prg,
-            chr,
             prg_ram,
             reg: [0; 16],
-            qt: Rc::new(RefCell::new(Qtram::new())),
+            qt: Rc::new(RefCell::new(Qtram::new(chr))),
             irq_counter: 0,
             irq_pending: false,
         }
@@ -12183,6 +12254,12 @@ impl Mapper547 {
         } else {
             usize::from(reg & 0x0F)
         }
+    }
+
+    /// 4 KiB WRAM bank index from a `$D000`/`$D100` value: bit 3 selects
+    /// the internal 8 KiB chip, bit 0 selects A12 within it.
+    fn wram_bank(reg: u8) -> usize {
+        (usize::from((reg >> 3) & 0x01) << 1) | usize::from(reg & 0x01)
     }
 
     fn prg_8k(&self, bank: usize, address: u16) -> u8 {
@@ -12217,7 +12294,7 @@ impl Mapper547 {
             + u16::from(row % 16) * 32
             + u16::from(col / 32) * 32 * 16
             + u16::from(row / 16) * 32 * 16 * 3;
-        let glyph = (code & 0xFF) | (u16::from(PAGE_TABLE[usize::from(code >> 8) & 0x1F]) << 8);
+        let glyph = (code & 0xFF) | (u16::from(PAGE_TABLE[usize::from(code >> 8)]) << 8);
         let tile = u32::from(glyph) * 4;
         if address == 0xDC00 {
             (tile as u8) | (self.reg[11] & 0x03)
@@ -12239,11 +12316,11 @@ impl Mapper for Mapper547 {
     fn prg_read(&self, address: u16) -> u8 {
         match address {
             0x6000..=0x6FFF => {
-                let bank = usize::from(self.reg[0] & 1) | usize::from(self.reg[0] >> 2);
+                let bank = Self::wram_bank(self.reg[0]);
                 self.ram_4k(bank, address)
             }
             0x7000..=0x7FFF => {
-                let bank = usize::from(self.reg[1] & 1) | usize::from(self.reg[1] >> 2);
+                let bank = Self::wram_bank(self.reg[1]);
                 self.ram_4k(bank, address)
             }
             0x8000..=0x9FFF => self.prg_8k(Self::prg_bank(self.reg[2]), address),
@@ -12258,18 +12335,21 @@ impl Mapper for Mapper547 {
     fn prg_write(&mut self, address: u16, value: u8) {
         match address {
             0x6000..=0x6FFF => {
-                let bank = usize::from(self.reg[0] & 1) | usize::from(self.reg[0] >> 2);
+                let bank = Self::wram_bank(self.reg[0]);
                 let banks = (self.prg_ram.len() / 0x1000).max(1);
                 self.prg_ram[(bank % banks) * 0x1000 + usize::from(address & 0x0FFF)] = value;
             }
             0x7000..=0x7FFF => {
-                let bank = usize::from(self.reg[1] & 1) | usize::from(self.reg[1] >> 2);
+                let bank = Self::wram_bank(self.reg[1]);
                 let banks = (self.prg_ram.len() / 0x1000).max(1);
                 self.prg_ram[(bank % banks) * 0x1000 + usize::from(address & 0x0FFF)] = value;
             }
             0xD000..=0xDFFF => {
                 let index = usize::from((address >> 8) & 0x0F);
                 self.reg[index] = value;
+                if index == 5 {
+                    self.qt.borrow_mut().sprite_bank = value & 0x01;
+                }
                 if index == 10 {
                     let mut qt = self.qt.borrow_mut();
                     qt.write_exram = value & 0x01 != 0;
@@ -12299,60 +12379,11 @@ impl Mapper for Mapper547 {
     }
 
     fn chr_read(&self, address: u16) -> u8 {
-        let qt = self.qt.borrow();
-        if qt.qt & 0x40 != 0 {
-            if address & 0x08 != 0 {
-                return if qt.qt & 0x80 != 0 { 0xFF } else { 0x00 };
-            }
-            if self.chr.len() == 128 * 1024 {
-                // The 128 KiB Q-Ta CHR-ROM dump has A0/A4 swapped and is
-                // otherwise halved.
-                let mut full = (u32::from(qt.qt & 0x3F) << 12)
-                    | (u32::from(address >> 10 & 0x03) << 10)
-                    | u32::from(address & 0x3FF);
-                full = ((full & 0x000_0007) << 1)
-                    | ((full & 0x000_0010) >> 4)
-                    | ((full & 0x003_FFE0) >> 1);
-                return self.chr.get(full as usize).copied().unwrap_or(0);
-            }
-            let full = (usize::from(qt.qt & 0x3F) << 12)
-                | (usize::from(address >> 10 & 0x03) << 10)
-                | usize::from(address & 0x3FF);
-            return self.chr.get(full).copied().unwrap_or(0);
-        }
-        if !qt.sprite {
-            return self
-                .chr
-                .get((usize::from(qt.qt & 1) << 12) | usize::from(address & 0x0FFF))
-                .copied()
-                .unwrap_or(0);
-        }
-        drop(qt);
-        let bank = if address < 0x1000 {
-            usize::from(self.reg[5] & 1)
-        } else {
-            1
-        };
-        let banks = (self.chr.len() / 0x1000).max(1);
-        self.chr
-            .get((bank % banks) * 0x1000 + usize::from(address & 0x0FFF))
-            .copied()
-            .unwrap_or(0)
+        self.qt.borrow().chr_read(address)
     }
 
     fn chr_write(&mut self, address: u16, value: u8) {
-        let bank = if address < 0x1000 {
-            usize::from(self.reg[5] & 1)
-        } else {
-            1
-        };
-        let banks = (self.chr.len() / 0x1000).max(1);
-        if let Some(byte) = self
-            .chr
-            .get_mut((bank % banks) * 0x1000 + usize::from(address & 0x0FFF))
-        {
-            *byte = value;
-        }
+        self.qt.borrow_mut().chr_write(address, value);
     }
 
     fn mirroring(&self) -> Mirroring {
@@ -41334,43 +41365,76 @@ pub(crate) mod tests {
 
     #[test]
     fn mapper547_qtram_selects_chr_rom_ram_and_shadow_nametables() {
-        let rom = synth_banked(547, 640, 128);
-        let cart = Cartridge::from_ines(&rom).expect("cart");
+        let mut rom = synth_banked(547, 640, 128);
+        let chr_base = 16 + 640 * 1024;
+        for (index, byte) in rom[chr_base..].iter_mut().enumerate() {
+            *byte = (index & 0xFF) as u8;
+        }
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
         assert_eq!(cart.mapper(), 547);
         let qt = cart.qtram().expect("qtram");
-        let chr_base = 16 + 640 * 1024;
         {
             let mut state = qt.borrow_mut();
-            // Tile byte $41: CHR-ROM page 1, low half filled with $00.
+            // Tile byte $41: CHR-ROM page 1.
             state.qt = 0x41;
             state.sprite = false;
         }
-        // 128 KiB CHR address swizzle: page 1/offset 0 -> byte $800.
-        assert_eq!(cart.ppu_read(0x0000), rom[chr_base + 0x800]);
+        // 128 KiB CHR address swizzle: A0-A2 -> A1-A3, A4 -> A0, A3
+        // is supplied separately as the plane constant.
+        assert_eq!(cart.ppu_read(0x0005), rom[chr_base + 0x80A]);
+        assert_eq!(cart.ppu_read(0x0010), rom[chr_base + 0x801]);
+        assert_eq!(cart.ppu_read(0x0020), rom[chr_base + 0x810]);
+        // PPU A3=1 high plane is all 0s or all 1s from QTRAM bit 7.
         assert_eq!(cart.ppu_read(0x0008), 0x00);
-        {
-            let mut state = qt.borrow_mut();
-            state.qt = 0xC1;
-        }
+        qt.borrow_mut().qt = 0xC1;
         assert_eq!(cart.ppu_read(0x0008), 0xFF);
+        // CHR-RAM is separate from the Kanji CHR-ROM. CPU writes use
+        // $D500 for $0000-$0FFF and fixed bank 1 for $1000-$1FFF.
+        cart.cpu_write(0xD500, 0x00);
+        cart.ppu_write(0x0000, 0x5A);
+        cart.cpu_write(0xD500, 0x01);
+        cart.ppu_write(0x0000, 0x6B);
+        cart.ppu_write(0x1008, 0x7C);
+        assert_eq!(qt.borrow().chr_rom[0], rom[chr_base]);
+        qt.borrow_mut().qt = 0x41;
+        assert_eq!(cart.ppu_read(0x0005), rom[chr_base + 0x80A]);
+        // Background fetches ignore PPU A12 and use QTRAM bit 0 for the
+        // 4 KiB CHR-RAM bank.
         {
             let mut state = qt.borrow_mut();
-            // No CHR-ROM bit: background fetches use 4 KiB CHR-RAM bank 1,
-            // sprite fetches keep the normal $D005-banked window.
-            state.qt = 0x01;
             state.sprite = false;
+            state.qt = 0x00;
         }
-        assert_eq!(cart.ppu_read(0x0000), rom[chr_base + 0x1000]);
-        qt.borrow_mut().sprite = true;
-        assert_eq!(cart.ppu_read(0x0000), rom[chr_base]);
-        // The PPU latches `qt` from the shadow name table.
+        assert_eq!(cart.ppu_read(0x0000), 0x5A);
+        assert_eq!(cart.ppu_read(0x1000), 0x5A);
+        qt.borrow_mut().qt = 0x01;
+        assert_eq!(cart.ppu_read(0x0000), 0x6B);
+        assert_eq!(cart.ppu_read(0x1000), 0x6B);
+        // Sprite fetches always use CHR-RAM, ignoring the background
+        // QTRAM CHR-ROM bit: $D500 picks the low bank, $1000 is bank 1.
         {
             let mut state = qt.borrow_mut();
-            state.ram[0] = 0x55;
+            state.qt = 0x41;
+            state.sprite = true;
+        }
+        assert_eq!(cart.ppu_read(0x0000), 0x6B);
+        assert_eq!(cart.ppu_read(0x1008), 0x7C);
+        cart.cpu_write(0xD500, 0x00);
+        assert_eq!(cart.ppu_read(0x0000), 0x5A);
+        assert_eq!(cart.ppu_read(0x1008), 0x7C);
+        // Shadow-table fetch latch applies vertical/horizontal page pairing.
+        {
+            let mut state = qt.borrow_mut();
+            state.sprite = false;
+            state.ram[0x23] = 0x11;
+            state.ram[0x400 + 0x23] = 0x22;
             state.horizontal = false;
         }
-        qt.borrow_mut().note_read(0x2000);
-        assert_eq!(qt.borrow().qt, 0x55);
+        qt.borrow_mut().note_read(0x2423);
+        assert_eq!(qt.borrow().qt, 0x22);
+        qt.borrow_mut().horizontal = true;
+        qt.borrow_mut().note_read(0x2423);
+        assert_eq!(qt.borrow().qt, 0x11);
     }
 
     #[test]
@@ -41379,6 +41443,7 @@ pub(crate) mod tests {
         let rom = synth_banked(547, 640, 128);
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
         assert_eq!(cart.mapper(), 547);
+        assert_eq!(cart.prg_ram().len(), 0x4000, "Q-Ta has 16 KiB WRAM");
         // Power-on PRG registers map internal bank 0 and the last external bank.
         assert_eq!(cart.cpu_read(0x8000), rom[16]);
         assert_eq!(cart.cpu_read(0xC000), rom[16]);
@@ -41388,24 +41453,29 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), rom[16 + 0x10 * 0x2000]);
         cart.cpu_write(0xD400, 0x01);
         assert_eq!(cart.cpu_read(0xC000), rom[16 + 0x2000]);
-        // $D000 selects the 4 KiB work-RAM bank at $6000.
+        // $D000 selects the 4 KiB work-RAM bank at $6000: bit 3 selects
+        // the internal 8 KiB chip and bit 0 selects PRG A12.
         cart.cpu_write(0x6000, 0x5A);
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
         cart.cpu_write(0xD000, 0x01);
         assert_eq!(cart.cpu_read(0x6000), 0xFF);
+        cart.cpu_write(0xD000, 0x08);
+        cart.cpu_write(0x6000, 0x3C);
+        assert_eq!(cart.cpu_read(0x6000), 0x3C);
+        cart.cpu_write(0xD000, 0x09);
+        cart.cpu_write(0x6000, 0x4D);
+        assert_eq!(cart.cpu_read(0x6000), 0x4D);
+        cart.cpu_write(0xD000, 0x0C);
+        assert_eq!(cart.cpu_read(0x6000), 0x3C, "bit 2 is ignored");
+        cart.cpu_write(0xD000, 0x00);
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
         cart.cpu_write(0x7000, 0x11);
         assert_eq!(cart.cpu_read(0x7000), 0x11);
-        // Background CHR now comes from the Q-Ta shadow name table byte;
-        // $D500 still supplies the sprite window.
-        cart.cpu_write(0xD500, 0x01);
-        let qt = cart.qtram().expect("qtram");
-        qt.borrow_mut().qt = 0x01;
-        let chr = 16 + 640 * 1024;
-        assert_eq!(cart.ppu_read(0x0000), rom[chr + 0x1000]);
-        assert_eq!(cart.ppu_read(0x1000), rom[chr + 0x1000]);
-        cart.cpu_write(0xD500, 0x00);
-        qt.borrow_mut().qt = 0x00;
-        assert_eq!(cart.ppu_read(0x0000), rom[chr]);
+        cart.cpu_write(0xD100, 0x08);
+        cart.cpu_write(0x7000, 0x22);
+        assert_eq!(cart.cpu_read(0x7000), 0x22);
+        cart.cpu_write(0xD100, 0x00);
+        assert_eq!(cart.cpu_read(0x7000), 0x11);
         // $DA00 bit 1 selects horizontal mirroring.
         assert_eq!(cart.mirroring(), Mirroring::Vertical);
         cart.cpu_write(0xDA00, 0x02);
@@ -41420,6 +41490,26 @@ pub(crate) mod tests {
         assert!(cart.irq_line());
         cart.acknowledge_irq();
         assert!(!cart.irq_line());
+    }
+
+    #[test]
+    fn mapper547_glyph_page_table_has_no_mask() {
+        let rom = synth_banked(547, 640, 64);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Page 0x20 and 0x22 of the 0x24-entry table must not wrap to
+        // pages 0 and 2 via an `& 0x1F` mask.
+        cart.cpu_write(0xDD00, 0x70); // row: (0x70 - 0x20) = 0x50 -> row/16 = 5
+        cart.cpu_write(0xDC00, 0x40); // col: 0x40 -> col/32 = 1 -> code page 0x20
+        cart.cpu_write(0xDB00, 0x00);
+        assert_eq!(cart.cpu_read(0xDC00), 0x00);
+        assert_eq!(cart.cpu_read(0xDD00), 0x78); // pageTable[0x20] = 0xE, tile $3800
+        cart.cpu_write(0xDC00, 0x60); // col/32 = 2 -> code page 0x22
+        assert_eq!(cart.cpu_read(0xDC00), 0x00);
+        assert_eq!(cart.cpu_read(0xDD00), 0x74); // pageTable[0x22] = 0xD, tile $3400
+        cart.cpu_write(0xDD00, 0x7F); // row%16 = 15 -> code page 0x23
+        cart.cpu_write(0xDC00, 0x7E); // col%32 = 30 -> code $23FE
+        assert_eq!(cart.cpu_read(0xDC00), 0xF8);
+        assert_eq!(cart.cpu_read(0xDD00), 0x77); // pageTable[0x23] = 0xD, tile $37F8
     }
 
     #[test]
