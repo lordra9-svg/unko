@@ -1,7 +1,7 @@
 //! Content hashes used to match files against DAT entries.
 
 use md5::Md5;
-use sha1::{Digest, Sha1};
+use sha1::Sha1;
 
 /// CRC-32, MD5 and SHA-1 for one file or archive member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,8 +40,8 @@ impl Hashes {
 #[must_use]
 pub fn hash_bytes(bytes: &[u8]) -> Hashes {
     let crc = crc32fast::hash(bytes);
-    let md5: [u8; 16] = Md5::digest(bytes).into();
-    let sha1: [u8; 20] = Sha1::digest(bytes).into();
+    let md5: [u8; 16] = <Md5 as md5::Digest>::digest(bytes).into();
+    let sha1: [u8; 20] = <Sha1 as sha1::Digest>::digest(bytes).into();
     Hashes {
         size: bytes.len() as u64,
         crc,
