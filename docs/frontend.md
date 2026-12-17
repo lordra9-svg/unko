@@ -276,12 +276,15 @@ data cannot be flushed before switching games, the switch is refused with an
 error. Replacing an existing NES state slot requires both read and write
 permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
-On app exit, if the active slot is legacy, the app tries to save the
-in-memory checkpoint to the first empty slot without overwriting any existing
-slot (a slot with orphaned sidecars is treated as occupied); if no slot can be
-created, the fallback error is recorded internally and stderr reports only
-the original shutdown error, with no separate visible notice that every slot
-was occupied. The legacy slot is preserved. A failed replacement load leaves
+On app exit, the app first attempts to save the active slot checkpoint
+without repeating an already-attempted persistent-data flush, and falls back
+to creating a checkpoint in the first empty slot only if that fails (a slot
+with orphaned sidecars is treated as occupied). Persistent-data flush failures
+are reported independently on stderr even when the active checkpoint is saved
+or recovered in another slot. If the active checkpoint fails and recovery also
+fails, stderr reports the original checkpoint error; when every slot is
+occupied, the fallback error is recorded internally with no separate visible
+notice that no empty slot was available. The legacy slot is preserved. A failed replacement load leaves
 the running game intact. Rolling back requires moving the current `UNKOST24`
 slot file aside (preserve it) before placing the copied legacy slot back at
 the live `<rom>.<core>.slotN.state` path; there is no automatic backup. For

@@ -4532,14 +4532,20 @@ impl App {
         self.flush_play_stats();
         self.persist_vs_config();
         if let Some(player) = &mut self.player {
-            if let Err(err) = player.shutdown() {
-                // If Stop refused a legacy active slot, try to preserve the
-                // in-memory checkpoint in a brand-new slot before exiting.
-                if player.save_state_new_slot() {
-                    player.finish_shutdown();
-                } else {
-                    eprintln!("state not auto-saved during shutdown: {err}");
-                }
+            let flush_error = player.flush_persistent().err();
+            let checkpoint_error = player.shutdown_preflushed().err();
+            let recovered = checkpoint_error.is_some() && player.save_state_new_slot();
+            player.finish_shutdown();
+            let messages = exit_shutdown_messages(
+                flush_error.as_deref(),
+                checkpoint_error.as_deref(),
+                recovered,
+            );
+            if let Some(message) = messages.persistent {
+                eprintln!("{message}");
+            }
+            if let Some(message) = messages.checkpoint {
+                eprintln!("{message}");
             }
         }
         let _ = self.settings.save(&Settings::path());
@@ -6773,6 +6779,31 @@ fn slot_action_clears_stop_failed(action: SlotAction) -> bool {
     )
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExitShutdownMessages {
+    persistent: Option<String>,
+    checkpoint: Option<String>,
+}
+
+/// Formats stderr messages for an exit attempt. Persistent-data flush errors
+/// are always reported; a checkpoint error is reported only when recovery did
+/// not save the checkpoint somewhere else.
+fn exit_shutdown_messages(
+    flush_error: Option<&str>,
+    checkpoint_error: Option<&str>,
+    recovered: bool,
+) -> ExitShutdownMessages {
+    ExitShutdownMessages {
+        persistent: flush_error
+            .map(|err| format!("persistent data not saved during shutdown: {err}")),
+        checkpoint: if recovered {
+            None
+        } else {
+            checkpoint_error.map(|err| format!("state not auto-saved during shutdown: {err}"))
+        },
+    }
+}
+
 fn slot_placeholder(ui: &mut egui::Ui, label: &str) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 60.0), egui::Sense::hover());
     ui.painter()
@@ -6918,6 +6949,40 @@ mod tests {
         assert!(slot_action_clears_stop_failed(SlotAction::ClearAll));
         assert!(!slot_action_clears_stop_failed(SlotAction::Save));
         assert!(!slot_action_clears_stop_failed(SlotAction::Load));
+    }
+
+    #[test]
+    fn exit_messages_report_flush_error_with_recovered_checkpoint() {
+        let messages = exit_shutdown_messages(
+            Some("FDS disk write: denied"),
+            Some("slot 0 holds an older-format state; state not auto-saved"),
+            true,
+        );
+        assert_eq!(
+            messages.persistent.as_deref(),
+            Some("persistent data not saved during shutdown: FDS disk write: denied")
+        );
+        assert_eq!(messages.checkpoint, None);
+    }
+
+    #[test]
+    fn exit_messages_report_flush_error_with_saved_active_checkpoint() {
+        let messages = exit_shutdown_messages(Some("SRAM write: denied"), None, false);
+        assert_eq!(
+            messages.persistent.as_deref(),
+            Some("persistent data not saved during shutdown: SRAM write: denied")
+        );
+        assert_eq!(messages.checkpoint, None);
+    }
+
+    #[test]
+    fn exit_messages_report_original_checkpoint_error_when_recovery_fails() {
+        let messages = exit_shutdown_messages(None, Some("state write: denied"), false);
+        assert_eq!(messages.persistent, None);
+        assert_eq!(
+            messages.checkpoint.as_deref(),
+            Some("state not auto-saved during shutdown: state write: denied")
+        );
     }
 }
 
