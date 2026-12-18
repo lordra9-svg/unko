@@ -6038,6 +6038,7 @@ Caveats:
   headline stays **97** unique contents below 100 and **36** unmeasured, and
   `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
 
+EAD
 ### Mapper 268 MMC3 power-on bank defaults and Fengchen/Saiwai validation (2026-12-17)
 
 `Coolboy` (mapper 268) initialized its MMC3 `bank_data` register array to
@@ -6086,3 +6087,35 @@ this base.)
 ares still cannot score mapper 268 (unsupported / uniform blank), so the
 title rows stay status `ok` with the geometry metric unchanged and the
 headline is unchanged. The ledger note records this fix and validation.
+### Mapper 268 Coolboy `$A001` PRG-RAM gating: synthetic probe and fix (2026-12-18)
+
+A synthetic mapper-268 probe (`/tmp/opencode/nes-check/m268-all-probe/gen.py`,
+46 result bytes rendered as background bits, plus the CHR probe in
+`gen_chr.py`) was run on FCEUX 2.8.1, puNES 0.112 and unko across
+submappers 0/1/2/3/8/9. The probe confirms the outer-register window,
+mirroring, lockout, GNROM PRG/CHR mapping, CHR mode 0/1 mapping and the
+`$xxx0` CHR mask/alternate-A17 bit agree with at least one oracle (the
+remaining differences are FCEUX ignoring nonzero `$xxx2` TTT and puNES
+aliasing `$7000-$7FFF` for even submitters and enforcing lockout in
+GNROM mode, both already recorded as oracle quirks).
+
+The probe exposed one real unko defect: `Coolboy` ignored the MMC3
+`$A001` PRG-RAM bits. Before the fix, after `$A001=0x00` a write of `0x34`
+to `$6FF7` was retained and read back as `0x34`; after `$A001=0xC0` a
+write of `0x56` was also accepted. puNES models the standard chip enable
+(`$A001` bit 7) and write protect (`$A001` bit 6): `$A001=0x00` disables
+reads and writes, `$A001=0xC0` allows reads and blocks writes. unko's
+general `Mmc3` mapper already modelled both bits.
+
+Commit `28c8e10e` adds `ram_enabled` and `ram_write_protect` to
+`Coolboy` (power-on true/false, matching `Mmc3` and preserving behaviour
+before an explicit `$A001` write), decodes `$A001`, returns 0 from
+`$6000-$7FFF` while disabled, and gates both overlay and ordinary
+PRG-RAM writes while still updating outer registers. The regression test
+`cart::tests::coolboy_a001_controls_prg_ram_access` failed on the base
+(`left: 18, right: 0` after disabling and reading back `0x12`), and passes
+after the fix. The 7/7 Coolboy tests pass; `unko-nes` full tests, clippy
+and fmt were recorded clean by the implementing builder. The fixed CLI
+probe now reports the `$A001` fields as `12 00 00 12 12 12 12 00`
+(disabled read modelled as 0 per the existing `Mmc3` convention; puNES
+returns open bus there).
