@@ -30814,7 +30814,9 @@ impl Coolboy {
             prg_ram,
             base,
             select: 0,
-            bank_data: [0; 8],
+            // FCEUX and puNES power on the MMC3 bank registers in the flat
+            // layout R0=0, R1=2, R2=4, R3=5, R4=6, R5=7, R6=0, R7=1.
+            bank_data: [0, 2, 4, 5, 6, 7, 0, 1],
             outer0: 0,
             outer1: 0,
             outer2: 0,
@@ -39783,6 +39785,76 @@ pub(crate) mod tests {
         assert_eq!(cart.chr_ram_map().expect("ram map")[0], 0);
         cart.cpu_write(0x8001, 0x80);
         assert_eq!(cart.chr_ram_map().expect("ram map")[0], 128);
+    }
+
+    #[test]
+    fn coolboy_power_on_chr_ram_map_is_flat() {
+        // Mapper 268 submapper 0 with 8 KiB CHR-RAM: FCEUX and puNES power on
+        // the MMC3 registers as R0=0, R1=2, R2=4, R3=5, R4=6, R5=7, R6=0,
+        // R7=1, which maps the whole 8 KiB CHR-RAM flat across the eight
+        // 1 KiB PPU slots.
+        let rom = synth_banked(268, 512, 0);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 268);
+        assert_eq!(cart.header().submapper, 0);
+        assert!(cart.chr_is_ram());
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0, 1, 2, 3, 4, 5, 6, 7]),
+            "power-on CHR mapping must be the flat 8 KiB layout"
+        );
+    }
+
+    #[test]
+    fn coolboy_power_on_prg_map() {
+        // 512 KiB PRG has 64 x 8 KiB banks. With R6=0 and R7=1, PRG mode 0
+        // maps $8000=bank 0, $A000=bank 1 and the fixed top banks at
+        // $C000=bank 62 and $E000=bank 63.
+        let rom = synth_banked(268, 512, 0);
+        let cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert_eq!(cart.cpu_read(0xA000), 1);
+        assert_eq!(cart.cpu_read(0xC000), 62);
+        assert_eq!(cart.cpu_read(0xE000), 63);
+    }
+
+    #[test]
+    fn coolboy_mmc3_writes_override_power_on_defaults() {
+        let rom = synth_banked(268, 512, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        for (index, value) in [0x04u8, 0x08, 0x0A, 0x0C, 0x0E, 0x10, 0x12, 0x14]
+            .into_iter()
+            .enumerate()
+        {
+            cart.cpu_write(0x8000, index as u8);
+            cart.cpu_write(0x8001, value);
+        }
+
+        // CHR mode 0: R0/R1 feed the 2 KiB slots, R2..R5 the 1 KiB slots.
+        cart.cpu_write(0x8000, 0x00);
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x04, 0x05, 0x08, 0x09, 0x0A, 0x0C, 0x0E, 0x10])
+        );
+        // PRG mode 0: R6 at $8000, R7 at $8001, fixed top two banks.
+        assert_eq!(cart.cpu_read(0x8000), 0x12);
+        assert_eq!(cart.cpu_read(0xA000), 0x14);
+        assert_eq!(cart.cpu_read(0xC000), 62);
+        assert_eq!(cart.cpu_read(0xE000), 63);
+
+        // CHR mode 1 swaps the 2 KiB and 1 KiB halves.
+        cart.cpu_write(0x8000, 0x80);
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x0A, 0x0C, 0x0E, 0x10, 0x04, 0x05, 0x08, 0x09])
+        );
+
+        // PRG mode 1 swaps R6 and R7 around the fixed top banks.
+        cart.cpu_write(0x8000, 0x40);
+        assert_eq!(cart.cpu_read(0x8000), 62);
+        assert_eq!(cart.cpu_read(0xA000), 0x14);
+        assert_eq!(cart.cpu_read(0xC000), 0x12);
+        assert_eq!(cart.cpu_read(0xE000), 63);
     }
 
     #[test]
