@@ -2683,6 +2683,9 @@ impl System {
         self.ppu
             .set_nametable_quadrants(self.cart.nametable_quadrants());
         self.ppu.set_nametable_map(self.cart.nametable_map());
+        if let Some(qt) = self.cart.qtram() {
+            self.ppu.set_qtram(qt);
+        }
         if let Some(aux) = self.cart.a12_irq() {
             self.ppu.set_a12_irq(aux);
         }
@@ -5152,6 +5155,97 @@ mod tests {
         CpuBus::write(&mut system, 0x8000, 0x02);
         assert_eq!(system.ppu.chr[0x0000], 0xA0);
         assert_eq!(system.ppu.chr[0x1000], 0xA0);
+    }
+
+    #[test]
+    fn mapper547_2007_qtram_writes_route_to_shadow_or_ciram() {
+        let rom = crate::cart::tests::synth_banked(547, 640, 128);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 547);
+        system.ppu.end_warmup();
+        let qt = system.cart.qtram().expect("qtram");
+        let write_nt = |system: &mut System, address: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (address >> 8) as u8);
+            CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        // $DA00 bit 0 set, bit 1 clear: vertical mirroring and QTRAM writes.
+        CpuBus::write(&mut system, 0xDA00, 0x01);
+        let ciram_before = system.vram_peek(0x2423);
+        write_nt(&mut system, 0x2423, 0x5A);
+        assert_eq!(qt.borrow().ram[0x400 + 0x23], 0x5A);
+        assert_eq!(system.vram_peek(0x2423), ciram_before);
+        write_nt(&mut system, 0x2823, 0xA5);
+        assert_eq!(qt.borrow().ram[0x23], 0xA5);
+        // Horizontal pairing: quadrant 1 -> page 0, quadrant 2 -> page 1.
+        CpuBus::write(&mut system, 0xDA00, 0x03);
+        write_nt(&mut system, 0x2423, 0x11);
+        assert_eq!(qt.borrow().ram[0x23], 0x11);
+        write_nt(&mut system, 0x2823, 0x22);
+        assert_eq!(qt.borrow().ram[0x400 + 0x23], 0x22);
+        // Bit 0 clear keeps ordinary CIRAM/nametable writes.
+        let shadow_before = qt.borrow().ram[0x23];
+        CpuBus::write(&mut system, 0xDA00, 0x02);
+        write_nt(&mut system, 0x2023, 0x77);
+        assert_eq!(system.vram_peek(0x2023), 0x77);
+        assert_eq!(qt.borrow().ram[0x23], shadow_before);
+        CpuBus::write(&mut system, 0xDA00, 0x00);
+        write_nt(&mut system, 0x2023, 0x88);
+        assert_eq!(system.vram_peek(0x2023), 0x88);
+        assert_eq!(qt.borrow().ram[0x23], shadow_before);
+    }
+
+    #[test]
+    fn mapper547_background_fetch_latches_shadow_and_selects_chr_banks() {
+        let rom = crate::cart::tests::synth_banked(547, 640, 128);
+        let chr_base = 16 + 640 * 1024;
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 547);
+        system.ppu.end_warmup();
+        let qt = system.cart.qtram().expect("qtram");
+        let write_ppu = |system: &mut System, address: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (address >> 8) as u8);
+            CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        // Upload distinct CHR-RAM values through $2007: $D500 selects the
+        // low bank, $1000 is fixed bank 1.
+        CpuBus::write(&mut system, 0xD500, 0x00);
+        write_ppu(&mut system, 0x0000, 0x11);
+        CpuBus::write(&mut system, 0xD500, 0x01);
+        write_ppu(&mut system, 0x0000, 0x22);
+        write_ppu(&mut system, 0x1008, 0x33);
+        assert_eq!(qt.borrow().chr_rom[0], rom[chr_base]);
+        // Shadow nametable writes followed by a nametable fetch latch qt.qt
+        // and select the background CHR bank.
+        CpuBus::write(&mut system, 0xDA00, 0x01);
+        write_ppu(&mut system, 0x2000, 0x00);
+        let _ = system.ppu.debug_peek(0x2000);
+        assert_eq!(qt.borrow().qt, 0x00);
+        assert_eq!(system.ppu.debug_bg_chr_byte(0x0000), 0x11);
+        write_ppu(&mut system, 0x2000, 0x01);
+        let _ = system.ppu.debug_peek(0x2000);
+        assert_eq!(qt.borrow().qt, 0x01);
+        assert_eq!(system.ppu.debug_bg_chr_byte(0x0000), 0x22);
+        write_ppu(&mut system, 0x2000, 0x41); // CHR-ROM page 1
+        let _ = system.ppu.debug_peek(0x2000);
+        assert_eq!(qt.borrow().qt, 0x41);
+        assert_eq!(system.ppu.debug_bg_chr_byte(0x0000), rom[chr_base + 0x800]);
+        write_ppu(&mut system, 0x2000, 0xC1); // CHR-ROM page 1, alternate plane
+        let _ = system.ppu.debug_peek(0x2000);
+        assert_eq!(qt.borrow().qt, 0xC1);
+        assert_eq!(system.ppu.debug_bg_chr_byte(0x0008), 0xFF);
+        // Sprite fetches ignore the background CHR-ROM bit and use CHR-RAM.
+        qt.borrow_mut().sprite = true;
+        CpuBus::write(&mut system, 0xD500, 0x01);
+        assert_eq!(system.ppu.debug_chr_byte(0x0000), 0x22);
+        assert_eq!(system.ppu.debug_chr_byte(0x1008), 0x33);
+        CpuBus::write(&mut system, 0xD500, 0x00);
+        assert_eq!(system.ppu.debug_chr_byte(0x0000), 0x11);
+        assert_eq!(system.ppu.debug_chr_byte(0x1008), 0x33);
+        qt.borrow_mut().sprite = false;
     }
 
     #[test]

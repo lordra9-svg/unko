@@ -5734,6 +5734,10 @@ III pirate), m446 (A Boy and His Blob / Maniac Mansion / S.C.A.T. LRG), m470
 with the Lua index decode). They remain oracle-blocked rows, not demonstrated
 unko defects.
 
+Correction 2026-12-17: the four m552 rows are no longer oracle-blocked;
+MesenCE provides a valid second oracle for mapper 552 (see the 2026-12-17
+MesenCE section).
+
 ### Shadow of the Ninja / Rod Land mapper 268 captures are not valid oracles (2026-12-16)
 
 The 400-frame Mesen captures for the two remaining m268/s1 re-releases are
@@ -5745,8 +5749,11 @@ not valid oracles:
 - Rod Land (World) (Retro-Bit) (512KiB): Mesen reports unmatched_pixels=19658
   and frames 100/399 contain 522/523 0xFFFF pixels plus colour 14, while
   unko renders a stable 2-colour screen from frame ~270.
-- Nestopia rejects mapper 268. No valid second-oracle capture exists yet for
-  these rows, so they remain oracle-blocked rather than unko defects.
+- Nestopia rejects mapper 268. At the time of this 2026-12-16 pass no valid
+  second-oracle capture existed; FCEUX 2.8.1 now provides one for both
+  re-releases (see the 2026-12-17 section). ares still cannot score mapper
+  268, so these rows remain unscored in the ares ledger rather than unko
+  defects.
 
 ### FCEUX second-oracle sweep for custom boards (2026-12-16)
 
@@ -5760,8 +5767,97 @@ custom-board rows:
   colours while FCEUX shows mostly colours 15/32; ~5385 pixels differ per
   frame). FCEUX's mapper 547 support may be partial; the discrepancy is not
   resolved and no unko defect is claimed.
+  - Correction 2026-12-17: FCEUX 2.8.1 supports mapper #547 (`KONAMI QTAi
+    Board`); the discrepancy was a real unko QTRAM/CHR bug, fixed in
+    `a1befe3d`. The residual 448-pixel steady difference is power-on PRG-RAM
+    fill, not partial FCEUX support; see the 2026-12-17 section.
 - FCEUX failed or timed out loading/capturing the m272 (Akumajou Special
   pirate, Castlevania III pirate), m446 (A Boy and His Blob / Maniac Mansion /
   S.C.A.T. LRG) and m552 (Kyuukyoku Harikiri x3, SD Keiji) rows.
   Super Soccer Champion (m538) was not reached before the batch timeout.
   No leftover FCEUX/cage processes remain.
+  - Correction 2026-12-17: MesenCE provides a valid second oracle for the
+    four m552 rows; FCEUX 2.8.1 still reports mapper 552 unsupported. See
+    the 2026-12-17 MesenCE section.
+
+### Mapper 547 Q-Ta fix and mapper 268 FCEUX validation (2026-12-17)
+
+Commit `a1befe3d` fixes the Konami Q-Ta/VRC5 mapper 547 implementation:
+QTRAM shadow nametable writes when `$DA00` bit 0 is set, a separate 8 KiB
+CHR-RAM from the 128 KiB Kanji CHR-ROM, background CHR banking from the
+latched QTRAM byte with sprite `$D500`/A12 CHR-RAM, 16 KiB PRG-RAM sizing,
+the `$D000`/`$D100` WRAM bank bits, the 0x24-entry glyph page table, and
+QTRAM reconnect on save-state load.
+
+FCEUX build 2.8.1 (`/home/linuxbrew/.linuxbrew/bin/fceux`) identifies mapper
+#547 as `KONAMI QTAi Board` and its capture is valid (`unmatched_pixels=0`).
+FCEUX's mapper 547 support is real, not partial.
+
+Capture comparison over 120 frames (256x240 u16 index sequence, shift 0 best):
+
+- **Idemitsu - Space College** before the fix: frame 30 ~92.79% pixel
+  agreement, unko rendered 4 colours vs FCEUX 2. After the fix with the
+  shipped 0xFF PRG-RAM fill: frames 30..119 **99.2820%** pixel agreement,
+  0/90 exact frames; frame 30 ~99.45% (`61105/61440`, 335 pixels differ);
+  steady frames 60/119 `60992/61440` equal, 448 pixels differ; both render
+  only colours `(15,32)`.
+- A temporary zero-fill experiment (reverted, not shipped): frames 30..119
+  **99.993%** pixel agreement and **90/90 exact** frames; all frames 107/120
+  exact. This proves the 448-pixel residual is power-on PRG-RAM fill (`0xFF`
+  vs FCEUX zero), not mapper 547 rendering.
+- **NHK Gakuen - Space School - Sansu 5 Nen (Jou)** after the fix with the
+  shipped 0xFF fill: frames 30..119 **99.2871%** pixel agreement, 0/90 exact
+  frames, the same 448-pixel steady difference and colour counts. The same
+  power-on WRAM mechanism applies: game routine `$A666` inspects WRAM
+  `$6010` across banks `$40..$42` and derives flags `$7D/$7E` -> `$75/$76`;
+  `$75/$76=3` under 0xFF selects the `$A63E` table and `$A65E+6` glyph
+  branch, while zero fill selects `$A64A` and `$A65E+0`.
+
+Default Fill (0xFF) policy is unchanged to match the ares convention. The
+four rows remain unscored in the ares ledger because ares' capture is a
+uniform blank frame (board unsupported by the oracle).
+
+FCEUX 2.8.1 also supports mapper #268 (`AA6023/AA6023B`, submapper 1), which
+validates the two remaining m268/s1 re-releases as a second oracle (Mesen's
+captures remain invalid; ares still cannot score mapper 268). Captures over
+120 frames, unko vs FCEUX, shift 0 best:
+
+- **Shadow of the Ninja (USA) (Limited Run Games)**: **89/90 exact frames
+  30..119**. Only frame 82 differs (unko mixed colour 15/14 partial
+  transition vs FCEUX all backdrop 15). FCEUX's warning of 27136 pixels with
+  no palette entry occurs on boot frame 8 (outside scored frames 30..119);
+  the capture is repeatable.
+- **Rod Land (World) (Retro-Bit) (512KiB)**: **90/90 exact frames 30..119**,
+  `unmatched_pixels=0`.
+- **Rod Land (World) (Retro-Bit) (256KiB)**: **90/90 exact frames 30..119**,
+  `unmatched_pixels=0`.
+
+### MesenCE second-oracle validation for mapper 552 (2026-12-17)
+
+MesenCE provides a valid second oracle for the four Taito X1-017 / mapper 552
+rows. The capture build is from `/var/home/Lordra/ai/refs/mesence`, run with
+`MESEN_DOTNET_ROOT=/home/linuxbrew/.linuxbrew/Cellar/dotnet@10/10.0.405/libexec`;
+all four captures are 120 frames, start=5 (absolute frames 5..124), with
+`unmatched_pixels=0` and `ambiguous_pixels=0`. Unko vs MesenCE, frames
+30..119:
+
+- **Kyuukyoku Harikiri Koushien (Japan)**: **90/90 exact** frames 30..119 at
+  shift -7 (boot offset; very close shifts drop off; best by exact count).
+- **Kyuukyoku Harikiri Stadium - Heisei Gannen Ban (Japan)**: **90/90 exact**
+  frames 30..119 at shift -6.
+- **Kyuukyoku Harikiri Stadium III (Japan)**: **90/90 exact** frames 30..119;
+  static screen so shifts -10..0 all match.
+- **SD Keiji - Blader (Japan)**: **90/90 exact** frames 30..119; static
+  screen so shifts -10..0 all match.
+
+FCEUX 2.8.1 still reports mapper 552 unsupported; MesenCE is the valid second
+oracle. ares still renders a uniform blank frame for these rows, so they stay
+status error/unscored in the ares ledger and only `note` fields were added.
+
+The remaining m272 (Akumajou/Castlevania pirates), m446 (A Boy and His Blob /
+Maniac Mansion / S.C.A.T. LRG) and m538 (Super Soccer Champion) rows still
+have no second oracle: FCEUX reports mapper unsupported, and this MesenCE
+headless capture hangs with 0 frames (empty raw.log) on those mapper boards.
+The Super Soccer Champion ROM is
+`Super_Soccer_Champion__Asia___Ja___Pirate_.nes`; its MesenCE capture timed
+out with 0 frames.

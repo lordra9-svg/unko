@@ -675,3 +675,25 @@ difference is game logic seeded from uninitialised work RAM from frame 2
 onward. Not an emulator defect; the row stays unresolved under the ares index
 because power-on RAM is undefined and the two oracle groups disagree. Evidence
 in docs/plans/nes-below-100-triage.md.
+
+### Konami Q-Ta (mapper 547): CHR banking fixed, residual is power-on WRAM (2026-12-17)
+
+The four Konami Q-Ta rows (Idemitsu - Space College and the three NHK Gakuen
+releases) previously carried the generic oracle error because ares renders a
+uniform blank frame (board unsupported by the oracle). FCEUX 2.8.1 applies
+mapper #547 as `KONAMI QTAi Board` with a valid capture
+(`unmatched_pixels=0`). Commit `a1befe3d` fixes QTRAM shadow nametable writes,
+keeps the separate 8 KiB CHR-RAM apart from the 128 KiB Kanji CHR-ROM, uses
+the latched QTRAM byte for background CHR banks and `$D500`/A12 for sprite
+CHR-RAM, corrects the 16 KiB PRG-RAM sizing, WRAM bank bits, the 0x24-entry
+glyph page table, and QTRAM reconnect on save-state load. After the fix,
+Idemitsu matches FCEUX at 99.2820% pixel agreement over frames 30..119 with
+the shipped 0xFF PRG-RAM fill (NHK Sansu 5 Nen (Jou): 99.2871%); the steady
+frame 60/119 residual is 448 pixels. A temporary zero-fill experiment
+(reverted) matches FCEUX at 100% on frames 30..119 (90/90 exact frames,
+99.993% pixel agreement), proving the residual is undefined power-on WRAM
+left by the game's `$A666` `$6010` bank check falling into the `$A63E` text
+table branch under 0xFF instead of FCEUX's zero-fill `$A64A` branch. Not an
+emulator defect; the default Fill policy (0xFF, matching ares) is unchanged.
+The rows remain unscored in the ares index, and evidence is in
+docs/plans/nes-below-100-triage.md.

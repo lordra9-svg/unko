@@ -1007,6 +1007,9 @@ impl Ppu {
         if let Some(aux) = &self.bandai153 {
             aux.borrow_mut().note_address(address);
         }
+        if let Some(qt) = &self.qtram {
+            return qt.borrow().chr_read(address);
+        }
         if let Some(aux) = &self.cprom_chr {
             return aux.borrow().read(address);
         }
@@ -2228,6 +2231,22 @@ impl Ppu {
             }
             return;
         }
+        if (0x2000..0x3000).contains(&address) {
+            if let Some(qt) = &self.qtram {
+                let mut qt = qt.borrow_mut();
+                if qt.write_exram {
+                    let offset = usize::from(address & 0x3FF);
+                    let quadrant = usize::from((address >> 10) & 0x03);
+                    let page = if qt.horizontal {
+                        quadrant >> 1
+                    } else {
+                        quadrant & 1
+                    };
+                    qt.ram[page * 0x400 + offset] = value;
+                    return;
+                }
+            }
+        }
         if (0x2000..0x3F00).contains(&address) {
             if let Some(aux) = &self.aux77 {
                 aux.borrow_mut().nt_write(address, value);
@@ -2256,6 +2275,10 @@ impl Ppu {
             }
         }
         if address < 0x2000 {
+            if let Some(qt) = &self.qtram {
+                qt.borrow_mut().chr_write(address, value);
+                return;
+            }
             if let Some(aux) = &self.aux77 {
                 aux.borrow_mut().chr_write(address, value);
                 return;
