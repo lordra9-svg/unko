@@ -30799,6 +30799,8 @@ pub struct Coolboy {
     outer3: u8,
     outer4: u8,
     mirroring: Mirroring,
+    ram_enabled: bool,
+    ram_write_protect: bool,
     irq_latch: u8,
     irq_counter: u8,
     irq_reload: bool,
@@ -30823,6 +30825,8 @@ impl Coolboy {
             outer3: 0,
             outer4: 0,
             mirroring: header.mirroring,
+            ram_enabled: true,
+            ram_write_protect: false,
             irq_latch: 0,
             irq_counter: 0,
             irq_reload: false,
@@ -31001,7 +31005,15 @@ impl Mapper for Coolboy {
 
     fn prg_read(&self, address: u16) -> u8 {
         match address {
-            0x6000..=0x7FFF => wram_byte(&self.prg_ram, usize::from(address - 0x6000)),
+            0x6000..=0x7FFF => {
+                // `$A001` bit 7 removes the chip from the bus, so a disabled
+                // PRG-RAM returns open bus (modelled as zero here).
+                if !self.ram_enabled {
+                    0
+                } else {
+                    wram_byte(&self.prg_ram, usize::from(address - 0x6000))
+                }
+            }
             0x8000..=0xFFFF => {
                 let slot = usize::from((address - 0x8000) / 0x2000);
                 let bank = self.prg_slot(slot);
@@ -31033,8 +31045,9 @@ impl Mapper for Coolboy {
                 }
             }
             // Registers overlay, but are independent of, PRG-RAM at
-            // $6000-$7FFF; a write in the register window still reaches RAM.
-            if address >= 0x6000 {
+            // $6000-$7FFF; a write in the register window still reaches RAM
+            // when the chip is enabled and not write-protected.
+            if address >= 0x6000 && self.ram_enabled && !self.ram_write_protect {
                 wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
             return;
@@ -31043,7 +31056,9 @@ impl Mapper for Coolboy {
             return;
         }
         if address < 0x8000 {
-            wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
+            if self.ram_enabled && !self.ram_write_protect {
+                wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
+            }
             return;
         }
         match address & 0xE001 {
@@ -31058,6 +31073,10 @@ impl Mapper for Coolboy {
                 } else {
                     Mirroring::Vertical
                 };
+            }
+            0xA001 => {
+                self.ram_enabled = value & 0x80 != 0;
+                self.ram_write_protect = value & 0x40 != 0;
             }
             0xC000 => self.irq_latch = value,
             0xC001 => {
@@ -40068,6 +40087,37 @@ pub(crate) mod tests {
         cart.cpu_write(0x6040, 0x5A);
         assert_eq!(cart.cpu_read(0x6040), 0x5A);
         assert_eq!(cart.cpu_read(0x8000), 16);
+    }
+
+    #[test]
+    fn coolboy_a001_controls_prg_ram_access() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Default: PRG-RAM is enabled and writable.
+        cart.cpu_write(0x6FF7, 0x12);
+        assert_eq!(cart.cpu_read(0x6FF7), 0x12);
+        // $A001 bit 7 clear disables the PRG-RAM chip entirely.
+        cart.cpu_write(0xA001, 0x00);
+        assert_eq!(cart.cpu_read(0x6FF7), 0);
+        cart.cpu_write(0x6FF7, 0x34);
+        // Re-enabling exposes the original value; the disabled write was lost.
+        cart.cpu_write(0xA001, 0x80);
+        assert_eq!(cart.cpu_read(0x6FF7), 0x12);
+        // Bit 6 write-protects PRG-RAM while leaving reads enabled.
+        cart.cpu_write(0xA001, 0xC0);
+        assert_eq!(cart.cpu_read(0x6FF7), 0x12);
+        cart.cpu_write(0x6FF7, 0x56);
+        cart.cpu_write(0xA001, 0x80);
+        assert_eq!(cart.cpu_read(0x6FF7), 0x12);
+        // Outer writes in the $6000 window still update bank state while
+        // PRG-RAM is disabled or protected.
+        cart.cpu_write(0xA001, 0x00);
+        cart.cpu_write(0x6000, 0x41);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        cart.cpu_write(0xA001, 0xC0);
+        cart.cpu_write(0x6000, 0x40);
+        assert_eq!(cart.cpu_read(0x8000), 0);
     }
 
     #[test]
