@@ -6086,3 +6086,50 @@ this base.)
 ares still cannot score mapper 268 (unsupported / uniform blank), so the
 title rows stay status `ok` with the geometry metric unchanged and the
 headline is unchanged. The ledger note records this fix and validation.
+
+### Shuihu Xin Zhuan 2-pixel residual: frame timing, not scroll/priority (2026-12-18)
+
+The remaining Shuihu Xin Zhuan (China) (Unl) (mapper 268 submapper 0,
+256 KiB PRG + 256 KiB CHR-ROM) disagreement against the 120-frame puNES
+capture looked like a 2-pixel horizontal background shift in fixed-index
+comparisons. It is not a PPU scroll, sprite/background priority or OAM
+composition defect. The evidence is in `/var/tmp/nes-followups/m268-probe/`
+and `/tmp/opencode/nes-check/m268-all-probe/`.
+
+- **Equivalent scroll states are pixel-identical.** Runs of identical
+  consecutive frames give 35 unko states and 31 puNES states. Every common
+  distinct state matches exactly in order: unko U01..U31 equals puNES
+  P00..P30 at 61,440/61,440 pixels each, including sprites. Unko OAM dumps
+  at frames 13/16/19/22/30/40 show the sprite X bytes moving with the
+  scroll state, so the matching pixels include the visible OAM result.
+- **The game does write the same `$2005` scroll values.** In unko the
+  scroll X variable is CPU RAM `$00B8`: 02, 04, ..., 46. The 80-frame bus
+  trace logs `$2005` writes at PC `FC98`/`FC9D` every frame with the same
+  three-frame cadence as the FCEUX log: X 02 for three frames, then 04
+  for three, etc. FCEUX writes the same sequence on frames 14..119
+  (changes every three frames from 02 through 48).
+- **Unko's occasional longer frame runs are missed NMIs, not scrolls.**
+  In 80 traced frames, seven intervals between `$4014` OAM-DMA writes are
+  ~59,037 bus accesses (two frames) instead of ~29,257 (one frame):
+  intervals following `$4014` events 18, 29, 39, 54, 58, 59 and 60.
+  Each doubled interval contains one `$2005` pair, so one frame in it has
+  no NMI, no `$4014` DMA, no `$2005` write and no scroll update; that
+  produces the occasional 4-6 frame dwell. The game's vblank
+  wait routine at `$CAB5-$CAC0` is a tight `LDA $2002 / BMI / LDA $2002 /
+  BPL` loop; the bus trace includes `R 2002 80` at PC `CABA`, which
+  clears the vblank flag. This is the already-recorded hardware `$2002`
+  vblank-read / NMI-suppression race class (`nes-below-100-campaign.md`
+  Phase B; `ppu_vbl_nmi` stays 12/12), not a mapper or scroll-register
+  bug. FCEUX shows an OAM DMA every frame from frame 5 through 120.
+- **The local puNES dump cannot supply frame-exact alignment.** Its
+  oracle-only `PUNES_DUMP` hook is in `gfx_draw_screen()`, which puNES
+  calls both at visible-frame completion (`src/core/ppu.c:858`) and from
+  the GUI `timerEgds::s_draw_screen` timer (`src/gui/mainWindow.cpp:2991`).
+  Its 120-frame sequence therefore has irregular duplicate/skip runs
+  (3-5 frames per distinct state) and is not one-record-per-emulated-frame
+  on animated content. Its distinct states still match unko in order.
+
+Conclusion: the apparent 2-pixel shift is inter-oracle frame timing and
+capture sampling (plus the accepted `$2002` race on seven unko frames),
+not a PPU fine-X, priority or OAM bug. No unko code change or regression
+test is claimed from this evidence.
