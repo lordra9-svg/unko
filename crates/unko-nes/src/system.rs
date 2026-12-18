@@ -1317,6 +1317,7 @@ impl System {
         ppu.scanline = timing.scanlines - 1;
         ppu.dot = 340;
         ppu.mirroring = cart.mirroring();
+        ppu.set_chr_ram_writable(cart.chr_ram_writable());
         ppu.phase_locked = phase_locked;
         let copy_len = 0x2000usize.min(ppu.chr.len());
         for (address, byte) in ppu.chr.iter_mut().enumerate().take(copy_len) {
@@ -2636,6 +2637,7 @@ impl System {
     fn refresh_chr(&mut self) {
         if self.cart.chr_is_ram() {
             self.ppu.set_chr_ram_map(self.cart.chr_ram_map());
+            self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
         } else {
             for address in 0..0x2000u16 {
                 self.ppu.chr[usize::from(address)] = self.cart.ppu_read(address);
@@ -2674,6 +2676,7 @@ impl System {
             }
         } else {
             self.ppu.set_chr_ram_map(self.cart.chr_ram_map());
+            self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
         }
         self.sync_mirroring();
         self.ppu
@@ -5246,6 +5249,44 @@ mod tests {
         assert_eq!(system.ppu.debug_chr_byte(0x0000), 0x11);
         assert_eq!(system.ppu.debug_chr_byte(0x1008), 0x33);
         qt.borrow_mut().sprite = false;
+    }
+
+    #[test]
+    fn coolboy_submapper8_chr_ram_write_protect_through_2007() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 64 << 12 = 256 KiB CHR-RAM
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 268);
+        system.ppu.end_warmup();
+        system.sync_cartridge();
+        let write_chr = |system: &mut System, address: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (address >> 8) as u8);
+            CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let read_chr = |system: &mut System, address: u16| -> u8 {
+            CpuBus::write(system, 0x2006, (address >> 8) as u8);
+            CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            let _ = CpuBus::read(system, 0x2007); // start the buffered read
+            system.ppu.step_dots(8);
+            CpuBus::read(system, 0x2007)
+        };
+        write_chr(&mut system, 0x0000, 0xA5);
+        assert_eq!(read_chr(&mut system, 0x0000), 0xA5);
+
+        // $6000 bit 4 write-protects CHR-RAM on submapper 8.
+        CpuBus::write(&mut system, 0x6000, 0x10);
+        write_chr(&mut system, 0x0000, 0x5A);
+        assert_eq!(read_chr(&mut system, 0x0000), 0xA5);
+        assert!(!system.ppu.chr_ram_writable);
+
+        // Clearing bit 4 re-enables writes.
+        CpuBus::write(&mut system, 0x6000, 0x00);
+        write_chr(&mut system, 0x0000, 0x3C);
+        assert_eq!(read_chr(&mut system, 0x0000), 0x3C);
     }
 
     #[test]

@@ -79,6 +79,11 @@ impl Mmc2Chr {
     }
 }
 
+/// Default for [`Ppu::chr_ram_writable`], including older serialized states.
+fn default_chr_ram_writable() -> bool {
+    true
+}
+
 /// 2C02 state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Ppu {
@@ -176,6 +181,9 @@ pub struct Ppu {
     warmup_dots: u32,
     /// Whether CHR is writable RAM.
     pub chr_ram: bool,
+    /// Whether generic CHR-RAM accepts writes (write-protect boards clear it).
+    #[serde(default = "default_chr_ram_writable")]
+    pub chr_ram_writable: bool,
     /// Nametable mirroring.
     pub mirroring: Mirroring,
     /// Per-quadrant CIRAM page selection from the mapper, if any.
@@ -683,6 +691,7 @@ impl Ppu {
             nt_quads: None,
             qtram: None,
             chr_ram,
+            chr_ram_writable: true,
             mirroring: if vertical_mirroring {
                 Mirroring::Vertical
             } else {
@@ -954,6 +963,11 @@ impl Ppu {
     /// Installs the mapper's CHR-RAM slot map (`None` = identity).
     pub fn set_chr_ram_map(&mut self, map: Option<[u16; 8]>) {
         self.chr_ram_map = map;
+    }
+
+    /// Sets whether generic CHR-RAM accepts writes.
+    pub fn set_chr_ram_writable(&mut self, writable: bool) {
+        self.chr_ram_writable = writable;
     }
 
     /// Installs the mapper's per-quadrant CIRAM selection.
@@ -2304,7 +2318,7 @@ impl Ppu {
                 }
             } else if let Some(hybrid) = &self.hybrid {
                 hybrid.borrow_mut().write(address, value);
-            } else if self.chr_ram {
+            } else if self.chr_ram && self.chr_ram_writable {
                 let index = self.chr_ram_index(address);
                 if let Some(byte) = self.chr.get_mut(index) {
                     *byte = value;
