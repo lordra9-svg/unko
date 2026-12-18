@@ -8850,10 +8850,44 @@ impl Supervisor446 {
     }
 
     fn sync_chr(&self) {
-        let base = usize::from(self.outer_chr & 0x1F) * 8;
         let mut banks = [0u16; 8];
-        for (slot, bank) in banks.iter_mut().enumerate() {
-            *bank = (base + slot) as u16;
+        if self.locked() && self.is_skrom() {
+            let Inner446::Skrom(mmc1) = &self.inner else {
+                unreachable!()
+            };
+            // MMC1 selects the inner 4 KiB CHR banks: 4 KiB mode uses
+            // chr0/chr1 directly, 8 KiB mode ignores chr0 bit 0.
+            let (low, high) = if mmc1.control & 0x10 != 0 {
+                (mmc1.chr0, mmc1.chr1)
+            } else {
+                let base = mmc1.chr0 & 0x1E;
+                (base, base + 1)
+            };
+            // $5004 bits 5:4 choose the inner CHR-RAM address mask:
+            // 0x = 256 KiB (inner bits; the MMC1 register is only five
+            // bits wide), 10 = 128 KiB (inner 5 bits + outer A17),
+            // 11 = 32 KiB (inner 3 bits + outer A15..A17).
+            let map_bank = |bank: u8| -> u16 {
+                match (self.flags >> 4) & 0x03 {
+                    2 => u16::from(bank & 0x1F) | (u16::from((self.outer_chr >> 4) & 0x01) << 5),
+                    3 => u16::from(bank & 0x07) | (u16::from((self.outer_chr >> 2) & 0x07) << 3),
+                    _ => u16::from(bank & 0x1F),
+                }
+            };
+            let low = map_bank(low) * 4;
+            let high = map_bank(high) * 4;
+            for (slot, bank) in banks.iter_mut().enumerate() {
+                *bank = if slot < 4 {
+                    low + slot as u16
+                } else {
+                    high + (slot - 4) as u16
+                };
+            }
+        } else {
+            let base = usize::from(self.outer_chr & 0x1F) * 8;
+            for (slot, bank) in banks.iter_mut().enumerate() {
+                *bank = (base + slot) as u16;
+            }
         }
         let mut aux = self.aux.borrow_mut();
         aux.set_banks(banks);
@@ -8941,6 +8975,7 @@ impl Mapper for Supervisor446 {
                 self.select = value;
                 if value & 0x80 != 0 {
                     self.select_inner(value);
+                    self.sync_chr();
                 }
             }
             0x5001 => self.outer_lo = value,
@@ -8951,7 +8986,7 @@ impl Mapper for Supervisor446 {
             }
             0x5004 => self.flags = value,
             0x5005 => {
-                self.protect = value & 0x10 != 0;
+                self.protect = value & 0x04 != 0;
                 self.aux.borrow_mut().write_protect = self.protect;
             }
             0x5006 => {
@@ -8969,7 +9004,14 @@ impl Mapper for Supervisor446 {
             _ if !self.is_skrom() && (0x6000..=0x7FFF).contains(&address) => {
                 self.ram[usize::from(address - 0x6000)] = value;
             }
-            _ => self.inner.prg_write(address, value),
+            _ => {
+                self.inner.prg_write(address, value);
+                // The inner MMC1's CHR registers select the supervisor's
+                // CHR-RAM banks once locked to SKROM/SNROM.
+                if address >= 0x8000 && self.locked() && self.is_skrom() {
+                    self.sync_chr();
+                }
+            }
         }
     }
 
@@ -42272,13 +42314,65 @@ pub(crate) mod tests {
         assert_eq!(cart.ppu_read(0x0000), 0);
         cart.cpu_write(0x5006, 0);
         assert_eq!(cart.ppu_read(0x0000), 0x5A);
-        // $5005 bit 4 protects CHR-RAM.
+        // $5005 bit 2 protects CHR-RAM; bit 4 does not.
         cart.cpu_write(0x5005, 0x10);
+        cart.ppu_write(0x0001, 0x66);
+        assert_eq!(cart.ppu_read(0x0001), 0x66);
+        cart.cpu_write(0x5005, 0x04);
         cart.ppu_write(0x0001, 0x77);
-        assert_eq!(cart.ppu_read(0x0001), 0);
+        assert_eq!(cart.ppu_read(0x0001), 0x66);
         cart.cpu_write(0x5005, 0x00);
         cart.ppu_write(0x0001, 0x77);
         assert_eq!(cart.ppu_read(0x0001), 0x77);
+    }
+
+    #[test]
+    fn supervisor_446_locked_skrom_chr_banks() {
+        // Submapper 2, 512 KiB PRG, CHR-RAM: A Boy and His Blob locks the
+        // supervisor to SNROM/MMC1 and uses the inner MMC1's 4 KiB CHR banks
+        // on CHR-RAM ($5003=0F, $5004=04, $5005=84, $5006=00, $5000=86).
+        let mut rom = synth_banked(446, 512, 0);
+        rom[8] = (rom[8] & 0x0F) | (2 << 4);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Populate distinct bytes in the 256 KiB CHR-RAM space while unlocked
+        // ($5006 selects 8 KiB pages): 0x0000, 0x1000 and 0x4000.
+        cart.ppu_write(0x0000, 0x11);
+        cart.ppu_write(0x1000, 0x33);
+        cart.cpu_write(0x5006, 2);
+        cart.ppu_write(0x0000, 0x22);
+        cart.cpu_write(0x5006, 0);
+        cart.cpu_write(0x5003, 0x0F);
+        cart.cpu_write(0x5004, 0x04);
+        cart.cpu_write(0x5005, 0x84); // bit 2 write-protects CHR-RAM
+        cart.cpu_write(0x5006, 0);
+        cart.cpu_write(0x5000, 0x86);
+        // Inner MMC1 control 0x1C: 4 KiB CHR mode, chr0=0, chr1=4.
+        mmc1_serial(&mut cart, 0x8000, 0x1C);
+        mmc1_serial(&mut cart, 0xA000, 0);
+        mmc1_serial(&mut cart, 0xC000, 4);
+        assert_eq!(cart.ppu_read(0x0000), 0x11);
+        assert_eq!(cart.ppu_read(0x1000), 0x22);
+        // The protect bit applies through the mapped CHR-RAM banks.
+        cart.ppu_write(0x0000, 0x44);
+        cart.ppu_write(0x1000, 0x55);
+        assert_eq!(cart.ppu_read(0x0000), 0x11);
+        assert_eq!(cart.ppu_read(0x1000), 0x22);
+        // MMC1 8 KiB mode maps chr0 & 0x1E to both 4 KiB halves.
+        let mut rom8 = synth_banked(446, 512, 0);
+        rom8[8] = (rom8[8] & 0x0F) | (2 << 4);
+        let mut cart8 = Cartridge::from_ines(&rom8).expect("cart");
+        cart8.cpu_write(0x5006, 3);
+        cart8.ppu_write(0x0000, 0xAA);
+        cart8.ppu_write(0x1000, 0xBB);
+        cart8.cpu_write(0x5006, 0);
+        cart8.cpu_write(0x5003, 0x0F);
+        cart8.cpu_write(0x5004, 0x04);
+        cart8.cpu_write(0x5005, 0x00);
+        cart8.cpu_write(0x5000, 0x86);
+        mmc1_serial(&mut cart8, 0x8000, 0x0C);
+        mmc1_serial(&mut cart8, 0xA000, 0x06);
+        assert_eq!(cart8.ppu_read(0x0000), 0xAA);
+        assert_eq!(cart8.ppu_read(0x1000), 0xBB);
     }
 
     #[test]
