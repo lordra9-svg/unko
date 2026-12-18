@@ -5736,7 +5736,12 @@ unko defects.
 
 Correction 2026-12-17: the four m552 rows are no longer oracle-blocked;
 MesenCE provides a valid second oracle for mapper 552 (see the 2026-12-17
-MesenCE section).
+MesenCE section). puNES also provides second-oracle captures for m272
+(Akumajou Special and Castlevania III pirates), m446 (A Boy and His Blob /
+Maniac Mansion / S.C.A.T. LRG) and m538 (Super Soccer Champion); the Blob
+row needed the mapper-446 submapper-2 `$5003` oracle mask fix and unko's
+`$5005` bit-2/SKROM CHR fix (`7f63b377`), and m538 has an open `$2002`
+race residual (see the 2026-12-17 puNES section).
 
 ### Shadow of the Ninja / Rod Land mapper 268 captures are not valid oracles (2026-12-16)
 
@@ -5779,6 +5784,12 @@ custom-board rows:
   - Correction 2026-12-17: MesenCE provides a valid second oracle for the
     four m552 rows; FCEUX 2.8.1 still reports mapper 552 unsupported. See
     the 2026-12-17 MesenCE section.
+  - Correction 2026-12-17: puNES provides second-oracle captures for the
+    m272 (Akumajou Special / Castlevania III pirates), m446 (A Boy and His
+    Blob / Maniac Mansion / S.C.A.T. LRG) and m538 (Super Soccer Champion)
+    rows; the Blob row needed the mapper-446 submapper-2 `$5003` oracle
+    mask fix and unko's `$5005` bit-2/SKROM CHR fix (`7f63b377`), and
+    m538 has the `$2002` race caveat. See the 2026-12-17 puNES section.
 
 ### Mapper 547 Q-Ta fix and mapper 268 FCEUX validation (2026-12-17)
 
@@ -5861,3 +5872,77 @@ headless capture hangs with 0 frames (empty raw.log) on those mapper boards.
 The Super Soccer Champion ROM is
 `Super_Soccer_Champion__Asia___Ja___Pirate_.nes`; its MesenCE capture timed
 out with 0 frames.
+
+Correction 2026-12-17: puNES provides second-oracle captures for these m272,
+m446 and m538 rows; the Blob row needed the mapper-446 submapper-2 `$5003`
+oracle mask fix and unko's `$5005` bit-2/SKROM CHR fix (`7f63b377`), and
+m538 has an open `$2002` race residual (see the 2026-12-17 puNES section).
+
+### puNES second-oracle validation for mappers 272, 446 and 538 and mapper-446 SKROM CHR fix (2026-12-17)
+
+puNES 0.112 is built locally from <https://github.com/punesemu/puNES> at commit
+`b1758ec26a3d6da10abf50dc184fa837236c5f61` (version string `0.112`) at
+`/tmp/opencode/nes-check/punes-src/build-oracle/src/punes`, with Qt 6.12.1
+and `PKG_CONFIG_PATH` including
+`/home/linuxbrew/.linuxbrew/Cellar/systemd/262.2/lib/pkgconfig`.
+
+Local oracle-only patches (none copied into unko): Qt6 `QFileInfo` compile
+fix; l7zip archive support stubbed (not needed for `.nes`); env-gated
+`PUNES_DUMP`/`PUNES_DUMP_FRAMES` frame dump hook in `src/video/gfx.c`
+gated on `!info.no_rom`; temporary mapper-446 `fprintf` register logging;
+and a mapper-446 submapper-2 `$5003` mask polarity fix (`prg_mask` returns
+`reg[3]` for submapper 2, `~reg[3]` otherwise), matching the NESdev wiki.
+
+Captures are 120 frames per ROM, dumped from the completed NES buffer after
+ROM load; every capture reports `NONZERO_HI=0` and palette indices <= 63.
+Comparisons use frames 30..119 (unko idxseq vs puNES idxseq):
+
+| ROM | Mapper | Unko vs puNES (frames 30..119) |
+|---|---|---|
+| Akumajou Special - Boku Dracula-kun (Japan) (Pirate) | 272 | 90/90 exact, shift -1 |
+| Castle Vania III (Asia) (Ja) (Pirate) | 272 | 90/90 exact, shift -1 |
+| Maniac Mansion (USA) (Limited Run Games) | 446 | 90/90 exact, shift -1 |
+| S.C.A.T. - Special Cybernetic Attack Team (USA) (Limited Run Games) | 446 | 90/90 exact, shift -1 |
+| David Crane's A Boy and His Blob - Trouble on Blobolonia (USA) (Limited Run Games) | 446 submapper 2 | 90/90 exact, shift -3, after unko commit `7f63b377` |
+| Super Soccer Champion (Asia) (Ja) (Pirate) | 538 | 82/90 exact, shift -1; 8 differing transition frames |
+
+### Mapper-446 SKROM CHR-RAM defect and fix (2026-12-17)
+
+Before commit `7f63b377`, A Boy and His Blob (m446/s2) scored 80/90 at shift
+-3 with frames 110..119 differing: unko rendered 7 colours and differed from
+the retail USA title by 43,348 pixels. The puNES register log showed the
+board locked to SNROM/MMC1 (`$5000=86`), `$5005=84`, `$5004=04`,
+`$5006=00`, and the inner MMC1 in 4 KiB CHR mode with chr0=0/chr1=4 (puNES
+logged `MMC1CHR addr=1000 val=0004`). Unko ignored the inner MMC1 CHR banks
+for locked SKROM and used bit 4 instead of bit 2 for the `$5005`
+write-protect. Commit `7f63b377` makes locked SKROM sync the aux CHR banks
+from the inner MMC1 control/chr0/chr1 with the `$5004` mask and outer rules,
+and uses `$5005` bit 2 for protect; it adds regression test
+`supervisor_446_locked_skrom_chr_banks`. The `supervisor_446` tests pass
+7/7 and the full `unko-nes` crate test run passes 589 tests.
+
+After the fix, Blob's title frame matches the retail USA title frame 11 on
+61,084/61,440 pixels. The only 356 differing pixels are y=203..209,
+x=34..152, colour 23 -> 7, consistent with the Limited Run Games variant
+text line.
+
+### Super Soccer Champion m538 residual is the `$2002` vblank race (2026-12-17)
+
+The 300-frame unko and puNES captures show the same screen sequence but the
+animation changes every 15 frames in unko and every 14 frames in puNES. The
+game code in fixed bank 15 at `$F8C4` is `LDX #$0E`, then a loop at
+`$F8C6` (`LDA $2002` / `BPL` / `DEX` / `BNE`); `$F8DD` writes the
+palette from RAM `$50-$57`. An unko 80-frame cycle trace shows palette
+updates every 446,615 cycles (~15 frames) with one 59,560-cycle (~2-frame)
+gap per poll loop in the `F8CB` deltas. This is the `$2002`
+vblank-read/flag-suppression race that unko models (`ppu.rs`
+`vblank_suppressed`/`vblank_suppress_dot`; the docs already record
+`ppu_vbl_nmi` 12/12 and the accepted `$2002` race divergences). puNES
+produces 14-frame intervals. Treat the 8 differing transition frames as a
+puNES/unko `$2002` race timing residual, not a mapper-538 defect; no unko
+change is claimed.
+
+FCEUX 2.8.1 and Nestopia still report these mappers unsupported, and ares
+renders a uniform blank frame for these rows. They remain status error /
+unscored in the ares ledger, and only `note` fields were added;
+docs/nes-accuracy-not-100.md and docs/nes-accuracy-not-100.csv are unchanged.
