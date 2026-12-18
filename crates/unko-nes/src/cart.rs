@@ -30795,6 +30795,7 @@ pub struct Coolboy {
     bank_data: [u8; 8],
     outer0: u8,
     outer1: u8,
+    outer2: u8,
     outer3: u8,
     outer4: u8,
     mirroring: Mirroring,
@@ -30816,6 +30817,7 @@ impl Coolboy {
             bank_data: [0; 8],
             outer0: 0,
             outer1: 0,
+            outer2: 0,
             outer3: 0,
             outer4: 0,
             mirroring: header.mirroring,
@@ -30848,14 +30850,21 @@ impl Coolboy {
             | (a24 << 11)
     }
 
-    /// Applies the outer masks to an MMC3-selected 8 KiB bank.
-    fn map_bank(&self, mmc3: usize) -> usize {
+    /// Whether `$xxx3` bit 4 selects GNROM-style banking. The weird-mode
+    /// bit 6 quirks are not modelled yet.
+    fn gnrom_mode(&self) -> bool {
+        self.outer3 & 0x10 != 0
+    }
+
+    /// Combines a GNROM-mode low nibble (PRG A16..A13) with the masked high
+    /// bits from `$xxx0`/`$xxx1`/`$xxx3` and the PRG offset registers.
+    fn map_bank_parts(&self, mmc3: usize, low: usize) -> usize {
         let outer = self.outer_bits();
         let from_mmc3_17 = self.outer0 & 0x40 == 0;
         let from_mmc3_18 = self.outer1 & 0x80 == 0;
         let from_mmc3_19 = self.outer1 & 0x40 != 0;
         let from_mmc3_20 = self.outer1 & 0x20 != 0;
-        let mut bank = mmc3 & 0x0F;
+        let mut bank = low & 0x0F;
         bank |= if from_mmc3_17 {
             (mmc3 >> 4) & 0x01
         } else {
@@ -30879,12 +30888,32 @@ impl Coolboy {
         bank | (outer & !0xFF)
     }
 
-    fn prg_slot(&self, slot: usize) -> usize {
+    /// Applies the outer masks to an MMC3-selected 8 KiB bank.
+    fn map_bank(&self, mmc3: usize) -> usize {
+        self.map_bank_parts(mmc3, mmc3 & 0x0F)
+    }
+
+    /// GNROM-mode PRG A16..A13 for a CPU slot: A16/A15 come from the
+    /// `$xxx3` Q bits, A14 from `$xxx1` L (CPU A14) or R, and A13 from
+    /// CPU A13.
+    fn gnrom_prg_low(&self, slot: usize) -> usize {
+        let cpu_a13 = slot & 0x01;
+        let a14 = if self.outer1 & 0x02 != 0 {
+            (slot >> 1) & 0x01
+        } else {
+            usize::from((self.outer3 >> 1) & 0x01)
+        };
+        let a15 = usize::from((self.outer3 >> 2) & 0x01);
+        let a16 = usize::from((self.outer3 >> 3) & 0x01);
+        cpu_a13 | (a14 << 1) | (a15 << 2) | (a16 << 3)
+    }
+
+    fn prg_slot_raw(&self, slot: usize) -> usize {
         let banks = (self.prg.len() / 0x2000).max(1);
         let last = banks - 1;
         let second_last = banks.saturating_sub(2);
         let mode = self.select & 0x40;
-        let raw = match (mode, slot) {
+        match (mode, slot) {
             (0, 0) => usize::from(self.bank_data[6]),
             (0, 1) => usize::from(self.bank_data[7]),
             (0, 2) => second_last,
@@ -30893,14 +30922,24 @@ impl Coolboy {
             (_, 1) => usize::from(self.bank_data[7]),
             (_, 2) => usize::from(self.bank_data[6]),
             (_, _) => last,
+        }
+    }
+
+    fn prg_slot(&self, slot: usize) -> usize {
+        let banks = (self.prg.len() / 0x2000).max(1);
+        let raw = self.prg_slot_raw(slot);
+        let mapped = if self.gnrom_mode() {
+            self.map_bank_parts(raw, self.gnrom_prg_low(slot))
+        } else {
+            self.map_bank(raw)
         };
-        self.map_bank(raw) % banks
+        mapped % banks
     }
 
     fn chr_bank(&self, slot: usize) -> usize {
         let banks = (self.chr.len() / 0x400).max(1);
         let mode = self.select & 0x80;
-        let raw = if mode == 0 {
+        let mmc3 = if mode == 0 {
             match slot {
                 0 | 1 => usize::from(self.bank_data[0] & 0xFE) + (slot & 1),
                 2 | 3 => usize::from(self.bank_data[1] & 0xFE) + (slot & 1),
@@ -30918,6 +30957,18 @@ impl Coolboy {
                 4 | 5 => usize::from(self.bank_data[0] & 0xFE) + (slot & 1),
                 _ => usize::from(self.bank_data[1] & 0xFE) + (slot & 1),
             }
+        };
+        let raw = if self.gnrom_mode() {
+            // $xxx2 STTT MMMM: T bit 6 masks CHR A16, bit 5 masks A15 and
+            // bit 4 masks A14 (a set bit clears the address line); A13 is
+            // always driven from MMMM bit 0. TTT=000 passes MMMM unchanged.
+            let mmmm = usize::from(self.outer2 & 0x0F);
+            let ttt = usize::from((self.outer2 >> 4) & 0x07);
+            let mask = (((!ttt) & 0x07) << 1) | 0x01;
+            let low = (slot & 0x07) | ((mmmm & mask) << 3);
+            low | (mmc3 & 0x80)
+        } else {
+            mmc3
         };
         let raw = if self.outer0 & 0x80 != 0 {
             (raw & !0x80) | (usize::from((self.outer0 >> 3) & 1) << 7)
@@ -30965,6 +31016,15 @@ impl Mapper for Coolboy {
                 match index {
                     0 => self.outer0 = value,
                     1 => self.outer1 = value,
+                    2 => {
+                        // $xxx2 bit 7 locks the S/T mask nibble; MMMM stays
+                        // writable.
+                        if self.outer2 & 0x80 != 0 {
+                            self.outer2 = (self.outer2 & 0xF0) | (value & 0x0F);
+                        } else {
+                            self.outer2 = value;
+                        }
+                    }
                     3 => self.outer3 = value,
                     4 => self.outer4 = value,
                     _ => {}
@@ -39764,6 +39824,136 @@ pub(crate) mod tests {
         cart.cpu_write(0x8001, 0x00);
         cart.cpu_write(0x5000, 0x41);
         assert_eq!(cart.cpu_read(0x8000), 16);
+    }
+
+    #[test]
+    fn coolboy_gnrom_prg_banks_l32_and_l16() {
+        let rom = synth_banked(224, 2048, 0);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Outer offsets: EEE=101, B=1 (PRG A17 offset), J=1 (PRG A20 offset),
+        // G=1/H=0/I=0 (PRG A18..A20 offset).
+        cart.cpu_write(0x5000, 0x45);
+        // L=1 (32 KiB) with Q bits A16=A15=1.
+        cart.cpu_write(0x5001, 0x92);
+        cart.cpu_write(0x5003, 0x1C);
+        assert_eq!(cart.cpu_read(0x8000), 0xDC);
+        assert_eq!(cart.cpu_read(0xA000), 0xDD);
+        assert_eq!(cart.cpu_read(0xC000), 0xDE);
+        assert_eq!(cart.cpu_read(0xE000), 0xDF);
+
+        // L=0 (16 KiB): PRG A14 comes from R instead of CPU A14. With R=1
+        // every 16 KiB half shows the same 0x0E/0x0F pair.
+        cart.cpu_write(0x5001, 0x90);
+        cart.cpu_write(0x5003, 0x1E);
+        assert_eq!(cart.cpu_read(0x8000), 0xDE);
+        assert_eq!(cart.cpu_read(0xA000), 0xDF);
+        assert_eq!(cart.cpu_read(0xC000), 0xDE);
+        assert_eq!(cart.cpu_read(0xE000), 0xDF);
+        // R=0 selects the other 16 KiB bank.
+        cart.cpu_write(0x5003, 0x1C);
+        assert_eq!(cart.cpu_read(0x8000), 0xDC);
+        assert_eq!(cart.cpu_read(0xA000), 0xDD);
+        assert_eq!(cart.cpu_read(0xC000), 0xDC);
+        assert_eq!(cart.cpu_read(0xE000), 0xDD);
+
+        // Masks still splice MMC3 high bits into GNROM mode: A17/A20 from
+        // the outer EEE/J literals, A18/A19 from the MMC3 registers.
+        cart.cpu_write(0x5000, 0x45);
+        cart.cpu_write(0x5001, 0x52); // G=0 (MMC3), H=1 (MMC3), I=0, J=1, L=1
+        cart.cpu_write(0x5003, 0x1C);
+        cart.cpu_write(0x8000, 0x06);
+        cart.cpu_write(0x8001, 0x20);
+        cart.cpu_write(0x8000, 0x07);
+        cart.cpu_write(0x8001, 0x60);
+        assert_eq!(cart.cpu_read(0x8000), 0xBC);
+        assert_eq!(cart.cpu_read(0xA000), 0xFD);
+        assert_eq!(cart.cpu_read(0xC000), 0xFE);
+        assert_eq!(cart.cpu_read(0xE000), 0xFF);
+
+        // Lockout bit 7 does not work while GNROM mode bit 4 is set.
+        cart.cpu_write(0x5003, 0x9C);
+        cart.cpu_write(0x5000, 0x44);
+        cart.cpu_write(0x5001, 0x92);
+        assert_eq!(cart.cpu_read(0x8000), 0xCC);
+        assert_eq!(cart.cpu_read(0xA000), 0xCD);
+        assert_eq!(cart.cpu_read(0xC000), 0xCE);
+        assert_eq!(cart.cpu_read(0xE000), 0xCF);
+    }
+
+    #[test]
+    fn coolboy_gnrom_chr_offset_mask_lock_and_mmc3_return() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[11] = 0x0C; // 64 << 12 = 256 KiB CHR-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // MMC3 CHR registers 0..5 for the baseline and return check.
+        for (index, value) in [0x04u8, 0x08, 0x8C, 0x10, 0x14, 0x18]
+            .into_iter()
+            .enumerate()
+        {
+            cart.cpu_write(0x8000, index as u8);
+            cart.cpu_write(0x8001, value);
+        }
+        let mmc3_map: [u16; 8] = [0x04, 0x05, 0x08, 0x09, 0x8C, 0x10, 0x14, 0x18];
+        assert_eq!(cart.chr_ram_map(), Some(mmc3_map));
+
+        // GNROM mode: CHR A10..A12 come from PPU, A13..A16 from MMMM,
+        // with each T bit masking off its matching A16/A15/A14 line.
+        cart.cpu_write(0x6003, 0x10);
+        cart.cpu_write(0x6002, 0x0F); // TTT=000 passes MMMM=1111 unchanged
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x78, 0x79, 0x7A, 0x7B, 0xFC, 0x7D, 0x7E, 0x7F])
+        );
+        // CHR A17 still follows the outer CHR mask/alternate bit D.
+        cart.cpu_write(0x6000, 0x80);
+        assert_eq!(cart.chr_ram_map().expect("ram map")[4], 0x7C);
+        cart.cpu_write(0x6000, 0x88);
+        assert_eq!(cart.chr_ram_map().expect("ram map")[4], 0xFC);
+        cart.cpu_write(0x6000, 0x00);
+
+        // T bits clear CHR A14, A15 and A16 respectively.
+        cart.cpu_write(0x6002, 0x1F); // T=001 clears A14
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x68, 0x69, 0x6A, 0x6B, 0xEC, 0x6D, 0x6E, 0x6F])
+        );
+        cart.cpu_write(0x6002, 0x2F); // T=010 clears A15
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x58, 0x59, 0x5A, 0x5B, 0xDC, 0x5D, 0x5E, 0x5F])
+        );
+        cart.cpu_write(0x6002, 0x4F); // T=100 clears A16
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x38, 0x39, 0x3A, 0x3B, 0xBC, 0x3D, 0x3E, 0x3F])
+        );
+        cart.cpu_write(0x6002, 0x7F); // T=111 clears A16..A14
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x08, 0x09, 0x0A, 0x0B, 0x8C, 0x0D, 0x0E, 0x0F])
+        );
+
+        // S locks S and T; MMMM still updates.
+        cart.cpu_write(0x6002, 0x87); // S=1, TTT=000, MMMM=0111
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x38, 0x39, 0x3A, 0x3B, 0xBC, 0x3D, 0x3E, 0x3F])
+        );
+        cart.cpu_write(0x6002, 0x0F); // locked T=000, MMMM=1111
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x78, 0x79, 0x7A, 0x7B, 0xFC, 0x7D, 0x7E, 0x7F])
+        );
+        // The lock still holds through a subsequent write that changes T.
+        cart.cpu_write(0x6002, 0x7F);
+        assert_eq!(
+            cart.chr_ram_map(),
+            Some([0x78, 0x79, 0x7A, 0x7B, 0xFC, 0x7D, 0x7E, 0x7F])
+        );
+
+        // Returning to MMC3 mode restores the MMC3 CHR mapping.
+        cart.cpu_write(0x6003, 0x00);
+        assert_eq!(cart.chr_ram_map(), Some(mmc3_map));
     }
 
     #[test]
