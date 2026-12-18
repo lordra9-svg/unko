@@ -6133,3 +6133,17 @@ Conclusion: the apparent 2-pixel shift is inter-oracle frame timing and
 capture sampling (plus the accepted `$2002` race on seven unko frames),
 not a PPU fine-X, priority or OAM bug. No unko code change or regression
 test is claimed from this evidence.
+
+### Mapper 224 and hybrid-header mapper 268 validation (2026-12-18)
+
+The four local mapper-224 Coolboy titles match puNES 0.112 on 90/90 exact
+frames 30..119 at shift 0 each: Jiqi Zhanshi Gaoda (China) (Pirate),
+Sanguo Fengyun (China) (Jncota) (Unl), Tiejia Tuji (China) (Pirate) and
+Xinghe Zhandui (China) (Pirate). Capture evidence is in
+`/var/tmp/nes-followups/m224-check/`.
+
+Zhong Zhuang Ji Bing (China) (Pirate), the local mapper-268 submapper-0
+image whose header declares both 256 KiB CHR-ROM and a small CHR-RAM
+region, matches FCEUX 2.8.1 on 370/370 exact frames 30..399 at shift -2
+(unmatched_pixels=0) over 400 frames (`/var/tmp/nes-followups/m268-hybrid-400/`).
+No hybrid `$xxx4` regression was observed in this window.
