@@ -66,9 +66,10 @@ root:
   file is absent everywhere.
 - Files use the same small explicit `key=value` style as `unko.conf`, with
   comments and unknown-key tolerance for forward compatibility.
-- Relative paths are resolved against the profile file's directory (the same
-  `paths::resolve_from` rule as `unko.conf`), keeping the data folder portable.
-  Writes store paths relative to the data root when possible.
+- Relative paths resolve against the portable data root (the same base as
+  `unko.conf`; profile files live under `<data_root>/profiles/`, while their
+  stored paths use the schema's data-root-relative form), keeping the data
+  folder portable. Writes store paths relative to the data root when possible.
 - A malformed or invalid profile disables that platform's launch/settings UI
   with a scoped error; it must not prevent other platforms or global settings
   from loading.
