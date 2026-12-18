@@ -3882,3 +3882,21 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   Games) 120-frame subset: 87/90 exact frames 30..119 at shift +1 (frames
   82..84 boot blank transition, uniform colour 14 vs 15), consistent with the
   previous 358/370 shift +1 result.
+- Commit `2e99d2b3` initializes `Coolboy::bank_data` to the MMC3 power-on
+  defaults `[0, 2, 4, 5, 6, 7, 0, 1]` (R0=0, R1=2, R2=4, R3=5, R4=6,
+  R5=7, R6=0, R7=1, matching FCEUX and puNES), previously all zero
+  (CHR map [0,1,0,1,0,0,0,0] instead of flat [0,1,2,3,4,5,6,7]). Tests:
+  `cart::tests::coolboy_power_on_chr_ram_map_is_flat`,
+  `cart::tests::coolboy_power_on_prg_map` and
+  `cart::tests::coolboy_mmc3_writes_override_power_on_defaults`; 9/9
+  Coolboy tests and 595 `unko-nes` lib tests pass, clippy/fmt clean.
+  Fengchen Yixialu (China) (Unl) (never writes MMC3 CHR registers) goes
+  from 19.351% (1,070,010/5,529,600 pixels) to 90/90 exact frames 30..119
+  vs FCEUX at shift 0 and 90/90 vs puNES at shift -3 (5,529,600/5,529,600
+  pixels; 99.886% same-index, matching the FCEUX vs puNES capture offset);
+  Saiwai Qixia Zhuan (China) (Unl) goes from 0/90 to 90/90 exact frames
+  30..119 vs FCEUX at shift 0. Existing m268 captures (Metal Storm,
+  Exploding Fist, Data East, 8 Eyes, Shadow of the Ninja LRG, Star Wars
+  LRG, Rod Land 512/256 KiB) are unchanged. ares cannot score mapper 268;
+  both title rows stay status `ok` with the geometry metric unchanged and
+  the headline is unchanged.
