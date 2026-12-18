@@ -88,8 +88,9 @@ or edited by hand:
 `accuracy-ares.jsonl` (**primary** ares NES, full 7,101-ROM pass),
 `accuracy.jsonl` (secondary RustyNES NES) and `accuracy-snes.jsonl`
 (ares SNES; 2026-12-13 refresh plus the 2026-12-15 corrected-alignment
-re-measure of 66 rows and the 2026-12-15 timing follow-ups: 4,292 scored,
-4,162 exact, 130 below 100) are resumable
+re-measure of 66 rows, the 2026-12-15 timing follow-ups and the 2026-12-15
+full below-100 refresh of 130 rows: 4,292 scored, 4,224 exact, 68 below 100)
+are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
@@ -140,8 +141,17 @@ latch/hold timing fixes re-measured Donald in Maui Mallard (Europe) and Res
 Arcana - Diana Ray - Uranai no Meikyuu (Japan) to 100.000% video and audio at
 120 frames under the corrected no-skip rule. The 8-title regression has all
 videos at 100.0, with Super Metroid, Donkey Kong Country and Secret of Mana
-audio at 100.0. The ledger now stands at 4,292 scored, 4,162 exact and 130
-below 100; the broader 2026-12-13 rows still await a full corrected refresh.
+audio at 100.0. A full 2026-12-15 below-100 refresh re-measured all 130
+below-100 rows under the corrected no-skip rule (116 at 120 frames, 14 at 400
+frames): 62 moved to 100.000% video, 60 kept the same below-100 score and 8
+changed while staying below 100 (Hameln no Violin Hiki 94.514 -> 94.362,
+Power Rangers Zeo - Battle Racers 97.393 -> 92.892 and World Class Rugby
+(Europe) (Beta) 59.199 -> 52.300 moved lower; only below-100 rows were
+selected, so no previously perfect ledger row was altered and perfect rows
+were not re-measured). The
+ledger now stands at 4,292 scored, 4,224 exact (98.4%), 4,018 audio exact
+(93.6%), 3,958 both exact (92.2%) and 68 below 100 (66 unique contents); the
+remaining 2026-12-13 rows still await a full corrected refresh.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the
