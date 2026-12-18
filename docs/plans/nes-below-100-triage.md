@@ -6038,7 +6038,6 @@ Caveats:
   headline stays **97** unique contents below 100 and **36** unmeasured, and
   `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
 
-EAD
 ### Mapper 268 MMC3 power-on bank defaults and Fengchen/Saiwai validation (2026-12-17)
 
 `Coolboy` (mapper 268) initialized its MMC3 `bank_data` register array to
