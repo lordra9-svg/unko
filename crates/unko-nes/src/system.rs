@@ -2764,6 +2764,7 @@ impl System {
                 _ => false,
             },
             DebugSpace::Ppu => {
+                let address = address & 0x3FFF;
                 if address < 0x2000 && (!self.cart.chr_is_ram() || !self.ppu.chr_ram_writable) {
                     return false;
                 }
@@ -5321,10 +5322,17 @@ mod tests {
             "debugger PPU write must report a discarded protected CHR-RAM write"
         );
         assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+        assert!(
+            !system.debug_poke(DebugSpace::Ppu, 0x4123, 0x5A),
+            "debugger PPU alias write must report a discarded protected CHR-RAM write"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
 
         CpuBus::write(&mut system, 0x6000, 0x00);
-        assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0x3C));
+        assert!(system.debug_poke(DebugSpace::Ppu, 0x4123, 0x3C));
         assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0x3C);
+        assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0x7E));
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0x7E);
     }
 
     #[cfg(feature = "debug")]
