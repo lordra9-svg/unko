@@ -30851,7 +30851,7 @@ impl Coolboy {
     /// Applies the outer masks to an MMC3-selected 8 KiB bank.
     fn map_bank(&self, mmc3: usize) -> usize {
         let outer = self.outer_bits();
-        let from_mmc3_17 = self.outer0 & 0x80 == 0;
+        let from_mmc3_17 = self.outer0 & 0x40 == 0;
         let from_mmc3_18 = self.outer1 & 0x80 == 0;
         let from_mmc3_19 = self.outer1 & 0x40 != 0;
         let from_mmc3_20 = self.outer1 & 0x20 != 0;
@@ -39732,12 +39732,38 @@ pub(crate) mod tests {
         assert_eq!(cart.mapper(), 224);
         assert_eq!(cart.cpu_read(0x8000), 0);
         assert_eq!(cart.cpu_read(0xC000), 62);
-        // Force PRG A17 from the outer register.
+        // Bit 7 is the CHR A17 mask; it alone must not switch PRG A17 to
+        // the outer EEE bit, so the MMC3 bank offset stays zero.
         cart.cpu_write(0x5000, 0x81);
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        // Bit 6 is the PRG A17 mask; with outer EEE A17=1 it offsets the
+        // 8 KiB bank by 16.
+        cart.cpu_write(0x5000, 0x41);
         assert_eq!(cart.cpu_read(0x8000), 16);
         cart.cpu_write(0x8000, 0);
         cart.cpu_write(0x8001, 3);
         assert_eq!(cart.ppu_read(0x0000), 0x82);
+    }
+
+    #[test]
+    fn coolboy_prg_a17_mask_uses_bit6() {
+        let rom = synth_banked(224, 512, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // PRG mode selects R6 for $8000, with MMC3 bit4 supplying PRG A17.
+        cart.cpu_write(0x8000, 0x06);
+        cart.cpu_write(0x8001, 0x10);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        // CHR mask bit7 alone leaves PRG A17 coming from MMC3 bit4.
+        cart.cpu_write(0x5000, 0x80);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        // PRG mask bit6 switches PRG A17 to outer EEE A17=0.
+        cart.cpu_write(0x5000, 0x40);
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        // EEE A17=1 with bit6 set selects the outer offset.
+        cart.cpu_write(0x8000, 0x06);
+        cart.cpu_write(0x8001, 0x00);
+        cart.cpu_write(0x5000, 0x41);
+        assert_eq!(cart.cpu_read(0x8000), 16);
     }
 
     #[test]
