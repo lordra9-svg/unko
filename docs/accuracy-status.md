@@ -3844,3 +3844,41 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   2.0.0. Felix/Kick Off differ only before frame 30 and Wrath only outside the mask, so their scores are unchanged.
 - Tooling: `nestopia-capture.sh` now defaults to the 2.0.0 core (`refs/nestopia-libretro`) and no longer
   references the lost `/tmp/opencode` path. Recipe and ABI diff: `docs/emulator-tooling.md`.
+
+### 2026-12-17 — mapper 268 Coolboy fixes and FCEUX validation
+
+- Commit `06333059` fixes the mapper 268 PRG A17 mask to use `outer0` bit 6
+  (the CHR A17 mask stays bit 7); `cart::tests::coolboy_prg_a17_mask_uses_bit6`
+  covers bit 6 versus bit 7 independently and `coolboy_maps_outer_prg_banks`
+  was corrected.
+- Commit `1acdc048` implements normal mapper 224/268 GNROM mode (`$xxx3`
+  bit 4) with PRG A16..A13 from QQ/L/R and CPU A14/A13 under the existing
+  high-bit masks, plus `$xxx2` STTT MMMM CHR offset/mask/lock handling;
+  `cart::tests::coolboy_gnrom_prg_banks_l32_and_l16` and
+  `cart::tests::coolboy_gnrom_chr_offset_mask_lock_and_mmc3_return` cover it.
+  `outer2` was added to the serialized Coolboy state.
+- FCEUX 2.8.1 captures (400 frames, frames 30..399 scored, shift 0): both
+  Exploding Fist (USA) and Metal Storm (World) (Retro-Bit) match unko on
+  **370/370 exact frames** and **22,732,800/22,732,800 pixels**; both
+  captures carry FCEUX's known `unmatched_pixels=27136` warning on boot
+  frame 8 (outside the scored frames, frames 1..8 differ, frame 0 equal).
+- The 6/6 Coolboy tests pass, the full `unko-nes` crate run passes 592 lib
+  tests plus integration and doc suites, and clippy/fmt are clean.
+- Caveats: only normal GNROM mode is implemented (weird `$40`/`$50` quirks
+  remain open); nonzero `$xxx2` TTT prompt-895 semantics use
+  `A16..A14 = MMMM & ~TTT` (AA6023/NES_MiSTer decode), while the FCEUX
+  probe ignored nonzero TTT and shipped ROMs use TTT=0.
+- ares cannot measure mapper 268 (unsupported / uniform blank), so both rows
+  remain status `ok` with `video_pct` null, `excluded_frames` 90 and
+  `scored_frames` 0. The ares headline is unchanged at **97** unique
+  contents below 100 and **36** unmeasured; the generated
+  `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
+- Regression controls after the two commits are unchanged: 8 Eyes Pixel Heart
+  370/370 frames 30..399 equal after black-alias normalisation at shift -2
+  (raw idxseq shift -5 with Mesen start=3; 55/370 exact raw); Data East
+  All-Star Collection 370/370 exact at shift -1 (raw idxseq shift -4 with
+  Mesen start=3); Shadow of the Ninja LRG 89/90 exact (only frame 82) and Rod
+  Land 512/256 KiB 90/90 exact, both unchanged. Star Wars (USA) (Limited Run
+  Games) 120-frame subset: 87/90 exact frames 30..119 at shift +1 (frames
+  82..84 boot blank transition, uniform colour 14 vs 15), consistent with the
+  previous 358/370 shift +1 result.
