@@ -5705,7 +5705,10 @@ Retesting the uniform-blank/unmeasured mapper 268 rows with the fixed core:
   the 2-colour screen from ~frame 270; the Mesen capture differs (mostly
   uniform colour 14 with occasional pixels), still unreconciled.
 - **Exploding Fist (USA)** and **Metal Storm (World) (Retro-Bit)** (m268/s0)
-  remain uniform at 400 frames in unko.
+  were uniform at 400 frames in unko at the time of this pass; both were
+  fixed on 2026-12-17 (PRG A17 mask bit 6 and normal GNROM mode) and now
+  match FCEUX on 370/370 frames 30..399 at shift 0. See the 2026-12-17
+  mapper 268 section.
 
 ### Remaining uniform-blank oracle rows sweep (2026-12-16)
 
@@ -5946,3 +5949,62 @@ FCEUX 2.8.1 and Nestopia still report these mappers unsupported, and ares
 renders a uniform blank frame for these rows. They remain status error /
 unscored in the ares ledger, and only `note` fields were added;
 docs/nes-accuracy-not-100.md and docs/nes-accuracy-not-100.csv are unchanged.
+
+### Mapper 268 Coolboy PRG A17 and GNROM-mode fixes (2026-12-17)
+
+Two unko mapper 268 (Coolboy / MINDKIDS AA6023) defects explained the
+remaining uniform screens for Exploding Fist (USA) and Metal Storm (World)
+(Retro-Bit):
+
+1. **PRG A17 mask bit.** Commit `06333059` fixes `Coolboy::map_bank`, which
+   used `outer0` bit 7 (the CHR A17 mask) for PRG A17 selection. The
+   mapper-268 NESdev `$xxx0` diagram assigns bit 6 (B) to the PRG A17 mask
+   and bit 7 (A) to the CHR A17 mask. The test
+   `cart::tests::coolboy_prg_a17_mask_uses_bit6` covers bit 6 versus bit 7
+   independently, and `cart::tests::coolboy_maps_outer_prg_banks` was
+   corrected. This made Metal Storm (World) (Retro-Bit) match FCEUX.
+2. **Normal GNROM mode and `$xxx2` CHR offset/mask/lock.** Commit `1acdc048`
+   implements the normal mapper 224/268 GNROM mode (`$xxx3` bit 4): PRG
+   A16..A13 come from the QQ/L/R bits and CPU A14/A13 with the existing
+   high-bit outer/MMC3 masks, and `$xxx2` STTT MMMM handles the CHR offset,
+   mask and lock. Tests added:
+   `cart::tests::coolboy_gnrom_prg_banks_l32_and_l16` and
+   `cart::tests::coolboy_gnrom_chr_offset_mask_lock_and_mmc3_return`.
+
+Before these fixes unko rendered uniform colour 14 for 1000 frames on
+Exploding Fist and crashed into a `$0000` BRK after entering GNROM mode;
+Metal Storm was uniform colour 14 for 400/1000 frames. FCEUX 2.8.1 shows
+content from about frame 250 for Exploding Fist and about frame 145 for
+Metal Storm.
+
+FCEUX 2.8.1 captures (400 frames, frames 30..399 scored, shift 0):
+
+| Title | Exact frames (30..399) | Equal pixels |
+|---|---:|---:|
+| Exploding Fist (USA) | 370/370 | 22,732,800/22,732,800 |
+| Metal Storm (World) (Retro-Bit) | 370/370 | 22,732,800/22,732,800 |
+
+Both captures carry FCEUX's known `unmatched_pixels=27136` warning on boot
+frame 8 (outside the scored frames): frames 1..8 differ, frame 0 is equal,
+and frames 30..399 are all exact. The capture and verification artifacts are
+under `/tmp/opencode/nes-check/m268-fist-storm/` and
+`/tmp/opencode/nes-check/m268-gnrom-verify/`.
+
+Tests: the 6/6 Coolboy tests pass; the full `unko-nes` run passes 592 lib
+tests plus the integration and doc suites; clippy and fmt are clean.
+
+Caveats:
+
+- Only normal GNROM mode (`$xxx3` bit 4 set, bit 6 clear) is implemented;
+  the weird-mode `$40`/`$50` quirks remain open.
+- The `$xxx2` TTT nonzero prompt-895 semantics use an active-high mask that
+  clears A16/A15/A14 (`A16..A14 = MMMM & ~TTT`) matching the
+  AA6023/NES_MiSTer decode needed by Exploding Fist (`$6002=03`); the FCEUX
+  probe ignored nonzero TTT and shipped ROMs use TTT=0.
+- `outer2` was added to the serialized Coolboy state: new save states
+  include it, and the existing state format/version note is not changed.
+- ares still cannot measure mapper 268 (the core does not support it and the
+  capture is uniform blank). Both rows keep status `ok`, `video_pct` null,
+  `excluded_frames` 90 and `scored_frames` 0 in the ares ledger, so the
+  headline stays **97** unique contents below 100 and **36** unmeasured, and
+  `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
