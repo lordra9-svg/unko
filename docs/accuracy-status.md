@@ -3873,3 +3873,12 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   `scored_frames` 0. The ares headline is unchanged at **97** unique
   contents below 100 and **36** unmeasured; the generated
   `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
+- Regression controls after the two commits are unchanged: 8 Eyes Pixel Heart
+  370/370 frames 30..399 equal after black-alias normalisation at shift -2
+  (raw idxseq shift -5 with Mesen start=3; 55/370 exact raw); Data East
+  All-Star Collection 370/370 exact at shift -1 (raw idxseq shift -4 with
+  Mesen start=3); Shadow of the Ninja LRG 89/90 exact (only frame 82) and Rod
+  Land 512/256 KiB 90/90 exact, both unchanged. Star Wars (USA) (Limited Run
+  Games) 120-frame subset: 87/90 exact frames 30..119 at shift +1 (frames
+  82..84 boot blank transition, uniform colour 14 vs 15), consistent with the
+  previous 358/370 shift +1 result.

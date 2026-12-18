@@ -5615,6 +5615,13 @@ content). Unit tests added:
 `system::tests::nes2_chr_ram_size_allocates_the_ppu_buffer`. Full
 `cargo test -p unko-nes` exit 0, clippy/fmt clean.
 
+Confirmation 2026-12-17: revalidated with the fixed mapper 268 (`06333059`
+PRG A17 mask bit 6; `1acdc048` normal GNROM mode). The 120-frame Mesen
+subset gives 87/90 exact frames 30..119 at shift +1, with only frames 82..84
+differing (each all 61,440 pixels different: unko uniform colour 14 vs Mesen
+uniform colour 15 during the boot blank transition). This is consistent with
+the existing 358/370 shift +1 result above, not a superseding measurement.
+
 ares still cannot run mapper 268, so the row stays unscored in the ares
 ledger; the ledger note records the fix and the Mesen cross-check.
 
@@ -5992,6 +5999,28 @@ under `/tmp/opencode/nes-check/m268-fist-storm/` and
 
 Tests: the 6/6 Coolboy tests pass; the full `unko-nes` run passes 592 lib
 tests plus the integration and doc suites; clippy and fmt are clean.
+
+Regression controls: rechecking all available mapper-268 captures with the
+fixed unko after both commits (captures under
+`/tmp/opencode/nes-check/m268-regress/`) leaves the earlier results
+unchanged:
+
+- **8 Eyes (USA, Europe) (Pixel Heart)** 400 frames vs Mesen: 370/370 frames
+  30..399 equal on pixels (22,732,800/22,732,800) after black-alias
+  normalisation (unko 0x3F vs Mesen 0x0F) at absolute shift -2 (raw idxseq
+  shift -5 with Mesen start=3); only 55/370 raw frames exact because of the
+  alias.
+- **Data East All-Star Collection (USA) (Retro-Bit)** 400 frames vs Mesen:
+  370/370 exact frames 30..399 at absolute shift -1 (raw idxseq shift -4 with
+  Mesen start=3), 22,732,800/22,732,800 pixels equal.
+- **Shadow of the Ninja (USA) (Limited Run Games)** 120 frames vs FCEUX:
+  89/90 exact frames 30..119, only frame 82 differs (unchanged).
+- **Rod Land (World) (Retro-Bit)** 512 KiB and 256 KiB, 120 frames vs FCEUX:
+  90/90 exact frames 30..119 each (unchanged).
+- **Star Wars (USA) (Limited Run Games)** revalidation: 87/90 exact frames
+  30..119 at shift +1 (5,345,280/5,529,600 pixels after black-alias
+  normalisation; only frames 82..84 differ, uniform colour 14 vs 15 boot
+  blank transition), consistent with the prior 358/370 shift +1 note.
 
 Caveats:
 
