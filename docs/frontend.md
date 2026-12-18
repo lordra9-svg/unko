@@ -253,7 +253,7 @@ between machines; see `docs/platforms.md` for the resolution order and the
 - Recording: WAV audio, numbered PNG frames and animated GIF, written under
   `saves/recordings`; all encoders are pure Rust and work on every target.
 - State/SRAM: `saves/<rom>.<core>.slotN.state` and `saves/<rom>.sav`; the core
-  never touches the filesystem. States carry an `UNKOST24` header, a ROM
+  never touches the filesystem. States carry an `UNKOST25` header, a ROM
   fingerprint and the mapper state, so a state cannot be loaded into a
   different image or core. The former TetaNES state files are ignored.
 - Audio playback is active through cpal; the Audio page reports the actual
@@ -262,11 +262,12 @@ between machines; see `docs/platforms.md` for the resolution order and the
   stall, and an underrun repeats the last sample with a short decay instead
   of inserting a hard zero.
 
-The NES state format prefix changed from `UNKOST22`/`UNKOST23` to
-`UNKOST24`, so newer builds reject legacy slots with a bad magic/version
-error. Before opening a game in this build, copy any legacy
-`UNKOST22`/`UNKOST23` slot file you may want to roll back to. Manual saving
-never overwrites an older-format slot: it refuses and suggests another slot.
+The NES state format prefix changed from
+`UNKOST22`/`UNKOST23`/`UNKOST24` to `UNKOST25`, so newer builds reject legacy
+slots with a bad magic/version error. Before opening a game in this build,
+copy any legacy `UNKOST22`/`UNKOST23`/`UNKOST24` slot file you may want to
+roll back to. Manual saving never overwrites an older-format slot: it refuses
+and suggests another slot.
 Automatic shutdown saving also refuses a legacy active slot; Stop keeps the
 game open with a notice so new progress can be saved to another slot and Stop
 retried. Pressing Stop a second time forces the stop without writing a state
@@ -285,7 +286,7 @@ or recovered in another slot. If the active checkpoint fails and recovery also
 fails, stderr reports the original checkpoint error; when every slot is
 occupied, the fallback error is recorded internally with no separate visible
 notice that no empty slot was available. The legacy slot is preserved. A failed replacement load leaves
-the running game intact. Rolling back requires moving the current `UNKOST24`
+the running game intact. Rolling back requires moving the current `UNKOST25`
 slot file aside (preserve it) before placing the copied legacy slot back at
 the live `<rom>.<core>.slotN.state` path; there is no automatic backup. For
 FDS games the slot checkpoint's fingerprint depends on the disk image, so

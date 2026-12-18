@@ -79,11 +79,6 @@ impl Mmc2Chr {
     }
 }
 
-/// Default for [`Ppu::chr_ram_writable`], including older serialized states.
-fn default_chr_ram_writable() -> bool {
-    true
-}
-
 /// 2C02 state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Ppu {
@@ -182,7 +177,6 @@ pub struct Ppu {
     /// Whether CHR is writable RAM.
     pub chr_ram: bool,
     /// Whether generic CHR-RAM accepts writes (write-protect boards clear it).
-    #[serde(default = "default_chr_ram_writable")]
     pub chr_ram_writable: bool,
     /// Nametable mirroring.
     pub mirroring: Mirroring,

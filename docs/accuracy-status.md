@@ -3901,7 +3901,7 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   frames 30..399. After the fix the 400-frame unko capture matches puNES
   370/370 exact frames 30..399 at raw idxseq shift -1 (22,732,800/22,732,800
   pixels) and FCEUX 369/369 comparable frames at raw shift +1 (all
-  22,732,800 comparable pixels equal; frame 399 has no +1 capture frame),
+  22,671,360 comparable pixels equal; frame 399 has no +1 capture frame),
   with the 144-pixel diff gone. Spot checks Exploding Fist and Metal Storm
   remain 370/370 vs FCEUX shift 0; the 120-frame Star Wars LRG trace is
   identical to the previous unko capture (120/120, 89/90 vs FCEUX best).

@@ -6076,7 +6076,7 @@ After the fix, the 400-frame unko capture
   the 144-pixel star diff is gone.
 - FCEUX (`/tmp/opencode/nes-check/esb-lrg/fceux400/frame.raw.idxseq`):
   369/369 comparable frames exact at raw idxseq shift +1 (frame 399 has no
-  +1 capture frame), all 22,732,800 comparable pixels equal. The FCEUX vs
+  +1 capture frame), all 22,671,360 comparable pixels equal. The FCEUX vs
   puNES baseline is 370/370 at raw shift -2.
 
 Spot checks: Exploding Fist 370/370 vs FCEUX at shift 0 and Metal Storm
