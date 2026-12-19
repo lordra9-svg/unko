@@ -10,7 +10,7 @@ use unko_core::{
     AudioBuffer, Core, CoreError, CoreInfo, FrameBuffer, FrameStats, InputState, LoadOptions,
 };
 use unko_nes_api::{NesCore, VideoFilter};
-use unko_snes_api::{CpuState, DspState, PpuState};
+use unko_snes_api::{CpuState, DspState, MouseSensitivity, PortDevice, PpuState, SuperScopeInput};
 use unko_snes_host::{FirmwareKind, SnesCore};
 
 /// SNES debugger snapshots for the loaded machine.
@@ -31,6 +31,52 @@ const INES_MAGIC: &[u8] = b"NES\x1a";
 #[must_use]
 pub fn is_nes_rom(rom: &[u8]) -> bool {
     rom.starts_with(INES_MAGIC)
+}
+
+/// Translates the app's logical (NES-layout) `InputState` bits into the SNES
+/// auto-poll layout expected by `unko-snes-host`.
+///
+/// The desktop keyboard/gamepad map only covers the shared controls (A, B,
+/// Select, Start and the D-pad); logical bits 8-15 have no host binding and
+/// are ignored. SNES X/Y/L/R therefore remain unbound in the current app
+/// mapping.
+#[must_use]
+pub fn logical_to_snes_bits(input: InputState) -> u16 {
+    const NES_A: u16 = 1 << 0;
+    const NES_B: u16 = 1 << 1;
+    const NES_SELECT: u16 = 1 << 2;
+    const NES_START: u16 = 1 << 3;
+    const NES_UP: u16 = 1 << 4;
+    const NES_DOWN: u16 = 1 << 5;
+    const NES_LEFT: u16 = 1 << 6;
+    const NES_RIGHT: u16 = 1 << 7;
+
+    const SNES_A: u16 = 1 << 7;
+    const SNES_B: u16 = 1 << 15;
+    const SNES_SELECT: u16 = 1 << 13;
+    const SNES_START: u16 = 1 << 12;
+    const SNES_UP: u16 = 1 << 11;
+    const SNES_DOWN: u16 = 1 << 10;
+    const SNES_LEFT: u16 = 1 << 9;
+    const SNES_RIGHT: u16 = 1 << 8;
+
+    let bits = input.bits();
+    let mut snes = 0u16;
+    for (logical, mapped) in [
+        (NES_A, SNES_A),
+        (NES_B, SNES_B),
+        (NES_SELECT, SNES_SELECT),
+        (NES_START, SNES_START),
+        (NES_UP, SNES_UP),
+        (NES_DOWN, SNES_DOWN),
+        (NES_LEFT, SNES_LEFT),
+        (NES_RIGHT, SNES_RIGHT),
+    ] {
+        if bits & logical != 0 {
+            snes |= mapped;
+        }
+    }
+    snes
 }
 
 /// Builds the core for the image, dispatching on the container signature.
@@ -70,6 +116,37 @@ impl SnesAdapter {
     #[must_use]
     pub fn inner(&self) -> &SnesCore {
         &self.inner
+    }
+
+    /// Selects the device attached to physical SNES controller port `port`
+    /// (`0` or `1`).
+    pub fn snes_set_port_device(&mut self, port: usize, device: PortDevice) {
+        use unko_snes_api::SnesCore as _;
+        self.inner.set_port_device(port, device);
+    }
+
+    /// Sets one of a Super Multitap's four internal gamepads.
+    pub fn snes_set_multitap_joypad(&mut self, port: usize, slot: usize, buttons: u16) {
+        use unko_snes_api::SnesCore as _;
+        self.inner.set_multitap_joypad(port, slot, buttons);
+    }
+
+    /// Adds SNES Mouse motion and buttons (`dx` right, `dy` down).
+    pub fn snes_set_mouse(&mut self, port: usize, dx: i32, dy: i32, left: bool, right: bool) {
+        use unko_snes_api::SnesCore as _;
+        self.inner.set_mouse(port, dx, dy, left, right);
+    }
+
+    /// Selects the SNES Mouse sensitivity setting directly.
+    pub fn snes_set_mouse_sensitivity(&mut self, port: usize, sensitivity: MouseSensitivity) {
+        use unko_snes_api::SnesCore as _;
+        self.inner.set_mouse_sensitivity(port, sensitivity);
+    }
+
+    /// Replaces all input fields of the Super Scope on `port`.
+    pub fn snes_set_super_scope(&mut self, port: usize, input: SuperScopeInput) {
+        use unko_snes_api::SnesCore as _;
+        self.inner.set_super_scope(port, input);
     }
 
     /// SNES debugger snapshots, when a cartridge is loaded.
@@ -188,7 +265,8 @@ impl Core for SnesAdapter {
     }
 
     fn set_input(&mut self, port: usize, input: InputState) {
-        self.inner.set_input(port, input);
+        self.inner
+            .set_input(port, InputState::from_bits(logical_to_snes_bits(input)));
     }
 
     fn set_sample_rate(&mut self, sample_rate: f32) {
@@ -264,6 +342,70 @@ mod tests {
     }
 
     #[test]
+    fn logical_input_bits_translate_to_the_snes_auto_poll_layout() {
+        use unko_nes_api::NesButtons;
+        let logical = InputState::from_bits(
+            InputState::A
+                | InputState::B
+                | InputState::SELECT
+                | InputState::START
+                | InputState::UP
+                | InputState::DOWN
+                | InputState::LEFT
+                | InputState::RIGHT,
+        );
+        assert_eq!(
+            logical_to_snes_bits(logical),
+            (1 << 7)
+                | (1 << 15)
+                | (1 << 13)
+                | (1 << 12)
+                | (1 << 11)
+                | (1 << 10)
+                | (1 << 9)
+                | (1 << 8)
+        );
+        assert_eq!(
+            logical_to_snes_bits(InputState::from_bits(
+                InputState::A | InputState::START | InputState::UP
+            )),
+            (1 << 7) | (1 << 12) | (1 << 11)
+        );
+        assert_eq!(logical_to_snes_bits(InputState::from_bits(0xFF00)), 0);
+    }
+
+    #[test]
+    fn standard_gamepad_input_reaches_the_core_as_snes_bits() {
+        use unko_nes_api::NesButtons;
+        let logical = InputState::from_bits(
+            InputState::A
+                | InputState::B
+                | InputState::START
+                | InputState::UP
+                | InputState::DOWN
+                | InputState::LEFT
+                | InputState::RIGHT,
+        );
+        let expected =
+            (1 << 7) | (1 << 15) | (1 << 12) | (1 << 11) | (1 << 10) | (1 << 9) | (1 << 8);
+        let mut translated = SnesAdapter::new();
+        translated
+            .load(&build_lorom(), &LoadOptions::default())
+            .expect("load");
+        Core::set_input(&mut translated, 0, logical);
+        let mut direct = SnesAdapter::new();
+        direct
+            .load(&build_lorom(), &LoadOptions::default())
+            .expect("load");
+        Core::set_input(&mut direct.inner, 0, InputState::from_bits(expected));
+        let mut translated_state = Vec::new();
+        Core::save_state(&mut translated, &mut translated_state).expect("translated state");
+        let mut direct_state = Vec::new();
+        Core::save_state(&mut direct, &mut direct_state).expect("direct state");
+        assert_eq!(translated_state, direct_state);
+    }
+
+    #[test]
     fn dispatches_on_the_container_signature() {
         assert!(is_nes_rom(b"NES\x1a\x02\x01"));
         assert!(!is_nes_rom(&[0u8; 16]));
@@ -283,5 +425,54 @@ mod tests {
         // the NES core (its upstream loader is NES-only).
         let noise = create_for_rom(&[0u8; 32]);
         assert_eq!(noise.info().system, unko_core::SystemId::Nes);
+    }
+
+    #[test]
+    fn peripheral_pass_through_reaches_the_snes_core() {
+        let mut adapter = SnesAdapter::new();
+        adapter
+            .load(&build_lorom(), &LoadOptions::default())
+            .expect("load");
+        fn state(adapter: &mut SnesAdapter) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            Core::save_state(adapter, &mut bytes).expect("state");
+            bytes
+        }
+
+        let baseline = state(&mut adapter);
+        adapter.snes_set_port_device(0, PortDevice::SuperMultitap);
+        let with_multitap = state(&mut adapter);
+        assert_ne!(with_multitap, baseline);
+        adapter.snes_set_multitap_joypad(0, 9, 0xFFFF);
+        assert_eq!(state(&mut adapter), with_multitap);
+        adapter.snes_set_multitap_joypad(0, 2, 0x8000);
+        let with_slot = state(&mut adapter);
+        assert_ne!(with_slot, with_multitap);
+
+        adapter.snes_set_port_device(1, PortDevice::SuperScope);
+        let with_scope = state(&mut adapter);
+        assert_ne!(with_scope, baseline);
+        adapter.snes_set_super_scope(
+            1,
+            SuperScopeInput {
+                x: 32,
+                y: 48,
+                trigger: true,
+                cursor: true,
+                turbo: false,
+                pause: false,
+            },
+        );
+        let with_scope_input = state(&mut adapter);
+        assert_ne!(with_scope_input, with_scope);
+
+        adapter.snes_set_port_device(1, PortDevice::Mouse);
+        let with_mouse = state(&mut adapter);
+        assert_ne!(with_mouse, with_scope_input);
+        adapter.snes_set_mouse_sensitivity(1, MouseSensitivity::Fast);
+        let with_sensitivity = state(&mut adapter);
+        assert_ne!(with_sensitivity, with_mouse);
+        adapter.snes_set_mouse(1, 8, -4, true, false);
+        assert_ne!(state(&mut adapter), with_sensitivity);
     }
 }

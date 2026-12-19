@@ -70,7 +70,7 @@ Key interaction rules worth keeping:
 | Settings: General/Interface | theme, pause on focus loss, confirm stop, detachable windows, play-time summary + clear, reset-all | now |
 | Settings: Graphics | filter, palette + `.pal` import, aspect, integer scale, supersampling, GPU output shaders (scanlines/LCD/CRT/NTSC Budget/Premium, brightness/sharpness), Famicom 3D glasses anaglyph, window presets | now |
 | Settings: Audio | sample rate, latency target, resampler quality, output filter, volume/mute, per-channel mixer | now |
-| Settings: Controllers | per-port Connected source (Auto/None/Keyboard/Gamepad 1-4/Mouse Zapper/Paddle/SNES-Subor), protocol dropdown, rebinding, Restore default controls | now |
+| Settings: Controllers | NES per-port Connected source (Auto/None/Keyboard/Gamepad 1-4/Mouse Zapper/Paddle/SNES-Subor) and protocol dropdown; SNES port device selectors (Gamepad/Super Multitap/SNES Mouse/Super Scope) with mouse sensitivity; rebinding, Restore default controls | now |
 | Settings: Paths | portable data root, ROM dir, save dir, per-system library roots | now |
 | ROM Manager | separate remembered OS window; full virtualized DAT list, 1G1R preferences, fixdat/CSV, read-only verify/audit with per-ROM detail and an in-window **Verify** panel (clean status, matched source/hash/headerless, missing/unknown/duplicate sections), safe copy/rebuild (loose, deterministic ZIP, TorrentZip-style or 7z sets) with optional verified move, rebuild and post-rebuild verification on the background worker with write/verify progress, persistent scan cache with entry/size display, a disable toggle and Clear cache | now |
 | Settings: NES page | region, mapper/header info, deterministic RAM | now |
@@ -195,6 +195,25 @@ between machines; see `docs/platforms.md` for the resolution order and the
   previewed on desktop. The library grid takes 1-8 columns and the list view
   shows any combination of system, file, size, region, mapper and modified
   columns.
+- SNES controller ports: Settings -> Controllers selects Gamepad, Super
+  Multitap (slots 0-3 read the four logical players from the keyboard port
+  selection and gamepad 1-4 matrix), SNES Mouse (relative pointer motion and
+  left/right buttons inside the viewport; motion accumulates until the core
+  latch) or Super Scope per physical SNES port. Standard SNES gamepads keep
+  the existing keyboard/gamepad mapping on ports 0/1 and the
+  `Core::set_input` path. The Super Scope maps the pointer to the emulated
+  256x224 display (clamped, using the aspect/integer-scaled viewport rect),
+  left click is the trigger, right click the cursor button, Enter or gamepad
+  Start is Pause and Shift or gamepad Select toggles Turbo. The app's logical
+  keyboard/gamepad mask (A/B/Select/Start/D-pad in the NES layout) is translated
+  to the SNES auto-poll bit layout for standard SNES gamepads and Super
+  Multitap slots; unmatched logical bits are ignored, so SNES X/Y/L/R have no
+  desktop binding. The SNES Mouse
+  sensitivity option is Slow (1x, the core power-on default), Normal (1.5x)
+  or Fast (2x). Only the active device on a port receives input; changing
+  devices resets that device's host input. These SNES peripheral paths are
+  covered by synthetic unit tests only; no game ROM or hardware capture has
+  validated the app mapping.
 - Controller-port devices: each port can be a gamepad, Zapper, Arkanoid
   paddle (mouse steering + fire), SNES/Subor mouse (32-bit report with
   sign-magnitude motion and sensitivity cycling), Power Pad or the Family

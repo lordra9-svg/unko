@@ -177,7 +177,7 @@ The serial report shifts out eight meaningful bits followed by ones:
 | 2 | turbo switch state (toggles on each rising edge) |
 | 3 | pause edge (one report per press) |
 | 4-5 | 0 |
-| 6 | offscreen (`x < 0 || x >= 256 || y < 0 || y >= vdisp`) |
+| 6 | offscreen (`x < 0 \|\| x >= 256 \|\| y < 0 \|\| y >= vdisp`) |
 | 7 | 0 (noise bit) |
 
 The trigger is edge sensitive unless turbo is active, in which case it is
@@ -198,6 +198,29 @@ All three peripheral protocols are implemented as synthetic, unit-tested
 device models from public documentation and ares behaviour. No game ROM or
 hardware capture has been used to validate them, so they remain outside the
 pixel-gate accuracy claims.
+
+### Desktop app mapping
+
+The Unko desktop shell exposes these devices in Settings -> Controllers for
+the two SNES physical ports and passes them through `SnesAdapter`/`Player`:
+
+- standard gamepads keep the existing keyboard/gamepad mapping on ports 0/1
+  and the `Core::set_input` path;
+- the app translates its logical NES-layout mask (A/B/Select/Start/D-pad) to
+  the SNES auto-poll layout for standard gamepads and Super Multitap slots;
+  logical bits without a host binding are ignored, so SNES X/Y/L/R are unbound
+  in the current desktop UI;
+- Super Multitap slots 0-3 receive the four logical players (keyboard port
+  selection plus gamepads 1-4);
+- SNES Mouse uses relative pointer motion and left/right buttons inside the
+  viewport with the Slow/Normal/Fast sensitivity setting (default Slow);
+- Super Scope maps the pointer to the 256x224 display (clamped), left click
+  is the trigger, right click the cursor button, Enter or gamepad Start is
+  Pause and Shift or gamepad Select toggles Turbo.
+
+Only the active device on a port receives input, and switching devices resets
+that device's host-held input. This frontend wiring is covered by synthetic
+unit tests only, matching the core device models above.
 
 ## Audio and media
 
