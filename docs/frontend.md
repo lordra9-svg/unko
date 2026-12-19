@@ -285,8 +285,12 @@ are reported independently on stderr even when the active checkpoint is saved
 or recovered in another slot. If the active checkpoint fails and recovery also
 fails, stderr reports the original checkpoint error; when every slot is
 occupied, the fallback error is recorded internally with no separate visible
-notice that no empty slot was available. The legacy slot is preserved. A failed replacement load leaves
-the running game intact. Rolling back requires moving the current `UNKOST25`
+notice that no empty slot was available. The legacy slot is preserved.
+Because a legacy active slot is never overwritten, migrating users need a
+free slot for the exit checkpoint; if every slot is occupied, use the
+explicit Stop path (which keeps the game open), free a slot, and save before
+closing. A failed replacement load leaves the running game intact. Rolling
+back requires moving the current `UNKOST25`
 slot file aside (preserve it) before placing the copied legacy slot back at
 the live `<rom>.<core>.slotN.state` path; there is no automatic backup. For
 FDS games the slot checkpoint's fingerprint depends on the disk image, so

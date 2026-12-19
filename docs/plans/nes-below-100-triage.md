@@ -6056,7 +6056,7 @@ submapper 8 `$xxx0` bit 4 is CHR-RAM write-protect rather than PRG A23, and
 `$xxx3` bit 7 is lockout.
 
 Commit `ba104053` fixes it: Coolboy stores the submapper, submapper 8/9
-`$6000` bit 4 write-protects CHR-RAM through `Mapper::chr_ram_writable`
+`$xxx0` bit 4 write-protects CHR-RAM through `Mapper::chr_ram_writable`
 gating the PPU `$2007` CHR-RAM write path (synced in System construction,
 `refresh_chr` and `sync_cartridge`), and submapper 8/9 `outer_bits` drops
 the outer0 bit 4/5 A23/A24 offsets and outer1 KK bits 3:2 while keeping

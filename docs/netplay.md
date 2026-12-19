@@ -83,7 +83,7 @@ open indefinitely.
 | GGRS UDP socket | Direct UDP to one peer per player (LAN or forwarded port) |
 | `HolePunchTransport` + adapter | Hole-punched direct UDP; exchange `PUNCH`/`PONG` and start only after bidirectional traffic |
 | `RelayTransport` + adapter | Password-protected relay room (`unko-relay`), member ids = player slots |
-| `UdpMesh` | Legacy direct/mesh transport used by the legacy engine and tests |
+| `UdpMesh` | Legacy direct/mesh transport used by the legacy engine and tests; receives only datagrams from configured peer addresses |
 | UPnP-IGD | Ask the router to open the UDP port with a 1-hour lease and report the public endpoint; the mapping is deleted when the session stops or the app exits (best-effort, so the lease expires if the router ignores the delete) |
 | STUN (RFC 5389) | Discover the external IP when UPnP is unavailable |
 | Manual endpoint | User-supplied public `ip:port` |
