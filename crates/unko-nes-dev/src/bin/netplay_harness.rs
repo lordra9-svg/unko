@@ -335,25 +335,43 @@ fn handshake(
     core: &mut AccuracyCore,
     seen: &mut HashSet<u32>,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    handshake_with_timeout(transport, session, core, seen, Duration::from_secs(15))
+}
+
+/// Like [`handshake`], with a testable timeout.
+fn handshake_with_timeout(
+    transport: &mut dyn Transport,
+    session: &mut RollbackSession,
+    core: &mut AccuracyCore,
+    seen: &mut HashSet<u32>,
+    timeout: Duration,
+) -> Result<(), String> {
     let local_magic = state_format_magic(core)?;
+    let deadline = Instant::now() + timeout;
     let sync = encode_sync(&local_magic);
 
+    let mut sync_error: Option<String> = None;
     let mut synced = false;
     while !synced {
         if Instant::now() >= deadline {
-            return Err("peer handshake timed out".into());
+            return Err(sync_error.unwrap_or_else(|| "peer handshake timed out".into()));
         }
         transport.send(&sync).map_err(|err| err.to_string())?;
         while let Some(bytes) = transport.recv().map_err(|err| err.to_string())? {
-            if let Some(remote) = decode_sync(&bytes)? {
-                check_sync_compatible(&remote, &local_magic)?;
-                synced = true;
-            } else if let Some(frame) = InputFrame::decode(&bytes) {
-                seen.insert(frame.frame);
-                session
-                    .receive_remote(core, frame.player, frame.frame, frame.input)
-                    .map_err(|err| err.to_string())?;
+            match decode_sync(&bytes) {
+                Ok(Some(remote)) => match check_sync_compatible(&remote, &local_magic) {
+                    Ok(()) => synced = true,
+                    Err(err) => sync_error = Some(err),
+                },
+                Ok(None) => {
+                    if let Some(frame) = InputFrame::decode(&bytes) {
+                        seen.insert(frame.frame);
+                        session
+                            .receive_remote(core, frame.player, frame.frame, frame.input)
+                            .map_err(|err| err.to_string())?;
+                    }
+                }
+                Err(err) => sync_error = Some(err),
             }
         }
         if !synced {
@@ -370,14 +388,14 @@ fn handshake(
         while let Some(bytes) = transport.recv().map_err(|err| err.to_string())? {
             if bytes == READY {
                 ready = true;
-            } else if let Some(remote) = decode_sync(&bytes)? {
-                check_sync_compatible(&remote, &local_magic)?;
             } else if let Some(frame) = InputFrame::decode(&bytes) {
                 seen.insert(frame.frame);
                 session
                     .receive_remote(core, frame.player, frame.frame, frame.input)
                     .map_err(|err| err.to_string())?;
             }
+            // Stray sync frames during READY are ignored: compatibility was
+            // settled before the READY phase.
         }
         if !ready {
             std::thread::sleep(Duration::from_millis(20));
@@ -911,6 +929,7 @@ mod tests {
         outgoing: Vec<Vec<u8>>,
         incoming: VecDeque<Vec<u8>>,
         echo_ready: bool,
+        ready_extra: Vec<Vec<u8>>,
     }
 
     impl QueuedTransport {
@@ -919,6 +938,7 @@ mod tests {
                 outgoing: Vec::new(),
                 incoming: incoming.into_iter().collect(),
                 echo_ready: false,
+                ready_extra: Vec::new(),
             }
         }
     }
@@ -927,6 +947,9 @@ mod tests {
         fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
             self.outgoing.push(bytes.to_vec());
             if self.echo_ready && bytes == READY {
+                for extra in &self.ready_extra {
+                    self.incoming.push_back(extra.clone());
+                }
                 self.incoming.push_back(READY.to_vec());
             }
             Ok(())
@@ -1009,29 +1032,118 @@ mod tests {
     }
 
     #[test]
-    fn handshake_rejects_legacy_sync_before_ready() {
+    fn handshake_times_out_with_legacy_sync_reason() {
         let mut transport = QueuedTransport::with_incoming([b"UNKOHARN".to_vec()]);
         let mut session = legacy_session();
         let mut core = loaded_core();
         let mut seen = HashSet::new();
-        let err = handshake(&mut transport, &mut session, &mut core, &mut seen)
-            .expect_err("legacy peer must be rejected");
+        let err = handshake_with_timeout(
+            &mut transport,
+            &mut session,
+            &mut core,
+            &mut seen,
+            Duration::from_millis(50),
+        )
+        .expect_err("legacy peer must fail at the deadline");
         assert!(err.contains("legacy fixed UNKOHARN"), "err: {err}");
         let local_magic = state_format_magic(&mut core).expect("local magic");
-        assert_eq!(transport.outgoing, vec![encode_sync(&local_magic)]);
+        let local_sync = encode_sync(&local_magic);
+        assert!(
+            transport
+                .outgoing
+                .iter()
+                .all(|message| message == &local_sync),
+            "no READY should follow an unvalidated sync: {:?}",
+            transport.outgoing
+        );
     }
 
     #[test]
-    fn handshake_rejects_incompatible_peer_before_ready() {
+    fn handshake_times_out_with_incompatible_format_reason() {
         let mut transport = QueuedTransport::with_incoming([encode_sync(b"UNKOST24")]);
         let mut session = legacy_session();
         let mut core = loaded_core();
         let mut seen = HashSet::new();
-        let err = handshake(&mut transport, &mut session, &mut core, &mut seen)
-            .expect_err("different state format must be rejected");
+        let err = handshake_with_timeout(
+            &mut transport,
+            &mut session,
+            &mut core,
+            &mut seen,
+            Duration::from_millis(50),
+        )
+        .expect_err("different state format must fail at the deadline");
         assert!(err.contains("does not match local"), "err: {err}");
+        assert!(err.contains("UNKOST24"), "err: {err}");
+        assert!(
+            transport.outgoing.iter().all(|message| message != READY),
+            "no READY should follow an incompatible sync"
+        );
+    }
+
+    #[test]
+    fn handshake_ignores_stray_bad_sync_before_matching_peer() {
+        let mut core = loaded_core();
         let local_magic = state_format_magic(&mut core).expect("local magic");
-        assert_eq!(transport.outgoing, vec![encode_sync(&local_magic)]);
+        let mut malformed = encode_sync(&local_magic);
+        malformed.pop();
+        let mut transport = QueuedTransport {
+            outgoing: Vec::new(),
+            incoming: VecDeque::from([
+                b"UNKOHARN".to_vec(),
+                encode_sync(b"UNKOST24"),
+                malformed,
+                encode_sync(&local_magic),
+            ]),
+            echo_ready: true,
+            ready_extra: Vec::new(),
+        };
+        let mut session = legacy_session();
+        let mut seen = HashSet::new();
+        handshake_with_timeout(
+            &mut transport,
+            &mut session,
+            &mut core,
+            &mut seen,
+            Duration::from_millis(250),
+        )
+        .expect("matching sync after stray packets");
+        assert_eq!(
+            transport.outgoing,
+            vec![encode_sync(&local_magic), READY.to_vec()]
+        );
+    }
+
+    #[test]
+    fn handshake_ready_ignores_stray_bad_syncs() {
+        let mut core = loaded_core();
+        let local_magic = state_format_magic(&mut core).expect("local magic");
+        let mut malformed = encode_sync(&local_magic);
+        malformed.pop();
+        let mut transport = QueuedTransport {
+            outgoing: Vec::new(),
+            incoming: VecDeque::from([encode_sync(&local_magic)]),
+            echo_ready: true,
+            ready_extra: vec![
+                b"UNKOHARN".to_vec(),
+                encode_sync(b"UNKOST24"),
+                malformed,
+                encode_sync(&local_magic),
+            ],
+        };
+        let mut session = legacy_session();
+        let mut seen = HashSet::new();
+        handshake_with_timeout(
+            &mut transport,
+            &mut session,
+            &mut core,
+            &mut seen,
+            Duration::from_millis(250),
+        )
+        .expect("READY after stray sync packets");
+        assert_eq!(
+            transport.outgoing,
+            vec![encode_sync(&local_magic), READY.to_vec()]
+        );
     }
 
     #[test]
@@ -1042,6 +1154,7 @@ mod tests {
             outgoing: Vec::new(),
             incoming: VecDeque::from([encode_sync(&local_magic)]),
             echo_ready: true,
+            ready_extra: Vec::new(),
         };
         let mut session = legacy_session();
         let mut seen = HashSet::new();

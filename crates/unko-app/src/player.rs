@@ -169,6 +169,38 @@ fn remove_created_file_if_same(file: &fs::File, path: &Path) {
     }
 }
 
+/// Appends the backup suffix used when an exit checkpoint moves a legacy
+/// active slot aside. Index `0` is `.legacy`; later collisions use
+/// `.legacy.1`, `.legacy.2`, and so on.
+fn legacy_backup_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    if index == 0 {
+        name.push(".legacy");
+    } else {
+        name.push(format!(".legacy.{index}"));
+    }
+    PathBuf::from(name)
+}
+
+/// Whether `path` already names an entry, counting unreadable metadata as
+/// occupied so a backup never overwrites or guesses past an unknown entry.
+fn path_occupied(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Reads the 8-byte magic of a readable Unko state file.
+fn read_unko_state_header(path: &Path) -> Option<[u8; 8]> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    unko_magic(&header)?;
+    Some(header)
+}
+
 /// Creates a brand-new state file, never opening or overwriting an existing
 /// one. `AlreadyExists` is reported separately so callers can try the next slot.
 fn create_new_slot_state(path: &Path, state: &[u8]) -> Result<(), CreateSlotError> {
@@ -2218,6 +2250,108 @@ impl Player {
         false
     }
 
+    /// Saves the exit checkpoint into the active slot by moving a readable
+    /// legacy active state and its sidecars to unique `.legacy` backups.
+    ///
+    /// This is an exit-only fallback used after [`Player::save_state_new_slot`]
+    /// fails. Returns `false` and leaves the filesystem unchanged unless the
+    /// active slot holds a readable legacy Unko state whose magic differs from
+    /// the current serialized state.
+    pub fn save_exit_checkpoint_evicting_legacy_active_slot(&mut self) -> bool {
+        let mut state = Vec::new();
+        if let Err(err) = self.core.save_state(&mut state) {
+            self.message = err.to_string();
+            return false;
+        }
+        let Some(new_magic) = unko_magic(&state) else {
+            self.message = "Save state has no Unko format magic".into();
+            return false;
+        };
+        let store = self.slots();
+        let state_path = store.state_path(self.slot);
+        let Some(header) = read_unko_state_header(&state_path) else {
+            self.message = format!("slot {} does not hold a readable legacy state", self.slot);
+            return false;
+        };
+        if &header[..] == new_magic {
+            self.message = format!("slot {} already holds the current state format", self.slot);
+            return false;
+        }
+
+        let mut sources = vec![state_path.clone()];
+        for sidecar in [store.thumb_path(self.slot), store.meta_path(self.slot)] {
+            match path_occupied(&sidecar) {
+                Ok(true) => sources.push(sidecar),
+                Ok(false) => {}
+                Err(err) => {
+                    self.message = format!("legacy state backup check: {err}");
+                    return false;
+                }
+            }
+        }
+
+        let mut attempt = 0usize;
+        let moves = loop {
+            let candidate: Vec<(PathBuf, PathBuf)> = sources
+                .iter()
+                .map(|source| (source.clone(), legacy_backup_path(source, attempt)))
+                .collect();
+            let mut collision = false;
+            for (_, backup) in &candidate {
+                match path_occupied(backup) {
+                    Ok(true) => {
+                        collision = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.message = format!("legacy state backup check: {err}");
+                        return false;
+                    }
+                }
+            }
+            if !collision {
+                break candidate;
+            }
+            attempt += 1;
+        };
+
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (source, backup) in &moves {
+            if let Err(err) = fs::rename(source, backup) {
+                for (restore_source, restore_backup) in moved.iter().rev() {
+                    let _ = fs::rename(restore_backup, restore_source);
+                }
+                self.message = format!("legacy state backup: {err}");
+                return false;
+            }
+            moved.push((source.clone(), backup.clone()));
+        }
+
+        match create_new_slot_state(&state_path, &state) {
+            Ok(()) => {
+                self.message = format!(
+                    "Saved exit state slot {}; legacy slot backed up to {}",
+                    self.slot,
+                    moves[0].1.display()
+                );
+                true
+            }
+            Err(err) => {
+                for (restore_source, restore_backup) in moved.iter().rev() {
+                    let _ = fs::rename(restore_backup, restore_source);
+                }
+                self.message = match err {
+                    CreateSlotError::Taken => {
+                        format!("slot {} became occupied during legacy backup", self.slot)
+                    }
+                    CreateSlotError::Io(err) => format!("state write: {err}"),
+                };
+                false
+            }
+        }
+    }
+
     /// Renames a saved slot. Empty or whitespace-only names reset the default.
     pub fn rename_slot(&mut self, slot: u8, name: &str) {
         let store = self.slots();
@@ -2666,6 +2800,25 @@ mod tests {
         state
     }
 
+    fn fill_slots_with_legacy_active(player: &mut Player) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        player.slot = 0;
+        let store = player.slots();
+        let legacy = legacy_state();
+        let thumb = b"legacy thumbnail".to_vec();
+        let meta = b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n".to_vec();
+        fs::write(store.state_path(0), &legacy).expect("legacy state");
+        fs::write(store.thumb_path(0), &thumb).expect("legacy thumb");
+        fs::write(store.meta_path(0), &meta).expect("legacy meta");
+        for slot in 1..SLOT_COUNT {
+            fs::write(
+                store.state_path(slot),
+                format!("occupied slot {slot}").into_bytes(),
+            )
+            .expect("fill slot");
+        }
+        (legacy, thumb, meta)
+    }
+
     #[test]
     fn save_state_refuses_to_overwrite_legacy_slot() {
         let (dir, mut player) = debug_player("save-legacy-slot");
@@ -2813,6 +2966,110 @@ mod tests {
             .collect();
         assert_eq!(before, after, "all slot files must remain unchanged");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_evicts_legacy_active_slot_when_all_slots_occupied() {
+        let (dir, mut player) = debug_player("exit-evict-legacy");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let other_slots_before: Vec<Vec<u8>> = (1..SLOT_COUNT)
+            .map(|slot| fs::read(store.state_path(slot)).expect("other slot"))
+            .collect();
+
+        assert!(
+            !player.save_state_new_slot(),
+            "all slots are occupied, so the empty-slot fallback fails"
+        );
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(player.slot, 0, "checkpoint stays in the active slot");
+
+        let saved = fs::read(store.state_path(0)).expect("active checkpoint");
+        assert!(saved.starts_with(b"UNKOST25"));
+        let state_backup = legacy_backup_path(&store.state_path(0), 0);
+        let thumb_backup = legacy_backup_path(&store.thumb_path(0), 0);
+        let meta_backup = legacy_backup_path(&store.meta_path(0), 0);
+        assert_eq!(fs::read(&state_backup).expect("state backup"), legacy);
+        assert_eq!(fs::read(&thumb_backup).expect("thumb backup"), thumb);
+        assert_eq!(fs::read(&meta_backup).expect("meta backup"), meta);
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(
+            player.message.contains(&state_backup.display().to_string()),
+            "message must point to the rollback backup: {}",
+            player.message
+        );
+        let other_slots_after: Vec<Vec<u8>> = (1..SLOT_COUNT)
+            .map(|slot| fs::read(store.state_path(slot)).expect("other slot"))
+            .collect();
+        assert_eq!(other_slots_before, other_slots_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_backup_collision_uses_next_suffix() {
+        let (dir, mut player) = debug_player("exit-evict-collision");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let existing_backup = legacy_backup_path(&store.state_path(0), 0);
+        fs::write(&existing_backup, b"older backup").expect("existing backup");
+
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(
+            fs::read(&existing_backup).expect("existing backup preserved"),
+            b"older backup"
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.state_path(0), 1)).expect("state backup"),
+            legacy
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.thumb_path(0), 1)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.meta_path(0), 1)).expect("meta backup"),
+            meta
+        );
+        assert!(!legacy_backup_path(&store.thumb_path(0), 0).exists());
+        assert!(player.message.contains(".legacy.1"));
+        assert!(fs::read(store.state_path(0))
+            .expect("active checkpoint")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_fallback_leaves_non_legacy_or_unreadable_slot_untouched() {
+        let (dir, mut player) = debug_player("exit-evict-current");
+        assert!(player.save_state(0), "create current-format slot");
+        let store = player.slots();
+        let before = (
+            fs::read(store.state_path(0)).expect("state"),
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            fs::read(store.meta_path(0)).expect("meta"),
+        );
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(fs::read(store.state_path(0)).expect("state"), before.0);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), before.1);
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta"), before.2);
+        assert!(!legacy_backup_path(&store.state_path(0), 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, mut player) = debug_player("exit-evict-unreadable");
+        fs::write(player.state_path(0), b"foreign state").expect("foreign state");
+        fs::write(player.slots().thumb_path(0), b"keep thumb").expect("thumb");
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(
+            fs::read(player.state_path(0)).expect("foreign state"),
+            b"foreign state"
+        );
+        assert_eq!(
+            fs::read(player.slots().thumb_path(0)).expect("thumb"),
+            b"keep thumb"
+        );
+        assert!(!legacy_backup_path(&player.state_path(0), 0).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

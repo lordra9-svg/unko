@@ -284,18 +284,27 @@ with orphaned sidecars is treated as occupied). Persistent-data flush failures
 are reported independently on stderr even when the active checkpoint is saved
 or recovered in another slot. If the active checkpoint fails and recovery also
 fails, stderr reports the original checkpoint error; when every slot is
-occupied, the fallback error is recorded internally with no separate visible
-notice that no empty slot was available. The legacy slot is preserved.
-Because a legacy active slot is never overwritten, migrating users need a
-free slot for the exit checkpoint; if every slot is occupied, use the
-explicit Stop path (which keeps the game open), free a slot, and save before
-closing. A failed replacement load leaves the running game intact. Rolling
-back requires moving the current `UNKOST25`
-slot file aside (preserve it) before placing the copied legacy slot back at
-the live `<rom>.<core>.slotN.state` path; there is no automatic backup. For
-FDS games the slot checkpoint's fingerprint depends on the disk image, so
-preserve the accompanying FDS disk image as it was at session start (not a
-copy taken after shutdown) with the slot; rollback also requires the same FDS
-BIOS. Older input movies that embed legacy NES start states are also not
-playable in the new build, and GGRS sessions need both peers on matching
-builds.
+occupied and the fallback below does not apply, the fallback error is
+recorded internally with no separate visible notice that no empty slot was
+available. If all slots are occupied and the active slot holds a readable
+legacy Unko state, the exit path moves that slot's state and any
+`.thumb`/`.meta` sidecars to unique `.legacy`
+backups (`.legacy.1`, `.legacy.2`, ... if already taken), then writes the
+new `UNKOST25` checkpoint into the active slot and reports the backup location
+on stderr; other slots are untouched. If the active slot is unreadable,
+foreign or current-format, or a move fails, files are left unchanged and the
+original checkpoint error is reported. The legacy slot is preserved as that
+backup. A failed replacement load leaves the running game intact. Rolling
+back an exit checkpoint created by this fallback requires moving the current
+`UNKOST25` slot file aside and restoring the `.state.legacy` (or
+`.state.legacy.N`) backup and matching `.thumb.legacy`/`.meta.legacy`
+sidecars to their original names. Rolling back to a copied legacy slot
+otherwise requires moving the current `UNKOST25` slot file aside (preserve
+it) before placing that legacy slot back at the live
+`<rom>.<core>.slotN.state` path; there is no automatic backup outside the
+exit fallback. For FDS games the slot checkpoint's fingerprint depends on the
+disk image, so preserve the accompanying FDS disk image as it was at session
+start (not a copy taken after shutdown) with the slot; rollback also requires
+the same FDS BIOS. Older input movies that embed legacy NES start states are
+also not playable in the new build, and GGRS sessions need both peers on
+matching builds.

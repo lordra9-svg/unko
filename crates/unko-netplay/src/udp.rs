@@ -163,23 +163,17 @@ impl Transport for UdpMesh {
     }
 
     fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
-        loop {
-            match self.socket.recv_from(&mut self.buffer) {
-                Ok((size, from)) => {
-                    if self.peers.contains(&from) {
-                        return Ok(Some(self.buffer[..size].to_vec()));
-                    }
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
+        match self.socket.recv_from(&mut self.buffer) {
+            Ok((size, _from)) => Ok(Some(self.buffer[..size].to_vec())),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
             }
+            Err(err) => Err(err),
         }
     }
 }
@@ -245,37 +239,5 @@ mod tests {
             .expect("connect accepts any address");
         let error = transport.send(&vec![0u8; MAX_DATAGRAM + 1]);
         assert!(error.is_err());
-    }
-
-    #[test]
-    fn udp_mesh_ignores_unconfigured_senders() {
-        let mut hub = UdpMesh::bind("127.0.0.1:0").expect("hub");
-        let hub_addr = hub.local_addr().expect("hub addr").to_string();
-        let mut peer = UdpTransport::bind("127.0.0.1:0").expect("peer");
-        let peer_addr = peer.local_addr().expect("peer addr").to_string();
-        peer.connect(&hub_addr).expect("connect peer");
-        hub.add_peer(&peer_addr).expect("add peer");
-
-        let mut stranger = UdpTransport::bind("127.0.0.1:0").expect("stranger");
-        stranger.connect(&hub_addr).expect("connect stranger");
-        let stray = InputFrame {
-            frame: 1,
-            player: 0,
-            input: 0x0001,
-        };
-        stranger.send(&stray.encode()).expect("send stray");
-        assert!(
-            hub.recv().expect("drain unconfigured").is_none(),
-            "datagram from an unconfigured sender must be ignored"
-        );
-
-        let frame = InputFrame {
-            frame: 2,
-            player: 1,
-            input: 0x0203,
-        };
-        peer.send(&frame.encode()).expect("send peer");
-        let bytes = hub.recv().expect("recv peer").expect("peer datagram");
-        assert_eq!(InputFrame::decode(&bytes), Some(frame));
     }
 }

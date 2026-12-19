@@ -148,7 +148,10 @@ impl HolePunchTransport {
                                 let _ = self.socket.send_to(&pong, from);
                             }
                         }
-                    } else if size > 0 && self.pending.len() < MAX_PENDING {
+                    } else if size > 0
+                        && self.peers.contains_key(&from)
+                        && self.pending.len() < MAX_PENDING
+                    {
                         self.pending.push_back((from, data.to_vec()));
                     }
                 }
@@ -341,6 +344,29 @@ mod tests {
         assert!(a.connected(), "A punched through");
         assert!(b.connected(), "B punched through");
         drop(server);
+    }
+
+    #[test]
+    fn queued_payloads_only_come_from_configured_peers() {
+        let mut transport = HolePunchTransport::bind("127.0.0.1:0", &[]).expect("bind");
+        let local = transport.local_addr().expect("addr");
+        let stranger = UdpSocket::bind("127.0.0.1:0").expect("stranger");
+        stranger
+            .send_to(b"stranger payload", local)
+            .expect("send stranger");
+        assert!(
+            transport.recv().expect("recv stranger").is_none(),
+            "non-peer payload must be ignored"
+        );
+
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
+        let peer_addr = peer.local_addr().expect("peer addr");
+        transport.add_peer(peer_addr);
+        peer.send_to(b"peer payload", local).expect("send peer");
+        assert_eq!(
+            transport.recv().expect("recv peer"),
+            Some(b"peer payload".to_vec())
+        );
     }
 
     #[test]

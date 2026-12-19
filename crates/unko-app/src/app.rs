@@ -4534,7 +4534,8 @@ impl App {
         if let Some(player) = &mut self.player {
             let flush_error = player.flush_persistent().err();
             let checkpoint_error = player.shutdown_preflushed().err();
-            let recovered = checkpoint_error.is_some() && player.save_state_new_slot();
+            let (recovered, backup_message) =
+                recover_exit_checkpoint(player, checkpoint_error.as_deref());
             player.finish_shutdown();
             let messages = exit_shutdown_messages(
                 flush_error.as_deref(),
@@ -4545,6 +4546,9 @@ impl App {
                 eprintln!("{message}");
             }
             if let Some(message) = messages.checkpoint {
+                eprintln!("{message}");
+            }
+            if let Some(message) = backup_message {
                 eprintln!("{message}");
             }
         }
@@ -6779,6 +6783,25 @@ fn slot_action_clears_stop_failed(action: SlotAction) -> bool {
     )
 }
 
+/// Recovers an exit checkpoint after the active-slot save failed: first try
+/// an empty slot, then the exit-only legacy-active-slot backup fallback.
+/// Returns whether the checkpoint was persisted and any backup notice to log.
+fn recover_exit_checkpoint(
+    player: &mut Player,
+    checkpoint_error: Option<&str>,
+) -> (bool, Option<String>) {
+    if checkpoint_error.is_none() {
+        return (false, None);
+    }
+    if player.save_state_new_slot() {
+        return (true, None);
+    }
+    if player.save_exit_checkpoint_evicting_legacy_active_slot() {
+        return (true, Some(player.message.clone()));
+    }
+    (false, None)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ExitShutdownMessages {
     persistent: Option<String>,
@@ -6949,6 +6972,78 @@ mod tests {
         assert!(slot_action_clears_stop_failed(SlotAction::ClearAll));
         assert!(!slot_action_clears_stop_failed(SlotAction::Save));
         assert!(!slot_action_clears_stop_failed(SlotAction::Load));
+    }
+
+    fn exit_test_player(name: &str) -> (PathBuf, Player) {
+        let dir = std::env::temp_dir().join(format!("unko-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("exit.nes");
+        let prg = 16 * 1024;
+        let mut rom = vec![0u8; 16 + prg + 8 * 1024];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 1;
+        rom[5] = 1;
+        rom[16..21].copy_from_slice(&[0xA9, 0x10, 0x85, 0x00, 0x4C]);
+        rom[21..23].copy_from_slice(&[0x05, 0x80]);
+        let vector = 16 + prg - 4;
+        rom[vector] = 0x00;
+        rom[vector + 1] = 0x80;
+        std::fs::write(&path, &rom).expect("write rom");
+        let entry = crate::library::probe_path(&path)
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            ..Settings::default()
+        };
+        let mut player =
+            Player::start_with(&entry, &settings, GameProperties::default()).expect("start");
+        std::fs::create_dir_all(&player.save_dir).expect("save dir");
+        player.slot = 0;
+        (dir, player)
+    }
+
+    #[test]
+    fn recover_exit_checkpoint_backs_up_legacy_active_slot_when_all_slots_occupied() {
+        let (dir, mut player) = exit_test_player("recover-legacy");
+        let state0 = player.state_path(0);
+        let meta0 = state0.with_extension("meta");
+        let legacy = b"UNKOST24legacy payload".to_vec();
+        std::fs::write(&state0, &legacy).expect("legacy state");
+        std::fs::write(player.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        std::fs::write(&meta0, b"legacy meta").expect("legacy meta");
+        for slot in 1..crate::slots::SLOT_COUNT {
+            std::fs::write(player.state_path(slot), format!("occupied-{slot}")).expect("fill slot");
+        }
+        let others_before: Vec<Vec<u8>> = (1..crate::slots::SLOT_COUNT)
+            .map(|slot| std::fs::read(player.state_path(slot)).expect("other slot"))
+            .collect();
+
+        let (recovered, backup_message) = recover_exit_checkpoint(
+            &mut player,
+            Some("slot 0 holds an older-format state; state not auto-saved"),
+        );
+        assert!(recovered, "legacy exit fallback must save a checkpoint");
+        assert!(std::fs::read(&state0)
+            .expect("checkpoint")
+            .starts_with(b"UNKOST25"));
+        let mut backup_os = state0.clone().into_os_string();
+        backup_os.push(".legacy");
+        let backup_state = PathBuf::from(backup_os);
+        assert_eq!(std::fs::read(&backup_state).expect("state backup"), legacy);
+        let message = backup_message.expect("backup location message");
+        assert!(
+            message.contains(&backup_state.display().to_string()),
+            "message: {message}"
+        );
+        let others_after: Vec<Vec<u8>> = (1..crate::slots::SLOT_COUNT)
+            .map(|slot| std::fs::read(player.state_path(slot)).expect("other slot"))
+            .collect();
+        assert_eq!(others_before, others_after);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

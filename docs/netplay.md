@@ -83,7 +83,7 @@ open indefinitely.
 | GGRS UDP socket | Direct UDP to one peer per player (LAN or forwarded port) |
 | `HolePunchTransport` + adapter | Hole-punched direct UDP; exchange `PUNCH`/`PONG` and start only after bidirectional traffic |
 | `RelayTransport` + adapter | Password-protected relay room (`unko-relay`), member ids = player slots |
-| `UdpMesh` | Legacy direct/mesh transport used by the legacy engine and tests; receives only datagrams from configured peer addresses |
+| `UdpMesh` | Legacy direct/mesh transport used by the legacy engine and tests |
 | UPnP-IGD | Ask the router to open the UDP port with a 1-hour lease and report the public endpoint; the mapping is deleted when the session stops or the app exits (best-effort, so the lease expires if the router ignores the delete) |
 | STUN (RFC 5389) | Discover the external IP when UPnP is unavailable |
 | Manual endpoint | User-supplied public `ip:port` |
@@ -151,9 +151,10 @@ netplay_harness --role join --transport relay --relay 192.168.12.252:7900 \
 Start both sides within about a second. A two-phase `SYNC`/`READY` handshake
 then aligns the frame loops; frames that arrive during the handshake are
 stored for their frame numbers. The legacy `SYNC` message carries the core's
-save-state format magic (e.g. `UNKOST25`), and the harness rejects the old
-fixed `UNKOHARN` sync or a peer with a different magic before play or
-in-session repair begins.
+save-state format magic (e.g. `UNKOST25`). Stray legacy, malformed or
+incompatible sync packets do not abort the handshake, but if no matching
+format arrives before the deadline the handshake fails with the remembered
+compatibility error before play or in-session repair begins.
 
 `--inject-desync N` deliberately applies a different local input on the join
 side at frame `N` (the wire input stays correct) to prove detection. After a
