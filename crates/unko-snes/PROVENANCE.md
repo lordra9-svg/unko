@@ -81,6 +81,22 @@ material used to implement it. No GPL emulator source is translated or copied.
 - ISC-licensed ares `ares/sfc/cpu/io.cpp`, `timing.cpp` (`joypadEdge`) and
   `controller/gamepad/gamepad.cpp` for the serial button order, auto-poll
   packing and multiply/divide counters.
+- ISC-licensed ares `ares/sfc/controller/controller.cpp` and `port.cpp` for
+  the per-port device latch/data contract and the port 1/2 iobit bits in
+  `$4201`.
+- ISC-licensed ares `ares/sfc/controller/super-multitap/super-multitap.cpp`
+  for the four internal pad pair mapping, iobit-selected pair and `0b10`
+  detection signature.
+- ISC-licensed ares `ares/sfc/controller/mouse/mouse.cpp` for the 32-bit
+  report layout, latch-edge reload, sensitivity cycling, sign-magnitude
+  direction/magnitude fields and 1x/1.5x/2x scaling with 7-bit clamp.
+- ISC-licensed ares `ares/sfc/controller/super-scope/super-scope.cpp` for the
+  eight report bits and edge rules (turbo toggle, edge/level trigger, level
+  cursor, edge pause), offscreen test and raster-crossing target formula
+  `cy * 1364 + (cx + 24) * 4`. The `system.rs` peripheral slice polls the
+  beam and latches PPU counters through the WRIO bit-7 falling-edge path.
+- The device protocols were reimplemented in Rust from the observed register
+  contract; no ares code is linked or copied.
 - The joypad bit layout is re-exported as `io::button` so hosts never guess it.
 
 ## `src/dsp.rs`

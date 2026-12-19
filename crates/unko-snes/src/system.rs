@@ -29,7 +29,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 20;
+pub const SAVE_STATE_VERSION: u32 = 21;
 
 /// A complete `unko-snes` snapshot.
 ///
@@ -1027,6 +1027,89 @@ impl Snes {
         self.io.joypad(port)
     }
 
+    /// Select the device attached to physical controller port `port` (`0` or
+    /// `1`). The default is [`crate::PortDevice::Gamepad`].
+    ///
+    /// Changing the device resets that port's serial runtime state while
+    /// keeping host-held inputs. Attach devices before resetting the machine
+    /// for deterministic power-on behaviour.
+    pub fn set_port_device(&mut self, port: usize, device: crate::PortDevice) {
+        self.io.set_port_device(port, device);
+    }
+
+    /// Device attached to physical controller port `port`.
+    pub fn port_device(&self, port: usize) -> crate::PortDevice {
+        self.io.port_device(port)
+    }
+
+    /// Sets one of a Super Multitap's four internal gamepads.
+    ///
+    /// `port` is the physical port holding the multitap and `slot` is
+    /// `0..=3`. Slots 0/1 appear when the port's iobit is high (power-on
+    /// default); slots 2/3 when it is low.
+    pub fn set_multitap_joypad(&mut self, port: usize, slot: usize, state: u16) {
+        self.io.set_multitap_joypad(port, slot, state);
+    }
+
+    /// Buttons currently set for one of a Super Multitap's internal pads.
+    pub fn multitap_joypad(&self, port: usize, slot: usize) -> u16 {
+        self.io.multitap_joypad(port, slot)
+    }
+
+    /// Adds SNES Mouse motion and buttons since the previous latch.
+    ///
+    /// `dx` is positive right and `dy` positive down. Motion accumulates
+    /// until the mouse's latch edge; the report uses sign-magnitude fields
+    /// scaled by the current sensitivity.
+    pub fn set_mouse(&mut self, port: usize, dx: i32, dy: i32, left: bool, right: bool) {
+        self.io.set_mouse(port, dx, dy, left, right);
+    }
+
+    /// Selects the SNES Mouse sensitivity directly.
+    pub fn set_mouse_sensitivity(&mut self, port: usize, sensitivity: crate::MouseSensitivity) {
+        self.io.set_mouse_sensitivity(port, sensitivity);
+    }
+
+    /// Current SNES Mouse sensitivity for a port.
+    pub fn mouse_sensitivity(&self, port: usize) -> crate::MouseSensitivity {
+        self.io.mouse_sensitivity(port)
+    }
+
+    /// Replaces all Super Scope input fields (position and buttons).
+    pub fn set_super_scope(&mut self, port: usize, input: crate::SuperScopeInput) {
+        self.io.set_super_scope(port, input);
+    }
+
+    /// Current Super Scope input fields.
+    pub fn super_scope(&self, port: usize) -> crate::SuperScopeInput {
+        self.io.super_scope(port)
+    }
+
+    /// Sets the Super Scope crosshair in screen pixels.
+    pub fn set_super_scope_position(&mut self, port: usize, x: i16, y: i16) {
+        self.io.set_super_scope_position(port, x, y);
+    }
+
+    /// Sets the Super Scope trigger.
+    pub fn set_super_scope_trigger(&mut self, port: usize, pressed: bool) {
+        self.io.set_super_scope_trigger(port, pressed);
+    }
+
+    /// Sets the Super Scope cursor button.
+    pub fn set_super_scope_cursor(&mut self, port: usize, pressed: bool) {
+        self.io.set_super_scope_cursor(port, pressed);
+    }
+
+    /// Sets the Super Scope pause button.
+    pub fn set_super_scope_pause(&mut self, port: usize, pressed: bool) {
+        self.io.set_super_scope_pause(port, pressed);
+    }
+
+    /// Sets the Super Scope turbo switch.
+    pub fn set_super_scope_turbo(&mut self, port: usize, pressed: bool) {
+        self.io.set_super_scope_turbo(port, pressed);
+    }
+
     /// Whether NMI is enabled by the last `$4200` write (debug).
     pub const fn nmi_enabled(&self) -> bool {
         self.nmi_enable
@@ -1187,6 +1270,7 @@ impl Snes {
         self.dma_apu_direct = false;
         self.dma_apu_parked = false;
         self.io.reset();
+        self.io.set_vdisp(self.ppu.vdisp());
         self.apu_credit = 0;
         self.ppu_credit = 0;
         self.nmi_enable = false;
@@ -2732,6 +2816,8 @@ impl Snes {
                     counter_line_before + 1
                 };
         }
+        // The Super Scope offscreen test follows the active display height.
+        self.io.set_vdisp(self.ppu.vdisp());
         // One PPU dot is four master clocks in both regions; the PAL frame is
         // longer because it has 312 lines (and one 342-dot line), not because
         // the line clock differs.
@@ -2981,6 +3067,15 @@ impl Snes {
             }
         }
         self.io.step_math(clocks);
+        // ares runs the Super Scope thread at the S-CPU rate: when the raster
+        // crosses the crosshair it strobes port 2's iobit to latch the PPU
+        // counters. Poll at the end of this slice with the updated position.
+        let scope_hit = self
+            .io
+            .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter);
+        if scope_hit {
+            self.ppu.latch_counters();
+        }
         let dot_now = self.ppu.dot();
         let line_now = self.ppu.line();
         let delayed_line = if dot_now <= 1 {
@@ -4001,6 +4096,7 @@ impl CpuBus for SnesBus<'_> {
                 if offset == 0x4016 || offset == 0x4017 {
                     // Only the driven low bits are replaced; the rest is
                     // open bus (`$4016` bits 2-7, `$4017` bits 5-7).
+                    self.io.set_vdisp(self.ppu.vdisp());
                     let value = self.io.read(offset as u16).unwrap_or(0);
                     let mask = if offset == 0x4016 { 0x03 } else { 0x1F };
                     return (mdr & !mask) | (value & mask);
@@ -4289,6 +4385,7 @@ impl CpuBus for SnesBus<'_> {
                         }
                     }
                     self.ppu.write(offset as u16, value);
+                    self.io.set_vdisp(self.ppu.vdisp());
                 } else if (0x2140..=0x2143).contains(&offset) {
                     self.apu.cpu_write(offset - 0x2140, value);
                 } else if (0x2180..=0x2183).contains(&offset) {
@@ -5449,6 +5546,108 @@ mod tests {
         let pad2 = system.read(0x00_4017, 0);
         assert_eq!(pad2 & 0x02, 0x00, "$4017.d1 is port 2 data2");
         assert_eq!(pad2 & 0x1C, 0x1C, "$4017.d2-d4 are tied to ground");
+    }
+
+    #[test]
+    fn controller_devices_survive_reset_and_use_serial_reports() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.reset();
+        system.set_port_device(0, crate::PortDevice::SuperMultitap);
+        system.set_multitap_joypad(0, 2, crate::io::button::A);
+        system.set_port_device(1, crate::PortDevice::Mouse);
+        system.set_mouse_sensitivity(1, crate::MouseSensitivity::Normal);
+        system.set_mouse(1, 8, 0, true, false);
+        system.reset();
+        assert_eq!(system.port_device(0), crate::PortDevice::SuperMultitap);
+        assert_eq!(system.port_device(1), crate::PortDevice::Mouse);
+        assert_eq!(system.multitap_joypad(0, 2), crate::io::button::A);
+        assert_eq!(system.mouse_sensitivity(1), crate::MouseSensitivity::Normal);
+
+        system.write(0x00_4016, 1);
+        system.write(0x00_4016, 0);
+        let mut report = 0u32;
+        for _ in 0..32 {
+            report = (report << 1) | u32::from(system.read(0x00_4017, 0) & 1);
+        }
+        assert_eq!(report, 0x0051_000C, "normal speed, left, +x 12");
+    }
+
+    #[test]
+    fn save_state_round_trips_controller_devices() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.reset();
+        system.set_port_device(0, crate::PortDevice::SuperMultitap);
+        for (slot, bits) in [
+            crate::io::button::B,
+            crate::io::button::Y,
+            crate::io::button::A,
+            crate::io::button::X,
+        ]
+        .iter()
+        .enumerate()
+        {
+            system.set_multitap_joypad(0, slot, *bits);
+        }
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.set_super_scope_position(1, 40, 50);
+        system.set_super_scope_trigger(1, true);
+        system.set_super_scope_cursor(1, true);
+        system.run_cycles(20_000, 200_000);
+
+        let saved = system.save_state();
+        let snapshot = system.snapshot();
+        let mut restored = Snes::new(cartridge(&code));
+        restored.reset();
+        restored.load_state(&saved).expect("load state");
+        assert_eq!(restored.snapshot(), snapshot);
+        assert_eq!(restored.port_device(0), crate::PortDevice::SuperMultitap);
+        assert_eq!(restored.multitap_joypad(0, 3), crate::io::button::X);
+        assert_eq!(restored.port_device(1), crate::PortDevice::SuperScope);
+        assert_eq!(restored.super_scope(1).x, 40);
+        assert!(restored.super_scope(1).trigger);
+
+        system.run_cycles(20_000, 200_000);
+        restored.run_cycles(20_000, 200_000);
+        assert_eq!(restored.snapshot(), system.snapshot());
+    }
+
+    #[test]
+    fn super_scope_beam_crossing_latches_ppu_counters() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut hit = Snes::new(cartridge(&code));
+        hit.set_port_device(1, crate::PortDevice::SuperScope);
+        hit.set_super_scope_position(1, 10, 5);
+        hit.reset();
+        // Target: line 5, hcounter (10 + 24) * 4 = 136.
+        hit.ppu.set_test_position(5, 33);
+        hit.ppu_hcounter_line = 5;
+        hit.ppu_hcounter = 132;
+        hit.ppu_credit = 0;
+        hit.advance_peripherals(2);
+        assert_eq!(hit.ppu.read(0x213F, 0) & 0x40, 0, "not crossed yet");
+        hit.advance_peripherals(2);
+        let latched_h =
+            u16::from(hit.ppu.read(0x213C, 0)) | (u16::from(hit.ppu.read(0x213C, 0) & 1) << 8);
+        let latched_v =
+            u16::from(hit.ppu.read(0x213D, 0)) | (u16::from(hit.ppu.read(0x213D, 0) & 1) << 8);
+        assert_eq!(latched_h, 34, "beam at dot 34 when crossing dot 34");
+        assert_eq!(latched_v, 5);
+        assert_eq!(hit.ppu.read(0x213F, 0) & 0x40, 0x40);
+
+        let mut miss = Snes::new(cartridge(&code));
+        miss.set_port_device(1, crate::PortDevice::SuperScope);
+        miss.set_super_scope_position(1, 100, 50);
+        miss.reset();
+        // The scope is aimed at x=100 (target hcounter 496); sample a
+        // different beam position and ensure no counter latch happens.
+        miss.ppu.set_test_position(50, 124);
+        miss.ppu_hcounter_line = 50;
+        miss.ppu_hcounter = 250;
+        miss.ppu_credit = 0;
+        miss.advance_peripherals(16);
+        assert_eq!(miss.ppu.read(0x213F, 0) & 0x40, 0);
     }
 
     #[test]

@@ -103,9 +103,101 @@ Controller state uses the `$4218-$421F` auto-poll bit order
 | 11 | Up | 9 | Left |
 | 10 | Down | 8 | Right |
 
-Use `set_joypad(port, bits)` / `joypad(port)` for ports 0 and 1. The core also
-models the auto-poll hardware and the `$4016` serial ports; peripherals beyond
-standard pads (mouse, multitap, Super Scope) are not emulated.
+Physical ports 0 and 1 are Controller Port 1 (`$4016`) and Controller Port 2
+(`$4017`). Use `set_joypad(port, bits)` / `joypad(port)` for standard pads;
+this is also the path the generic `unko_core::Core::set_input` adapter uses.
+
+Select a port device with `set_port_device(port, device)` and query it with
+`port_device(port)`. `PortDevice` is `Gamepad` (the default),
+`SuperMultitap`, `Mouse` or `SuperScope`. Changing the device resets that
+port's serial runtime state while keeping host-held inputs. The `Snes` methods
+forward to the same API on `CpuIo` for standalone core users.
+
+### Super Multitap
+
+Attach `PortDevice::SuperMultitap` to either physical port. The multitap
+occupies that port and provides four internal standard gamepads through
+`set_multitap_joypad(port, slot, bits)` (`slot` 0..=3). While the latch is
+high the port reports the multitap detection signature `0b10` (data1 low,
+data2 high). Which pair is visible depends on the port's iobit:
+
+- iobit high (WRIO bit 6 for port 1, bit 7 for port 2; the `$4201` power-on
+  value is `$FF`, so it starts high) selects slots 0 and 1 on data1/data2;
+- iobit low selects slots 2 and 3.
+
+Serial reads clock both visible internal pads at once. During auto-poll the
+selected pair feeds `JOY1`/`JOY3` when the multitap is on port 1, or
+`JOY2`/`JOY4` when it is on port 2.
+
+### SNES Mouse
+
+Attach `PortDevice::Mouse`. `set_mouse(port, dx, dy, left, right)` adds signed
+motion since the previous latch (`dx` positive right, `dy` positive down)
+and sets the two buttons. Motion accumulates until a latch edge consumes it.
+`set_mouse_sensitivity(port, sensitivity)` selects `MouseSensitivity::Slow`
+(1x), `Normal` (1.5x) or `Fast` (2x); the mouse powers on at `Slow`, and
+reading the port while the latch is high cycles Slow -> Normal -> Fast -> Slow
+while returning 0 on both data lines.
+
+Each serial report is 32 bits, MSB first:
+
+| Bits | Field |
+|---:|---|
+| 0-7 | zero |
+| 8 | right button |
+| 9 | left button |
+| 10-11 | sensitivity (0 slow, 1 normal, 2 fast) |
+| 12-14 | zero |
+| 15 | 1 (signature) |
+| 16 + 17-23 | Y direction (0 down, 1 up) + 7-bit magnitude |
+| 24 + 25-31 | X direction (0 right, 1 left) + 7-bit magnitude |
+
+Magnitudes are clamped to 127 after sensitivity scaling, and zero displacement
+reports direction 0. After the 32nd bit the data line stays high. Auto-poll
+only reads the first 16 bits (buttons, sensitivity and signature); movement
+requires serial reads after a latch. The mouse only drives data1, so data2 is
+low.
+
+### Super Scope
+
+Attach `PortDevice::SuperScope` and set its crosshair and buttons with
+`set_super_scope(port, SuperScopeInput)`, or individually with
+`set_super_scope_position(port, x, y)`, `set_super_scope_trigger`,
+`set_super_scope_cursor`, `set_super_scope_pause` and
+`set_super_scope_turbo`. The default position is the centre of the
+non-overscan screen (128, 120); coordinates are screen pixels with X right and
+Y down, clamped to -16..=272 by -16..=256.
+
+The serial report shifts out eight meaningful bits followed by ones:
+
+| Bit | Field |
+|---:|---|
+| 0 | trigger value AND NOT offscreen |
+| 1 | cursor (level sensitive) |
+| 2 | turbo switch state (toggles on each rising edge) |
+| 3 | pause edge (one report per press) |
+| 4-5 | 0 |
+| 6 | offscreen (`x < 0 || x >= 256 || y < 0 || y >= vdisp`) |
+| 7 | 0 (noise bit) |
+
+The trigger is edge sensitive unless turbo is active, in which case it is
+level sensitive. Auto-poll receives the eight bits followed by eight ones,
+filling `JOY1`/`JOY3` or `JOY2`/`JOY4` according to the physical port.
+
+The light sensor is modelled from the PPU raster counters while the machine
+steps. On Controller Port 2 (index 1; WRIO bit 7), the beam crossing the
+crosshair at `line * 1364 + (x + 24) * 4` strobes iobit and latches the PPU
+counters when WRIO bit 7 was high, exactly as the `$4201` falling edge does
+for hardware light guns. As in ares, the model reads the raster counters
+regardless of forced blank, and the overscan `SETINI` bit changes the
+offscreen cutoff through `vdisp` (225 or 240 lines). A Super Scope on port 1
+does not latch the PPU counters; there only its serial report and iobit state
+are provided.
+
+All three peripheral protocols are implemented as synthetic, unit-tested
+device models from public documentation and ares behaviour. No game ROM or
+hardware capture has been used to validate them, so they remain outside the
+pixel-gate accuracy claims.
 
 ## Audio and media
 
@@ -118,7 +210,11 @@ standard pads (mouse, multitap, Super Scope) are not emulated.
 
 - `save_state() -> Vec<u8>` writes the versioned `SNES` format
   (`SAVE_STATE_MAGIC`, `SAVE_STATE_VERSION`). The layout is not a stable
-  cross-version file format.
+  cross-version file format. Save states include each controller port's
+  attached device, host inputs and mutable peripheral state (multitap pair
+  selectors, mouse report/latch state and Super Scope edge/latch/beam state);
+  reset preserves attached devices and host-held inputs while clearing their
+  serial runtime state.
 - `load_state(&bytes)` validates the magic/version, WRAM/SRAM sizes and nested
   memory lengths. It rejects blobs larger than 64 MiB and decodes `bincode`
   with fixint encoding and a 64 MiB limit, so a malformed length cannot

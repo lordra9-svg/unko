@@ -57,7 +57,7 @@ pub use dma::{Dma, DmaBus, DmaChannel, DmaTransfer};
 pub use dsp::Dsp;
 pub use epsonrtc::EpsonRtc;
 pub use gsu::Gsu;
-pub use io::CpuIo;
+pub use io::{button, CpuIo, MouseSensitivity, PortDevice, SuperScopeInput};
 pub use msu1::{Msu1, Msu1Sample, MSU1_SAMPLE_RATE};
 pub use necdsp::{DspError, DspFlags, DspRegisters, DspWindow, NecDsp};
 pub use obc1::Obc1;
