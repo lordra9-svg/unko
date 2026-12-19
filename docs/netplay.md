@@ -150,11 +150,7 @@ netplay_harness --role join --transport relay --relay 192.168.12.252:7900 \
 
 Start both sides within about a second. A two-phase `SYNC`/`READY` handshake
 then aligns the frame loops; frames that arrive during the handshake are
-stored for their frame numbers. The legacy `SYNC` message carries the core's
-save-state format magic (e.g. `UNKOST25`). Stray legacy, malformed or
-incompatible sync packets do not abort the handshake, but if no matching
-format arrives before the deadline the handshake fails with the remembered
-compatibility error before play or in-session repair begins.
+stored for their frame numbers.
 
 `--inject-desync N` deliberately applies a different local input on the join
 side at frame `N` (the wire input stays correct) to prove detection. After a

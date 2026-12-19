@@ -809,6 +809,12 @@ pub trait Mapper: fmt::Debug + MapperState {
         true
     }
 
+    /// Re-applies header-derived mapper configuration after a state load.
+    ///
+    /// Fields skipped from serialized state (for layout compatibility) are
+    /// restored from the loaded ROM header here.
+    fn restore_header(&mut self, _header: &Header) {}
+
     /// Tells the mapper the CPU cycle about to perform a bus write.
     ///
     /// Only the MMC1 needs it: a serial write on the cycle immediately after
@@ -1701,6 +1707,7 @@ impl Cartridge {
             .filter(|end| *end <= data.len())
             .ok_or("truncated mapper state")?;
         self.mapper.load_state(&data[4..end])?;
+        self.mapper.restore_header(&self.header);
         Ok(())
     }
 
@@ -30805,6 +30812,7 @@ pub struct Coolboy {
     chr: Vec<u8>,
     prg_ram: Vec<u8>,
     base: u16,
+    #[serde(skip)]
     submapper: u8,
     select: u8,
     bank_data: [u8; 8],
@@ -31133,6 +31141,10 @@ impl Mapper for Coolboy {
 
     fn chr_ram_writable(&self) -> bool {
         !self.chr_write_protected()
+    }
+
+    fn restore_header(&mut self, header: &Header) {
+        self.submapper = header.submapper;
     }
 
     fn chr_mapping_write(&self, address: u16) -> bool {
@@ -40058,6 +40070,55 @@ pub(crate) mod tests {
         cart.cpu_write(0x6000, 0x00);
         cart.ppu_write(0x0123, 0x3C);
         assert_eq!(cart.ppu_read(0x0123), 0x3C);
+    }
+
+    #[test]
+    fn coolboy_mapper_state_skips_submapper_and_restores_it_from_header() {
+        // 3 MiB PRG (384 x 8 KiB banks) so the phantom A23 offset used by
+        // non-submapper-8 decoding lands on a distinguishable bank byte.
+        let mut rom = synth_banked(268, 3 * 1024, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 256 KiB CHR-RAM
+        for bank in 0..(3 * 1024 * 1024) / 0x2000 {
+            let value = (bank as u8) ^ ((bank >> 8) as u8);
+            let start = 16 + bank * 0x2000;
+            rom[start..start + 0x2000].fill(value);
+        }
+        let mut source = Cartridge::from_ines(&rom).expect("source");
+        source.cpu_write(0x6000, 0x51);
+        assert_eq!(source.cpu_read(0x8000), 16);
+        assert!(!source.chr_ram_writable());
+        let mut state = Vec::new();
+        source.save_state(&mut state).expect("save mapper state");
+
+        // Header submapper does not enter the serialized mapper layout.
+        let mut plain_rom = rom.clone();
+        plain_rom[8] = 0x01; // mapper 268, submapper 0
+        let mut plain = Cartridge::from_ines(&plain_rom).expect("plain");
+        plain.cpu_write(0x6000, 0x51);
+        let mut plain_state = Vec::new();
+        plain
+            .save_state(&mut plain_state)
+            .expect("save plain state");
+        assert_eq!(
+            state, plain_state,
+            "submapper must not be serialized into the mapper state"
+        );
+
+        let mut restored = Cartridge::from_ines(&rom).expect("restored");
+        restored.load_state(&state).expect("load mapper state");
+        assert!(
+            !restored.chr_ram_writable(),
+            "submapper 8 protection must come from the header after load"
+        );
+        assert_eq!(
+            restored.cpu_read(0x8000),
+            16,
+            "mapping must use the restored submapper 8 outer bits"
+        );
+        let before = restored.ppu_read(0x0123);
+        restored.ppu_write(0x0123, before.wrapping_add(1));
+        assert_eq!(restored.ppu_read(0x0123), before);
     }
 
     #[test]

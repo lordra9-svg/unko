@@ -2126,7 +2126,7 @@ impl System {
     #[cfg(feature = "save-states")]
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"UNKOST25");
+        out.extend_from_slice(b"UNKOST24");
         out.extend_from_slice(&self.cart.fingerprint().to_le_bytes());
         let mut cart_state = Vec::new();
         self.cart.save_state(&mut cart_state)?;
@@ -2180,7 +2180,7 @@ impl System {
         if data.len() > MAX_STATE_BYTES {
             return Err("save state is larger than the 64 MiB limit".into());
         }
-        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST25" {
+        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST24" {
             return Err("not an Unko state (bad magic/version)".into());
         }
         let fingerprint = u64::from_le_bytes(
@@ -5297,6 +5297,44 @@ mod tests {
         assert_eq!(read_chr(&mut system, 0x0000), 0x3C);
     }
 
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn save_state_restores_coolboy_chr_ram_protection_from_cartridge() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 64 << 12 = 256 KiB CHR-RAM
+        let write_chr = |system: &mut System, address: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (address >> 8) as u8);
+            CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let mut source = System::from_ines(&rom).expect("load");
+        source.ppu.end_warmup();
+        source.sync_cartridge();
+        write_chr(&mut source, 0x0000, 0xA5);
+        CpuBus::write(&mut source, 0x6000, 0x10); // write-protect CHR-RAM
+        assert!(!source.ppu.chr_ram_writable);
+        let saved = source.save_state().expect("save");
+
+        let mut restored = System::from_ines(&rom).expect("load");
+        restored.ppu.end_warmup();
+        restored.sync_cartridge();
+        assert!(restored.ppu.chr_ram_writable);
+        restored.load_state(&saved).expect("restore");
+        assert!(
+            !restored.ppu.chr_ram_writable,
+            "load must derive PPU CHR-RAM protection from the restored cartridge"
+        );
+        assert!(!restored.cart.chr_ram_writable());
+        write_chr(&mut restored, 0x0000, 0x5A);
+        assert_eq!(
+            restored.ppu.debug_chr_byte(0x0000),
+            0xA5,
+            "protected $2007 write must be discarded after state load"
+        );
+    }
+
     #[cfg(feature = "debug")]
     fn coolboy_submapper8_system() -> System {
         let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
@@ -5921,21 +5959,21 @@ mod tests {
     fn state_magic_is_current() {
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let state = system.save_state().expect("state");
-        assert_eq!(&state[..8], b"UNKOST25");
+        assert_eq!(&state[..8], b"UNKOST24");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         restored.load_state(&state).expect("restore");
     }
 
     #[cfg(feature = "save-states")]
     #[test]
-    fn load_state_rejects_the_previous_unkost24_magic() {
+    fn load_state_rejects_an_older_unkost23_magic() {
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let mut state = system.save_state().expect("state");
-        state[..8].copy_from_slice(b"UNKOST24");
+        state[..8].copy_from_slice(b"UNKOST23");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         let err = restored
             .load_state(&state)
-            .expect_err("UNKOST24 state must be rejected by load_state");
+            .expect_err("UNKOST23 state must be rejected by load_state");
         assert!(err.contains("bad magic/version"), "err: {err}");
     }
 
