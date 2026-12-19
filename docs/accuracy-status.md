@@ -340,9 +340,14 @@ transfer index to the B-bus address instead of the 2-bit position within the
 4-byte group, so a long transfer to $2116 drifted through $211A-$2133 and
 spuriously wrote SETINI (turning hires and interlace on). With the B offset
 masked, 16 of the 19 affected rows measure: 15 at 100.000, Nintama Rantarou 2 at
-96.429 and SD Hiryuu no Ken at 98.439. Three remain geometry-unsupported (Smash
-Tennis Europe and Beta, Super Family Tennis), where the engines still present
-different video modes at the final frame. The other unscored classes are
+96.429 and SD Hiryuu no Ken at 98.439. The remaining three (Smash Tennis Europe
+and Beta, Super Family Tennis) were geometry-unsupported because unko returned
+$FFFF on the standard-pad JOY3/JOY4 auto-poll lines ($421C-$421F) while ares,
+MesenCE, Mednafen and the hardware documentation give $0000 with no multitap;
+the 2026-12-19 auto-poll fix (standard-pad data2 reads low) scores all three at
+100.000 video in a focused re-measure (Smash Tennis audio 98.7152, Super Family
+Tennis audio 100.000) and the full corrected refresh will update their ledger
+rows. The other unscored classes are
 unchanged: 15 unloadable or non-game images (8 KiB dumps, the headerless
 Satellaview program and the enhancement-chip images) and one oracle capture that
 dies (Aladdin 2000). The ledger has no error rows.

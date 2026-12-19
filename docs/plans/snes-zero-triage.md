@@ -3565,6 +3565,69 @@ unscored. The measurement that would settle it is a hardware or third-core
 capture of $421C-$421F with no multitap attached; until one exists the ledger
 keeps the finding rather than inventing a score.
 
+(Superseded 2026-12-19: public hardware documentation and a third-core probe
+show the no-multitap value is $0000; see the resolution section below.)
+
+### Resolution of the three geometry-unsupported rows (2026-12-19)
+
+The JOY3/JOY4 ($421C-$421F) question is settled: with a standard controller and
+no multitap attached, the hardware value is $0000, not $FFFF.
+
+Public hardware documentation:
+
+- fullsnes lists JOY3L..JOY4H ($421C-$421F) with reset/default value 00h, and
+  its MP5 detection notes that with no MP5 connected the $4016+n D1 reads are
+  "typically 00h (since most controllers don't use [4017h].Bit1...)".
+- SNESdev Wiki Controller connector gives the standard controller wiring with
+  D1 unconnected; the Super Famicom Development Wiki Controllers page states
+  that a pin the attached device does not connect reads zeros from Data1 and
+  Data2. Only a multitap drives D1 high while the latch is active for its
+  detection signature.
+
+A temporary synthetic LoROM probe (not committed) displayed $4218-$421F as
+eight tile rows of 2-bit pixels in CGRAM colors 0-3. Constant-row and XOR
+self-test variants confirmed the row mapping and live rendering on all four
+engines before the sampled run (capture logs under
+/var/home/Lordra/.cache/opencode-work/snes-geometry-2026-12-19/). With default
+standard gamepads, no buttons held, 12 frames:
+
+| engine | JOY1 $4218 | JOY2 $421A | JOY3 $421C | JOY4 $421E |
+| --- | ---: | ---: | ---: | ---: |
+| ares | 0000 | 0000 | 0000 | 0000 |
+| MesenCE | 0000 | 0000 | 0000 | 0000 |
+| Mednafen snes | 0000 | 0000 | 0000 | 0000 |
+| unko before fix | 0000 | 0000 | FFFF | FFFF |
+| unko after fix | 0000 | 0000 | 0000 | 0000 |
+
+The three titles follow the same path on all three third cores: ares captures
+them in the interlaced canvas (564x576 PAL / 564x484 NTSC), Mesen enters
+512x478 at frame 33 (Smash Tennis Europe and Beta) and frame 40 (Super Family
+Tennis), and Mednafen's recording switches from a doubled 256-wide picture to
+native non-doubled 512-wide hi-res (512x478 PAL / 512x448 NTSC) when the
+visible picture starts. Only unko entered the extra $02:A3B0 configuration
+call (mode 1, SETINI=0) because $421E & 0x0F read $0F instead of $00.
+
+Fix: ControllerPort::auto_poll_gamepad no longer ORs bit 1 into a standard
+gamepad's auto-poll data2 line; it shifts out the button bit only, matching the
+already-low serial D1 line and the documented idle value. Multitap, Mouse and
+Super Scope data2 behavior is unchanged, and the save-state layout is
+unchanged. io::tests::standard_gamepad_second_data_lines_read_low is the
+fail-before regression test (auto_joy3/auto_joy4 read 0xFFFF before the fix).
+
+Focused verification after the fix:
+
+- unko-snes --lib: 318 passed.
+- Temporary-ledger ares re-measure (committed ledger not touched here):
+  Smash Tennis (Europe) video 100.000, audio 98.7152; Smash Tennis
+  (Europe) (Beta) video 100.000, audio 98.7152; Super Family Tennis (Japan)
+  video 100.000, audio 100.000 (120 frames, last-frame rule).
+- Kirby's Dream Land 3 (USA), named in the old comment, is identical before
+  and after at 120 and 300 frames.
+
+The three rows are therefore resolved as a core bug, not an oracle difference;
+the separate full SNES refresh will replace their geometry-unsupported ledger
+rows.
+
 ### Deae Tonosama Appare Ichiban (Japan): the 0.000 row, reproduced (2026-12-13)
 
 This is the worst scored row: video_pct 0.0, audio_pct 98.6, 120 frames, default last-frame

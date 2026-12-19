@@ -106,6 +106,10 @@ Controller state uses the `$4218-$421F` auto-poll bit order
 Physical ports 0 and 1 are Controller Port 1 (`$4016`) and Controller Port 2
 (`$4017`). Use `set_joypad(port, bits)` / `joypad(port)` for standard pads;
 this is also the path the generic `unko_core::Core::set_input` adapter uses.
+A standard `Gamepad` leaves the port D1/data2 line unconnected, so the console
+reads it low: with no multitap attached, `$421C-$421F` (JOY3/JOY4) and the
+serial `$4016/$4017` data2 bits are `$0000`/0. A `SuperMultitap` drives
+data2 instead, feeding JOY3 or JOY4 as described below.
 
 Select a port device with `set_port_device(port, device)` and query it with
 `port_device(port)`. `PortDevice` is `Gamepad` (the default),

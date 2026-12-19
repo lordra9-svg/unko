@@ -580,11 +580,11 @@ impl ControllerPort {
         if !cpu_latch {
             self.gamepad_auto_shift <<= 1;
         }
-        // ares returns 0 from a gamepad's second data line, but the existing
-        // core has always presented the absent second-pad lines on $421C/$421E
-        // as all ones (KDL3's multitap probe depends on the serial line being
-        // low, not on this auto-poll value). Keep that observable behaviour.
-        bit | 0x02
+        // A standard gamepad leaves the port D1/data2 line unconnected, so the
+        // console reads it low and JOY3/JOY4 ($421C-$421F) stay $0000 when no
+        // multitap is attached. Match the serial path above, which already
+        // returns 0 on data2 for a Gamepad.
+        bit
     }
 }
 
@@ -1149,22 +1149,24 @@ mod tests {
     }
 
     #[test]
-    fn default_gamepad_keeps_the_second_lines_unchanged() {
+    fn standard_gamepad_second_data_lines_read_low() {
         let mut io = CpuIo::new();
         io.set_joypad(0, button::B);
+        io.set_joypad(1, button::B | button::Y);
         finish_auto_poll(&mut io);
         assert_eq!(io.auto_poll_joy1(), button::B);
-        assert_eq!(io.auto_poll_joy2(), 0);
-        // The existing core presents the absent second-pad/third-pad lines as
-        // all ones, and the serial data2 lines low for standard pads.
-        assert_eq!(io.auto_poll_joy3(), 0xFFFF);
-        assert_eq!(io.auto_poll_joy4(), 0xFFFF);
-        let mut fresh = CpuIo::new();
-        fresh.set_joypad(0, button::B);
-        fresh.set_joypad(1, button::B);
-        strobe(&mut fresh);
-        assert_eq!(fresh.read(0x4016).unwrap() & 0x03, 0x01);
-        assert_eq!(fresh.read(0x4017).unwrap() & 0x1F, 0x1D);
+        assert_eq!(io.auto_poll_joy2(), button::B | button::Y);
+        // A standard gamepad leaves the D1/data2 line unconnected; the console
+        // reads it low. JOY3/JOY4 and the serial $4016/$4017 data2 bits are 0.
+        assert_eq!(io.auto_poll_joy3(), 0);
+        assert_eq!(io.auto_poll_joy4(), 0);
+        assert_eq!(io.read(0x421C).unwrap(), 0);
+        assert_eq!(io.read(0x421D).unwrap(), 0);
+        assert_eq!(io.read(0x421E).unwrap(), 0);
+        assert_eq!(io.read(0x421F).unwrap(), 0);
+        strobe(&mut io);
+        assert_eq!(io.read(0x4016).unwrap() & 0x03, 0x01);
+        assert_eq!(io.read(0x4017).unwrap() & 0x1F, 0x1D);
     }
 
     #[test]
