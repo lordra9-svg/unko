@@ -6128,9 +6128,9 @@ fix).
 
 Spot-checked existing mapper-268 captures are unchanged (byte-identical
 traces/idxseq): Metal Storm, Exploding Fist, Data East, 8 Eyes, Shadow of
-the Ninja LRG, Star Wars LRG and Rod Land 512/256 KiB. (ESB LRG is not a
-regression target on this branch because PR #36's s8 fix is not merged into
-this base.)
+the Ninja LRG, Star Wars LRG and Rod Land 512/256 KiB. (ESB LRG was not a
+regression target for this spot check because PR #36's s8 fix was not merged
+into the branch base at the time.)
 
 ares still cannot score mapper 268 (unsupported / uniform blank), so the
 title rows stay status `ok` with the geometry metric unchanged and the
