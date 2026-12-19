@@ -2640,12 +2640,18 @@ impl System {
     fn refresh_chr(&mut self) {
         if self.cart.chr_is_ram() {
             self.ppu.set_chr_ram_map(self.cart.chr_ram_map());
-            self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
+            self.sync_chr_ram_writable();
         } else {
             for address in 0..0x2000u16 {
                 self.ppu.chr[usize::from(address)] = self.cart.ppu_read(address);
             }
         }
+    }
+
+    /// Keeps the PPU's cached CHR-RAM write permission in step with the
+    /// cartridge, including direct `System::cart` register writes.
+    fn sync_chr_ram_writable(&mut self) {
+        self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
     }
 
     /// Pushes MMC2/MMC4 CHR latch registers to the PPU immediately.
@@ -2680,7 +2686,7 @@ impl System {
         } else {
             self.ppu.set_chr_ram_map(self.cart.chr_ram_map());
         }
-        self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
+        self.sync_chr_ram_writable();
         self.sync_mirroring();
         self.ppu
             .set_rom_nametable_banks(self.cart.rom_nametable_banks());
@@ -2758,12 +2764,13 @@ impl System {
                     if self.cart.chr_mapping_write(address) {
                         self.refresh_chr();
                     }
-                    self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
+                    self.sync_chr_ram_writable();
                     true
                 }
                 _ => false,
             },
             DebugSpace::Ppu => {
+                self.sync_chr_ram_writable();
                 let address = address & 0x3FFF;
                 if address < 0x2000 && (!self.cart.chr_is_ram() || !self.ppu.chr_ram_writable) {
                     return false;
@@ -3617,6 +3624,7 @@ impl CpuBus for System {
                 self.ram[usize::from(address) & 0x07FF] = value;
             }
             0x2000..=0x3FFF => {
+                self.sync_chr_ram_writable();
                 // OneBus boards expose bank registers in the `$2008-$3FFF`
                 // mirror range; the cartridge claims those addresses.
                 if address >= 0x2008 && self.cart.native_ppu_write(address, value) {
@@ -5377,7 +5385,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "debug")]
     fn coolboy_submapper8_system() -> System {
         let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
         rom[8] = 0x81; // mapper 268, submapper 8
@@ -5386,6 +5393,64 @@ mod tests {
         system.ppu.end_warmup();
         system.sync_cartridge();
         system
+    }
+
+    fn set_ppu_chr_address(system: &mut System, address: u16) {
+        CpuBus::write(system, 0x2006, (address >> 8) as u8);
+        CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+        system.ppu.step_dots(3);
+    }
+
+    #[test]
+    fn direct_cart_protection_clear_applies_to_immediate_2007_write() {
+        let mut system = coolboy_submapper8_system();
+        CpuBus::write(&mut system, 0x6000, 0x10);
+        assert!(
+            !system.ppu.chr_ram_writable,
+            "normal write protects CHR-RAM"
+        );
+        set_ppu_chr_address(&mut system, 0x0123);
+        assert_eq!(system.ppu.chr[0x0123], 0xFF);
+
+        system.cart.cpu_write(0x6000, 0x00);
+        assert!(system.cart.chr_ram_writable());
+        CpuBus::write(&mut system, 0x2007, 0x5A);
+        assert_eq!(
+            system.ppu.chr[0x0123], 0x5A,
+            "immediate $2007 must see direct cartridge protection clear"
+        );
+    }
+
+    #[test]
+    fn direct_cart_protection_set_blocks_immediate_2007_write() {
+        let mut system = coolboy_submapper8_system();
+        assert!(system.ppu.chr_ram_writable, "fresh CHR-RAM is writable");
+        set_ppu_chr_address(&mut system, 0x0123);
+        assert_eq!(system.ppu.chr[0x0123], 0xFF);
+
+        system.cart.cpu_write(0x6000, 0x10);
+        assert!(!system.cart.chr_ram_writable());
+        CpuBus::write(&mut system, 0x2007, 0x5A);
+        assert_eq!(
+            system.ppu.chr[0x0123], 0xFF,
+            "immediate $2007 must see direct cartridge protection set"
+        );
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_ppu_sees_direct_cart_protection() {
+        let mut system = coolboy_submapper8_system();
+        assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0xA5));
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+
+        system.cart.cpu_write(0x6000, 0x10);
+        assert!(!system.cart.chr_ram_writable());
+        assert!(
+            !system.debug_poke(DebugSpace::Ppu, 0x0123, 0x5A),
+            "debugger PPU write must see direct cartridge protection"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
     }
 
     #[cfg(feature = "debug")]
