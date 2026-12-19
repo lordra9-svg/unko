@@ -36,7 +36,8 @@ use unko_netplay::Transport;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-const SYNC: &[u8] = b"UNKOHARN";
+const SYNC_HEADER: &[u8] = b"UNKOHARN";
+const SYNC_LEN: usize = 16;
 const READY: &[u8] = b"UNKORDY1";
 const RESUMED: &[u8] = b"UNKORS01";
 
@@ -268,6 +269,65 @@ fn build_transport(args: &Args) -> Result<Box<dyn Transport>, String> {
     }
 }
 
+/// Encodes the legacy handshake SYNC message with the local save-state format
+/// magic.
+fn encode_sync(state_magic: &[u8; 8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SYNC_LEN);
+    out.extend_from_slice(SYNC_HEADER);
+    out.extend_from_slice(state_magic);
+    out
+}
+
+/// Decodes a SYNC message, rejecting the old fixed form and malformed lengths.
+fn decode_sync(bytes: &[u8]) -> Result<Option<[u8; 8]>, String> {
+    if bytes == SYNC_HEADER {
+        return Err(
+            "peer uses the legacy fixed UNKOHARN sync without a save-state format tag".into(),
+        );
+    }
+    if !bytes.starts_with(SYNC_HEADER) {
+        return Ok(None);
+    }
+    if bytes.len() != SYNC_LEN {
+        return Err(format!(
+            "malformed sync message: expected {SYNC_LEN} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    let mut state_magic = [0u8; 8];
+    state_magic.copy_from_slice(&bytes[SYNC_HEADER.len()..SYNC_LEN]);
+    Ok(Some(state_magic))
+}
+
+fn magic_label(magic: &[u8; 8]) -> String {
+    String::from_utf8_lossy(magic).into_owned()
+}
+
+/// Rejects peers whose save-state format differs from the local one; the
+/// legacy repair path loads the authority's state bytes directly.
+fn check_sync_compatible(remote: &[u8; 8], local: &[u8; 8]) -> Result<(), String> {
+    if remote != local {
+        return Err(format!(
+            "peer save-state format {} does not match local {}; both peers must run matching builds for in-session repair",
+            magic_label(remote),
+            magic_label(local)
+        ));
+    }
+    Ok(())
+}
+
+/// Reads the save-state format magic from the actual local core.
+fn state_format_magic(core: &mut AccuracyCore) -> Result<[u8; 8], String> {
+    let mut state = Vec::new();
+    core.save_state(&mut state).map_err(|err| err.to_string())?;
+    let prefix: [u8; 8] = state
+        .get(..8)
+        .ok_or_else(|| "save state is shorter than its format magic".to_string())?
+        .try_into()
+        .map_err(|_| "save state is shorter than its format magic".to_string())?;
+    Ok(prefix)
+}
+
 /// Waits for both sides to be bound, then synchronizes the frame loops.
 fn handshake(
     transport: &mut dyn Transport,
@@ -276,26 +336,51 @@ fn handshake(
     seen: &mut HashSet<u32>,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
-    for phase in [SYNC, READY] {
-        let mut complete = false;
-        while !complete {
-            if Instant::now() >= deadline {
-                return Err("peer handshake timed out".into());
+    let local_magic = state_format_magic(core)?;
+    let sync = encode_sync(&local_magic);
+
+    let mut synced = false;
+    while !synced {
+        if Instant::now() >= deadline {
+            return Err("peer handshake timed out".into());
+        }
+        transport.send(&sync).map_err(|err| err.to_string())?;
+        while let Some(bytes) = transport.recv().map_err(|err| err.to_string())? {
+            if let Some(remote) = decode_sync(&bytes)? {
+                check_sync_compatible(&remote, &local_magic)?;
+                synced = true;
+            } else if let Some(frame) = InputFrame::decode(&bytes) {
+                seen.insert(frame.frame);
+                session
+                    .receive_remote(core, frame.player, frame.frame, frame.input)
+                    .map_err(|err| err.to_string())?;
             }
-            transport.send(phase).map_err(|err| err.to_string())?;
-            while let Some(bytes) = transport.recv().map_err(|err| err.to_string())? {
-                if bytes == phase {
-                    complete = true;
-                } else if let Some(frame) = InputFrame::decode(&bytes) {
-                    seen.insert(frame.frame);
-                    session
-                        .receive_remote(core, frame.player, frame.frame, frame.input)
-                        .map_err(|err| err.to_string())?;
-                }
+        }
+        if !synced {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let mut ready = false;
+    while !ready {
+        if Instant::now() >= deadline {
+            return Err("peer handshake timed out".into());
+        }
+        transport.send(READY).map_err(|err| err.to_string())?;
+        while let Some(bytes) = transport.recv().map_err(|err| err.to_string())? {
+            if bytes == READY {
+                ready = true;
+            } else if let Some(remote) = decode_sync(&bytes)? {
+                check_sync_compatible(&remote, &local_magic)?;
+            } else if let Some(frame) = InputFrame::decode(&bytes) {
+                seen.insert(frame.frame);
+                session
+                    .receive_remote(core, frame.player, frame.frame, frame.input)
+                    .map_err(|err| err.to_string())?;
             }
-            if !complete {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        }
+        if !ready {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     Ok(())
@@ -814,4 +899,157 @@ fn main() -> Result<(), String> {
         return Err("session did not converge to the reference state".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io;
+
+    struct QueuedTransport {
+        outgoing: Vec<Vec<u8>>,
+        incoming: VecDeque<Vec<u8>>,
+        echo_ready: bool,
+    }
+
+    impl QueuedTransport {
+        fn with_incoming(incoming: impl IntoIterator<Item = Vec<u8>>) -> Self {
+            Self {
+                outgoing: Vec::new(),
+                incoming: incoming.into_iter().collect(),
+                echo_ready: false,
+            }
+        }
+    }
+
+    impl Transport for QueuedTransport {
+        fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.outgoing.push(bytes.to_vec());
+            if self.echo_ready && bytes == READY {
+                self.incoming.push_back(READY.to_vec());
+            }
+            Ok(())
+        }
+
+        fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+            Ok(self.incoming.pop_front())
+        }
+    }
+
+    fn loaded_core() -> AccuracyCore {
+        let rom = synthetic_rom();
+        let mut core = AccuracyCore::new();
+        core.load(&rom, &LoadOptions::default())
+            .expect("load synthetic ROM");
+        core
+    }
+
+    fn legacy_session() -> RollbackSession {
+        RollbackSession::with_config(SessionConfig {
+            buffer_frames: 128,
+            input_delay: 0,
+            prediction: PredictionMode::LastInput,
+            players: 2,
+            local_player: 0,
+            hash_states: true,
+        })
+    }
+
+    #[test]
+    fn sync_message_carries_state_format_tag() {
+        let magic = *b"UNKOST25";
+        let encoded = encode_sync(&magic);
+        assert_eq!(encoded.len(), SYNC_LEN);
+        assert_eq!(&encoded[..8], b"UNKOHARN");
+        assert_eq!(decode_sync(&encoded), Ok(Some(magic)));
+        assert!(check_sync_compatible(&magic, &magic).is_ok());
+    }
+
+    #[test]
+    fn sync_message_rejects_legacy_and_malformed_frames() {
+        let magic = *b"UNKOST25";
+        let legacy = decode_sync(b"UNKOHARN").expect_err("old fixed sync must be rejected");
+        assert!(legacy.contains("legacy fixed UNKOHARN"), "err: {legacy}");
+
+        let mut short = encode_sync(&magic);
+        short.pop();
+        let err = decode_sync(&short).expect_err("truncated sync must be rejected");
+        assert!(err.contains("malformed sync message"), "err: {err}");
+
+        let mut long = encode_sync(&magic);
+        long.push(0);
+        let err = decode_sync(&long).expect_err("extended sync must be rejected");
+        assert!(err.contains("malformed sync message"), "err: {err}");
+
+        assert_eq!(decode_sync(b"UNKORDY1"), Ok(None));
+        assert_eq!(
+            decode_sync(
+                &InputFrame {
+                    frame: 7,
+                    player: 0,
+                    input: 0,
+                }
+                .encode()
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn incompatible_state_format_is_rejected() {
+        let local = *b"UNKOST25";
+        let remote = *b"UNKOST24";
+        let decoded = decode_sync(&encode_sync(&remote))
+            .expect("framed sync")
+            .expect("format tag");
+        let err = check_sync_compatible(&decoded, &local).expect_err("formats must differ");
+        assert!(err.contains("UNKOST24"), "err: {err}");
+        assert!(err.contains("UNKOST25"), "err: {err}");
+    }
+
+    #[test]
+    fn handshake_rejects_legacy_sync_before_ready() {
+        let mut transport = QueuedTransport::with_incoming([b"UNKOHARN".to_vec()]);
+        let mut session = legacy_session();
+        let mut core = loaded_core();
+        let mut seen = HashSet::new();
+        let err = handshake(&mut transport, &mut session, &mut core, &mut seen)
+            .expect_err("legacy peer must be rejected");
+        assert!(err.contains("legacy fixed UNKOHARN"), "err: {err}");
+        let local_magic = state_format_magic(&mut core).expect("local magic");
+        assert_eq!(transport.outgoing, vec![encode_sync(&local_magic)]);
+    }
+
+    #[test]
+    fn handshake_rejects_incompatible_peer_before_ready() {
+        let mut transport = QueuedTransport::with_incoming([encode_sync(b"UNKOST24")]);
+        let mut session = legacy_session();
+        let mut core = loaded_core();
+        let mut seen = HashSet::new();
+        let err = handshake(&mut transport, &mut session, &mut core, &mut seen)
+            .expect_err("different state format must be rejected");
+        assert!(err.contains("does not match local"), "err: {err}");
+        let local_magic = state_format_magic(&mut core).expect("local magic");
+        assert_eq!(transport.outgoing, vec![encode_sync(&local_magic)]);
+    }
+
+    #[test]
+    fn matching_peer_completes_sync_and_ready() {
+        let mut core = loaded_core();
+        let local_magic = state_format_magic(&mut core).expect("local magic");
+        let mut transport = QueuedTransport {
+            outgoing: Vec::new(),
+            incoming: VecDeque::from([encode_sync(&local_magic)]),
+            echo_ready: true,
+        };
+        let mut session = legacy_session();
+        let mut seen = HashSet::new();
+        handshake(&mut transport, &mut session, &mut core, &mut seen)
+            .expect("matching peer handshake");
+        assert_eq!(
+            transport.outgoing,
+            vec![encode_sync(&local_magic), READY.to_vec()]
+        );
+    }
 }
