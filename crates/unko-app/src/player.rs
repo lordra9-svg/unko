@@ -2661,7 +2661,7 @@ mod tests {
     }
 
     fn legacy_state() -> Vec<u8> {
-        let mut state = format!("UNKOST2{}", 3).into_bytes();
+        let mut state = b"UNKOST24".to_vec();
         state.extend_from_slice(b"legacy payload");
         state
     }
@@ -2684,7 +2684,7 @@ mod tests {
         assert!(player.save_state(1), "empty slot must save");
         let slot1 = player.state_path(1);
         let saved = std::fs::read(&slot1).expect("new state");
-        assert!(saved.starts_with(b"UNKOST24"));
+        assert!(saved.starts_with(b"UNKOST25"));
         #[cfg(unix)]
         let first_inode = {
             use std::os::unix::fs::MetadataExt;
@@ -2693,7 +2693,7 @@ mod tests {
         player.core.run_frame().expect("frame");
         assert!(player.save_state(1), "same-format slot must overwrite");
         let resaved = std::fs::read(&slot1).expect("resaved state");
-        assert!(resaved.starts_with(b"UNKOST24"));
+        assert!(resaved.starts_with(b"UNKOST25"));
         assert_ne!(saved, resaved, "second save must update state bytes");
         #[cfg(unix)]
         {
@@ -2754,7 +2754,7 @@ mod tests {
             "successful shutdown stops the recorder"
         );
         let saved = std::fs::read(player.state_path(0)).expect("saved state");
-        assert!(saved.starts_with(b"UNKOST24"));
+        assert!(saved.starts_with(b"UNKOST25"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2771,7 +2771,7 @@ mod tests {
             "free slot save must pass"
         );
         let saved = std::fs::read(player.state_path(1)).expect("saved state");
-        assert!(saved.starts_with(b"UNKOST24"));
+        assert!(saved.starts_with(b"UNKOST25"));
         assert_eq!(player.slot_infos()[1].name, "Boss");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2781,7 +2781,7 @@ mod tests {
         let (dir, mut player) = debug_player("save-new-slot");
         assert!(player.save_state(0), "occupy slot 0");
         let slot0 = std::fs::read(player.state_path(0)).expect("slot0");
-        assert!(slot0.starts_with(b"UNKOST24"));
+        assert!(slot0.starts_with(b"UNKOST25"));
 
         assert!(player.save_state_new_slot(), "free slot 1 must be used");
         assert_eq!(player.slot, 1);
@@ -2791,7 +2791,7 @@ mod tests {
             "occupied slot 0 must remain unchanged"
         );
         let slot1 = std::fs::read(player.state_path(1)).expect("slot1");
-        assert!(slot1.starts_with(b"UNKOST24"));
+        assert!(slot1.starts_with(b"UNKOST25"));
         assert!(
             player.thumbnail(1).is_none(),
             "new-slot recovery must not write a thumbnail sidecar"
@@ -2840,7 +2840,7 @@ mod tests {
         assert_eq!(player.slot, 2);
         assert!(fs::read(player.state_path(2))
             .expect("slot 2 state")
-            .starts_with(b"UNKOST24"));
+            .starts_with(b"UNKOST25"));
         assert_eq!(fs::read(&orphan_meta).expect("meta after"), meta_bytes);
         assert_eq!(
             fs::read(&orphan_thumb).expect("thumb after"),
@@ -2886,7 +2886,7 @@ mod tests {
         assert!(player.save_state_new_slot(), "create a recovered slot");
         let saved_path = player.state_path(player.slot);
         let saved = std::fs::read(&saved_path).expect("saved state");
-        assert!(saved.starts_with(b"UNKOST24"));
+        assert!(saved.starts_with(b"UNKOST25"));
         player.core.run_frame().expect("advance");
         player.finish_shutdown();
         assert!(!player.recording(), "finish_shutdown stops the recorder");
