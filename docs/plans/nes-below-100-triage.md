@@ -6087,3 +6087,34 @@ best, no regression).
 Caveat: ares still cannot score mapper 268. The ESB row remains status `ok`,
 `video_pct` null, `excluded_frames` 90 and `scored_frames` 0, so the
 headline and generated `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
+
+### Mapper 268 submapper layout families (2026-12-18)
+
+Coolboy now models the documented NES 2.0 mapper 268 layout families
+listed in `mapper-268.wiki`: submitters 2/3 (GHIL JKKx), 4/5 (ABCC DEEE
+with 4 MiB offsets), 6/7 (dual PRG chip select and equal-half mapping),
+and 10/11 (single-screen mirroring via outer0 S/C while preserving MMC3
+A000 mirroring when S=1). The existing submapper 8/9 layout and CHR-RAM
+write-protect behavior from PR #36 are unchanged. CHR-ROM boards now
+apply the documented outer0 CHR A19/A18 (families 0/2/6 and 4/5) and
+CHR A21/A20 (family 4/5) offset bits; CHR-RAM boards ignore them.
+
+Synthetic fixtures in `cart.rs` cover the new families:
+`coolboy_family2_prg_offsets_and_gnrom_l`,
+`coolboy_family4_prg_offsets_masks_and_gnrom_l`,
+`coolboy_family6_prg_dual_chip_select`,
+`coolboy_family10_mirroring_and_offsets`, and
+`coolboy_chr_rom_outer_offsets`, plus
+`coolboy_submapper_register_window_bases` for submitters 0..11. Five
+new tests failed on the pre-change base (family 2 PRG offset, family 4
+PRG offset, family 6 chip select, family 10 mirroring, CHR-ROM offsets).
+After the change: 15/15 Coolboy tests pass, the full `unko-nes` run
+passes 601 lib tests plus integration/doc suites, and clippy/fmt are
+clean (per dev-builder).
+
+Still intentionally deferred: weird modes `$40`/`$50`, `$xxx5`, `$xxx4`
+hybrid CHR-ROM/RAM, and `$5000-$5FFF` PRG-RAM bit 5. No local library
+image uses submitters 4-11 (headers are 0/1/8 only), so this is
+specification fidelity with synthetic fixtures, not real-ROM validation.
+The family 4/5 CHR offset bit labels follow the NESdev wiki diagrams;
+FCEUX/puNES support for those combinations is incomplete.

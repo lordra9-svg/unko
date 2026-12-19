@@ -30814,6 +30814,7 @@ pub struct Coolboy {
     base: u16,
     #[serde(skip)]
     submapper: u8,
+    chr_is_rom: bool,
     select: u8,
     bank_data: [u8; 8],
     outer0: u8,
@@ -30837,6 +30838,7 @@ impl Coolboy {
             prg_ram,
             base,
             submapper: header.submapper,
+            chr_is_rom: header.chr_size > 0,
             select: 0,
             bank_data: [0; 8],
             outer0: 0,
@@ -30853,25 +30855,45 @@ impl Coolboy {
         }
     }
 
+    /// Submapper family shared by the paired even/odd register-window
+    /// submitters (2/3, 4/5, 6/7, 8/9, 10/11).
+    fn family(&self) -> u8 {
+        self.submapper & 0x0E
+    }
+
     fn outer_bits(&self) -> usize {
         let eee = usize::from(self.outer0 & 0x07);
         let a17 = eee & 0x01;
         let a18 = (eee >> 1) & 0x01;
         let a19 = (eee >> 2) & 0x01;
-        // Submappers 8/9 (SMD72A_V5S_V01) use `AB.C DEEE` / `GHIx xxLx`:
-        // `outer0` bit 4 is CHR-RAM write-protect instead of PRG A23, and
-        // the KK extension offset bits in `outer1` are absent.
-        let (a20, a21, a22, a23, a24) = if matches!(self.submapper, 8 | 9) {
-            (usize::from((self.outer1 >> 4) & 0x01), 0, 0, 0, 0)
-        } else {
-            let cc = usize::from((self.outer0 >> 4) & 0x03);
-            (
-                usize::from((self.outer1 >> 4) & 0x01),
-                usize::from((self.outer1 >> 2) & 0x01),
-                usize::from((self.outer1 >> 3) & 0x01),
-                cc & 0x01,
-                (cc >> 1) & 0x01,
-            )
+        let outer0_bit = |mask: u8| usize::from(self.outer0 & mask != 0);
+        let outer1_bit = |mask: u8| usize::from(self.outer1 & mask != 0);
+        let (a20, a21, a22, a23, a24) = match self.family() {
+            // GH2009_V01 / SMD173C: L moves to outer1 bit 4 and the
+            // JKK offset bits are A20..A22.
+            2 => (
+                outer1_bit(0x08),
+                outer1_bit(0x04),
+                outer1_bit(0x02),
+                outer0_bit(0x10),
+                outer0_bit(0x20),
+            ),
+            // KP-6022 / LD622D: outer0 CC are PRG A21/A20, no higher offset.
+            4 => (outer0_bit(0x10), outer0_bit(0x20), 0, 0, 0),
+            // SMD72A_V5S_V01: outer0 bit 4 is CHR-RAM write-protect instead
+            // of PRG A23, and the KK extension offset bits are absent.
+            8 => (outer1_bit(0x10), 0, 0, 0, 0),
+            // SMD172C-L1: outer0 bits 5:4 are mirroring controls, not
+            // PRG A24/A23; the rest matches family 0.
+            10 => (outer1_bit(0x10), outer1_bit(0x04), outer1_bit(0x08), 0, 0),
+            // Families 0/1 and 6/7 share the standard JKK/CC layout.
+            _ => (
+                outer1_bit(0x10),
+                outer1_bit(0x04),
+                outer1_bit(0x08),
+                outer0_bit(0x10),
+                outer0_bit(0x20),
+            ),
         };
         (a17 << 4)
             | (a18 << 5)
@@ -30937,7 +30959,12 @@ impl Coolboy {
     /// CPU A13.
     fn gnrom_prg_low(&self, slot: usize) -> usize {
         let cpu_a13 = slot & 0x01;
-        let a14 = if self.outer1 & 0x02 != 0 {
+        // Family 2/3 moves L to outer1 bit 4 with inverted polarity.
+        let use_cpu_a14 = match self.family() {
+            2 => self.outer1 & 0x10 == 0,
+            _ => self.outer1 & 0x02 != 0,
+        };
+        let a14 = if use_cpu_a14 {
             (slot >> 1) & 0x01
         } else {
             usize::from((self.outer3 >> 1) & 0x01)
@@ -30945,6 +30972,18 @@ impl Coolboy {
         let a15 = usize::from((self.outer3 >> 2) & 0x01);
         let a16 = usize::from((self.outer3 >> 3) & 0x01);
         cpu_a13 | (a14 << 1) | (a15 << 2) | (a16 << 3)
+    }
+
+    /// Family 6/7 PRG chip select: outer0 bit 7 chooses between the D bit
+    /// (bit 3) and the MMC3 CHR A17 source.
+    fn prg_chip(&self) -> usize {
+        if self.outer0 & 0x80 != 0 {
+            usize::from((self.outer0 >> 3) & 0x01)
+        } else if self.select & 0x80 == 0 {
+            usize::from((self.bank_data[0] >> 7) & 0x01)
+        } else {
+            usize::from((self.bank_data[2] >> 7) & 0x01)
+        }
     }
 
     fn prg_slot_raw(&self, slot: usize) -> usize {
@@ -30972,7 +31011,34 @@ impl Coolboy {
         } else {
             self.map_bank(raw)
         };
-        mapped % banks
+        if self.family() == 6 {
+            // The ROM file interleaves two equal-size PRG chips: map within
+            // one half, then add the selected chip's half.
+            let half = (banks / 2).max(1);
+            ((mapped % half) + self.prg_chip() * half) % banks
+        } else {
+            mapped % banks
+        }
+    }
+
+    /// High CHR address lines supplied by the outer registers on
+    /// CHR-ROM-having boards only.
+    fn chr_outer_offset(&self) -> usize {
+        if !self.chr_is_rom {
+            return 0;
+        }
+        let cc = usize::from((self.outer0 >> 4) & 0x03);
+        let base = ((cc & 0x01) << 8) | (((cc >> 1) & 0x01) << 9);
+        match self.family() {
+            // Families 0/2/6: CC are CHR A19/A18.
+            0 | 2 | 6 => base,
+            // KP-6022 / LD622D also add CHR A21/A20 from EEE bits 2:1.
+            4 => {
+                let eee = usize::from(self.outer0 & 0x07);
+                base | (((eee >> 1) & 0x01) << 10) | (((eee >> 2) & 0x01) << 11)
+            }
+            _ => 0,
+        }
     }
 
     fn chr_bank(&self, slot: usize) -> usize {
@@ -31014,7 +31080,7 @@ impl Coolboy {
         } else {
             raw
         };
-        raw % banks
+        (raw | self.chr_outer_offset()) % banks
     }
 
     fn is_outer(&self, address: u16) -> bool {
@@ -31152,7 +31218,17 @@ impl Mapper for Coolboy {
     }
 
     fn mirroring(&self) -> Mirroring {
-        self.mirroring
+        // Family 10/11 uses outer0 bit 5 S to choose between 1-screen
+        // mirroring via bit 4 C and the normal MMC3 $A000 field.
+        if matches!(self.submapper, 10 | 11) && self.outer0 & 0x20 == 0 {
+            if self.outer0 & 0x10 != 0 {
+                Mirroring::SingleUpper
+            } else {
+                Mirroring::SingleLower
+            }
+        } else {
+            self.mirroring
+        }
     }
 
     fn number(&self) -> u16 {
@@ -40154,6 +40230,348 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), 16);
         assert_eq!(cart.cpu_read(0xC000), 62);
         cart.cpu_write(0x6001, 0x00);
+    }
+
+    /// Synthetic NES 2.0 mapper 268 image with arbitrary 8 KiB PRG and 1 KiB
+    /// CHR-ROM bank counts. Each bank starts with a two-byte little-endian
+    /// bank index so tests can identify banks above 255.
+    fn synth_coolboy_large(submapper: u8, prg_banks: usize, chr_banks: usize) -> Vec<u8> {
+        let prg_len = prg_banks * 0x2000;
+        let chr_len = chr_banks * 0x400;
+        let mut rom = vec![0u8; 16 + prg_len + chr_len];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        let prg_16k = prg_len / (16 * 1024);
+        let chr_8k = chr_len / (8 * 1024);
+        rom[4] = (prg_16k & 0xFF) as u8;
+        rom[5] = (chr_8k & 0xFF) as u8;
+        rom[6] = 0xC0; // Mapper 268 low nibble.
+        rom[7] = 0x08; // NES 2.0, mapper bits 4-7 clear.
+        rom[8] = (submapper << 4) | 1; // Submapper and mapper high nibble.
+        rom[9] = (((prg_16k >> 8) & 0x0F) as u8) | ((((chr_8k >> 8) & 0x0F) as u8) << 4);
+        for bank in 0..prg_banks {
+            let start = 16 + bank * 0x2000;
+            rom[start] = (bank & 0xFF) as u8;
+            rom[start + 1] = ((bank >> 8) & 0xFF) as u8;
+        }
+        let chr_start = 16 + prg_len;
+        for bank in 0..chr_banks {
+            let start = chr_start + bank * 0x400;
+            rom[start] = (bank & 0xFF) as u8;
+            rom[start + 1] = ((bank >> 8) & 0xFF) as u8;
+        }
+        rom
+    }
+
+    fn assert_coolboy_prg_bank(cart: &Cartridge, bank: usize) {
+        assert_eq!(
+            (cart.cpu_read(0x8000), cart.cpu_read(0x8001)),
+            ((bank & 0xFF) as u8, ((bank >> 8) & 0xFF) as u8),
+            "expected PRG bank {bank}"
+        );
+    }
+
+    fn assert_coolboy_chr_bank(cart: &Cartridge, bank: usize) {
+        assert_eq!(
+            (cart.ppu_read(0x0000), cart.ppu_read(0x0001)),
+            ((bank & 0xFF) as u8, ((bank >> 8) & 0xFF) as u8),
+            "expected CHR bank {bank}"
+        );
+    }
+
+    #[test]
+    fn coolboy_family2_prg_offsets_and_gnrom_l() {
+        // 8 MiB PRG (1024 x 8 KiB banks) so the A20..A22 offsets stay visible.
+        for (sub, base) in [(2u8, 0x7000u16), (3, 0x5000)] {
+            let rom = synth_coolboy_large(sub, 1024, 0);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            // B=1 with EEE=0 keeps A17 on the outer zero offset.
+            cart.cpu_write(base, 0x40);
+            assert_coolboy_prg_bank(&cart, 0);
+            // Family 2/3: $xxx1 bits 3:1 are A20, A21, A22.
+            cart.cpu_write(base + 1, 0x08); // A20 -> bank bit 7 = 128
+            assert_coolboy_prg_bank(&cart, 128);
+            cart.cpu_write(base + 1, 0x04); // A21 -> bank bit 8 = 256
+            assert_coolboy_prg_bank(&cart, 256);
+            cart.cpu_write(base + 1, 0x02); // A22 -> bank bit 9 = 512
+            assert_coolboy_prg_bank(&cart, 512);
+            cart.cpu_write(base + 1, 0x0E);
+            assert_coolboy_prg_bank(&cart, 128 + 256 + 512);
+        }
+
+        // GNROM L is $xxx1 bit 4 with inverted polarity on family 2/3.
+        for (sub, base) in [(2u8, 0x7000u16), (3, 0x5000)] {
+            let mut rom = synth_banked(268, 512, 0);
+            rom[8] = (sub << 4) | 1;
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            cart.cpu_write(base, 0x40); // B=1, EEE=0
+
+            // GNROM=1, QQ=A16/A15=1, R=0; L=0 (bit 4 clear) selects
+            // 32 KiB / CPU A14.
+            cart.cpu_write(base + 3, 0x1C);
+            cart.cpu_write(base + 1, 0x80); // G=1 keeps A18 on the zero offset
+            assert_eq!(cart.cpu_read(0x8000), 12);
+            assert_eq!(cart.cpu_read(0xA000), 13);
+            assert_eq!(cart.cpu_read(0xC000), 14);
+            assert_eq!(cart.cpu_read(0xE000), 15);
+            // L=1 (bit 4 set) selects 16 KiB / R (outer3 bit 1 = 0).
+            cart.cpu_write(base + 1, 0x90);
+            assert_eq!(cart.cpu_read(0x8000), 12);
+            assert_eq!(cart.cpu_read(0xA000), 13);
+            assert_eq!(cart.cpu_read(0xC000), 12);
+            assert_eq!(cart.cpu_read(0xE000), 13);
+            // R=1 drives PRG A14 high for every 16 KiB window.
+            cart.cpu_write(base + 3, 0x1E);
+            assert_eq!(cart.cpu_read(0x8000), 14);
+            assert_eq!(cart.cpu_read(0xA000), 15);
+            assert_eq!(cart.cpu_read(0xC000), 14);
+            assert_eq!(cart.cpu_read(0xE000), 15);
+        }
+    }
+
+    #[test]
+    fn coolboy_family4_prg_offsets_masks_and_gnrom_l() {
+        for (sub, base) in [(4u8, 0x6000u16), (5, 0x5000)] {
+            let rom = synth_coolboy_large(sub, 1024, 0);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            // Family 4/5: outer0 bits 5:4 are A21/A20.
+            cart.cpu_write(base, 0x50); // B=1, EEE=0, A20=1
+            assert_coolboy_prg_bank(&cart, 128);
+            cart.cpu_write(base, 0x60); // A21=1
+            assert_coolboy_prg_bank(&cart, 256);
+            cart.cpu_write(base, 0x70); // A20=A21=1
+            assert_coolboy_prg_bank(&cart, 128 + 256);
+            // outer1 offset bits 4/3/2 are ignored on family 4/5.
+            for value in [0x10u8, 0x08, 0x04, 0x1C] {
+                cart.cpu_write(base + 1, value);
+                assert_coolboy_prg_bank(&cart, 384);
+            }
+            cart.cpu_write(base + 1, 0x00);
+
+            // Masks G/H/I still splice MMC3 A18/A19/A20 from bank_data.
+            cart.cpu_write(0x8000, 0x06); // PRG mode selects R6 at $8000
+            cart.cpu_write(0x8001, 0x20); // MMC3 A18 = 1
+            cart.cpu_write(base, 0x50); // A20 offset = 1, EEE = 0
+            assert_coolboy_prg_bank(&cart, 128 + 32);
+            cart.cpu_write(base + 1, 0x80); // G=1 -> A18 from EEE bit 1 = 0
+            assert_coolboy_prg_bank(&cart, 128);
+            // H=1 selects A19 from MMC3; bank_data bit 6 supplies it.
+            cart.cpu_write(0x8001, 0x40);
+            cart.cpu_write(base + 1, 0x40);
+            assert_coolboy_prg_bank(&cart, 128 + 64);
+            cart.cpu_write(base + 1, 0x00);
+            assert_coolboy_prg_bank(&cart, 128);
+            // I=1 selects A20 from MMC3; bank_data bit 7 supplies it.
+            cart.cpu_write(0x8001, 0x80);
+            cart.cpu_write(base, 0x40); // outer A20 offset = 0
+            assert_coolboy_prg_bank(&cart, 0);
+            cart.cpu_write(base + 1, 0x20); // I=1 -> A20 from MMC3 = 1
+            assert_coolboy_prg_bank(&cart, 128);
+        }
+
+        // GNROM L is $xxx1 bit 1 on family 4/5, like family 0.
+        for (sub, base) in [(4u8, 0x6000u16), (5, 0x5000)] {
+            let mut rom = synth_banked(268, 512, 0);
+            rom[8] = (sub << 4) | 1;
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            cart.cpu_write(base, 0x40); // B=1, EEE=0
+
+            // GNROM=1, QQ=11, R=0. Bit 4 must not act as L; bit 1=1
+            // selects 32 KiB / CPU A14.
+            cart.cpu_write(base + 3, 0x1C);
+            cart.cpu_write(base + 1, 0x92); // G=1 mask + bit 4 + L bit 1
+            assert_eq!(cart.cpu_read(0x8000), 12);
+            assert_eq!(cart.cpu_read(0xA000), 13);
+            assert_eq!(cart.cpu_read(0xC000), 14);
+            assert_eq!(cart.cpu_read(0xE000), 15);
+            // L bit 1 clear selects 16 KiB / R.
+            cart.cpu_write(base + 1, 0x90);
+            assert_eq!(cart.cpu_read(0x8000), 12);
+            assert_eq!(cart.cpu_read(0xA000), 13);
+            assert_eq!(cart.cpu_read(0xC000), 12);
+            assert_eq!(cart.cpu_read(0xE000), 13);
+            cart.cpu_write(base + 3, 0x1E); // R=1
+            assert_eq!(cart.cpu_read(0x8000), 14);
+            assert_eq!(cart.cpu_read(0xA000), 15);
+            assert_eq!(cart.cpu_read(0xC000), 14);
+            assert_eq!(cart.cpu_read(0xE000), 15);
+        }
+    }
+
+    #[test]
+    fn coolboy_family6_prg_dual_chip_select() {
+        for (sub, base) in [(6u8, 0x6000u16), (7, 0x5000)] {
+            let mut rom = synth_banked(268, 512, 0); // 64 x 8 KiB, half = 32
+            rom[8] = (sub << 4) | 1;
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            // Switchable slot 0 raw bank 5.
+            cart.cpu_write(0x8000, 0x06);
+            cart.cpu_write(0x8001, 0x05);
+            assert_eq!(cart.cpu_read(0x8000), 5);
+            // A=0 (outer0 bit 7 clear): chip from MMC3 CHR A17.
+            // CHR mode 0 (select bit 7 clear) uses bank_data[0] bit 7.
+            cart.cpu_write(0x8000, 0x00);
+            cart.cpu_write(0x8001, 0x00);
+            assert_eq!(cart.cpu_read(0x8000), 5);
+            cart.cpu_write(0x8001, 0x80);
+            assert_eq!(cart.cpu_read(0x8000), 37);
+            // CHR mode 1 (select bit 7 set) uses bank_data[2] bit 7.
+            cart.cpu_write(0x8000, 0x82);
+            cart.cpu_write(0x8001, 0x00);
+            assert_eq!(cart.cpu_read(0x8000), 5);
+            cart.cpu_write(0x8001, 0x80);
+            assert_eq!(cart.cpu_read(0x8000), 37);
+            // A=1 selects the chip from outer0 bit 3 D.
+            cart.cpu_write(base, 0x80); // A=1, D=0
+            assert_eq!(cart.cpu_read(0x8000), 5);
+            cart.cpu_write(base, 0x88); // A=1, D=1
+            assert_eq!(cart.cpu_read(0x8000), 37);
+            // Fixed slots map within the selected half too: raw 62/63
+            // become 30/31 on chip 0 and stay 62/63 on chip 1.
+            cart.cpu_write(base, 0x80);
+            assert_eq!(cart.cpu_read(0xC000), 30);
+            assert_eq!(cart.cpu_read(0xE000), 31);
+            cart.cpu_write(base, 0x88);
+            assert_eq!(cart.cpu_read(0xC000), 62);
+            assert_eq!(cart.cpu_read(0xE000), 63);
+            // GNROM mode maps the low nibble through the same half + chip.
+            cart.cpu_write(base, 0xC0); // A=1 D=0 B=1 EEE=0
+            cart.cpu_write(base + 1, 0x82); // G=1, L bit 1=1, other masks 0
+            cart.cpu_write(base + 3, 0x10); // GNROM=1, QQ=00, R=0
+            assert_eq!(cart.cpu_read(0x8000), 0);
+            assert_eq!(cart.cpu_read(0xA000), 1);
+            assert_eq!(cart.cpu_read(0xC000), 2);
+            assert_eq!(cart.cpu_read(0xE000), 3);
+            cart.cpu_write(base, 0xC8); // D=1
+            assert_eq!(cart.cpu_read(0x8000), 32);
+            assert_eq!(cart.cpu_read(0xA000), 33);
+            assert_eq!(cart.cpu_read(0xC000), 34);
+            assert_eq!(cart.cpu_read(0xE000), 35);
+        }
+    }
+
+    #[test]
+    fn coolboy_family10_mirroring_and_offsets() {
+        for (sub, base) in [(10u8, 0x6000u16), (11, 0x5000)] {
+            // 32 MiB PRG so a phantom A23/A24 offset would be visible.
+            let rom = synth_coolboy_large(sub, 4096, 0);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.mirroring(), Mirroring::SingleLower);
+            assert_coolboy_prg_bank(&cart, 0);
+            // S=0 C=0 -> SingleLower; S=0 C=1 -> SingleUpper.
+            cart.cpu_write(base, 0x10);
+            assert_eq!(cart.mirroring(), Mirroring::SingleUpper);
+            assert_coolboy_prg_bank(&cart, 0);
+            // S=1 returns the normal MMC3 mirroring (header default here);
+            // neither S nor C may bank PRG A24/A23.
+            cart.cpu_write(base, 0x20);
+            assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+            assert_coolboy_prg_bank(&cart, 0);
+            cart.cpu_write(base, 0x30);
+            assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+            assert_coolboy_prg_bank(&cart, 0);
+            // S=1 exposes the $A000 mirroring field.
+            cart.cpu_write(0xA000, 0x00);
+            assert_eq!(cart.mirroring(), Mirroring::Vertical);
+            cart.cpu_write(0xA000, 0x01);
+            assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+            // S=0 overrides $A000 with single-screen mirroring.
+            cart.cpu_write(base, 0x00);
+            assert_eq!(cart.mirroring(), Mirroring::SingleLower);
+            cart.cpu_write(base, 0x10);
+            assert_eq!(cart.mirroring(), Mirroring::SingleUpper);
+            // $xxx1 offsets match family 0: A20=bit 4, A21=bit 2, A22=bit 3.
+            cart.cpu_write(base, 0x40); // B=1, EEE=0
+            cart.cpu_write(base + 1, 0x1C);
+            assert_coolboy_prg_bank(&cart, 128 + 256 + 512);
+        }
+    }
+
+    #[test]
+    fn coolboy_chr_rom_outer_offsets() {
+        // Families 0/2/6: $xxx0 bits 5:4 add CHR A19/A18.
+        for (sub, base) in [(0u8, 0x6000u16), (2, 0x7000), (6, 0x6000)] {
+            let rom = synth_coolboy_large(sub, 64, 4096);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.header().chr_size, 4 * 1024 * 1024);
+            // Baseline MMC3 CHR bank 4 in slot 0 (2 KiB mode).
+            cart.cpu_write(0x8000, 0x00);
+            cart.cpu_write(0x8001, 0x04);
+            assert_coolboy_chr_bank(&cart, 4);
+            cart.cpu_write(base, 0x10); // CHR A18 -> 256
+            assert_coolboy_chr_bank(&cart, 4 + 256);
+            cart.cpu_write(base, 0x20); // CHR A19 -> 512
+            assert_coolboy_chr_bank(&cart, 4 + 512);
+            cart.cpu_write(base, 0x30); // both -> 768
+            assert_coolboy_chr_bank(&cart, 4 + 768);
+            // CHR-RAM boards ignore the CHR offset bits.
+            let mut ram_rom = synth_banked(268, 512, 0);
+            ram_rom[8] = (sub << 4) | 1;
+            ram_rom[11] = 0x0E; // 1 MiB CHR-RAM
+            let mut ram_cart = Cartridge::from_ines(&ram_rom).expect("cart");
+            ram_cart.cpu_write(0x8000, 0x00);
+            ram_cart.cpu_write(0x8001, 0x02);
+            assert_eq!(ram_cart.chr_ram_map().expect("ram map")[0], 2);
+            ram_cart.cpu_write(base, 0x30);
+            assert_eq!(ram_cart.chr_ram_map().expect("ram map")[0], 2);
+        }
+
+        // Families 4/5 also add CHR A21/A20 from $xxx0 EEE bits 2:1.
+        for (sub, base) in [(4u8, 0x6000u16), (5, 0x5000)] {
+            let rom = synth_coolboy_large(sub, 64, 4096);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            cart.cpu_write(0x8000, 0x00);
+            cart.cpu_write(0x8001, 0x04);
+            assert_coolboy_chr_bank(&cart, 4);
+            cart.cpu_write(base, 0x10);
+            assert_coolboy_chr_bank(&cart, 4 + 256);
+            cart.cpu_write(base, 0x20);
+            assert_coolboy_chr_bank(&cart, 4 + 512);
+            cart.cpu_write(base, 0x30);
+            assert_coolboy_chr_bank(&cart, 4 + 768);
+            cart.cpu_write(base, 0x02); // CHR A20 -> bit 10 = 1024
+            assert_coolboy_chr_bank(&cart, 4 + 1024);
+            cart.cpu_write(base, 0x04); // CHR A21 -> bit 11 = 2048
+            assert_coolboy_chr_bank(&cart, 4 + 2048);
+            cart.cpu_write(base, 0x06);
+            assert_coolboy_chr_bank(&cart, 4 + 1024 + 2048);
+            cart.cpu_write(base, 0x36);
+            assert_coolboy_chr_bank(&cart, 4 + 768 + 1024 + 2048);
+            // CHR-RAM boards ignore both offset sources.
+            let mut ram_rom = synth_banked(268, 512, 0);
+            ram_rom[8] = (sub << 4) | 1;
+            ram_rom[11] = 0x0E; // 1 MiB CHR-RAM
+            let mut ram_cart = Cartridge::from_ines(&ram_rom).expect("cart");
+            ram_cart.cpu_write(0x8000, 0x00);
+            ram_cart.cpu_write(0x8001, 0x02);
+            assert_eq!(ram_cart.chr_ram_map().expect("ram map")[0], 2);
+            ram_cart.cpu_write(base, 0x36);
+            assert_eq!(ram_cart.chr_ram_map().expect("ram map")[0], 2);
+        }
+    }
+
+    #[test]
+    fn coolboy_submapper_register_window_bases() {
+        for sub in 0..=11u8 {
+            let expected_base = if sub & 1 != 0 {
+                0x5000
+            } else if sub == 2 {
+                0x7000
+            } else {
+                0x6000
+            };
+            for address in [0x5000u16, 0x6000, 0x7000] {
+                let mut rom = synth_banked(268, 512, 0);
+                rom[8] = (sub << 4) | 1;
+                let mut cart = Cartridge::from_ines(&rom).expect("cart");
+                cart.cpu_write(address, 0x41); // B=1, EEE A17=1
+                let expected = if address == expected_base { 16 } else { 0 };
+                assert_eq!(
+                    cart.cpu_read(0x8000),
+                    expected,
+                    "submapper {sub} write at ${address:04X}"
+                );
+            }
+        }
     }
 
     #[test]
