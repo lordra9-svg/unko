@@ -801,6 +801,20 @@ pub trait Mapper: fmt::Debug + MapperState {
         None
     }
 
+    /// Whether generic CHR-RAM accepts writes at the moment.
+    ///
+    /// Defaults to true; boards that expose a CHR-RAM write-protect bit
+    /// override it so the PPU's $2007 write path can honour the lock.
+    fn chr_ram_writable(&self) -> bool {
+        true
+    }
+
+    /// Re-applies header-derived mapper configuration after a state load.
+    ///
+    /// Fields skipped from serialized state (for layout compatibility) are
+    /// restored from the loaded ROM header here.
+    fn restore_header(&mut self, _header: &Header) {}
+
     /// Tells the mapper the CPU cycle about to perform a bus write.
     ///
     /// Only the MMC1 needs it: a serial write on the cycle immediately after
@@ -1693,6 +1707,7 @@ impl Cartridge {
             .filter(|end| *end <= data.len())
             .ok_or("truncated mapper state")?;
         self.mapper.load_state(&data[4..end])?;
+        self.mapper.restore_header(&self.header);
         Ok(())
     }
 
@@ -2050,6 +2065,12 @@ impl Cartridge {
     #[must_use]
     pub fn chr_ram_map(&self) -> Option<[u16; 8]> {
         self.mapper.chr_ram_map()
+    }
+
+    /// Whether generic CHR-RAM is currently writable.
+    #[must_use]
+    pub fn chr_ram_writable(&self) -> bool {
+        self.mapper.chr_ram_writable()
     }
 
     /// Tells the mapper the CPU cycle about to perform a bus write.
@@ -30791,6 +30812,8 @@ pub struct Coolboy {
     chr: Vec<u8>,
     prg_ram: Vec<u8>,
     base: u16,
+    #[serde(skip)]
+    submapper: u8,
     select: u8,
     bank_data: [u8; 8],
     outer0: u8,
@@ -30808,11 +30831,17 @@ pub struct Coolboy {
 
 impl Coolboy {
     fn new(prg: Vec<u8>, chr: Vec<u8>, prg_ram: Vec<u8>, header: Header, base: u16) -> Self {
+        let submapper = if header.mapper == 268 {
+            header.submapper
+        } else {
+            0
+        };
         Self {
             prg,
             chr,
             prg_ram,
             base,
+            submapper,
             select: 0,
             // FCEUX and puNES power on the MMC3 bank registers in the flat
             // layout R0=0, R1=2, R2=4, R3=5, R4=6, R5=7, R6=0, R7=1.
@@ -30833,15 +30862,24 @@ impl Coolboy {
 
     fn outer_bits(&self) -> usize {
         let eee = usize::from(self.outer0 & 0x07);
-        let cc = usize::from((self.outer0 >> 4) & 0x03);
         let a17 = eee & 0x01;
         let a18 = (eee >> 1) & 0x01;
         let a19 = (eee >> 2) & 0x01;
-        let a20 = usize::from((self.outer1 >> 4) & 0x01);
-        let a21 = usize::from((self.outer1 >> 2) & 0x01);
-        let a22 = usize::from((self.outer1 >> 3) & 0x01);
-        let a23 = cc & 0x01;
-        let a24 = (cc >> 1) & 0x01;
+        // Submappers 8/9 (SMD72A_V5S_V01) use `AB.C DEEE` / `GHIx xxLx`:
+        // `outer0` bit 4 is CHR-RAM write-protect instead of PRG A23, and
+        // the KK extension offset bits in `outer1` are absent.
+        let (a20, a21, a22, a23, a24) = if matches!(self.submapper, 8 | 9) {
+            (usize::from((self.outer1 >> 4) & 0x01), 0, 0, 0, 0)
+        } else {
+            let cc = usize::from((self.outer0 >> 4) & 0x03);
+            (
+                usize::from((self.outer1 >> 4) & 0x01),
+                usize::from((self.outer1 >> 2) & 0x01),
+                usize::from((self.outer1 >> 3) & 0x01),
+                cc & 0x01,
+                (cc >> 1) & 0x01,
+            )
+        };
         (a17 << 4)
             | (a18 << 5)
             | (a19 << 6)
@@ -30850,6 +30888,12 @@ impl Coolboy {
             | (a22 << 9)
             | (a23 << 10)
             | (a24 << 11)
+    }
+
+    /// Submapper 8/9 boards write-protect their 256 KiB CHR-RAM while
+    /// `$xxx0` bit 4 is set.
+    fn chr_write_protected(&self) -> bool {
+        matches!(self.submapper, 8 | 9) && self.outer0 & 0x10 != 0
     }
 
     /// Whether `$xxx3` bit 4 selects GNROM-style banking. The weird-mode
@@ -31080,6 +31124,9 @@ impl Mapper for Coolboy {
     }
 
     fn chr_write(&mut self, address: u16, value: u8) {
+        if self.chr_write_protected() {
+            return;
+        }
         let slot = usize::from(address) / 0x400;
         let bank = self.chr_bank(slot);
         let index = bank * 0x400 + usize::from(address & 0x3FF);
@@ -31097,6 +31144,18 @@ impl Mapper for Coolboy {
             *entry = self.chr_bank(slot) as u16;
         }
         Some(map)
+    }
+
+    fn chr_ram_writable(&self) -> bool {
+        !self.chr_write_protected()
+    }
+
+    fn restore_header(&mut self, header: &Header) {
+        self.submapper = if header.mapper == 268 {
+            header.submapper
+        } else {
+            0
+        };
     }
 
     fn chr_mapping_write(&self, address: u16) -> bool {
@@ -40068,6 +40127,178 @@ pub(crate) mod tests {
         cart.cpu_write(0x6040, 0x5A);
         assert_eq!(cart.cpu_read(0x6040), 0x5A);
         assert_eq!(cart.cpu_read(0x8000), 16);
+    }
+
+    #[test]
+    fn coolboy_submapper8_chr_ram_write_protect() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 64 << 12 = 256 KiB CHR-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        cart.cpu_write(0x8000, 0x00);
+        cart.cpu_write(0x8001, 0x00); // MMC3 R0 = 0 -> CHR bank 0 at $0000
+        cart.ppu_write(0x0123, 0xA5);
+        assert_eq!(cart.ppu_read(0x0123), 0xA5);
+
+        // $6000 bit 4 protects CHR-RAM on submapper 8.
+        cart.cpu_write(0x6000, 0x10);
+        cart.ppu_write(0x0123, 0x5A);
+        assert_eq!(cart.ppu_read(0x0123), 0xA5);
+        // Reads and mapping still work while protected.
+        assert_eq!(cart.chr_ram_map().expect("ram map")[0], 0);
+
+        // Clearing bit 4 re-enables writes.
+        cart.cpu_write(0x6000, 0x00);
+        cart.ppu_write(0x0123, 0x3C);
+        assert_eq!(cart.ppu_read(0x0123), 0x3C);
+    }
+
+    fn mapper224_nes2_rom(submapper: u8, prg_kib: usize) -> Vec<u8> {
+        let mut rom = synth_banked(224, prg_kib, 0);
+        rom[7] |= 0x08; // NES 2.0
+        rom[8] = submapper << 4; // mapper high bits zero
+        rom[11] = 0x0C; // 256 KiB CHR-RAM
+        rom
+    }
+
+    #[test]
+    fn mapper224_ignores_mapper268_submapper8_policy() {
+        const PRG_LEN: usize = 3 * 1024 * 1024;
+        for submapper in [8u8, 9] {
+            let mut rom = mapper224_nes2_rom(submapper, PRG_LEN / 1024);
+            for bank in 0..PRG_LEN / 0x2000 {
+                let value = (bank as u8) ^ ((bank >> 8) as u8);
+                let start = 16 + bank * 0x2000;
+                rom[start..start + 0x2000].fill(value);
+            }
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.header().mapper, 224);
+            assert_eq!(cart.header().submapper, submapper);
+            assert!(cart.header().nes2);
+            assert_eq!(cart.mapper(), 224);
+            assert!(cart.chr_is_ram());
+
+            // On mapper 224, $5000 bit 4 is a PRG/A23 outer bit, not the
+            // mapper-268 submapper-8 CHR-RAM write-protect.
+            cart.cpu_write(0x5000, 0x10);
+            assert!(
+                cart.chr_ram_writable(),
+                "mapper 224 submapper {submapper} bit 4 must not protect CHR-RAM"
+            );
+            cart.cpu_write(0x8000, 0);
+            cart.cpu_write(0x8001, 0); // MMC3 R0 = 0
+            assert_eq!(
+                cart.cpu_read(0x8000),
+                1,
+                "mapper 224 submapper {submapper} must keep the base outer A23 mapping"
+            );
+            cart.ppu_write(0x0123, 0x5A);
+            assert_eq!(cart.ppu_read(0x0123), 0x5A);
+        }
+    }
+
+    #[test]
+    fn mapper224_state_restore_does_not_enable_mapper268_policy() {
+        for submapper in [8u8, 9] {
+            let rom = mapper224_nes2_rom(submapper, 512);
+            let mut source = Cartridge::from_ines(&rom).expect("source");
+            source.cpu_write(0x5000, 0x10);
+            let mut state = Vec::new();
+            source.save_state(&mut state).expect("save mapper state");
+
+            let mut restored = Cartridge::from_ines(&rom).expect("restored");
+            restored.load_state(&state).expect("load mapper state");
+            assert!(
+                restored.chr_ram_writable(),
+                "mapper 224 submapper {submapper} restore must not enable mapper-268 policy"
+            );
+            restored.ppu_write(0x0123, 0x5A);
+            assert_eq!(restored.ppu_read(0x0123), 0x5A);
+        }
+    }
+
+    #[test]
+    fn coolboy_mapper_state_skips_submapper_and_restores_it_from_header() {
+        // 3 MiB PRG (384 x 8 KiB banks) so the phantom A23 offset used by
+        // non-submapper-8 decoding lands on a distinguishable bank byte.
+        let mut rom = synth_banked(268, 3 * 1024, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 256 KiB CHR-RAM
+        for bank in 0..(3 * 1024 * 1024) / 0x2000 {
+            let value = (bank as u8) ^ ((bank >> 8) as u8);
+            let start = 16 + bank * 0x2000;
+            rom[start..start + 0x2000].fill(value);
+        }
+        let mut source = Cartridge::from_ines(&rom).expect("source");
+        source.cpu_write(0x6000, 0x51);
+        assert_eq!(source.cpu_read(0x8000), 16);
+        assert!(!source.chr_ram_writable());
+        let mut state = Vec::new();
+        source.save_state(&mut state).expect("save mapper state");
+
+        // Header submapper does not enter the serialized mapper layout.
+        let mut plain_rom = rom.clone();
+        plain_rom[8] = 0x01; // mapper 268, submapper 0
+        let mut plain = Cartridge::from_ines(&plain_rom).expect("plain");
+        plain.cpu_write(0x6000, 0x51);
+        let mut plain_state = Vec::new();
+        plain
+            .save_state(&mut plain_state)
+            .expect("save plain state");
+        assert_eq!(
+            state, plain_state,
+            "submapper must not be serialized into the mapper state"
+        );
+
+        let mut restored = Cartridge::from_ines(&rom).expect("restored");
+        restored.load_state(&state).expect("load mapper state");
+        assert!(
+            !restored.chr_ram_writable(),
+            "submapper 8 protection must come from the header after load"
+        );
+        assert_eq!(
+            restored.cpu_read(0x8000),
+            16,
+            "mapping must use the restored submapper 8 outer bits"
+        );
+        let before = restored.ppu_read(0x0123);
+        restored.ppu_write(0x0123, before.wrapping_add(1));
+        assert_eq!(restored.ppu_read(0x0123), before);
+    }
+
+    #[test]
+    fn coolboy_submapper8_bit4_does_not_bank_prg() {
+        // 16 MiB synthetic PRG so a phantom PRG A23 bank offset would not wrap
+        // away modulo the ROM size (a 2 MiB board is only 256 x 8 KiB banks).
+        const PRG_LEN: usize = 16 * 1024 * 1024;
+        let mut rom = vec![0u8; 16 + PRG_LEN];
+        rom[0..4].copy_from_slice(b"NES\x1a");
+        rom[4] = 0; // NES 2.0 PRG size low byte
+        rom[6] = 0xC0; // mapper 268 low nibble
+        rom[7] = 0x08; // NES 2.0, mapper bits 4-7 = 0
+        rom[8] = 0x81; // submapper 8, mapper high nibble 1
+        rom[9] = 0x04; // PRG size high nibble: 1024 x 16 KiB = 16 MiB
+        rom[11] = 0x0C; // 256 KiB CHR-RAM
+        for bank in 0..PRG_LEN / 0x2000 {
+            rom[16 + bank * 0x2000] = (bank as u8) ^ ((bank >> 8) as u8);
+        }
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 268);
+
+        // B=1 selects PRG A17 from EEE=001, offsetting the bank by 16.
+        cart.cpu_write(0x6000, 0x41);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        assert_eq!(cart.cpu_read(0xC000), 62);
+        // Setting bit 4 (CHR-RAM write-protect) must not add a PRG A23 offset.
+        cart.cpu_write(0x6000, 0x51);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        assert_eq!(cart.cpu_read(0xC000), 62);
+
+        // Submapper 8 also has no KK extension offset bits in $xxx1.
+        cart.cpu_write(0x6001, 0x0C);
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        assert_eq!(cart.cpu_read(0xC000), 62);
+        cart.cpu_write(0x6001, 0x00);
     }
 
     #[test]

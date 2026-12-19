@@ -6038,6 +6038,55 @@ Caveats:
   headline stays **97** unique contents below 100 and **36** unmeasured, and
   `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
 
+### Mapper 268 submapper 8 CHR-RAM write-protect fix (2026-12-17)
+
+The earlier 2026-12-17 mapper 268 section recorded the PRG A17 mask and
+normal GNROM-mode fixes (normal GNROM mode only); Star Wars - The Empire
+Strikes Back (USA) (Limited Run Games), mapper 268 submapper 8 with 2 MiB
+PRG and 256 KiB CHR-RAM, still differed from
+FCEUX and puNES on a constant 144 pixels (bbox x32..229, y33..166; unko
+background colour 15 against FCEUX/puNES foreground colours 23/18 or 7/2,
+12 stars) while FCEUX and puNES matched 370/370 frames 30..399.
+
+The FCEUX write log
+(`/tmp/opencode/nes-check/m268-fist-storm/esb-fceux-writes.log`) shows
+`$6000=06`, `$6001=90`, `$6002=00`, `$6003=00` at frame 10 and
+`$6000=10`, `$6001=80`, `$6002=00`, `$6003=80` at frame 142. On
+submapper 8 `$xxx0` bit 4 is CHR-RAM write-protect rather than PRG A23, and
+`$xxx3` bit 7 is lockout.
+
+Commit `ba104053` fixes it: Coolboy stores the submapper, submapper 8/9
+`$xxx0` bit 4 write-protects CHR-RAM through `Mapper::chr_ram_writable`
+gating the PPU `$2007` CHR-RAM write path (synced in System construction,
+`refresh_chr` and `sync_cartridge`), and submapper 8/9 `outer_bits` drops
+the outer0 bit 4/5 A23/A24 offsets and outer1 KK bits 3:2 while keeping
+outer1 bit 4 (A20/J) as ESB/FCEUX relies on it. Tests added:
+`coolboy_submapper8_chr_ram_write_protect`,
+`coolboy_submapper8_bit4_does_not_bank_prg` and
+`system::tests::coolboy_submapper8_chr_ram_write_protect_through_2007` (the
+system test failed without the PPU gate). The 9/9 Coolboy tests pass, the
+full `unko-nes` test run passes 595 lib tests plus the integration and doc
+suites, and clippy/fmt are clean.
+
+After the fix, the 400-frame unko capture
+(`/var/tmp/nes-followups/esb-fix2/unko.idxseq`) matches:
+
+- puNES (`/tmp/opencode/nes-check/esb-lrg/punes/esb.idxseq`): 370/370 exact
+  frames 30..399 at raw idxseq shift -1, 22,732,800/22,732,800 pixels equal;
+  the 144-pixel star diff is gone.
+- FCEUX (`/tmp/opencode/nes-check/esb-lrg/fceux400/frame.raw.idxseq`):
+  369/369 comparable frames exact at raw idxseq shift +1 (frame 399 has no
+  +1 capture frame), all 22,671,360 comparable pixels equal. The FCEUX vs
+  puNES baseline is 370/370 at raw shift -2.
+
+Spot checks: Exploding Fist 370/370 vs FCEUX at shift 0 and Metal Storm
+370/370 vs FCEUX at shift 0 are unchanged; the 120-frame Star Wars LRG trace
+is identical to the previous unko capture (120/120 frames, 89/90 vs FCEUX
+best, no regression).
+
+Caveat: ares still cannot score mapper 268. The ESB row remains status `ok`,
+`video_pct` null, `excluded_frames` 90 and `scored_frames` 0, so the
+headline and generated `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
 ### Mapper 268 MMC3 power-on bank defaults and Fengchen/Saiwai validation (2026-12-17)
 
 `Coolboy` (mapper 268) initialized its MMC3 `bank_data` register array to
