@@ -79,6 +79,13 @@ impl Mmc2Chr {
     }
 }
 
+/// Standalone deserialize default for `Ppu::chr_ram_writable`: pre-change
+/// generic CHR-RAM was writable, and `System::load_state` overrides it from
+/// the cartridge.
+fn default_chr_ram_writable() -> bool {
+    true
+}
+
 /// 2C02 state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Ppu {
@@ -180,7 +187,11 @@ pub struct Ppu {
     ///
     /// Derived from the cartridge on load, so it stays out of the save-state
     /// layout (which matches states written before the field existed).
-    #[serde(skip)]
+    #[serde(
+        skip_serializing,
+        skip_deserializing,
+        default = "default_chr_ram_writable"
+    )]
     pub chr_ram_writable: bool,
     /// Nametable mirroring.
     pub mirroring: Mirroring,
@@ -3788,7 +3799,7 @@ mod tests {
         let restored: Ppu =
             bincode::deserialize(&bincode::serialize(&disabled).expect("serialize disabled"))
                 .expect("deserialize");
-        assert!(!restored.chr_ram_writable, "missing field defaults off");
+        assert!(restored.chr_ram_writable, "missing field defaults writable");
     }
 
     #[test]

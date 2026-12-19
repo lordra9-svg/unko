@@ -2679,8 +2679,8 @@ impl System {
             }
         } else {
             self.ppu.set_chr_ram_map(self.cart.chr_ram_map());
-            self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
         }
+        self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
         self.sync_mirroring();
         self.ppu
             .set_rom_nametable_banks(self.cart.rom_nametable_banks());
@@ -5333,6 +5333,48 @@ mod tests {
             0xA5,
             "protected $2007 write must be discarded after state load"
         );
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn save_state_restores_mmc2_chr_ram_write_permission_without_chr_rom() {
+        for mapper in [9, 10] {
+            let rom = crate::cart::tests::synth_banked(mapper, 512, 0);
+            let mut source = System::from_ines(&rom).expect("load");
+            source.ppu.end_warmup();
+            source.sync_cartridge();
+            assert!(source.cart.chr_is_ram(), "mapper {mapper} zero CHR is RAM");
+            assert!(
+                source.cart.chr_banks().is_some(),
+                "mapper {mapper} syncs banks"
+            );
+            CpuBus::write(&mut source, 0x2006, 0x01);
+            CpuBus::write(&mut source, 0x2006, 0x23);
+            source.ppu.step_dots(3);
+            let saved = source.save_state().expect("save");
+
+            let mut restored = System::from_ines(&rom).expect("load");
+            restored.ppu.end_warmup();
+            restored.sync_cartridge();
+            restored.load_state(&saved).expect("restore");
+            assert!(
+                restored.ppu.chr_ram_writable,
+                "mapper {mapper} restored CHR-RAM must accept writes immediately"
+            );
+            // Resume a CHR upload at the restored PPU address without another $2006.
+            CpuBus::write(&mut restored, 0x2007, 0x5A);
+            assert_eq!(
+                restored.ppu.chr[0x0123], 0x5A,
+                "mapper {mapper} restored $2007 CHR-RAM write must not be discarded"
+            );
+            // sync_cartridge must set the permission independently of defaults.
+            restored.ppu.chr_ram_writable = false;
+            restored.sync_cartridge();
+            assert!(
+                restored.ppu.chr_ram_writable,
+                "mapper {mapper} sync_cartridge must restore CHR-RAM write permission"
+            );
+        }
     }
 
     #[cfg(feature = "debug")]
