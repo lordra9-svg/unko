@@ -2771,9 +2771,14 @@ impl System {
             },
             DebugSpace::Ppu => {
                 self.sync_chr_ram_writable();
-                let address = address & 0x3FFF;
-                if address < 0x2000 && (!self.cart.chr_is_ram() || !self.ppu.chr_ram_writable) {
-                    return false;
+                let raw_address = address;
+                let address = raw_address & 0x3FFF;
+                if address < 0x2000 {
+                    let chr_rom_canonical = raw_address < 0x2000 && !self.cart.chr_is_ram();
+                    let protected_ram = self.cart.chr_is_ram() && !self.ppu.chr_ram_writable;
+                    if chr_rom_canonical || protected_ram {
+                        return false;
+                    }
                 }
                 self.ppu.debug_poke(address, value);
                 true
@@ -5451,6 +5456,31 @@ mod tests {
             "debugger PPU write must see direct cartridge protection"
         );
         assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_ppu_mapper77_mirrored_alias_reaches_writable_chr_ram() {
+        let rom = crate::cart::tests::synth_banked(77, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 77);
+        assert!(
+            !system.cart.chr_is_ram(),
+            "mapper 77 is CHR-ROM with separate writable CHR-RAM"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0800), 0);
+
+        assert!(
+            system.debug_poke(DebugSpace::Ppu, 0x4800, 0x5A),
+            "mirrored alias must reach mapper 77 writable CHR-RAM"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0800), 0x5A);
+
+        assert!(
+            !system.debug_poke(DebugSpace::Ppu, 0x0800, 0x3C),
+            "canonical CHR-ROM address stays rejected"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0800), 0x5A);
     }
 
     #[cfg(feature = "debug")]
