@@ -1317,6 +1317,7 @@ impl System {
         ppu.scanline = timing.scanlines - 1;
         ppu.dot = 340;
         ppu.mirroring = cart.mirroring();
+        ppu.set_chr_ram_writable(cart.chr_ram_writable());
         ppu.phase_locked = phase_locked;
         let copy_len = 0x2000usize.min(ppu.chr.len());
         for (address, byte) in ppu.chr.iter_mut().enumerate().take(copy_len) {
@@ -2199,7 +2200,6 @@ impl System {
             .checked_add(cart_len)
             .filter(|end| *end <= data.len())
             .ok_or("truncated mapper state")?;
-        self.cart.load_state(&data[20..cart_end])?;
         use bincode::Options as _;
         let state: SystemState = bincode::DefaultOptions::new()
             .with_fixint_encoding()
@@ -2207,6 +2207,10 @@ impl System {
             .with_limit(MAX_STATE_BYTES as u64)
             .deserialize(&data[cart_end..])
             .map_err(|err| err.to_string())?;
+        // Decode the whole payload before touching the live machine, so a
+        // malformed SystemState cannot leave the cartridge committed to a
+        // mapper state that no longer matches the rest of the system.
+        self.cart.load_state(&data[20..cart_end])?;
         self.cpu = state.cpu;
         self.ppu = state.ppu;
         self.apu = state.apu;
@@ -2636,11 +2640,18 @@ impl System {
     fn refresh_chr(&mut self) {
         if self.cart.chr_is_ram() {
             self.ppu.set_chr_ram_map(self.cart.chr_ram_map());
+            self.sync_chr_ram_writable();
         } else {
             for address in 0..0x2000u16 {
                 self.ppu.chr[usize::from(address)] = self.cart.ppu_read(address);
             }
         }
+    }
+
+    /// Keeps the PPU's cached CHR-RAM write permission in step with the
+    /// cartridge, including direct `System::cart` register writes.
+    fn sync_chr_ram_writable(&mut self) {
+        self.ppu.set_chr_ram_writable(self.cart.chr_ram_writable());
     }
 
     /// Pushes MMC2/MMC4 CHR latch registers to the PPU immediately.
@@ -2675,6 +2686,7 @@ impl System {
         } else {
             self.ppu.set_chr_ram_map(self.cart.chr_ram_map());
         }
+        self.sync_chr_ram_writable();
         self.sync_mirroring();
         self.ppu
             .set_rom_nametable_banks(self.cart.rom_nametable_banks());
@@ -2749,13 +2761,24 @@ impl System {
                 }
                 0x6000..=0x7FFF => {
                     self.cart.cpu_write(address, value);
+                    if self.cart.chr_mapping_write(address) {
+                        self.refresh_chr();
+                    }
+                    self.sync_chr_ram_writable();
                     true
                 }
                 _ => false,
             },
             DebugSpace::Ppu => {
-                if address < 0x2000 && !self.cart.chr_is_ram() {
-                    return false;
+                self.sync_chr_ram_writable();
+                let raw_address = address;
+                let address = raw_address & 0x3FFF;
+                if address < 0x2000 {
+                    let chr_rom_canonical = raw_address < 0x2000 && !self.cart.chr_is_ram();
+                    let protected_ram = self.cart.chr_is_ram() && !self.ppu.chr_ram_writable;
+                    if chr_rom_canonical || protected_ram {
+                        return false;
+                    }
                 }
                 self.ppu.debug_poke(address, value);
                 true
@@ -3606,6 +3629,7 @@ impl CpuBus for System {
                 self.ram[usize::from(address) & 0x07FF] = value;
             }
             0x2000..=0x3FFF => {
+                self.sync_chr_ram_writable();
                 // OneBus boards expose bank registers in the `$2008-$3FFF`
                 // mirror range; the cartridge claims those addresses.
                 if address >= 0x2008 && self.cart.native_ppu_write(address, value) {
@@ -5249,6 +5273,259 @@ mod tests {
     }
 
     #[test]
+    fn coolboy_submapper8_chr_ram_write_protect_through_2007() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 64 << 12 = 256 KiB CHR-RAM
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 268);
+        system.ppu.end_warmup();
+        system.sync_cartridge();
+        let write_chr = |system: &mut System, address: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (address >> 8) as u8);
+            CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let read_chr = |system: &mut System, address: u16| -> u8 {
+            CpuBus::write(system, 0x2006, (address >> 8) as u8);
+            CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            let _ = CpuBus::read(system, 0x2007); // start the buffered read
+            system.ppu.step_dots(8);
+            CpuBus::read(system, 0x2007)
+        };
+        write_chr(&mut system, 0x0000, 0xA5);
+        assert_eq!(read_chr(&mut system, 0x0000), 0xA5);
+
+        // $6000 bit 4 write-protects CHR-RAM on submapper 8.
+        CpuBus::write(&mut system, 0x6000, 0x10);
+        write_chr(&mut system, 0x0000, 0x5A);
+        assert_eq!(read_chr(&mut system, 0x0000), 0xA5);
+        assert!(!system.ppu.chr_ram_writable);
+
+        // Clearing bit 4 re-enables writes.
+        CpuBus::write(&mut system, 0x6000, 0x00);
+        write_chr(&mut system, 0x0000, 0x3C);
+        assert_eq!(read_chr(&mut system, 0x0000), 0x3C);
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn save_state_restores_coolboy_chr_ram_protection_from_cartridge() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 64 << 12 = 256 KiB CHR-RAM
+        let write_chr = |system: &mut System, address: u16, value: u8| {
+            CpuBus::write(system, 0x2006, (address >> 8) as u8);
+            CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+            system.ppu.step_dots(3);
+            CpuBus::write(system, 0x2007, value);
+        };
+        let mut source = System::from_ines(&rom).expect("load");
+        source.ppu.end_warmup();
+        source.sync_cartridge();
+        write_chr(&mut source, 0x0000, 0xA5);
+        CpuBus::write(&mut source, 0x6000, 0x10); // write-protect CHR-RAM
+        assert!(!source.ppu.chr_ram_writable);
+        let saved = source.save_state().expect("save");
+
+        let mut restored = System::from_ines(&rom).expect("load");
+        restored.ppu.end_warmup();
+        restored.sync_cartridge();
+        assert!(restored.ppu.chr_ram_writable);
+        restored.load_state(&saved).expect("restore");
+        assert!(
+            !restored.ppu.chr_ram_writable,
+            "load must derive PPU CHR-RAM protection from the restored cartridge"
+        );
+        assert!(!restored.cart.chr_ram_writable());
+        write_chr(&mut restored, 0x0000, 0x5A);
+        assert_eq!(
+            restored.ppu.debug_chr_byte(0x0000),
+            0xA5,
+            "protected $2007 write must be discarded after state load"
+        );
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn save_state_restores_mmc2_chr_ram_write_permission_without_chr_rom() {
+        for mapper in [9, 10] {
+            let rom = crate::cart::tests::synth_banked(mapper, 512, 0);
+            let mut source = System::from_ines(&rom).expect("load");
+            source.ppu.end_warmup();
+            source.sync_cartridge();
+            assert!(source.cart.chr_is_ram(), "mapper {mapper} zero CHR is RAM");
+            assert!(
+                source.cart.chr_banks().is_some(),
+                "mapper {mapper} syncs banks"
+            );
+            CpuBus::write(&mut source, 0x2006, 0x01);
+            CpuBus::write(&mut source, 0x2006, 0x23);
+            source.ppu.step_dots(3);
+            let saved = source.save_state().expect("save");
+
+            let mut restored = System::from_ines(&rom).expect("load");
+            restored.ppu.end_warmup();
+            restored.sync_cartridge();
+            restored.load_state(&saved).expect("restore");
+            assert!(
+                restored.ppu.chr_ram_writable,
+                "mapper {mapper} restored CHR-RAM must accept writes immediately"
+            );
+            // Resume a CHR upload at the restored PPU address without another $2006.
+            CpuBus::write(&mut restored, 0x2007, 0x5A);
+            assert_eq!(
+                restored.ppu.chr[0x0123], 0x5A,
+                "mapper {mapper} restored $2007 CHR-RAM write must not be discarded"
+            );
+            // sync_cartridge must set the permission independently of defaults.
+            restored.ppu.chr_ram_writable = false;
+            restored.sync_cartridge();
+            assert!(
+                restored.ppu.chr_ram_writable,
+                "mapper {mapper} sync_cartridge must restore CHR-RAM write permission"
+            );
+        }
+    }
+
+    fn coolboy_submapper8_system() -> System {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 64 << 12 = 256 KiB CHR-RAM
+        let mut system = System::from_ines(&rom).expect("load");
+        system.ppu.end_warmup();
+        system.sync_cartridge();
+        system
+    }
+
+    fn set_ppu_chr_address(system: &mut System, address: u16) {
+        CpuBus::write(system, 0x2006, (address >> 8) as u8);
+        CpuBus::write(system, 0x2006, (address & 0xFF) as u8);
+        system.ppu.step_dots(3);
+    }
+
+    #[test]
+    fn direct_cart_protection_clear_applies_to_immediate_2007_write() {
+        let mut system = coolboy_submapper8_system();
+        CpuBus::write(&mut system, 0x6000, 0x10);
+        assert!(
+            !system.ppu.chr_ram_writable,
+            "normal write protects CHR-RAM"
+        );
+        set_ppu_chr_address(&mut system, 0x0123);
+        assert_eq!(system.ppu.chr[0x0123], 0xFF);
+
+        system.cart.cpu_write(0x6000, 0x00);
+        assert!(system.cart.chr_ram_writable());
+        CpuBus::write(&mut system, 0x2007, 0x5A);
+        assert_eq!(
+            system.ppu.chr[0x0123], 0x5A,
+            "immediate $2007 must see direct cartridge protection clear"
+        );
+    }
+
+    #[test]
+    fn direct_cart_protection_set_blocks_immediate_2007_write() {
+        let mut system = coolboy_submapper8_system();
+        assert!(system.ppu.chr_ram_writable, "fresh CHR-RAM is writable");
+        set_ppu_chr_address(&mut system, 0x0123);
+        assert_eq!(system.ppu.chr[0x0123], 0xFF);
+
+        system.cart.cpu_write(0x6000, 0x10);
+        assert!(!system.cart.chr_ram_writable());
+        CpuBus::write(&mut system, 0x2007, 0x5A);
+        assert_eq!(
+            system.ppu.chr[0x0123], 0xFF,
+            "immediate $2007 must see direct cartridge protection set"
+        );
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_ppu_sees_direct_cart_protection() {
+        let mut system = coolboy_submapper8_system();
+        assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0xA5));
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+
+        system.cart.cpu_write(0x6000, 0x10);
+        assert!(!system.cart.chr_ram_writable());
+        assert!(
+            !system.debug_poke(DebugSpace::Ppu, 0x0123, 0x5A),
+            "debugger PPU write must see direct cartridge protection"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_ppu_mapper77_mirrored_alias_reaches_writable_chr_ram() {
+        let rom = crate::cart::tests::synth_banked(77, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 77);
+        assert!(
+            !system.cart.chr_is_ram(),
+            "mapper 77 is CHR-ROM with separate writable CHR-RAM"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0800), 0);
+
+        assert!(
+            system.debug_poke(DebugSpace::Ppu, 0x4800, 0x5A),
+            "mirrored alias must reach mapper 77 writable CHR-RAM"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0800), 0x5A);
+
+        assert!(
+            !system.debug_poke(DebugSpace::Ppu, 0x0800, 0x3C),
+            "canonical CHR-ROM address stays rejected"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0800), 0x5A);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_ppu_refuses_write_protected_chr_ram() {
+        let mut system = coolboy_submapper8_system();
+        assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0xA5));
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+
+        CpuBus::write(&mut system, 0x6000, 0x10);
+        assert!(!system.ppu.chr_ram_writable);
+        assert!(
+            !system.debug_poke(DebugSpace::Ppu, 0x0123, 0x5A),
+            "debugger PPU write must report a discarded protected CHR-RAM write"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+        assert!(
+            !system.debug_poke(DebugSpace::Ppu, 0x4123, 0x5A),
+            "debugger PPU alias write must report a discarded protected CHR-RAM write"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+
+        CpuBus::write(&mut system, 0x6000, 0x00);
+        assert!(system.debug_poke(DebugSpace::Ppu, 0x4123, 0x3C));
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0x3C);
+        assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0x7E));
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0x7E);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_6000_syncs_chr_ram_write_protect_to_the_ppu() {
+        let mut system = coolboy_submapper8_system();
+        assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0xA5));
+
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x10));
+        assert!(
+            !system.debug_poke(DebugSpace::Ppu, 0x0123, 0x5A),
+            "a debug CPU $6000 write must sync protection before an immediate PPU write"
+        );
+        assert!(!system.ppu.chr_ram_writable);
+        assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+    }
+
+    #[test]
     fn taito80_mirror_register_selects_the_ciram_line() {
         // Taito X1-005 $7EF6 bit 0 selects the CIRAM address line: 0 drives
         // CIRAM A10 from PPU A11 ($2000 == $2400), 1 drives it from PPU A10
@@ -5822,6 +6099,56 @@ mod tests {
         assert_eq!(&state[..8], b"UNKOST24");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         restored.load_state(&state).expect("restore");
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_rejects_an_older_unkost23_magic() {
+        let system = System::from_ines(&synthetic_nrom(0)).expect("load");
+        let mut state = system.save_state().expect("state");
+        state[..8].copy_from_slice(b"UNKOST23");
+        let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
+        let err = restored
+            .load_state(&state)
+            .expect_err("UNKOST23 state must be rejected by load_state");
+        assert!(err.contains("bad magic/version"), "err: {err}");
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_decode_failure_leaves_live_cartridge_unchanged() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[11] = 0x0C; // 256 KiB CHR-RAM
+
+        let mut source = System::from_ines(&rom).expect("source");
+        source.cart.ppu_write(0x0000, 0x11);
+        source.cart.cpu_write(0x6000, 0x10); // write-protect CHR-RAM
+        assert!(!source.cart.chr_ram_writable());
+        let saved = source.save_state().expect("save");
+        let cart_len = u32::from_le_bytes(saved[16..20].try_into().expect("cart len")) as usize;
+        let cart_end = 20 + cart_len;
+        assert!(saved.len() > cart_end, "state has a SystemState payload");
+        let truncated = &saved[..cart_end];
+
+        let mut target = System::from_ines(&rom).expect("target");
+        target.cart.ppu_write(0x0000, 0xA5);
+        assert!(target.cart.chr_ram_writable());
+        assert_eq!(target.cart.ppu_read(0x0000), 0xA5);
+
+        let err = target
+            .load_state(truncated)
+            .expect_err("truncated SystemState payload must fail");
+        assert!(!err.is_empty());
+        assert!(
+            target.cart.chr_ram_writable(),
+            "failed decode must not commit the saved mapper state"
+        );
+        assert_eq!(
+            target.cart.ppu_read(0x0000),
+            0xA5,
+            "failed decode must not replace the live cartridge CHR-RAM"
+        );
     }
 
     #[test]
