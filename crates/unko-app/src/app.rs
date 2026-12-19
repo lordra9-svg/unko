@@ -6799,7 +6799,11 @@ fn recover_exit_checkpoint(
     if player.save_exit_checkpoint_evicting_legacy_active_slot() {
         return (true, Some(player.message.clone()));
     }
-    (false, None)
+    if player.message.is_empty() {
+        (false, None)
+    } else {
+        (false, Some(player.message.clone()))
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -7043,6 +7047,33 @@ mod tests {
             .map(|slot| std::fs::read(player.state_path(slot)).expect("other slot"))
             .collect();
         assert_eq!(others_before, others_after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_exit_checkpoint_returns_fallback_failure_notice() {
+        let (dir, mut player) = exit_test_player("recover-failure-notice");
+        assert!(player.save_state(0), "create current-format active slot");
+        for slot in 1..crate::slots::SLOT_COUNT {
+            std::fs::write(player.state_path(slot), format!("occupied-{slot}")).expect("fill slot");
+        }
+        let state0 = player.state_path(0);
+        let before = std::fs::read(&state0).expect("active state");
+
+        let (recovered, notice) = recover_exit_checkpoint(
+            &mut player,
+            Some("slot 0 holds an older-format state; state not auto-saved"),
+        );
+        assert!(!recovered, "current-format active slot is not evicted");
+        let notice = notice.expect("fallback failure notice must be reported");
+        assert!(
+            notice.contains("already holds the current state format"),
+            "notice: {notice}"
+        );
+        assert_eq!(
+            std::fs::read(&state0).expect("active state unchanged"),
+            before
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
