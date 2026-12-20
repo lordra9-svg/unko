@@ -6183,6 +6183,16 @@ and `coolboy_state_preserves_a001_prg_ram_gating` cover mapper-level old-state
 loading, malformed short data and round-trip preservation of both `$A001`
 bits.
 
+A follow-up restricts debugger write acceptance for Coolboy's `$6000-$7FFF`
+path to writes the board actually accepts (`prg_write_accepted`): PRG-RAM
+writes report false while disabled or write-protected by `$A001`, outer bank
+writes report false under `$xxx3` lockout, and CPU-bus writes are unchanged.
+On ordinary app exit with a legacy-format active slot and no empty slot, the
+app now backs up the legacy state plus `.thumb`/`.meta` sidecars to
+`.legacy[.N]` (create-new, never overwriting existing backups) before
+publishing the new `UNKOST25` checkpoint; explicit Stop still retains the
+running game on first refusal.
+
 ### Shuihu Xin Zhuan 2-pixel residual: frame timing, not scroll/priority (2026-12-18)
 
 The remaining Shuihu Xin Zhuan (China) (Unl) (mapper 268 submapper 0,

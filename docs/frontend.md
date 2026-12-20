@@ -268,9 +268,10 @@ files) with a bad magic/version error. Before opening a game in this build,
 copy any legacy `UNKOST22`/`UNKOST23`/`UNKOST24` slot file you may want to
 roll back to. Manual saving
 never overwrites an older-format slot: it refuses and suggests another slot.
-Automatic shutdown saving also refuses a legacy active slot; Stop keeps the
-game open with a notice so new progress can be saved to another slot and Stop
-retried. Pressing Stop a second time forces the stop without writing a state
+Automatic shutdown saving also refuses a legacy active slot. On an explicit
+Stop it keeps the game open with a notice so new progress can be saved to
+another slot and Stop retried; app exit instead uses the empty-slot or backup
+fallback below. Pressing Stop a second time forces the stop without writing a state
 when the checkpoint write fails; automatic switch or reload paths do not
 consume that retry, so an explicit Stop must be used first. If battery or disk
 data cannot be flushed before switching games, the switch is refused with an
@@ -284,11 +285,30 @@ with orphaned sidecars is treated as occupied). Persistent-data flush failures
 are reported independently on stderr even when the active checkpoint is saved
 or recovered in another slot. If the active checkpoint fails and recovery also
 fails, stderr reports the original checkpoint error; when every slot is
-occupied, the fallback error is recorded internally with no separate visible
-notice that no empty slot was available. The legacy slot is preserved. A failed replacement load leaves
-the running game intact. Rolling back requires moving the current `UNKOST25`
-slot file aside (preserve it) before placing the copied legacy slot back at
-the live `<rom>.<core>.slotN.state` path; there is no automatic backup. For
+occupied and the fallback below does not apply, the fallback error is
+recorded internally with no separate visible notice that no empty slot was
+available. If all slots are occupied and the active slot holds a readable
+legacy Unko state, the exit path writes the new `UNKOST25` checkpoint to a
+unique temp file first (`.tmp`, `.tmp.1`, ... if taken), creates exclusive
+copy backups of the legacy state and any `.thumb`/`.meta` sidecars using
+one `.legacy` suffix group (`.legacy.1`, ... when any backup path is
+taken) without overwriting existing files, removes the old sidecars once the
+backups exist, and replaces the live legacy state only after its identity is
+verified. On success it reports the backup location on stderr; other slots
+are untouched. If the active slot is unreadable, foreign or current-format,
+or backup, sidecar removal or publish fails, no existing file is
+overwritten: the prior legacy state stays live or its exclusive backup
+remains intact, and a concurrent successor on the active path is preserved
+with the temp/backup locations reported when applicable. A failed replacement
+load leaves the running game intact. Rolling back an exit checkpoint created
+by this fallback requires moving the current
+`UNKOST25` slot file aside and restoring the `.state.legacy` (or
+`.state.legacy.N`) backup and matching `.thumb.legacy`/`.meta.legacy`
+sidecars to their original names. Rolling back to a copied legacy slot
+otherwise requires moving the current `UNKOST25` slot file aside (preserve
+it) before placing that legacy slot back at the live
+`<rom>.<core>.slotN.state` path; there is no automatic backup outside the
+exit fallback. For
 FDS games the slot checkpoint's fingerprint depends on the disk image, so
 preserve the accompanying FDS disk image as it was at session start (not a
 copy taken after shutdown) with the slot; rollback also requires the same FDS

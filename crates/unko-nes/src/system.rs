@@ -2760,12 +2760,12 @@ impl System {
                     true
                 }
                 0x6000..=0x7FFF => {
-                    self.cart.cpu_write(address, value);
+                    let accepted = self.cart.cpu_write_accepted(address, value);
                     if self.cart.chr_mapping_write(address) {
                         self.refresh_chr();
                     }
                     self.sync_chr_ram_writable();
-                    true
+                    accepted
                 }
                 _ => false,
             },
@@ -5508,6 +5508,59 @@ mod tests {
         assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0x3C);
         assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0x7E));
         assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0x7E);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_refuses_unaccepted_coolboy_prg_ram_write() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut system = System::from_ines(&rom).expect("load");
+        system.ppu.end_warmup();
+        system.sync_cartridge();
+
+        // Writable RAM edits are reported as written.
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x7000, 0x12));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x12);
+
+        // $A001=0xC0 write-protects PRG-RAM: the debugger must report false
+        // and leave the stored byte unchanged.
+        CpuBus::write(&mut system, 0xA001, 0xC0);
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x7000, 0x5A),
+            "protected PRG-RAM debug write must report rejection"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x12);
+        // CPU bus writes still reach the same gate unchanged.
+        CpuBus::write(&mut system, 0x7000, 0x5A);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x12);
+
+        // Outer-register writes remain accepted while RAM is protected.
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x41));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x8000), 16);
+
+        // Lockout rejects outer-register writes and reports that rejection.
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6003, 0x80));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x00));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x8000), 16);
+
+        // $A001=0x80 re-enables writable PRG-RAM; debug writes succeed again.
+        CpuBus::write(&mut system, 0xA001, 0x80);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x7000, 0x5A));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x5A);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_accepts_writable_ram_on_generic_mapper() {
+        let mut rom = crate::cart::tests::synth_banked(0, 32, 8);
+        rom[7] |= 0x08; // NES 2.0 header so byte 10 declares PRG-RAM
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 0);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x7000, 0x3C));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x3C);
     }
 
     #[cfg(feature = "debug")]

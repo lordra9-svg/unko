@@ -775,6 +775,15 @@ pub trait Mapper: fmt::Debug + MapperState {
     }
     /// Writes a PRG address in `$4020..=$FFFF`.
     fn prg_write(&mut self, address: u16, value: u8);
+    /// Writes a PRG address and reports whether the board accepted the write.
+    ///
+    /// Defaults to the plain [`Mapper::prg_write`] path and returns true so
+    /// existing boards keep their CPU-bus behaviour; boards that silently
+    /// discard some writes override this for the debugger's acceptance result.
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        self.prg_write(address, value);
+        true
+    }
     /// Reads a CHR address in `$0000..=$1FFF`.
     fn chr_read(&self, address: u16) -> u8;
     /// Writes a CHR address in `$0000..=$1FFF`.
@@ -1741,6 +1750,12 @@ impl Cartridge {
     /// CPU write in `$4020..=$FFFF`.
     pub fn cpu_write(&mut self, address: u16, value: u8) {
         self.mapper.prg_write(address, value);
+    }
+
+    /// CPU write in `$4020..=$FFFF` that reports whether the mapper
+    /// accepted the edit (used by the debugger).
+    pub fn cpu_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        self.mapper.prg_write_accepted(address, value)
     }
 
     /// PPU read in `$0000..=$1FFF`.
@@ -31042,37 +31057,20 @@ impl Coolboy {
     fn outer_locked(&self) -> bool {
         self.outer3 & 0x80 != 0 && self.outer3 & 0x10 == 0
     }
-}
 
-impl Mapper for Coolboy {
-    fn irq_possible(&self) -> bool {
-        true
-    }
-
-    fn prg_read(&self, address: u16) -> u8 {
-        match address {
-            0x6000..=0x7FFF => {
-                // `$A001` bit 7 removes the chip from the bus, so a disabled
-                // PRG-RAM returns open bus (modelled as zero here).
-                if !self.ram_enabled {
-                    0
-                } else {
-                    wram_byte(&self.prg_ram, usize::from(address - 0x6000))
-                }
-            }
-            0x8000..=0xFFFF => {
-                let slot = usize::from((address - 0x8000) / 0x2000);
-                let bank = self.prg_slot(slot);
-                self.prg[bank * 0x2000 + usize::from(address & 0x1FFF)]
-            }
-            _ => 0,
-        }
-    }
-
-    fn prg_write(&mut self, address: u16, value: u8) {
+    /// Performs a PRG write and reports whether it had an accepted effect.
+    ///
+    /// The CPU bus ignores the result; the debugger uses it so writes
+    /// discarded by the `$A001` PRG-RAM gate or outer-register lockout are
+    /// not reported as written.
+    fn write_prg(&mut self, address: u16, value: u8) -> bool {
         if self.is_outer(address) {
             let index = address & 0x07;
-            if !self.outer_locked() || index == 2 {
+            let register_accepted = match index {
+                0..=4 => !self.outer_locked() || index == 2,
+                _ => false,
+            };
+            if register_accepted {
                 match index {
                     0 => self.outer0 = value,
                     1 => self.outer1 = value,
@@ -31093,19 +31091,21 @@ impl Mapper for Coolboy {
             // Registers overlay, but are independent of, PRG-RAM at
             // $6000-$7FFF; a write in the register window still reaches RAM
             // when the chip is enabled and not write-protected.
-            if address >= 0x6000 && self.ram_enabled && !self.ram_write_protect {
+            let ram_accepted = address >= 0x6000 && self.ram_enabled && !self.ram_write_protect;
+            if ram_accepted {
                 wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
-            return;
+            return register_accepted || ram_accepted;
         }
         if address < 0x6000 {
-            return;
+            return false;
         }
         if address < 0x8000 {
             if self.ram_enabled && !self.ram_write_protect {
                 wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
+                return true;
             }
-            return;
+            return false;
         }
         match address & 0xE001 {
             0x8000 => self.select = value,
@@ -31134,8 +31134,43 @@ impl Mapper for Coolboy {
                 self.irq_pending = false;
             }
             0xE001 => self.irq_enabled = true,
-            _ => {}
+            _ => return false,
         }
+        true
+    }
+}
+
+impl Mapper for Coolboy {
+    fn irq_possible(&self) -> bool {
+        true
+    }
+
+    fn prg_read(&self, address: u16) -> u8 {
+        match address {
+            0x6000..=0x7FFF => {
+                // `$A001` bit 7 removes the chip from the bus, so a disabled
+                // PRG-RAM returns open bus (modelled as zero here).
+                if !self.ram_enabled {
+                    0
+                } else {
+                    wram_byte(&self.prg_ram, usize::from(address - 0x6000))
+                }
+            }
+            0x8000..=0xFFFF => {
+                let slot = usize::from((address - 0x8000) / 0x2000);
+                let bank = self.prg_slot(slot);
+                self.prg[bank * 0x2000 + usize::from(address & 0x1FFF)]
+            }
+            _ => 0,
+        }
+    }
+
+    fn prg_write(&mut self, address: u16, value: u8) {
+        let _ = self.write_prg(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        self.write_prg(address, value)
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -40194,6 +40229,53 @@ pub(crate) mod tests {
         cart.cpu_write(0x6040, 0x5A);
         assert_eq!(cart.cpu_read(0x6040), 0x5A);
         assert_eq!(cart.cpu_read(0x8000), 16);
+    }
+
+    #[test]
+    fn coolboy_prg_write_acceptance_tracks_a001_and_lockout() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+
+        // Writable PRG-RAM accepts writes.
+        assert!(cart.cpu_write_accepted(0x7000, 0x12));
+        assert_eq!(cart.cpu_read(0x7000), 0x12);
+
+        // $A001 write itself is accepted; write-protected RAM discards writes.
+        assert!(cart.cpu_write_accepted(0xA001, 0xC0));
+        assert!(!cart.cpu_write_accepted(0x7000, 0x5A));
+        assert_eq!(cart.cpu_read(0x7000), 0x12);
+        // The CPU bus path keeps the same gating.
+        cart.cpu_write(0x7000, 0x5A);
+        assert_eq!(cart.cpu_read(0x7000), 0x12);
+
+        // Outer-register updates remain accepted while PRG-RAM is protected.
+        assert!(cart.cpu_write_accepted(0x6000, 0x41));
+        assert_eq!(cart.cpu_read(0x8000), 16);
+
+        // Disabled PRG-RAM rejects writes but outer registers still update.
+        assert!(cart.cpu_write_accepted(0xA001, 0x00));
+        assert!(!cart.cpu_write_accepted(0x7000, 0x5A));
+        assert_eq!(cart.cpu_read(0x7000), 0);
+        assert!(cart.cpu_write_accepted(0x6000, 0x40));
+        assert_eq!(cart.cpu_read(0x8000), 0);
+
+        // Re-enabled writable RAM accepts the edit again.
+        assert!(cart.cpu_write_accepted(0xA001, 0x80));
+        assert!(cart.cpu_write_accepted(0x7000, 0x5A));
+        assert_eq!(cart.cpu_read(0x7000), 0x5A);
+
+        // Outer lockout rejects bank writes while $xxx2 stays writable. Keep
+        // PRG-RAM protected so the overlapping window cannot accept the write.
+        assert!(cart.cpu_write_accepted(0xA001, 0xC0));
+        assert!(cart.cpu_write_accepted(0x6000, 0x41));
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        assert!(cart.cpu_write_accepted(0x6003, 0x80));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+        assert_eq!(cart.cpu_read(0x8000), 16);
+        assert!(cart.cpu_write_accepted(0x6002, 0x05));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x01));
     }
 
     #[test]
