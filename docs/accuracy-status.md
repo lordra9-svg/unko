@@ -507,6 +507,58 @@ Satellaview title rows for one SHA, 2 throughput dumps).
 Complete per-row classification is in `docs/plans/snes-zero-triage.md`
 (Tennis geometry rescore and unscored/non-game classification, 2026-12-19).
 
+### Layout detection and DSP firmware selection (2026-12-19)
+
+Two further fixes and their re-measurement changed the below-100 set:
+
+- `crates/unko-snes/src/rom.rs` now rejects header candidates whose reset
+  vector is below `$8000`, requires printable ASCII titles, weights a plausible
+  startup opcode at the reset target (following ares' public header heuristic),
+  and maps the reset target through the layout's actual bus mapping (ExLoROM
+  `$00:8000` -> file offset 0). This corrected the layout for 32 unique
+  contents / 38 ledger rows; 17 below-100 rows moved to 100.0 video, no
+  previously-100 row dropped, and `Noughts & Crosses` audio improved
+  13.5801 -> 80.0506. Tests:
+  `rejects_a_header_candidate_whose_reset_vector_is_not_rom`,
+  `chooses_the_layout_whose_reset_target_is_boot_code`,
+  `exlorom_reset_target_maps_to_the_image_start`,
+  `blank_header_prefers_hirom_when_only_its_vector_boots`.
+- `tools/snes-accuracy/run.py` now selects `dsp2.rom`/`dsp3.rom`/`dsp4.rom`
+  for the documented DSP-2/3/4 cartridges by SHA-256/title identity (Dungeon
+  Master, SD Gundam GX, Planet's Champ TG 3000, Top Gear 3000), with sibling
+  files from the firmware directory and explicit `UNKO_DSP1_ROM`/per-chip
+  overrides respected. All 44 DSP-family ledger rows were re-measured: 41 were
+  unchanged and 3 changed (Planet's Champ 80.544 -> 100.0 video; Top Gear 3000
+  (Europe) 90.154 -> 100.0 video; Top Gear 3000 (USA) audio 92.402 -> 100.0).
+  Unit tests in `test_run_capture_alignment.py` pass (10 tests).
+- The two reproduced build drifts were updated: `16 BIT XMAS 2012 - Snowball
+  Fight` 99.55/81.7626 -> 99.824/100.0 and `Young Merlin (USA)` 99.9721 ->
+  100.0.
+
+Evidence: `/var/home/Lordra/.cache/opencode-work/snes-below100-2026-12-19/`
+(manifests, shard ledgers, logs, artifacts and the DSP re-map directory).
+Ledger validation: 43 target rows, 35 changed lines (8 already identical),
+identity/order/frames/rules preserved, 0 unintended line changes, duplicate-SHA
+rows consistent.
+
+| metric | before | current |
+| --- | ---: | ---: |
+| rows | 4,317 | 4,317 |
+| scored | 4,299 | 4,299 |
+| exact video | 4,230 | **4,250** |
+| exact audio (all rows) | 4,093 | **4,095** |
+| exact audio (scored) | 4,091 | **4,093** |
+| both exact | 4,030 | **4,050** |
+| below 100 | 69 | **49** |
+| below 100 unique contents | 67 | **48** |
+| unscored | 18 | 18 |
+| errors | 0 | 0 |
+| geometry_unsupported | 0 | 0 |
+
+The complete per-row triage of the original 69 rows is in
+`docs/plans/snes-zero-triage.md` (2026-12-19 below-100 triage section: 20
+resolved, 49 remaining with classifications and evidence).
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:

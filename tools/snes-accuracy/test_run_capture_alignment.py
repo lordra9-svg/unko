@@ -128,6 +128,94 @@ class CaptureAlignmentTests(unittest.TestCase):
         self._run_main("first-both-rendered")
 
 
+class DspFirmwareSelectionTests(unittest.TestCase):
+    DSP2_SHA = "e68eaed4eae2b1236264c0307b14bb2872e57471a166294e96ae56b7ba1a5e57"
+    DSP3_SHA = "0cfea1ceee12d8276fedaf08f64e9413dccbd71ab83ae404b10276b893d46f6d"
+    DSP4_SHA = "7611e662666a33a9fca7569f26f85faeb687470b0d64ae853de411c0885000f7"
+
+    def test_documented_shas_and_titles_select_the_right_chip(self):
+        self.assertEqual(run.dsp_chip_for(self.DSP2_SHA, "unknown"), "DSP2")
+        self.assertEqual(run.dsp_chip_for(self.DSP3_SHA, "unknown"), "DSP3")
+        self.assertEqual(run.dsp_chip_for(self.DSP4_SHA, "unknown"), "DSP4")
+        self.assertEqual(run.dsp_chip_for("x", "Dungeon Master (USA)"), "DSP2")
+        self.assertEqual(run.dsp_chip_for("x", "SD Gundam GX (Japan)"), "DSP3")
+        self.assertEqual(run.dsp_chip_for("x", "Top Gear 3000 (Europe)"), "DSP4")
+        self.assertEqual(run.dsp_chip_for("x", "Planet's Champ TG 3000, The (Japan)"), "DSP4")
+        self.assertEqual(run.dsp_chip_for("x", "Pilotwings (USA)"), "DSP1")
+
+    def test_sibling_firmware_is_selected_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {}
+            for chip in ("DSP1", "DSP2", "DSP3", "DSP4"):
+                path = os.path.join(tmp, f"{chip.lower()}.rom")
+                with open(path, "wb"):
+                    pass
+                paths[chip] = path
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with mock.patch.object(run, "DSP1_ROM", paths["DSP1"]), mock.patch.object(
+                    run, "DSP2_ROM", paths["DSP2"]
+                ), mock.patch.object(run, "DSP3_ROM", paths["DSP3"]), mock.patch.object(
+                    run, "DSP4_ROM", paths["DSP4"]
+                ):
+                    self.assertEqual(
+                        run.dsp_firmware_for(self.DSP2_SHA, "Dungeon Master"),
+                        paths["DSP2"],
+                    )
+                    self.assertEqual(
+                        run.dsp_firmware_for(self.DSP3_SHA, "SD Gundam GX"),
+                        paths["DSP3"],
+                    )
+                    self.assertEqual(
+                        run.dsp_firmware_for(self.DSP4_SHA, "Top Gear 3000"),
+                        paths["DSP4"],
+                    )
+                    self.assertEqual(
+                        run.dsp_firmware_for("x", "Plain"), paths["DSP1"]
+                    )
+                    self.assertEqual(
+                        run.dsp_firmware_env(self.DSP4_SHA, "Top Gear 3000"),
+                        {"DSP1_ROM": paths["DSP4"]},
+                    )
+
+    def test_explicit_operator_override_is_respected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom1 = os.path.join(tmp, "custom1.rom")
+            custom4 = os.path.join(tmp, "custom4.rom")
+            with mock.patch.object(run, "DSP1_ROM", custom1), mock.patch.object(
+                run, "DSP4_ROM", "/nonexistent/dsp4.rom"
+            ):
+                with mock.patch.dict(os.environ, {"UNKO_DSP1_ROM": custom1}, clear=True):
+                    self.assertEqual(
+                        run.dsp_firmware_for(self.DSP4_SHA, "Top Gear 3000"),
+                        custom1,
+                    )
+                with mock.patch.dict(
+                    os.environ,
+                    {"UNKO_DSP1_ROM": custom1, "UNKO_DSP4_ROM": custom4},
+                    clear=True,
+                ):
+                    self.assertEqual(
+                        run.dsp_firmware_for(self.DSP4_SHA, "Top Gear 3000"),
+                        custom4,
+                    )
+
+    def test_missing_selected_firmware_produces_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "missing-dsp4.rom")
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                run, "DSP4_ROM", missing
+            ):
+                env = run.dsp_firmware_env(self.DSP4_SHA, "Top Gear 3000")
+                self.assertEqual(env, {})
+                warning = run.coprocessor_warning(
+                    "Top Gear 3000",
+                    "coprocessor: DSP1 (firmware required)\n",
+                    env,
+                )
+                self.assertIsNotNone(warning)
+                self.assertIn("no firmware image was resolved", warning)
+
+
 class CoprocessorFirmwareWarningTests(unittest.TestCase):
     def test_missing_firmware_warns_for_each_coprocessor(self):
         for name in ("DSP1", "CX4", "ST018"):

@@ -639,6 +639,23 @@ The SNES oracle is the calibrated ares capture pipeline in
 > ours-never-rendered), none counted below 100. See
 > [`accuracy-status.md`](accuracy-status.md) and
 > [`plans/snes-zero-triage.md`](plans/snes-zero-triage.md).
+>
+> **Below-100 triage, layout detection and DSP firmware (2026-12-19):** the
+> 69 below-100 rows were triaged (65 of 67 unique captures reproduced the
+> ledger; two deterministic build drifts were updated). Header/layout
+> detection now rejects reset vectors below `$8000`, checks printable titles
+> and startup-opcode plausibility, and maps reset targets through the real bus
+> mapping; 38 ledger rows (32 unique SHAs) were re-measured, 17 below-100 rows
+> moved to 100.0 video and no previously-100 row dropped. DSP firmware
+> selection now chooses `dsp2.rom`/`dsp3.rom`/`dsp4.rom` for the documented
+> DSP-2/3/4 cartridges by SHA-256/title; all 44 DSP-family rows were
+> re-measured (41 unchanged), recovering Planet's Champ and Top Gear 3000
+> (Europe) to 100.0 and moving Top Gear 3000 (USA) audio to 100.0. Current
+> counts are **4,299 scored, 4,250 exact video (98.8%), 4,095 audio exact
+> over all rows (4,093 scored), 4,050 both exact (94.2%), 49 below 100 (48
+> unique contents), 18 unscored, 0 errors**. Per-row classifications for the
+> original 69 rows are in
+> [`plans/snes-zero-triage.md`](plans/snes-zero-triage.md).
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

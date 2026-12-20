@@ -4104,3 +4104,194 @@ below 100:
 The Pocky & Rocky reproduction conflicts with the 2026-12-11 DMA-fix control
 note above that recorded 100.000 under the first-both-rendered rule on that
 parent; the discrepancy is left open rather than guessed at or patched here.
+
+## SNES below-100 triage, layout detection and DSP firmware (2026-12-19)
+
+Branch `fix/snes-remaining-items` at `e4f45123` (with these changes uncommitted).
+Evidence is retained under
+`/var/home/Lordra/.cache/opencode-work/snes-below100-2026-12-19/` and the
+local scratch under `/var/tmp/unko-snes-diag/`; no ROMs or firmware are
+committed.
+
+### Reproduction of the 69 below-100 rows
+
+The current no-skip capture pipeline was run over the 69 below-100 rows
+(67 unique SHA-256 contents; the 60 120/last rows plus the 12-19 rows were
+captured at 120/last and the 6 400/last plus 1 400/first-both-rendered rows at
+their stored rules). The 9 shards exited 0 with no harness errors. **65 of 67
+unique contents reproduced the committed ledger exactly**; two were
+deterministic build drifts, confirmed by a serial re-capture:
+
+- `16 BIT XMAS 2012 - Snowball Fight`: 99.55 / 81.7626 -> **99.824 / 100.0**.
+- `Young Merlin (USA)` 400/first-both-rendered: 99.9721 / 100.0 ->
+  **100.0 / 100.0**.
+
+The 400-frame render-window and index diagnostics (unko and ares, plus targeted
+PC traces) were written beside the artifacts. The 69 rows are all accounted
+for below: 20 rows left the below-100 set after two fixes and the drift; 49
+remain.
+
+### Header/layout detection fix
+
+**Defect.** `Cartridge::from_bytes` accepted a header candidate whose reset
+vector was below `$8000` whenever its checksum/complement pair matched
+(for example blank-prototype `$FF00`/`$00FF` bytes). Bank `$00` below
+`$8000` is WRAM/I/O, never cartridge ROM, so such a candidate cannot boot.
+Combined with treating `$FF` title bytes as printable and ignoring whether the
+reset target held boot code, 16 below-100 contents selected a different layout
+from ares and started in data/garbage.
+
+**Fix** (`crates/unko-snes/src/rom.rs`):
+- Reject every candidate with `reset_vector < $8000`.
+- Require printable ASCII title bytes (`$20..$7E`).
+- Add a startup-opcode plausibility weight at the reset target, following the
+  public heuristic in ares `mia/medium/super-famicom.cpp` (`scoreHeader`);
+  the attribution is recorded in `crates/unko-snes/PROVENANCE.md`.
+- Map the reset target through the layout's actual bus mapping
+  (`reset_target_offset`): LoROM/ExLoROM `$00:8000` -> file offset 0,
+  HiROM -> `0x8000`, ExHiROM -> `0x408000`. ExLoROM's header lives at
+  `0x407FC0` but its reset target does **not** start at `0x400000`.
+
+**Tests** (all in `unko-snes --lib`; 324 passed, 0 failed):
+`rejects_a_header_candidate_whose_reset_vector_is_not_rom`,
+`chooses_the_layout_whose_reset_target_is_boot_code`,
+`exlorom_reset_target_maps_to_the_image_start`,
+`blank_header_prefers_hirom_when_only_its_vector_boots`. The synthetic
+`build_rom` fixture now places a real `sei` at the reset target, and
+`maps_hirom_bus` compares against `rom[0x8000]` instead of relying on the old
+fill pattern happening to make offsets 0 and `0x8000` equal.
+
+**Ledger outcome.** A whole-ledger header scan over 4,221 unique contents
+identified 32 layout-changed SHAs (38 ledger rows after duplicate-SHA
+siblings). Re-measuring the 38 rows under the fixed release binary produced 35
+changed ledger lines (the other 3 rows had already been re-dated 2026-12-19
+with identical measurements):
+- **17 below-100 rows moved to 100.0 video** (all 16 fixed SHAs; see resolved
+  table below).
+- No previously-100 row dropped below 100; 2 Pinocchio beta rows changed
+  `uniform: equal` -> `no` at 100.0 video.
+- `Noughts & Crosses` video 42.32 -> 100.0; audio 13.5801 -> 80.0506.
+- Region/country metadata followed the corrected header where it changed
+  (for example Theme Park (Europe) (Beta) stayed NTSC while Pinocchio (Europe)
+  betas moved to PAL; Operation Thunderbolt moved PAL -> NTSC).
+- Identity fields, row order, stored `frames` and `frame_rule` were preserved;
+  no unintended lines changed and duplicate-SHA rows agree.
+
+### DSP firmware-selection harness fix
+
+The cartridge type byte `$03`-`$05` only says "NEC DSP family"; it does not
+name DSP-1/2/3/4. `tools/snes-accuracy/run.py` always supplied `dsp1.rom`,
+which leaves DSP-2/3/4 carts hung on the handshake (black frames) or produces
+the wrong chip behaviour.
+
+**Fix** (`tools/snes-accuracy/run.py`):
+- Deterministic SHA-256/title selection for the documented DSP-2/3/4 carts:
+  Dungeon Master (Europe/Japan/Rev 1/USA) -> `dsp2.rom`; SD Gundam GX ->
+  `dsp3.rom`; Planet's Champ TG 3000 and Top Gear 3000 (Europe/USA) ->
+  `dsp4.rom`; everything else -> `dsp1.rom`. No probing or score matching is
+  used.
+- Sibling files are resolved from the firmware directory of `DSP1_ROM`.
+  Explicit operator overrides win: legacy `UNKO_DSP1_ROM` overrides all NEC
+  DSP carts, and `UNKO_DSP2_ROM`/`UNKO_DSP3_ROM`/`UNKO_DSP4_ROM` override
+  one chip. A missing selected image is not passed, so the existing
+  missing-firmware warning fires.
+- Unit tests in `tools/snes-accuracy/test_run_capture_alignment.py` cover the
+  documented SHA/title selection, sibling fallback, explicit overrides and the
+  missing-file warning (10 tests pass).
+- Documentation updated in `tools/snes-accuracy/README.md` and the DSP
+  section of `docs/snes-accuracy-divergences.md`.
+
+**Ledger outcome.** The current header parser identifies **44** DSP-family
+ledger rows (all 42 previously noted plus two selected by the corrected
+layout); all 44 were re-measured at their stored rules (34 at 120/last, 6 at
+400/first-both-rendered, 4 at 400/last). 41 were unchanged, including all four
+Dungeon Master rows (Europe audio 90.212, the others 100.0/100.0), SD Gundam GX
+100.0/100.0 and the Pilotwings/Super Mario Kart/Indy Car/Ballz families. Three
+rows changed:
+
+| Title | Rule | Before video / audio | After video / audio |
+| --- | --- | ---: | ---: |
+| Planet's Champ TG 3000, The (Japan) | 120 / last | 80.544 / 100.0 | **100.0 / 100.0** |
+| Top Gear 3000 (Europe) | 120 / last | 90.154 / 100.0 | **100.0 / 100.0** |
+| Top Gear 3000 (USA) | 400 / last | 100.0 / 92.402 | **100.0 / 100.0** |
+
+The 2026-12-19 ledger update changed 35 lines total (35 of 43 targeted lines
+differ; 8 were already identical), with identity/order preserved: rows
+4,317 -> 4,317; scored 4,299 -> 4,299; exact video 4,230 -> **4,250**; exact
+audio (all rows) 4,093 -> **4,095** (scored 4,091 -> 4,093); both exact
+4,030 -> **4,050**; below 100 69 -> **49** (unique contents 67 -> **48**);
+unscored 18 -> 18; errors 0 -> 0; geometry-unsupported 0 -> 0.
+
+### Complete triage of the 69 original below-100 rows
+
+Rows are grouped where byte-identical duplicates or same-cause siblings share
+evidence; the row counts in parentheses sum to the original 69 rows. "Before"
+is the committed ledger at `e4f45123`; remaining scores are current after the
+2026-12-19 update. Pocky & Rocky is unscored and is not part of these 69.
+
+#### Resolved rows (20)
+
+| Title(s) (rows) | Before -> after | Status / cause | Evidence |
+| --- | --- | --- | --- |
+| Operation Thunderbolt (USA) (Beta) (1) | video 0.0 -> 100.0, audio 100.0 | **Fixed: layout detection**; old LoROM reset $EE00 vs ares HiROM reset $FFE0 (SEI opcode) | PC trace diverges at reset canonical 0; 120/last re-capture; header scan |
+| Theme Park (Europe) (En,Fr,De) (Beta) (1) | 0.691 -> 100.0 | **Fixed: layout detection**; old HiROM reset $00FF (< $8000) vs ares LoROM reset $8000 | PC trace at reset; invalid-vector rejection test; 120/last |
+| Mighty Max (USA) (Auto Demo) (1) | 5.397 -> 100.0 | **Fixed: layout detection**; old HiROM reset $00FF vs ares LoROM reset $8000 | PC trace at reset; 400/last re-capture |
+| Sylvester and Tweety (USA) (Proto 1), (Proto 2) (2) | 7.143 -> 100.0 each | **Fixed: layout detection**; old LoROM reset $00FF vs ares HiROM reset $FF67/$FF69 | PC traces at reset; 120/last |
+| Wolfenstein 3D (USA) (Beta 1) (1) | 20.424 -> 100.0 | **Fixed: layout detection**; old LoROM reset $AE01 vs ares HiROM reset $FF7E (JML) | PC trace at reset; 120/last |
+| Noughts & Crosses (USA) (Possible Proto) (Nintendo Gateway System) (1) | 42.32 / audio 13.5801 -> 100.0 / 80.0506 | **Fixed: layout detection** (LoROM -> HiROM); residual audio 80.0506 | 400/last re-capture; header/trace |
+| Lion King, The (USA) (Beta 3) (1) | 81.281 -> 100.0 | **Fixed: layout detection**; blank table chose lenient LoROM reset $FFFF vs ares HiROM reset $8000 (SEI) | Trace at reset; blank-header CI test; 120/last |
+| Earthworm Jim 2 (Europe) (Beta 1), (Beta) (1995-04-24) (2) | 86.147 -> 100.0 each | **Fixed: layout detection**; old LoROM reset $FFFF vs ares HiROM reset $FFF6 (JML) | PC trace; 120/last; duplicate SHA consistent |
+| Mortal Kombat II (USA) (Beta) (1) | 91.473 -> 100.0 | **Fixed: layout detection**; old LoROM reset $8080 vs ares HiROM reset $8000 | PC trace; 120/last |
+| Batman - Revenge of the Joker (USA) (Proto) (1) | 92.392 -> 100.0 | **Fixed: layout detection**; valid-looking HiROM reset $8011 pointed at $CC (CPY) while LoROM entered SEI at offset 0 | PC trace; startup-opcode test; 120/last |
+| Earthworm Jim 2 (USA) (Beta) (1) | 93.944 -> 100.0 | **Fixed: layout detection**; old LoROM reset $FFFF vs ares HiROM reset $FFF2 (SEI) | PC trace; 120/last |
+| Pinocchio (Europe) (Beta 1), (Beta 2) (2) | 97.43 -> 100.0 each | **Fixed: layout detection**; old LoROM reset $00FF vs ares HiROM reset $8044 | PC traces; 120/last; PAL region corrected |
+| Street Racer (USA) (Beta 1) (1) | 98.2 -> 100.0 | **Fixed: layout detection**; bogus HiROM reset $FFFF vs ares LoROM reset $8000 (JML) | PC trace; 120/last |
+| Where in Time Is Carmen Sandiego (USA) (En,Fr,De,Es,It) (Beta) (1) | 99.789 -> 100.0 | **Fixed: layout detection**; bogus HiROM reset $FFFF vs ares LoROM reset $8052 | PC trace; 120/last |
+| Planet's Champ TG 3000, The (Japan) (1) | 80.544 -> 100.0 | **Fixed: DSP firmware selection**; DSP-4 cart was given dsp1.rom | dsp4.rom targeted run: 100.0/100.0; before/after unko brightness 0 vs 15 |
+| Top Gear 3000 (Europe) (1) | 90.154 -> 100.0 | **Fixed: DSP firmware selection**; DSP-4 cart was given dsp1.rom | dsp4.rom targeted run: 100.0/100.0; PAL 120/last |
+| Young Merlin (USA) (1) | 99.9721 -> 100.0 | **Fixed/re-measured: current-build drift** (not a new core edit in this pass) | Deterministic serial re-run at 400/first-both-rendered; selected frame 101, co-rendered 276/276 |
+
+#### Remaining rows (49)
+
+| Title(s) (rows) | Current video / audio | Classification / status | Evidence |
+| --- | ---: | --- | --- |
+| Deae Tonosama Appare Ichiban (Japan) (1) | 0.0 / 99.4279 | Known oracle-side open-bus/no-SRAM difference; unko renders frame 176, ares 105 | 120/last: unko 0 rendered frames at 119, ares renders; documented $70:0038 read-back open-bus finding above |
+| Pipe Dream (Japan) (1) | 0.0 / 71.0171 | Real content/colour difference; cause open | Both render 81-341 vs 91-341; index 9.748% vs RGBA 0.0%; ares blue field (34 colours) vs unko dark (6) |
+| Pro Action Replay MK2 (Europe) (Unl) [b], (v1.1) (2) | 0.0 / 100.0 | Oracle/header-heuristic difference, unlicensed utility; open | Unko never renders in 400; ares renders 11-399; trace diverges at canonical 29308 on DP $61AC read/write (A=ACAC vs 6600); ares derives 256 KiB SRAM from header text byte, unko has none |
+| Super Bomberman - Panic Bomber World (Japan) (1) | 0.0 / 100.0 | Known SA-1 synchronisation/timing residual; open | Unko renders from 93, ares from 190; SA-1 I-RAM conflict condition fixed 2026-12-14 but S-CPU/SA-1 credit granularity still differs |
+| NFL Quarterback Club (USA) (Beta) (1) | 1.979 / 100.0 | Boot/render-window timing or ares-side late start; open | Unko renders 65-399, ares 297-399; frame 119 one-side-blank; index delta all ~1.979 |
+| Mr. Bloopy - Saves the World (USA) (Demo) and duplicate title (2) | 4.688 / 100.0 | **Diagnosed CGRAM/palette discrepancy**; needs deeper PPU diagnosis | Both render from 39; native index frames match **100.0%** but RGBA matches 4.688%; palette colours differ (unko dark values vs ares 001831/bd8442/181008); row cap: unko stops at 386/400 instructions limit |
+| Nakajima Satoru Kanshuu - Super F-1 Hero (Japan) (1) | 9.375 / 100.0 | Real rendering/content difference; cause open | Both render 81-319; index 9.375% equals RGBA 9.375%; dominant colours differ (unko 3a2222 vs ares 5f5f5f/black) |
+| Energy Breaker (Japan) (1) | 13.395 / 100.0 | Real rendering/content difference; cause open | Both render 15-399; index 13.403% ~ RGBA; no frame-phase improvement |
+| Best of the Best - Championship Karate (Europe), (Beta 1), (Beta 2) (3) | 42.259 / 100.0 | Boot/render-start timing residual; open | Unko first render 140 vs ares 118; frame 119 unko blank matches ares frame 117 at 100.0% (delta -2); 22-frame start offset |
+| Rockfall (World) (Unl) (1) | 43.192 / 100.0 | ares-side blank/never-rendered; open oracle-side | Unko renders 105-399; ares never renders in 400 (uniform black), earlier 3000-frame probe also blank; index 2.9% vs RGBA 43.2% blank-index difference |
+| DSP1 Tech Demo (World) (Tech Demo) (1) | 50.42 / 100.0 | Headerless board/oracle-DB difference; open | Header type $00 declares no coprocessor; ares DB forces NEC-LOROM/DSP1; trace first differs at canonical 139922 reading DSP window ($BF:8000/C000); unko index 94.17% vs RGBA 50.42% (blue-index masking) |
+| World Class Rugby (Europe) (Beta) (1) | 52.3 / 100.0 | Real rendering/content difference; cause open | Both render 58-399/59-399; index 52.300% = RGBA; adjacent-frame agreement lower (58.76/-1) |
+| Super Siika (World) (Aftermarket) (Unl) (1) | 60.915 / 100.0 | Real rendering/content difference; cause open | Both render 6-399; index = RGBA 60.915%; distinct colour palettes (18 vs 20 colours) |
+| Derby Stallion 96 (Japan) (1) | 68.867 / 100.0 | Hires geometry unsupported by RGBA metric; open geometry | Unko switches to 512-wide hires (512x224f1, 394/400 frames); ares 564x242; earlier 400 pass class hires-unsupported |
+| Zool (USA) (Beta) (1) | 70.918 / 100.0 | ares-side never-rendered; open oracle-side | Unko renders 24-399; ares never renders in 400; earlier 3000-frame probe blank |
+| PowerFest 94 (USA) (Competition Cart, 10k points), (1m points) (2) | 71.402 / audio 25.2978 | Unko-never-rendered candidate; cause open | Unko 0 render frames / 400; ares 99-399; PC trace differs at canonical 16406 in boot loop $81F8-$8203 (A=3030 vs 0000) |
+| Porky Pig's Haunted Holiday (USA) (Beta 2) (Subgames) (1) | 79.688 / 100.0 | Hires geometry plus ares blank; open | Unko 256x224 for 192 frames then 512x224 hires for 208; ares never renders in 400; earlier hires-unsupported |
+| Killer Instinct (USA) (Beta) (1) | 88.088 / 58.7107 | ares-side never-rendered; open oracle-side | Unko renders 92-399; ares never renders in 400; earlier 3000-frame probe blank; audio residual |
+| Bug's Life, A (USA) (Pirate) (1) | 89.732 / 100.0 | ares-never-rendered plus unko index/RGBA discrepancy; open | Unko index renders only frame 23, RGBA FRAME_OUT has 3 colours vs ares all black; ares never renders in 400 |
+| JWP Joshi Pro Wres - Pure Wrestle Queens (Japan) (1) | 90.47 / 100.0 | One-frame timing/phase residual; open | Both render ~90-399 (unko geometry 256x240 overscan); index at delta -1 = 100.0% vs 89.79 at 0 |
+| Shodan Morita Shougi (Japan) (1) | 91.445 / 100.0 | One-frame timing/phase residual; open | Both render ~53-399; index at delta -1 = 100.0% vs 91.445 at 0 |
+| Hanafuda Ou (Japan) (1) | 92.777 / 100.0 | Real rendering/content difference; cause open | Both render 90-399; index = 92.777%; adjacent frames 92.82/92.86 do not improve |
+| Dennis the Menace (USA) (Beta) (1) | 93.67 / 100.0 | ares-side never-rendered; open oracle-side | Unko renders 53-367; ares never renders in 400; earlier 3000-frame probe blank |
+| Rin Kaihou Kudan no Igo Taidou (Japan) (1) | 93.715 / 100.0 | Known SA-1 timing residual; open | SA-1; unko renders 34-294, ares probe renders only 2 non-uniform frames (34 and 294); frame 119 one-side-blank; current re-measure reproduces 93.715 |
+| Hameln no Violin Hiki (Japan) (1) | 94.362 / 100.0 | Real rendering/content difference; cause open | Both render 25-399/21-399; index 94.362%; delta -1 94.495% does not recover |
+| Daibakushou Jinsei Gekijou - Zukkoke Salaryman Hen (Japan), (Rev 1) (NP) (2) | 94.596 / 100.0 | One-frame timing/phase residual; open | Unko renders 101-321, ares 100-320; index delta -1 = 100.0% vs 94.596 at 0 |
+| Ardy Lightfoot (Japan) (1) | 95.592 / 100.0 | ares late-render / frame-budget artefact; open | Unko renders 23-399; ares blank through 400; prior 1200-frame capture first renders at frame 605 |
+| Wondrous Magic (Japan) (1) | 95.592 / 100.0 | ares late-render / frame-budget artefact; open | Unko renders 14-399; ares blank through 400; prior 1200-frame capture first renders at frame 515 |
+| Super Formation Soccer 94 - World Cup Edition (Japan), - World Cup Final Data (Japan) (2) | 96.167 / 100.0 | One-frame timing/phase residual; open | Both render 91-351/62-350; index delta -1 = 100.0% vs 97.08 at 0 |
+| Super Sangokushi II (Japan), (Rev 1) (2) | 96.6 / 100.0 | Unko-never-rendered candidate; open | Unko 0 render frames in 400 (256x240 overscan after frame 8); ares renders 94-399; unko stuck at $92BE waiting on WRAM $0B4F; trace divergence confused by DMA-park pseudo-lines |
+| Pachinko Monogatari - Pachi-Slot mo Aru deyo!! (Japan) (1) | 96.917 / 100.0 | Real rendering/content difference; cause open | Both render 39-399; index 96.917%; delta -2/-1 95.635% worse |
+| Blues Brothers, The (USA), (Japan) (En) (2) | 97.543 / 97.618 / audio 100.0 | Interlaced/overscan geometry residual; open | Both render; geometry 256x480 interlaced overscan (flags $0E) from frame 22/23; ares 564x484; RGBA field comparison scores 97.5/97.6 (index compare tool bug fixed separately) |
+| Romance of the Three Kingdoms II (USA) (1) | 98.314 / 100.0 (400/last) | Unko-never-rendered candidate; open | Unko 0 render frames in 400 (256x240 overscan after frame 9); ares renders 94-399; same Koei engine/loop as Super Sangokushi II |
+| Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) (1) | 99.475 / 100.0 (120/last) | Render-start/oracle timing window; open | Unko renders from 63, ares first renders at 262 in the 400-frame probe; at 120 unko renders vs ares blank (mixed); Rev 1/Rev 2 siblings 100.0 at 400/fbr frame 63 |
+| Nosferatu (Japan) (1) | 99.503 / 77.3546 | Unko-never-rendered / interrupt-timing candidate; open | Unko blank all 400 frames (brightness 15, nonzero 0); ares renders 98-366; PC trace matches until canonical 108840 (clock ~16.4M): unko takes IRQ vector $ADFE after REP $30 at A8:8170; ares runs PHK/PLB/LDA then COP $996D at A8:8177 |
+| Super Professional Baseball II (Japan) (1) | 99.547 / 100.0 (120/last) | Minor real content difference; open | Both render 17-359/19-387; index 99.547%; delta -1 same 99.547% |
+| Thoroughbred Breeder III (Japan) (1) | 99.608 / 100.0 | Minor real content difference; open | Both render 54-399; index 99.608%; no frame-phase improvement |
+| Itoi Shigesato no Bass Tsuri No. 1 (Japan) (1) | 99.648 / 100.0 | Known SA-1 close 1-2 frame phase residual; open | Unko renders 119-317, ares 118-322; index delta -2 99.97%, -1 99.91%, 0 99.648%; reproduces 99.648 |
+| Emmitt Smith Football (USA) (1) | 99.721 / 100.0 (400/last) | Minor real content difference; open | Both render 15-399 (385/385); index 99.721% |
+| 16 BIT XMAS 2012 - Snowball Fight (World) (Aftermarket) (Unl) (1) | 99.55/81.7626 -> 99.824/100.0 | Current-build re-measure; minor video residual; open | Deterministic serial re-run; both render 35-399; index 99.824%; audio recovered to 100.0 |

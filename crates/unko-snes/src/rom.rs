@@ -306,20 +306,10 @@ impl Cartridge {
             return Err(RomError::TooSmall { size: rom.len() });
         }
 
-        let mut best: Option<(u8, Mapping)> = None;
+        let mut best: Option<(i32, Mapping)> = None;
         for mapping in Mapping::ALL {
-            let offset = mapping.header_offset();
-            let Some(header) = rom.get(offset..offset + HEADER_SIZE) else {
-                continue;
-            };
-            let score = score_header(header, mapping);
-            if score < MIN_HEADER_SCORE {
-                continue;
-            }
-            let checksum = u16::from_le_bytes([header[0x1E], header[0x1F]]);
-            let complement = u16::from_le_bytes([header[0x1C], header[0x1D]]);
-            let reset_vector = u16::from_le_bytes([header[0x3C], header[0x3D]]);
-            if checksum ^ complement != 0xFFFF && reset_vector < 0x8000 {
+            let score = score_header(rom, mapping);
+            if score < i32::from(MIN_HEADER_SCORE) {
                 continue;
             }
             if best.is_none_or(|(best_score, _)| score > best_score) {
@@ -328,7 +318,7 @@ impl Cartridge {
         }
 
         let (header_score, mapping) = best.ok_or(RomError::NoValidHeader)?;
-        let header = parse_header(rom, mapping, header_score);
+        let header = parse_header(rom, mapping, header_score.clamp(0, 255) as u8);
         let mut sram_size = header.declared_sram_size.unwrap_or(0).min(MAX_SRAM_SIZE);
         if header.has_obc1() {
             // The OBC1's 8 KiB work RAM is the board's battery-backed save
@@ -556,19 +546,30 @@ fn strip_copier_header(bytes: &[u8]) -> (&[u8], bool) {
     }
 }
 
-fn score_header(header: &[u8], mapping: Mapping) -> u8 {
+fn score_header(rom: &[u8], mapping: Mapping) -> i32 {
+    let offset = mapping.header_offset();
+    let Some(header) = rom.get(offset..offset + HEADER_SIZE) else {
+        return i32::MIN;
+    };
     let checksum = u16::from_le_bytes([header[0x1E], header[0x1F]]);
     let complement = u16::from_le_bytes([header[0x1C], header[0x1D]]);
     let reset_vector = u16::from_le_bytes([header[0x3C], header[0x3D]]);
     let map_mode = header[0x15];
 
-    let mut score = 0;
+    // A reset vector below $8000 would enter work RAM or I/O, never ROM: on
+    // the SNES the CPU reads $00:FFFC, and the low half of bank $00 is not
+    // cartridge space. Header fields of blank prototypes (for example an
+    // all-$FF table with complement/checksum $FF00/$00FF) can still satisfy
+    // the complement relation, so the range check cannot be waived for them.
+    if reset_vector < 0x8000 {
+        return i32::MIN;
+    }
+
+    let mut score: i32 = 0;
     if checksum ^ complement == 0xFFFF {
         score += 8;
     }
-    if reset_vector >= 0x8000 {
-        score += 2;
-    }
+    score += 2;
     if map_mode & 0x0F == mapping.map_mode_low() {
         score += 4;
     }
@@ -581,7 +582,41 @@ fn score_header(header: &[u8], mapping: Mapping) -> u8 {
     if checksum != 0 && checksum != 0xFFFF {
         score += 1;
     }
+
+    // The byte the reset vector points at must be an instruction the CPU could
+    // plausibly start on. This follows the public header heuristic in ares
+    // (mia/medium/super-famicom.cpp: scoreHeader) so prototypes and demos with
+    // a stale or blank header on the other side of the image select the layout
+    // whose reset target is actual boot code rather than data.
+    let opcode_offset = reset_target_offset(mapping, reset_vector);
+    if let Some(&opcode) = rom.get(opcode_offset) {
+        score += match opcode {
+            // sei; clc; sec; stz $nnnn; jmp $nnnn; jml $nnnnnn
+            0x78 | 0x18 | 0x38 | 0x9C | 0x4C | 0x5C => 8,
+            // rep; sep; lda/ldx/ldy; jsr; jsl
+            0xC2 | 0xE2 | 0xAD | 0xAE | 0xAC | 0xAF | 0xA9 | 0xA2 | 0xA0 | 0x20 | 0x22 => 4,
+            // rti; rts; rtl; cmp/cpx/cpy abs
+            0x40 | 0x60 | 0x6B | 0xCD | 0xEC | 0xCC => -4,
+            // brk; cop; stp; wdm; sbc long,X
+            0x00 | 0x02 | 0xDB | 0x42 | 0xFF => -8,
+            _ => 0,
+        };
+    }
     score
+}
+
+/// File offset addressed by the CPU reset vector ($00:FFFC value) under a
+/// layout. This mirrors the cartridge bus map, not the header's own file
+/// offset: ExLoROM's header sits at 0x407FC0, but bank $00:$8000 still maps
+/// to the start of the image (0), while HiROM and ExHiROM map it to 0x8000
+/// and 0x408000 respectively.
+const fn reset_target_offset(mapping: Mapping, reset_vector: u16) -> usize {
+    let low = (reset_vector & 0x7FFF) as usize;
+    match mapping {
+        Mapping::LoRom | Mapping::ExLoRom => low,
+        Mapping::HiRom => 0x8000 | low,
+        Mapping::ExHiRom => 0x40_8000 | low,
+    }
 }
 
 fn title_is_plausible(header: &[u8]) -> bool {
@@ -593,7 +628,7 @@ fn title_is_plausible(header: &[u8]) -> bool {
     end > 0
         && title[..end]
             .iter()
-            .all(|&byte| byte >= 0x20 && byte != 0x7F)
+            .all(|&byte| (0x20..0x7F).contains(&byte))
 }
 
 fn parse_header(rom: &[u8], mapping: Mapping, header_score: u8) -> RomHeader {
@@ -871,6 +906,9 @@ mod tests {
         rom[offset + 0x1A] = 0x01;
         rom[offset + 0x1B] = 0;
         rom[offset + 0x3C..offset + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        // Boot code at the reset target, as every real programme ROM has. The
+        // reset vector is $00:8000; use the same bus mapping as the core.
+        rom[reset_target_offset(mapping, 0x8000)] = 0x78; // sei
 
         let mut checksum_source = rom.clone();
         checksum_source[offset + 0x1C..offset + 0x20].fill(0);
@@ -1114,7 +1152,7 @@ mod tests {
         let rom = build_rom(Mapping::HiRom, 0x4_0000, "HIROM BUS", 3, 0x21);
         let mut cartridge = Cartridge::from_bytes(&rom).expect("valid HiROM");
         assert_eq!(cartridge.read(0xC0_0000), Some(rom[0]));
-        assert_eq!(cartridge.read(0x00_8000), Some(rom[0]));
+        assert_eq!(cartridge.read(0x00_8000), Some(rom[0x8000]));
         assert_eq!(cartridge.read(0xC0_FFFF), Some(rom[0xFFFF]));
         assert_eq!(cartridge.read(0x40_0000), Some(rom[0]));
         assert_eq!(cartridge.read(0x7E_8000), None);
@@ -1158,11 +1196,94 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_header_candidate_whose_reset_vector_is_not_rom() {
+        // A blank HiROM-side table can satisfy the complement relation
+        // ($FF00/$00FF) while its reset vector points at $00:00FF. Bank $00
+        // below $8000 is not ROM, so the vector cannot be a boot address; the
+        // real LoROM header and its SEI start must win.
+        let mut rom = build_rom(Mapping::LoRom, 0x4_0000, "LOROM RESET", 0, 0x20);
+        rom[0] = 0x78;
+        let hi = HIROM_HEADER;
+        rom[hi..hi + 0x20].fill(0xFF);
+        rom[hi + 0x15] = 0x00;
+        rom[hi + 0x16] = 0x00;
+        rom[hi + 0x3C..hi + 0x3E].copy_from_slice(&0x00FFu16.to_le_bytes());
+        rom[hi + 0x1C..hi + 0x1E].copy_from_slice(&0x00FFu16.to_le_bytes());
+        rom[hi + 0x1E..hi + 0x20].copy_from_slice(&0xFF00u16.to_le_bytes());
+        let cartridge = Cartridge::from_bytes(&rom).expect("valid LoROM");
+        assert_eq!(cartridge.header().mapping, Mapping::LoRom);
+        assert_eq!(cartridge.header().reset_vector, 0x8000);
+    }
+
+    #[test]
+    fn chooses_the_layout_whose_reset_target_is_boot_code() {
+        // The Batman - Revenge of the Joker prototype carries a valid-looking
+        // HiROM header whose reset target is $CC (CPY abs, an implausible first
+        // instruction) while the LoROM vector enters SEI at offset 0. Layout
+        // detection must follow the code, not the stale header alone.
+        let mut rom = build_rom(Mapping::HiRom, 0x10_0000, "HIROM CODE", 0, 0x31);
+        let hi = HIROM_HEADER;
+        rom[hi + 0x3C..hi + 0x3E].copy_from_slice(&0x8011u16.to_le_bytes());
+        rom[0x8011] = 0xCC;
+        // Empty LoROM header with a valid SEI startup at $00:8000 (offset 0).
+        let lo = LOROM_HEADER;
+        rom[lo..lo + 0x20].fill(0);
+        rom[lo + 0x15] = 0x00;
+        rom[lo + 0x16] = 0x00;
+        rom[lo + 0x3C..lo + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom[0] = 0x78;
+        let cartridge = Cartridge::from_bytes(&rom).expect("code-bearing LoROM");
+        assert_eq!(cartridge.header().mapping, Mapping::LoRom);
+        assert_eq!(cartridge.header().reset_vector, 0x8000);
+    }
+
+    #[test]
+    fn exlorom_reset_target_maps_to_the_image_start() {
+        // ExLoROM's header lives at 0x407FC0, but CPU reset $00:8000 maps to
+        // file offset 0 (maps_exlorom_bus). The startup-opcode lookup must
+        // follow the bus, not the header offset. With the old base formula
+        // (0x407FC0 & !0x7FFF = 0x400000) a decoy LoROM header would win here.
+        let mut rom = build_rom(Mapping::ExLoRom, 0x80_0000, "EXLOROM BOOT", 0, 0x22);
+        rom[0] = 0x78;
+        rom[0x40_0000] = 0x00; // BRK: wrong lookup sees this and penalises -8
+        let lo = LOROM_HEADER;
+        rom[lo..lo + 21].fill(0);
+        rom[lo..lo + 5].copy_from_slice(b"DECOY");
+        rom[lo + 0x15] = 0x20;
+        rom[lo + 0x16] = 0x00;
+        rom[lo + 0x1C..lo + 0x1E].copy_from_slice(&0x0000u16.to_le_bytes());
+        rom[lo + 0x1E..lo + 0x20].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        rom[lo + 0x3C..lo + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let cartridge = Cartridge::from_bytes(&rom).expect("valid ExLoROM");
+        assert_eq!(cartridge.header().mapping, Mapping::ExLoRom);
+        assert_eq!(reset_target_offset(Mapping::LoRom, 0x8000), 0);
+        assert_eq!(reset_target_offset(Mapping::ExLoRom, 0x8000), 0);
+        assert_eq!(reset_target_offset(Mapping::HiRom, 0x8000), 0x8000);
+        assert_eq!(reset_target_offset(Mapping::ExHiRom, 0x8000), 0x40_8000);
+    }
+
+    #[test]
+    fn blank_header_prefers_hirom_when_only_its_vector_boots() {
+        // The Lion King (USA) (Beta 3) image has an all-$FF header table. Its
+        // LoROM vector reads $FFFF (data $FF, SBC long,X), while the HiROM
+        // vector reads $8000 (SEI at the matching HiROM file offset).
+        let mut rom = vec![0xFFu8; 0x30_0000];
+        rom[0x7FFC..0x7FFE].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        rom[0xFFFC..0xFFFE].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom[0x8000] = 0x78;
+        let cartridge = Cartridge::from_bytes(&rom).expect("blank HiROM header");
+        assert_eq!(cartridge.header().mapping, Mapping::HiRom);
+        assert_eq!(cartridge.header().reset_vector, 0x8000);
+    }
+
+    #[test]
     fn lenient_parser_recovers_a_headerless_lorom() {
-        // An empty ($ff) header table with a plausible $7ffc reset vector.
+        // An empty ($ff) header table with a plausible $7ffc reset vector but
+        // no header score: the startup byte is BRK ($00), so from_bytes has no
+        // candidate and the lenient fallback still recovers the arcade reset.
         let mut rom = vec![0xFFu8; 0x2_0000];
         rom[0x7FFC..0x7FFE].copy_from_slice(&0x8000u16.to_le_bytes());
-        rom[0..4].copy_from_slice(&[0x78, 0x18, 0xFB, 0x4C]);
+        rom[0..4].fill(0x00);
         let cartridge = Cartridge::from_bytes_lenient(&rom).expect("lenient LoROM");
         assert_eq!(cartridge.header().mapping, Mapping::LoRom);
         assert_eq!(cartridge.header().reset_vector, 0x8000);

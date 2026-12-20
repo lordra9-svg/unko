@@ -120,19 +120,21 @@ accuracy). The first full ares NES pass (7,101 headered images) measured 7,069
 with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
-while ares matched Unko. Full SNES stage (2026-12-19 corrected refresh,
-ares; 4,642 archives, one ledger row per unique content): **4,299 scored, no
-harness errors**, **98.4%** exact video on the row own metric (4,230),
-**95.2%** raw-audio exact over scored rows (4,091; 4,093 over all rows),
-**93.7%** both exact (4,030), **69** rows below 100 (67 unique contents) and
-**18** unscored. The unscored split is 15 non-game/unloadable images (11
+while ares matched Unko. Full SNES stage (2026-12-19 corrected refresh
+plus the layout/DSP below-100 pass, ares; 4,642 archives, one ledger row per
+unique content): **4,299 scored, no harness errors**, **98.8%** exact video on
+the row own metric (4,250), **95.2%** raw-audio exact over scored rows (4,093;
+4,095 over all rows), **94.2%** both exact (4,050), **49** rows below 100 (48
+unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
 plus 3 real game rows with no score (Aladdin 2000 ares capture failed, Natsume
 Championship Wrestling blank-differing excluded, Pocky & Rocky
 ours-never-rendered). The 2026-12-19 full corrected refresh re-measured the
 4,114 rows still carrying 2026-12-13 measurements; the ST018 attach gate was
-fixed (14 regressions and 15 newly unscored rows restored), and the three
+fixed (14 regressions and 15 newly unscored rows restored), the layout fix
+recovered 17 below-100 rows, the DSP firmware selection fix recovered Planet's
+Champ and Top Gear 3000 (Europe), and the three
 Smash Tennis / Super Family Tennis rows were rescored 100.000 video after the
 standard-gamepad data2 auto-poll fix (Smash Tennis audio 98.7152 twice, Super
 Family Tennis audio 100.000). The 2026-12-15 corrected-alignment and

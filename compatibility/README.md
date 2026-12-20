@@ -90,10 +90,11 @@ or edited by hand:
 (ares SNES; 2026-12-13 refresh plus the 2026-12-15 corrected-alignment
 re-measure of 66 rows, the 2026-12-15 timing follow-ups, the 2026-12-15 full
 below-100 refresh of 130 rows, the 2026-12-19 full corrected refresh of the
-remaining 4,114 rows and ST018 attach-gate re-measure, and the 2026-12-19
-tennis rescore: current ledger 4,299 scored, 4,230 exact video, 4,093 audio
-exact over all rows (4,091 scored), 4,030 both exact, 69 below 100, 18
-unscored, 0 errors) are resumable
+remaining 4,114 rows and ST018 attach-gate re-measure, the 2026-12-19
+tennis rescore, and the 2026-12-19 layout-detection and DSP firmware-selection
+re-measure: current ledger 4,299 scored, **4,250 exact video**, **4,093 audio
+exact over scored rows (4,095 over all rows)**, **4,050 both exact**, **49
+below 100 (48 unique contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
@@ -177,10 +178,14 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, 4,230 exact video (98.4%),
-4,093 audio exact over all rows (4,091 scored; 95.2%), 4,030 both exact
-(93.7%), 69 below 100 (67 unique contents), 18 unscored, 0 errors and 0
-geometry-unsupported. The 18 unscored rows are 15 non-game/unloadable images
+Current ledger state: 4,317 rows, 4,299 scored, **4,250 exact video (98.8%)**,
+**4,095 audio exact over all rows (4,093 scored; 95.2%)**, **4,050 both exact
+(94.2%)**, **49 below 100 (48 unique contents)**, 18 unscored, 0 errors and 0
+geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
+re-measured, 17 below-100 rows recovered) and DSP firmware-selection fix
+(44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
+recovered) are described in `docs/plans/snes-zero-triage.md`; the complete
+triage of the original 69 below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the
 headerless Satellaview program with two Cassette Kensaki title rows sharing one

@@ -21,6 +21,12 @@ material used to implement it. No GPL emulator source is translated or copied.
 - Header-detection scoring is an original heuristic informed by the public
   behaviour of ares and bsnes: checksum/complement consistency, reset-vector
   range, map-mode match and title plausibility.
+- The startup-opcode plausibility weight added to that scoring follows the
+  public layout heuristic in the ISC-licensed ares
+  `mia/medium/super-famicom.cpp` (`SuperFamicom::scoreHeader`): the reset
+  vector must point into ROM and the first executed opcode weights the layout
+  choice. No ares code was copied; the opcode classes are the common 65C816
+  boot instructions (sei/clc/sec/jmp/jml and rep/sep/load/jsr/jsl).
 - RustySNES (<https://github.com/doublegate/RustySNES>, Apache-2.0) is an
   oracle only. No RustySNES code, tables or comments have been copied.
 

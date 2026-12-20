@@ -732,16 +732,21 @@ Verification:
   differ (its custom bitplane/VRAM decompressor, not the DSP core).
 - **DSP-2/3/4**: Dungeon Master (USA, DSP-2), SD Gundam GX (Japan, DSP-3) and
   Top Gear 3000 (USA, DSP-4) are all **100.000%** exact against ares at frame
-  600 (Top Gear also at frame 1,500). The firmware is selected by the local
-  verification entries in the ares database (`DSP2`/`DSP3`/`DSP4`) or by
-  `DSP1_ROM`. Liveness check: running Dungeon Master/Gundam/Top Gear with a
+  600 (Top Gear also at frame 1,500). ares selects those firmware images from
+  its game database (`DSP2`/`DSP3`/`DSP4`); `run.py` mirrors that
+  deterministically from the documented cartridge SHA-256/title identities
+  (Dungeon Master -> `dsp2.rom`, SD Gundam GX -> `dsp3.rom`, Planet's Champ
+  TG 3000 and Top Gear 3000 -> `dsp4.rom`, otherwise `dsp1.rom`) and still
+  honours an explicit `UNKO_DSP1_ROM` or per-chip `UNKO_DSPn_ROM` override.
+  Liveness check: running Dungeon Master/Gundam/Top Gear with a
   mismatched firmware changes the frame for DSP-3 (16,869 pixels) and DSP-4
   (1,764 pixels at frame 1,500), proving the chip output reaches the screen;
   Dungeon Master's title screen is DSP-independent (its in-game 3D view is
   reached only after input, and the test harness does not yet inject a working
   Start press).
-- `snes-info` accepts `DSP1_ROM=<path>` and `JOYPAD0`/`JOYPAD0_FROM`; the
-  firmware and the commercial ROMs are not committed.
+- `snes-info` accepts the generic `DSP1_ROM=<path>` variable (it loads
+  whichever 8 KiB firmware image is supplied) and `JOYPAD0`/`JOYPAD0_FROM`;
+  the firmware and the commercial ROMs are not committed.
 
 ## Capcom CX4 (Hitachi HG51B S169)
 
