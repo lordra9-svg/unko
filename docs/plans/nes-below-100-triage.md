@@ -6038,6 +6038,55 @@ Caveats:
   headline stays **97** unique contents below 100 and **36** unmeasured, and
   `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
 
+### Mapper 268 submapper 8 CHR-RAM write-protect fix (2026-12-17)
+
+The earlier 2026-12-17 mapper 268 section recorded the PRG A17 mask and
+normal GNROM-mode fixes (normal GNROM mode only); Star Wars - The Empire
+Strikes Back (USA) (Limited Run Games), mapper 268 submapper 8 with 2 MiB
+PRG and 256 KiB CHR-RAM, still differed from
+FCEUX and puNES on a constant 144 pixels (bbox x32..229, y33..166; unko
+background colour 15 against FCEUX/puNES foreground colours 23/18 or 7/2,
+12 stars) while FCEUX and puNES matched 370/370 frames 30..399.
+
+The FCEUX write log
+(`/tmp/opencode/nes-check/m268-fist-storm/esb-fceux-writes.log`) shows
+`$6000=06`, `$6001=90`, `$6002=00`, `$6003=00` at frame 10 and
+`$6000=10`, `$6001=80`, `$6002=00`, `$6003=80` at frame 142. On
+submapper 8 `$xxx0` bit 4 is CHR-RAM write-protect rather than PRG A23, and
+`$xxx3` bit 7 is lockout.
+
+Commit `ba104053` fixes it: Coolboy stores the submapper, submapper 8/9
+`$xxx0` bit 4 write-protects CHR-RAM through `Mapper::chr_ram_writable`
+gating the PPU `$2007` CHR-RAM write path (synced in System construction,
+`refresh_chr` and `sync_cartridge`), and submapper 8/9 `outer_bits` drops
+the outer0 bit 4/5 A23/A24 offsets and outer1 KK bits 3:2 while keeping
+outer1 bit 4 (A20/J) as ESB/FCEUX relies on it. Tests added:
+`coolboy_submapper8_chr_ram_write_protect`,
+`coolboy_submapper8_bit4_does_not_bank_prg` and
+`system::tests::coolboy_submapper8_chr_ram_write_protect_through_2007` (the
+system test failed without the PPU gate). The 9/9 Coolboy tests pass, the
+full `unko-nes` test run passes 595 lib tests plus the integration and doc
+suites, and clippy/fmt are clean.
+
+After the fix, the 400-frame unko capture
+(`/var/tmp/nes-followups/esb-fix2/unko.idxseq`) matches:
+
+- puNES (`/tmp/opencode/nes-check/esb-lrg/punes/esb.idxseq`): 370/370 exact
+  frames 30..399 at raw idxseq shift -1, 22,732,800/22,732,800 pixels equal;
+  the 144-pixel star diff is gone.
+- FCEUX (`/tmp/opencode/nes-check/esb-lrg/fceux400/frame.raw.idxseq`):
+  369/369 comparable frames exact at raw idxseq shift +1 (frame 399 has no
+  +1 capture frame), all 22,671,360 comparable pixels equal. The FCEUX vs
+  puNES baseline is 370/370 at raw shift -2.
+
+Spot checks: Exploding Fist 370/370 vs FCEUX at shift 0 and Metal Storm
+370/370 vs FCEUX at shift 0 are unchanged; the 120-frame Star Wars LRG trace
+is identical to the previous unko capture (120/120 frames, 89/90 vs FCEUX
+best, no regression).
+
+Caveat: ares still cannot score mapper 268. The ESB row remains status `ok`,
+`video_pct` null, `excluded_frames` 90 and `scored_frames` 0, so the
+headline and generated `docs/nes-accuracy-not-100.md`/`.csv` are unchanged.
 ### Mapper 268 MMC3 power-on bank defaults and Fengchen/Saiwai validation (2026-12-17)
 
 `Coolboy` (mapper 268) initialized its MMC3 `bank_data` register array to
@@ -6079,13 +6128,14 @@ fix).
 
 Spot-checked existing mapper-268 captures are unchanged (byte-identical
 traces/idxseq): Metal Storm, Exploding Fist, Data East, 8 Eyes, Shadow of
-the Ninja LRG, Star Wars LRG and Rod Land 512/256 KiB. (ESB LRG is not a
-regression target on this branch because PR #36's s8 fix is not merged into
-this base.)
+the Ninja LRG, Star Wars LRG and Rod Land 512/256 KiB. (ESB LRG was not a
+regression target for this spot check because PR #36's s8 fix was not merged
+into the branch base at the time.)
 
 ares still cannot score mapper 268 (unsupported / uniform blank), so the
 title rows stay status `ok` with the geometry metric unchanged and the
 headline is unchanged. The ledger note records this fix and validation.
+
 ### Mapper 268 Coolboy `$A001` PRG-RAM gating: synthetic probe and fix (2026-12-18)
 
 A synthetic mapper-268 probe (`/tmp/opencode/nes-check/m268-all-probe/gen.py`,
@@ -6118,3 +6168,66 @@ and fmt were recorded clean by the implementing builder. The fixed CLI
 probe now reports the `$A001` fields as `12 00 00 12 12 12 12 00`
 (disabled read modelled as 0 per the existing `Mmc3` convention; puNES
 returns open bus there).
+
+### Shuihu Xin Zhuan 2-pixel residual: frame timing, not scroll/priority (2026-12-18)
+
+The remaining Shuihu Xin Zhuan (China) (Unl) (mapper 268 submapper 0,
+256 KiB PRG + 256 KiB CHR-ROM) disagreement against the 120-frame puNES
+capture looked like a 2-pixel horizontal background shift in fixed-index
+comparisons. It is not a PPU scroll, sprite/background priority or OAM
+composition defect. The evidence is in `/var/tmp/nes-followups/m268-probe/`
+and `/tmp/opencode/nes-check/m268-all-probe/`.
+
+- **Equivalent scroll states are pixel-identical.** Runs of identical
+  consecutive frames give 35 unko states and 31 puNES states. Every common
+  distinct state matches exactly in order: unko U01..U31 equals puNES
+  P00..P30 at 61,440/61,440 pixels each, including sprites. Unko OAM dumps
+  at frames 13/16/19/22/30/40 show the sprite X bytes moving with the
+  scroll state, so the matching pixels include the visible OAM result.
+- **The game does write the same `$2005` scroll values.** In unko the
+  scroll X variable is CPU RAM `$00B8`: 02, 04, ..., 46. The 80-frame bus
+  trace logs `$2005` write pairs at PC `FC98`/`FC9D` in 73 of the 80
+  frames — every frame that takes its vblank NMI; the seven frames without
+  a write are the missed-NMI intervals described below. Those writes follow
+  the same three-frame cadence as the FCEUX log: X 02 for three written
+  frames, then 04 for three, etc. FCEUX writes the same sequence on frames
+  14..119 (changes every three frames from 02 through 48).
+- **Unko's occasional longer frame runs are missed NMIs, not scrolls.**
+  In 80 traced frames, seven intervals between `$4014` OAM-DMA writes are
+  ~59,037 bus accesses (two frames) instead of ~29,257 (one frame):
+  intervals following `$4014` events 18, 29, 39, 54, 58, 59 and 60.
+  Each doubled interval contains one `$2005` pair, so one frame in it has
+  no NMI, no `$4014` DMA, no `$2005` write and no scroll update; that
+  produces the occasional 4-6 frame dwell. The game's vblank
+  wait routine at `$CAB5-$CAC0` is a tight `LDA $2002 / BMI / LDA $2002 /
+  BPL` loop; the bus trace includes `R 2002 80` at PC `CABA`, which
+  clears the vblank flag. This is the already-recorded hardware `$2002`
+  vblank-read / NMI-suppression race class (`nes-below-100-campaign.md`
+  Phase B; `ppu_vbl_nmi` stays 12/12), not a mapper or scroll-register
+  bug. FCEUX shows an OAM DMA every frame from frame 5 through 120.
+- **The local puNES dump cannot supply frame-exact alignment.** Its
+  oracle-only `PUNES_DUMP` hook is in `gfx_draw_screen()`, which puNES
+  calls both at visible-frame completion (`src/core/ppu.c:858`) and from
+  the GUI `timerEgds::s_draw_screen` timer (`src/gui/mainWindow.cpp:2991`).
+  Its 120-frame sequence therefore has irregular duplicate/skip runs
+  (3-5 frames per distinct state) and is not one-record-per-emulated-frame
+  on animated content. Its distinct states still match unko in order.
+
+Conclusion: the apparent 2-pixel shift is inter-oracle frame timing and
+capture sampling (plus the accepted `$2002` race on seven unko frames),
+not a PPU fine-X, priority or OAM bug. No unko code change or regression
+test is claimed from this evidence.
+
+### Mapper 224 and hybrid-header mapper 268 validation (2026-12-18)
+
+The four local mapper-224 Coolboy titles match puNES 0.112 on 90/90 exact
+frames 30..119 at shift 0 each: Jiqi Zhanshi Gaoda (China) (Pirate),
+Sanguo Fengyun (China) (Jncota) (Unl), Tiejia Tuji (China) (Pirate) and
+Xinghe Zhandui (China) (Pirate). Capture evidence is in
+`/var/tmp/nes-followups/m224-check/`.
+
+Zhong Zhuang Ji Bing (China) (Pirate), the local mapper-268 submapper-0
+image whose header declares both 256 KiB CHR-ROM and a small CHR-RAM
+region, matches FCEUX 2.8.1 on 370/370 exact frames 30..399 at shift -2
+(unmatched_pixels=0) over 400 frames (`/var/tmp/nes-followups/m268-hybrid-400/`).
+No hybrid `$xxx4` regression was observed in this window.

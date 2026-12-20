@@ -30,6 +30,7 @@ mod paths;
 mod piano;
 mod player;
 mod playtime;
+pub mod profiles;
 mod recording;
 mod rom_manager;
 mod rom_manager_view;
