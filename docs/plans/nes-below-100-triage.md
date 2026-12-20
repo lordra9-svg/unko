@@ -6169,6 +6169,13 @@ probe now reports the `$A001` fields as `12 00 00 12 12 12 12 00`
 (disabled read modelled as 0 per the existing `Mmc3` convention; puNES
 returns open bus there).
 
+For UNKOST24 compatibility, `Coolboy` keeps the pre-`$A001` fields as the
+serialized prefix and appends the two flags, accepting the shorter legacy
+mapper state by defaulting them to enabled/unprotected. Tests
+`coolboy_state_loads_pre_a001_layout_with_defaults` and
+`coolboy_state_preserves_a001_prg_ram_gating` cover old-state loading and
+round-trip preservation of both `$A001` bits.
+
 ### Shuihu Xin Zhuan 2-pixel residual: frame timing, not scroll/priority (2026-12-18)
 
 The remaining Shuihu Xin Zhuan (China) (Unl) (mapper 268 submapper 0,

@@ -30822,13 +30822,15 @@ pub struct Coolboy {
     outer3: u8,
     outer4: u8,
     mirroring: Mirroring,
-    ram_enabled: bool,
-    ram_write_protect: bool,
     irq_latch: u8,
     irq_counter: u8,
     irq_reload: bool,
     irq_enabled: bool,
     irq_pending: bool,
+    // Appended after the pre-$A001 fields so UNKOST24 mapper states saved by
+    // older builds remain a valid prefix of the layout.
+    ram_enabled: bool,
+    ram_write_protect: bool,
 }
 
 impl Coolboy {
@@ -30854,13 +30856,13 @@ impl Coolboy {
             outer3: 0,
             outer4: 0,
             mirroring: header.mirroring,
-            ram_enabled: true,
-            ram_write_protect: false,
             irq_latch: 0,
             irq_counter: 0,
             irq_reload: false,
             irq_enabled: false,
             irq_pending: false,
+            ram_enabled: true,
+            ram_write_protect: false,
         }
     }
 
@@ -31219,6 +31221,46 @@ impl Mapper for Coolboy {
 
     fn acknowledge_irq(&mut self) {
         self.irq_pending = false;
+    }
+}
+
+impl MapperState for Coolboy {
+    fn save_state(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        let bytes = bincode::serialize(self).map_err(|err| err.to_string())?;
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.len() > crate::system::MAX_STATE_BYTES {
+            return Err("mapper state is larger than the 64 MiB limit".into());
+        }
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(crate::system::MAX_STATE_BYTES as u64);
+        match options.deserialize::<Self>(data) {
+            Ok(state) => {
+                *self = state;
+                Ok(())
+            }
+            Err(current_err) => {
+                // UNKOST24 states saved before $A001 gating are two bytes
+                // shorter; default the missing flags to enabled/unprotected.
+                if data.len() + 2 > crate::system::MAX_STATE_BYTES {
+                    return Err(current_err.to_string());
+                }
+                let mut legacy = Vec::with_capacity(data.len() + 2);
+                legacy.extend_from_slice(data);
+                legacy.extend_from_slice(&[1, 0]);
+                let state: Self = options
+                    .deserialize(&legacy)
+                    .map_err(|_| current_err.to_string())?;
+                *self = state;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -40180,6 +40222,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn coolboy_state_loads_pre_a001_layout_with_defaults() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut source = Cartridge::from_ines(&rom).expect("source");
+        source.cpu_write(0x6FF7, 0x12);
+        source.cpu_write(0x6000, 0x41);
+        assert_eq!(source.cpu_read(0x8000), 16);
+        let mut state = Vec::new();
+        source.save_state(&mut state).expect("save");
+
+        // States saved before $A001 gating are the same layout without the
+        // trailing ram_enabled/ram_write_protect bytes.
+        let length = u32::from_le_bytes(state[..4].try_into().expect("length")) as usize;
+        assert_eq!(length, state.len() - 4);
+        let mut legacy = state[..state.len() - 2].to_vec();
+        legacy[..4].copy_from_slice(&((length - 2) as u32).to_le_bytes());
+
+        let mut restored = Cartridge::from_ines(&rom).expect("restored");
+        restored.load_state(&legacy).expect("legacy state loads");
+        assert_eq!(restored.cpu_read(0x8000), 16);
+        assert_eq!(restored.cpu_read(0x6FF7), 0x12);
+        restored.cpu_write(0x6FF7, 0x34);
+        assert_eq!(restored.cpu_read(0x6FF7), 0x34);
+    }
+
+    #[test]
+    fn coolboy_state_preserves_a001_prg_ram_gating() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut source = Cartridge::from_ines(&rom).expect("source");
+        source.cpu_write(0x6FF7, 0x12);
+
+        // Write-protected: reads still return the stored byte, writes drop.
+        source.cpu_write(0xA001, 0xC0);
+        let mut state = Vec::new();
+        source.save_state(&mut state).expect("save protected");
+        let mut restored = Cartridge::from_ines(&rom).expect("restored");
+        restored.load_state(&state).expect("load protected");
+        assert_eq!(restored.cpu_read(0x6FF7), 0x12);
+        restored.cpu_write(0x6FF7, 0x56);
+        assert_eq!(restored.cpu_read(0x6FF7), 0x12);
+
+        // Disabled: reads return 0 and writes drop until re-enabled.
+        source.cpu_write(0xA001, 0x00);
+        let mut state = Vec::new();
+        source.save_state(&mut state).expect("save disabled");
+        let mut restored = Cartridge::from_ines(&rom).expect("restored disabled");
+        restored.load_state(&state).expect("load disabled");
+        assert_eq!(restored.cpu_read(0x6FF7), 0);
+        restored.cpu_write(0x6FF7, 0x34);
+        restored.cpu_write(0xA001, 0x80);
+        assert_eq!(restored.cpu_read(0x6FF7), 0x12);
+    }
+
+    #[test]
     fn coolboy_submapper8_chr_ram_write_protect() {
         let mut rom = synth_banked(268, 512, 0);
         rom[8] = 0x81; // mapper 268, submapper 8
@@ -47911,7 +48008,6 @@ mapper_states!(
     ColorDreams,
     ColorDreams144,
     Cony83,
-    Coolboy,
     Cprom,
     Ctc15,
     Ctc222,
