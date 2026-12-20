@@ -254,7 +254,7 @@ sample lands on fade/transition frames. "Rendering" is a boot smoke test, not
 a completion claim. The current audit, mapper breadth and per-mapper gaps are
 in `docs/mapper-audit.md`; the dated measurements are below.
 
-## SNES core (shipped, updated 2026-11-25)
+## SNES core (shipped, updated 2026-12-19)
 
 ### AccuracySNES conformance and library refresh (2026-12-13)
 
@@ -305,8 +305,8 @@ exact and 134 below 100. Donald in Maui Mallard (93.492), Hayazashi Nidan
 Morita Shougi (91.614), Res Arcana (96.221) and Morita Shougi 2 (94.132) are
 remaining core-timing residuals under the corrected alignment, not harness
 offsets. Only those 66 rows use the corrected no-skip capture rule; the
-remaining 2026-12-13 rows have not yet been re-measured and still carry their
-earlier-rule measurements, so a full corrected refresh remains a follow-up.
+remaining 2026-12-13 rows were re-measured in the 2026-12-19 corrected-alignment
+refresh (see below).
 
 On 2026-12-15 a follow-up re-measure of the two Morita rows after the ST018
 ARM cycle-timing alignment, DRAM refresh/HDMA phase alignment and HDMA
@@ -332,8 +332,8 @@ Racers 97.393 -> 92.892 and World Class Rugby (Europe) (Beta) 59.199 ->
 row was altered and perfect rows were not re-measured). The ledger now stands at 4,292 scored,
 4,224 exact (98.4%), 4,018 audio exact (93.6%), 3,958 both exact (92.2%) and
 68 below 100 (66 unique contents), all rows status ok. The remaining 4,114
-rows measured on 2026-12-13 still carry their earlier-rule measurements and
-await the full corrected refresh.
+rows measured on 2026-12-13 were re-measured in the 2026-12-19 corrected-alignment
+refresh below.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the
@@ -401,6 +401,65 @@ string that `snes-info` did not print and only checked `DSP1_ROM`/`CX4_ROM`.
 `snes-info` now prints `coprocessor: DSP1|CX4|ST018` for firmware-requiring
 headers and `run.py` checks the matching `<NAME>_ROM` per cartridge; the
 control run above exercises the ST018 path. No ledger row moved.
+
+### Full corrected refresh and the ST018 attach gate (2026-12-19)
+
+The 2026-12-19 full corrected-alignment refresh of the 4,114 rows still
+`tested: 2026-12-13` (commit `ee1b3275`) exposed 14 video regressions and 15
+newly unscored rows, all in SA-1 or GSU/Super-FX titles. The shared cause was
+a core attach bug: `run.py` resolves `DSP1_ROM`, `CX4_ROM` and
+`ST018_ROM` for every row, and while `set_dsp1_firmware`/`set_cx4_firmware`
+already gate on the cartridge header, `Snes::load_st018_firmware` attached an
+ST018 to every cartridge. Its `$00-$3F/$80-$BF:$3000-$3FFF` window shadowed
+the SA-1 I-RAM and the GSU registers/work RAM. With only `ST018_ROM` set in
+the environment, the same binary reproduced the regressed harness captures;
+`DSP1_ROM` or `CX4_ROM` alone did not.
+
+Fix: gate `load_st018_firmware` on `self.cart.header().is_st018()` (`type
+$F5`, LoROM map mode), matching the DSP-1/CX4 guards. Fail-before tests
+`st018_firmware_only_attaches_to_an_st018_cartridge` and
+`st018_firmware_does_not_shadow_sa1_or_superfx_windows` cover plain/ST018,
+SA-1 I-RAM and GSU register windows; both failed with the guard removed and
+pass with it. `unko-snes --lib` is 320 passed.
+
+All 116 ledger rows tested 2026-12-15 or 2026-12-19 whose header declares
+SA-1 (`$32/$34/$35/$36` or map mode `$23/$33`), GSU (`$13/$14/$15/$1A`) or
+ST018 (`$F5` LoROM) were re-measured under the corrected no-skip alignment
+(101 rows 120/last, 14 rows 400/first-both-rendered, 1 row 400/last; 108
+unique captures, 8 duplicate-SHA rows updated together), all status ok, 0
+errors. Evidence:
+`/var/home/Lordra/.cache/opencode-work/snes-sa1-gsu-2026-12-19/`.
+
+All 14 regressed videos returned to 100.000% and all 15 newly unscored rows
+scored again: Kirby Super Deluxe/Super Star/Fun Pak 100.0 video (audio 100.0,
+100.0, 100.0, 100.0 and 87.5807 respectively), Super Mario RPG x4
+100.0/100.0, Super Robot Taisen Gaiden 100.0/100.0, Star Glider x2
+100.0/97.0447, Vortex Europe 100.0/100.0, Power Rangers Zeo Europe and USA
+both 100.0/100.0 (same ST018 cause, not separate residuals); Hoshi no Kirby 3
+and Kirby's Dream Land 3 100.0/99.8809, SD F-1 Grand Prix x2 100.0/100.0,
+SA-1 Speed Test 100.0/100.0 at frame 6, and the ten Yoshi's Island rows
+100.0/100.0 at selected frame 77 NTSC / 63 PAL. Hayazashi Nidan Morita
+Shougi 2 (ST018) stayed 100.0/100.0. Known residuals remaining: Rin Kaihou
+93.715, Itoi 99.648, Super Bomberman - Panic Bomber World 0.0 (its 12-15 100
+was ST018-blanked) and Super Mario World 2 - Yoshi's Island (Europe)
+(En,Fr,De) 120/last 99.475 (same ST018-blanked prior score). 37 ledger lines
+changed; 79 re-measured rows were byte-identical.
+
+| metric | before | after |
+| --- | ---: | ---: |
+| rows | 4,317 | 4,317 |
+| scored | 4,281 | 4,296 |
+| exact video | 4,199 | 4,227 |
+| exact audio | 4,077 | 4,092 |
+| both exact | 4,005 | 4,029 |
+| below 100 | 82 | 69 |
+| below 100 unique contents | 79 | 67 |
+| unscored | 36 | 21 |
+| errors | 0 | 0 |
+| geometry_unsupported | 3 | 3 |
+
+Full root-cause narrative, per-title values and the 14-restored/15-rescored
+breakdown are in `docs/plans/snes-zero-triage.md` (2026-12-19 section).
 
 ### SNES definition of done (recorded 2026-11-19)
 

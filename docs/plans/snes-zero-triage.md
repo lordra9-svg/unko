@@ -3921,5 +3921,87 @@ Rows sharing a SHA-256 were updated together (both duplicate-title rows for
 Earthworm Jim 2 (Europe) (Beta 1) and Mr. Bloopy - Saves the World). Totals
 after the refresh: **4,292 scored / 4,224 exact (98.4%) / 4,018 audio exact
 (93.6%) / 3,958 both exact (92.2%) / 68 below 100 (66 unique contents)**;
-4,317 rows, all status `ok`. The remaining 4,114 rows tested 2026-12-13 still
-carry the earlier-rule measurements and await the full corrected refresh.
+4,317 rows, all status `ok`. The remaining 4,114 rows tested 2026-12-13 were
+re-measured in the 2026-12-19 corrected-alignment refresh (see below).
+
+### Full corrected refresh and the ST018 attach gate (2026-12-19)
+
+The full corrected-alignment refresh re-measured the 4,114 rows still carrying
+`tested: 2026-12-13` (report and ledgers under
+`/var/home/Lordra/.cache/opencode-work/full-refresh-2026-12-19/`). Its
+whole-ledger result exposed 14 video regressions and 15 newly unscored rows,
+all in SA-1 or GSU/Super-FX cartridges: the Kirby Super Deluxe/Super
+Star/Fun Pak group, Super Mario RPG x4, Super Robot Taisen Gaiden, SD F-1
+Grand Prix x2, SA-1 Speed Test, Hoshi no Kirby 3/Kirby's Dream Land 3, Power
+Rangers Zeo - Battle Racers (Europe), Star Glider (Demo) x2, Vortex (Europe)
+and the ten Yoshi's Island rows.
+
+Root cause: `tools/snes-accuracy/run.py` resolves `DSP1_ROM`, `CX4_ROM`
+and `ST018_ROM` for every row when the local firmware images exist, and
+`snes-info` passes each to the core unconditionally.
+`set_dsp1_firmware` and `set_cx4_firmware` already gate on the cartridge
+header (the 2026-12-14 attach bug), but `Snes::load_st018_firmware` did not.
+The ST018 occupies `$00-$3F/$80-$BF:$3000-$3FFF`; the SA-1 maps its I-RAM at
+`$3000-$37FF` and the GSU its registers/work RAM at `$3000-$34FF`, so an
+ST018 attached to every cartridge shadowed both windows. A control run of the
+same binary with only `ST018_ROM` set reproduced the regressed captures;
+`DSP1_ROM` or `CX4_ROM` alone did not.
+
+Fix: `Snes::load_st018_firmware` now returns early unless
+`self.cart.header().is_st018()` (`type $F5`, LoROM map mode), matching the
+DSP-1/CX4 gates with a comment explaining the SA-1/GSU shadow. The split
+`load_st018_data_rom` already requires an attached ST018 and is unchanged.
+Fail-before tests in `system.rs`:
+`st018_firmware_only_attaches_to_an_st018_cartridge` (plain and real ST018
+cart) and `st018_firmware_does_not_shadow_sa1_or_superfx_windows` (SA-1
+I-RAM round trip and GSU register round trip). Both failed with the guard
+removed and pass with it; `unko-snes --lib` is 320 passed, 0 failed.
+
+Re-measure: every ledger row tested 2026-12-15 or 2026-12-19 whose header
+declares SA-1 (types `$32/$34/$35/$36`, map mode `$23/$33`), GSU/SuperFX
+(`$13/$14/$15/$1A`) or ST018 (`$F5` LoROM) was captured under the corrected
+no-skip alignment with the fixed binary: 116 rows (64 GSU, 51 SA-1, 1 ST018).
+Grouping followed each row's stored frames/rule: 101 rows at 120/last, 14 at
+400/first-both-rendered and 1 at 400/last (`Doom (USA)`). The 108 unique
+captures (8 byte-identical duplicate-title rows share path/SHA and were
+updated together) all returned `status: ok`, 0 errors; manifests, shard
+ledgers and logs are under
+`/var/home/Lordra/.cache/opencode-work/snes-sa1-gsu-2026-12-19/`.
+
+Outcome: all 14 video regressions returned to 100.000% video (Kirby Super
+Star/Super Deluxe x4 and Kirby's Fun Pak audio 100.0/87.5807; Super Mario RPG
+x4 100.0/100.0; Super Robot Taisen Gaiden 100.0/100.0; Star Glider x2
+100.0/97.0447; Vortex Europe 100.0/100.0; Power Rangers Zeo Europe
+100.0/100.0). All 15 newly unscored rows became scored: Hoshi no Kirby 3 and
+Kirby's Dream Land 3 100.0/99.8809 (`uniform: equal`); SD F-1 Grand Prix x2
+100.0/100.0 (`equal`); SA-1 Speed Test 100.0/100.0 at selected frame 6
+(`both-rendered`, 394 co-rendered frames); all ten Yoshi's Island rows
+100.0/100.0 (`both-rendered`, selected frame 77 NTSC / 63 PAL). Power Rangers
+Zeo - Battle Racers (USA), previously tested 2026-12-15 at 92.892, also
+returned to 100.0/100.0: Europe and USA were the same ST018-shadowing cause,
+not a separate residual.
+
+The six 2026-12-15 rows in the header set were re-dated to 2026-12-19.
+Hayazashi Nidan Morita Shougi 2 (ST018) stayed 100.0/100.0, confirming the
+guarded attach still works; Rin Kaihou Kudan no Igo Taidou stayed 93.715
+(known SA-1 residual); Itoi Shigesato no Bass Tsuri No. 1 moved 99.618 ->
+99.648; Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) 120/last
+moved 100.0/80.2954 -> 99.475/100.0 (its 12-15 `equal` score was the
+ST018-blanked pair; the later 400/first-both-rendered Rev 1 and Rev 2 rows are
+100.0); Super Bomberman - Panic Bomber World moved 100.0 -> 0.0 (its 12-15
+100.0 was the same ST018-blanked pair; it remains the known SA-1 conflict
+residual where ares is still black at 120 frames while unko renders from frame
+92). Stunt Race FX (USA) (Rev 1) and Wild Trax (Japan) (En) (Rev 1) moved
+only in audio (54.9116 -> 54.6486 and 54.9126 -> 54.6477) at unchanged 100.0
+video. In total 37 ledger lines differ from the pre-fix ledger; 79
+re-measured rows were byte-identical (already at 2026-12-19 with the same
+measurements).
+
+Whole-ledger totals before -> after this fix: rows 4,317 -> 4,317; scored
+4,281 -> 4,296; exact video 4,199 -> 4,227; exact audio 4,077 -> 4,092; both
+exact 4,005 -> 4,029; below 100 82 -> 69 (unique contents 79 -> 67); unscored
+36 -> 21; errors 0 -> 0; geometry_unsupported 3 -> 3. Four chip rows remain
+below 100: Itoi Shigesato no Bass Tsuri No. 1 (99.648), Rin Kaihou Kudan no
+Igo Taidou (93.715), Super Bomberman - Panic Bomber World (0.0) and Super
+Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) 120/last (99.475). No chip
+row remains unscored.

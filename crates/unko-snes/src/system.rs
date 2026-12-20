@@ -3157,6 +3157,15 @@ impl Snes {
     /// Install ST018 coprocessor firmware (`st018.rom`, 0x28000 bytes, or the
     /// split `st018.program.rom`).
     pub fn load_st018_firmware(&mut self, image: &[u8]) {
+        // Same reasoning as set_dsp1_firmware/set_cx4_firmware: attaching the
+        // ST018 to a cart that does not declare one is not inert. Its window
+        // ($00-$3F/$80-$BF:$3000-$3FFF) shadows the SA-1 I-RAM and the GSU
+        // registers/work RAM, so supplying st018.rom for every row changed
+        // SA-1 (Kirby Super Deluxe, Super Mario RPG) and SuperFX (Yoshi's
+        // Island, Star Glider, Vortex) titles.
+        if !self.cart.header().is_st018() {
+            return;
+        }
         let mut chip = St018::new(image);
         chip.set_master_clock_rate(self.region.master_clock());
         self.st018 = Some(chip);
@@ -5484,6 +5493,64 @@ mod tests {
         restored.reset();
         restored.load_state(&saved).expect("load CX4 state");
         assert_eq!(restored, system);
+    }
+
+    fn sa1_cartridge(code: &[u8]) -> Cartridge {
+        let mut rom = build_lorom(code);
+        let header = Mapping::LoRom.header_offset();
+        rom[header + 0x15] = 0x23; // SA-1 LoROM map mode
+        rom[header + 0x16] = 0x35; // SA-1 cartridge type
+        Cartridge::from_bytes(&rom).expect("valid SA-1 LoROM")
+    }
+
+    fn st018_cartridge(code: &[u8]) -> Cartridge {
+        let mut rom = build_lorom(code);
+        let header = Mapping::LoRom.header_offset();
+        rom[header + 0x16] = 0xF5; // ST018 (LoROM map mode $20)
+        Cartridge::from_bytes(&rom).expect("valid ST018 LoROM")
+    }
+
+    fn st018_firmware() -> Vec<u8> {
+        vec![0u8; crate::st018::FIRMWARE_SIZE]
+    }
+
+    #[test]
+    fn st018_firmware_only_attaches_to_an_st018_cartridge() {
+        let mut st018 = Snes::new(st018_cartridge(&[0x4C, 0x00, 0x80]));
+        assert!(st018.cart.header().is_st018());
+        assert!(st018.st018.is_none());
+        st018.load_st018_firmware(&st018_firmware());
+        assert!(st018.st018.is_some());
+
+        let mut plain = Snes::new(cartridge(&[0x4C, 0x00, 0x80]));
+        assert!(!plain.cart.header().is_st018());
+        plain.load_st018_firmware(&st018_firmware());
+        assert!(plain.st018.is_none());
+    }
+
+    #[test]
+    fn st018_firmware_does_not_shadow_sa1_or_superfx_windows() {
+        let firmware = st018_firmware();
+
+        // SA-1 I-RAM at $00-$3F:$3000-$37FF.
+        let mut sa1 = Snes::new(sa1_cartridge(&[0x4C, 0x00, 0x80]));
+        assert!(sa1.sa1.is_some());
+        sa1.load_st018_firmware(&firmware);
+        assert!(sa1.st018.is_none(), "ST018 must not attach to an SA-1 cart");
+        sa1.write(0x00_2229, 0x01); // SIWP: allow S-CPU I-RAM writes
+        sa1.write(0x00_3000, 0xA5);
+        assert_eq!(sa1.read(0x00_3000, 0), 0xA5);
+
+        // GSU registers/work RAM at $00-$3F:$3000-$34FF and $6000-$7FFF.
+        let mut gsu = Snes::new(superfx_cartridge(&[0x4C, 0x00, 0x80]));
+        assert!(gsu.gsu.is_some());
+        gsu.load_st018_firmware(&firmware);
+        assert!(
+            gsu.st018.is_none(),
+            "ST018 must not attach to a SuperFX cart"
+        );
+        gsu.write(0x00_3002, 0x34);
+        assert_eq!(gsu.read(0x00_3002, 0), 0x34);
     }
 
     fn sdd1_cartridge(code: &[u8]) -> Cartridge {
