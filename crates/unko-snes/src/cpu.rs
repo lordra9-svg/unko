@@ -267,16 +267,11 @@ impl Cpu {
         }
 
         if self.wai {
-            // WAI wakes on either interrupt line even when IRQ is masked; the
-            // masked IRQ is not serviced, but execution resumes.
-            if !(self.nmi_pending || self.irq_line) {
-                self.last_cycle(bus);
-                self.idle(bus);
-                return (self.cycles - start) as u32;
-            }
-            self.wai = false;
-            self.last_cycle(bus);
-            self.idle(bus);
+            // ares `WDC65816::instructionWait`: the loop runs `lastCycle();
+            // idle()` while `r.wai` is set, and once the interrupt test
+            // clears it the loop still finishes that idle and then executes a
+            // final idle before the next instruction is fetched.
+            self.wai_cycle(bus);
             return (self.cycles - start) as u32;
         }
 
@@ -402,6 +397,22 @@ impl Cpu {
     fn last_cycle(&mut self, bus: &mut impl CpuBus) {
         if bus.take_nmi_transition() {
             self.nmi_pending = true;
+        }
+    }
+
+    /// One iteration of ares `WDC65816::instructionWait`.
+    ///
+    /// `instructionWait` sets `r.wai`, then loops `lastCycle(); idle()` until
+    /// the interrupt test clears `r.wai`, and finally executes one more
+    /// `idle()`. WAI wakes on either interrupt line even when IRQ is masked;
+    /// the masked IRQ is not serviced, but execution resumes.
+    fn wai_cycle(&mut self, bus: &mut impl CpuBus) {
+        self.last_cycle(bus);
+        let woke = self.nmi_pending || self.irq_line;
+        self.idle(bus);
+        if woke {
+            self.wai = false;
+            self.idle(bus);
         }
     }
 
@@ -2178,8 +2189,7 @@ impl Cpu {
             }
             0xCB => {
                 self.wai = true;
-                self.idle(bus);
-                self.idle(bus);
+                self.wai_cycle(bus);
             }
             0xCC => self.read_index_op(bus, IndexOp::Cpy, Mode::Bank),
             0xCD => self.read_op(bus, ReadOp::Cmp, Mode::Bank),
@@ -2415,5 +2425,75 @@ impl fmt::Display for Cpu {
             self.p(),
             u8::from(self.emulation)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Ram(Vec<u8>);
+
+    impl Ram {
+        fn new(code: &[u8]) -> Self {
+            let mut data = vec![0; 0x1_0000];
+            data[0x8000..0x8000 + code.len()].copy_from_slice(code);
+            Self(data)
+        }
+    }
+
+    impl CpuBus for Ram {
+        fn read(&mut self, address: u32, _mdr: u8) -> u8 {
+            self.0[(address & 0xFFFF) as usize]
+        }
+
+        fn write(&mut self, address: u32, value: u8) {
+            self.0[(address & 0xFFFF) as usize] = value;
+        }
+    }
+
+    fn wai_cpu() -> Cpu {
+        let mut cpu = Cpu::new();
+        cpu.emulation = false;
+        cpu.pc = 0x8000;
+        cpu.pbr = 0;
+        cpu.s = 0x01FF;
+        cpu.flags.irq_disable = true;
+        cpu
+    }
+
+    #[test]
+    fn wai_with_pending_masked_irq_finishes_with_the_loop_and_trailing_idle() {
+        let mut cpu = wai_cpu();
+        let mut ram = Ram::new(&[0xCB, 0xEA]);
+        cpu.set_irq(true);
+        let start = cpu.cycles;
+        cpu.step(&mut ram);
+        // ares `WDC65816::instructionWait`: fetch (6) plus the loop's idle
+        // (6) and the trailing idle (6) before the next instruction.
+        assert_eq!(cpu.cycles - start, 18);
+        assert!(!cpu.wai);
+        assert_eq!(cpu.pc, 0x8001);
+    }
+
+    #[test]
+    fn wai_wait_loop_runs_one_idle_per_iteration_then_two_on_wake() {
+        let mut cpu = wai_cpu();
+        let mut ram = Ram::new(&[0xCB, 0xEA]);
+        let start = cpu.cycles;
+        cpu.step(&mut ram);
+        // Fetch (6) plus one wait-loop iteration's `lastCycle(); idle()` (6).
+        assert_eq!(cpu.cycles - start, 12);
+        assert!(cpu.wai);
+        assert_eq!(cpu.pc, 0x8001);
+
+        cpu.set_irq(true);
+        let start = cpu.cycles;
+        cpu.step(&mut ram);
+        // The iteration that detects the IRQ still runs its idle (6), then the
+        // loop's trailing idle (6) before the next instruction.
+        assert_eq!(cpu.cycles - start, 12);
+        assert!(!cpu.wai);
+        assert_eq!(cpu.pc, 0x8001);
     }
 }
