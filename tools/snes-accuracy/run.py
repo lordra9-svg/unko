@@ -30,6 +30,15 @@ def firmware_env():
         if path and os.path.exists(path):
             env[key]=path
     return env
+
+def coprocessor_warning(title, stdout, env):
+    """Warning for a firmware cart measured without its image, else None."""
+    m=re.search(r'^coprocessor:\s+(\S+)', stdout, re.M)
+    if not m: return None
+    name=m.group(1)
+    if env.get(f'{name}_ROM'): return None
+    return (f'warning: {title}: cartridge declares the {name} coprocessor but no firmware image was '
+            'resolved, so the frames measure a hung core, not a rendering difference')
 LEDGER=os.environ.get('UNKO_ACC_LEDGER',os.path.join(ROOT,'compatibility/accuracy-snes.jsonl'))
 FRAMES=int(os.environ.get('UNKO_ACC_FRAMES','120'))
 
@@ -197,10 +206,9 @@ def main(limit=None, frame_rule='last'):
             env.update(extra_env)
             p=subprocess.run([INFO,rom,IPL],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ours: '+(p.stderr or p.stdout).strip()[:250])
-            if 'coprocessor' in p.stdout and not (env.get('DSP1_ROM') or env.get('CX4_ROM')):
-                print(f'warning: {r["title"]}: cartridge declares a coprocessor but no firmware image was '
-                      'resolved, so the frames measure a hung core, not a rendering difference',
-                      flush=True)
+            warning=coprocessor_warning(r['title'],p.stdout,env)
+            if warning:
+                print(warning,flush=True)
             m=re.search(r'region:\s+(.+)', p.stdout)
             country=m.group(1).strip() if m else ''
             region=region_for_country(country)

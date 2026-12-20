@@ -49,6 +49,18 @@ fn main() -> ExitCode {
     println!("reset:       {:04X}", header.reset_vector);
     println!("header byte: {:02X}", header.header_score);
     println!("copier head: {}", cartridge.has_copier_header());
+    let firmware_coprocessor = if header.uses_dsp_coprocessor() {
+        Some("DSP1")
+    } else if header.has_cx4() {
+        Some("CX4")
+    } else if header.is_st018() {
+        Some("ST018")
+    } else {
+        None
+    };
+    if let Some(name) = firmware_coprocessor {
+        println!("coprocessor: {name} (firmware required)");
+    }
 
     let mut system = Snes::new(cartridge);
     if let Some(path) = std::env::var_os("DSP1_ROM") {

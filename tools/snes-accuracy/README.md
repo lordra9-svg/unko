@@ -19,6 +19,15 @@ Per ROM:
 - compare the final RGBA frame with `diff-frame.py` (NTSC/PAL/hires flags)
 - compare raw S-DSP PCM with `diff-audio-raw.py`
 
+Coprocessor firmware is resolved from the local ares paths unless overridden
+by `UNKO_DSP1_ROM`, `UNKO_CX4_ROM` or `UNKO_ST018_ROM`; a cartridge declaring
+one of those chips without a matching image prints a missing-firmware warning
+(the capture then measures a hung core, not a rendering comparison). No
+firmware is committed. BS-X retail images are themselves the 1 MiB
+base-cartridge image and are passed as the ROM; no separate BS-X BIOS path is
+needed. The optional BS Memory Pack is attached in `snes-info` through
+`BSX_PACK` and is not auto-resolved by `run.py`.
+
 `diff-frame.py` also classifies the compared region as `equal`, `differing`,
 `mixed` or `no`. `equal` stays a 100.000 score; `differing` (both blank,
 different colours) is recorded as `video_pct: null`, `uniform: "excluded"`

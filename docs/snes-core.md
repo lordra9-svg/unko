@@ -256,15 +256,30 @@ Treat save states as untrusted input: only load files you created or trust.
 ## Coprocessors and firmware
 
 Implemented: SuperFX (GSU), SA-1, S-DD1, SPC7110 (+EXSPC7110), CX4, NEC
-DSP-1/2/3/4, OBC1, MSU1, Sharp S-RTC and the two-slot Sufami Turbo base
-cartridge.
+DSP-1/2/3/4, OBC1, MSU1, Sharp S-RTC, ST018 (ARMv3), the BS-X/Satellaview
+memory controller and the two-slot Sufami Turbo base cartridge.
 
 Firmware is user-supplied and never bundled: `set_ipl`, `set_cx4_firmware`,
 `set_dsp1_firmware`, `load_st018_firmware`/`load_st018_data_rom`,
-`load_bsx_pack`. A cart whose firmware is missing runs the base console.
+`load_bsx_pack`. A cart whose firmware is missing runs the base console. The
+ST018 image is the 160 KiB `st018.rom` (or the split program/data images); the
+BS-X retail image is itself the 1 MiB base-cartridge BIOS, so it is passed as
+the ROM and needs no separate BIOS path. A BS Memory Pack is optional and
+attached with `load_bsx_pack`.
 
-Limited: ST018 and Satellaview/BS-X are modelled only as far as the documented
-interfaces above; see `docs/snes-accuracy-divergences.md`.
+Validation scope: the ST018 path renders `Hayazashi Nidan Morita Shougi 2
+(Japan)` at 100.000% video and audio against ares over 120 frames with the
+user-supplied `st018.rom` (and the fully drawn frame 100 of the MesenCE
+reference capture is pixel-identical to our frame 103 at vertical offset 7).
+The BS-X path matches the No-Intro Rev 1 `BS-X - Sore wa Namae o Nusumareta
+Machi no Monogatari (Japan)` image at 100.0% video and audio in the 600-frame
+ares run, with all 600/600 per-frame 256x224 RGBA crop hashes matching; its
+120-frame row is 100.0/100.0 with both frames uniform-equal. Limits: live Satellaview
+broadcast/server data and retail BS Memory Pack images are not validated, and
+firmware remains user-supplied. `Hayazashi Nidan Morita Shougi (Japan)` is
+cartridge type `$F6` (ST011, not ST018); `Shodan Morita Shougi (Japan)` is a
+plain `$02` cart. See `docs/snes-accuracy-divergences.md` and
+`docs/accuracy-status.md`.
 
 ## Determinism and testing
 

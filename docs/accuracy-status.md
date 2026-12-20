@@ -352,6 +352,56 @@ unchanged: 15 unloadable or non-game images (8 KiB dumps, the headerless
 Satellaview program and the enhancement-chip images) and one oracle capture that
 dies (Aladdin 2000). The ledger has no error rows.
 
+### ST018 and BS-X retail validation (2026-12-19)
+
+Focused re-validation on branch `fix/snes-remaining-items` at `1ff54b08`
+using the local No-Intro SNES set, `ipl.rom` and `st018.rom`
+(`sha256 6df209ab...`; 163,840 bytes, split by the core into the 128 KiB
+program and 32 KiB data ROM). Commands, manifests and capture artifacts are
+retained under
+`/var/home/Lordra/.cache/opencode-work/snes-st018-bsx-2026-12-19/`.
+
+Results at 120 frames under the corrected no-skip rule (`tools/snes-accuracy/run.py`
+with a temporary ledger; the committed ledger was not modified):
+
+| Title | Cartridge | Video | Audio | Status |
+| --- | --- | ---: | ---: | --- |
+| Hayazashi Nidan Morita Shougi 2 (Japan) | `$F5` ST018 | 100.000% | 100.000% | ok |
+| BS-X - Sore wa Namae o Nusumareta Machi no Monogatari (Japan) (Rev 1) | `$E5` BS-X | 100.0% | 100.0% | ok (uniform `equal`) |
+| Hayazashi Nidan Morita Shougi (Japan) | `$F6` ST011 (not ST018) | 100.000% | 100.000% | ok |
+| Shodan Morita Shougi (Japan) | `$02` plain | 91.445% | 100.0% | ok |
+
+A control run of the ST018 title with `UNKO_ST018_ROM` pointing at a
+non-existent file reports the missing-firmware warning and measures 6.667%
+video / 44.6694% audio, confirming the 100% row depends on the firmware rather
+than a base-console fallback. The two Morita rows are distinct chips:
+`Hayazashi Nidan Morita Shougi (Japan)` is the `$F6` ST011 board, listed
+only to disambiguate the titles (it is not an ST018 check), and `Hayazashi
+Nidan Morita Shougi 2 (Japan)` is the `$F5` ST018 board. The plain `Shodan`
+row is the existing timing residual, not an ST018 check.
+
+The historical claims also reproduce on this branch:
+
+- BS-X 600 frames: `run.py` scores 100.0% video and 100.0% audio on a
+  non-uniform final frame. A separate `ARES_PRESENT_HASH` / `PRESENT_HASH`
+  capture gives matching 256x224 RGBA crop hashes for all 600/600 frames on
+  the No-Intro Rev 1 image. The older
+  reference `/var/home/Lordra/ai/refs/BS-X.bin` also matches 600/600 (its
+  header checksum field is invalid, 8ECB stored vs 748D computed, whereas the
+  No-Intro Rev 1 image validates 8B86/8B86, so the latter is the retail
+  validation image).
+- ST018 against MesenCE: `mesen-refcap` with `Firmware/st018.rom` at 101
+  frames (trace frame 100) matches our frame 103 pixel-identically over
+  `oy = 7`: 57,344/57,344 pixels (100.0000%), with 57,344 non-black MesenCE
+  pixels. The frame-index alignment from the original 2026-11-21 capture is
+  unchanged (MesenCE N <-> ours N+3).
+
+Harness fix: `run.py`'s missing-firmware warning matched a `coprocessor`
+string that `snes-info` did not print and only checked `DSP1_ROM`/`CX4_ROM`.
+`snes-info` now prints `coprocessor: DSP1|CX4|ST018` for firmware-requiring
+headers and `run.py` checks the matching `<NAME>_ROM` per cartridge; the
+control run above exercises the ST018 path. No ledger row moved.
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:

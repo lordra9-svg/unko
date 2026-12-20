@@ -128,5 +128,45 @@ class CaptureAlignmentTests(unittest.TestCase):
         self._run_main("first-both-rendered")
 
 
+class CoprocessorFirmwareWarningTests(unittest.TestCase):
+    def test_missing_firmware_warns_for_each_coprocessor(self):
+        for name in ("DSP1", "CX4", "ST018"):
+            with self.subTest(name=name):
+                warning = run.coprocessor_warning(
+                    "Test",
+                    f"title:       TEST\ncoprocessor: {name} (firmware required)\n",
+                    {"DSP1_ROM": "dsp1.rom"} if name != "DSP1" else {},
+                )
+                self.assertIsNotNone(warning)
+                self.assertIn(f"the {name} coprocessor", warning)
+                self.assertIn("no firmware image was resolved", warning)
+
+    def test_resolved_firmware_does_not_warn(self):
+        for name in ("DSP1", "CX4", "ST018"):
+            with self.subTest(name=name):
+                self.assertIsNone(
+                    run.coprocessor_warning(
+                        "Test",
+                        f"coprocessor: {name} (firmware required)\n",
+                        {f"{name}_ROM": f"{name.lower()}.rom"},
+                    )
+                )
+
+    def test_plain_cartridge_does_not_warn(self):
+        self.assertIsNone(
+            run.coprocessor_warning("Plain", "title:       PLAIN\n", {"DSP1_ROM": "dsp1.rom"})
+        )
+
+    def test_firmware_env_resolves_st018(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "st018.rom")
+            with open(path, "wb"):
+                pass
+            with mock.patch.object(run, "DSP1_ROM", ""), mock.patch.object(
+                run, "CX4_ROM", ""
+            ), mock.patch.object(run, "ST018_ROM", path):
+                self.assertEqual(run.firmware_env(), {"ST018_ROM": path})
+
+
 if __name__ == "__main__":
     unittest.main()
