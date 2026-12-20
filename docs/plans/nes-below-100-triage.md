@@ -6153,10 +6153,12 @@ and `/tmp/opencode/nes-check/m268-all-probe/`.
   scroll state, so the matching pixels include the visible OAM result.
 - **The game does write the same `$2005` scroll values.** In unko the
   scroll X variable is CPU RAM `$00B8`: 02, 04, ..., 46. The 80-frame bus
-  trace logs `$2005` writes at PC `FC98`/`FC9D` every frame with the same
-  three-frame cadence as the FCEUX log: X 02 for three frames, then 04
-  for three, etc. FCEUX writes the same sequence on frames 14..119
-  (changes every three frames from 02 through 48).
+  trace logs `$2005` write pairs at PC `FC98`/`FC9D` in 73 of the 80
+  frames — every frame that takes its vblank NMI; the seven frames without
+  a write are the missed-NMI intervals described below. Those writes follow
+  the same three-frame cadence as the FCEUX log: X 02 for three written
+  frames, then 04 for three, etc. FCEUX writes the same sequence on frames
+  14..119 (changes every three frames from 02 through 48).
 - **Unko's occasional longer frame runs are missed NMIs, not scrolls.**
   In 80 traced frames, seven intervals between `$4014` OAM-DMA writes are
   ~59,037 bus accesses (two frames) instead of ~29,257 (one frame):
