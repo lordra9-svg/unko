@@ -3625,7 +3625,7 @@ Focused verification after the fix:
   and after at 120 and 300 frames.
 
 The three rows are therefore resolved as a core bug, not an oracle difference;
-the separate full SNES refresh will replace their geometry-unsupported ledger
+the tennis rescore section below replaces their geometry-unsupported ledger
 rows.
 
 ### Deae Tonosama Appare Ichiban (Japan): the 0.000 row, reproduced (2026-12-13)
@@ -4005,3 +4005,102 @@ below 100: Itoi Shigesato no Bass Tsuri No. 1 (99.648), Rin Kaihou Kudan no
 Igo Taidou (93.715), Super Bomberman - Panic Bomber World (0.0) and Super
 Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) 120/last (99.475). No chip
 row remains unscored.
+
+### Tennis geometry rescore and unscored/non-game classification (2026-12-19)
+
+On branch `fix/snes-remaining-items` at `3c90a3af` the three tennis rows were
+re-measured with the release `snes-info` rebuilt by
+`tools/memrun.sh cargo build --release -p unko-snes --example snes-info`.
+`tools/snes-accuracy/run.py` ran a three-row manifest using the ledger's
+existing `/var/tmp/ym/rescan/a/shard*/...` paths, `UNKO_ACC_FRAMES=120` and
+the default last-frame rule, writing a fresh ledger under
+`/var/home/Lordra/.cache/opencode-work/snes-unscored-2026-12-19/`
+(`manifests/three-tennis.jsonl`, `ledger-three-tennis.jsonl`,
+`logs/run-three-tennis.log`); `UNKO_ACC_TMP` was
+`/var/tmp/unko-snes-acc-unscored-2026-12-19`. All three returned
+`status: ok`, `uniform: "no"`:
+
+| Title | Before video / audio | After video / audio |
+| --- | ---: | ---: |
+| Smash Tennis (Europe) | null / 85.4655 | 100.0 / 98.7152 |
+| Smash Tennis (Europe) (Beta) | null / 85.4655 | 100.0 / 98.7152 |
+| Super Family Tennis (Japan) | null / 82.5852 | 100.0 / 100.0 |
+
+The two Smash titles keep a 1.2848% audio residual; only Super Family Tennis
+is exact on both metrics. The ledger rows were updated in place (lines 2972,
+2973 and 3333): `video_pct`, `audio_pct` and `uniform` changed,
+`content_class: "geometry-unsupported"` was removed, and identity
+(`title`, `path`, `sha256`, `frames`, `tested`, `region`,
+`country`) was unchanged. `git diff --numstat` is 3 insertions / 3
+deletions; no other row changed.
+
+Whole-ledger totals before -> after the rescore:
+
+| metric | before | after |
+| --- | ---: | ---: |
+| rows | 4,317 | 4,317 |
+| scored | 4,296 | 4,299 |
+| exact video | 4,227 | 4,230 |
+| exact audio (all rows) | 4,092 | 4,093 |
+| exact audio (scored rows) | 4,090 | 4,091 |
+| both exact | 4,029 | 4,030 |
+| below 100 | 69 | 69 |
+| below 100 unique contents | 67 | 67 |
+| unscored | 21 | 18 |
+| errors | 0 | 0 |
+| geometry_unsupported | 3 | 0 |
+
+The ST018 attach-gate table above records `geometry_unsupported: 3` because
+that measurement predates this rescore.
+
+#### Unscored and non-game rows after the rescore (18)
+
+The 18 unscored rows split into 15 non-game/unloadable images and 3 real game
+rows with no score. None is counted below 100: the unsupported images are not
+playable SNES game ROMs, and the three game rows have no comparable video
+frame (ares capture failed, the comparator excluded a differing blank pair, or
+unko never rendered).
+
+**Non-game / unloadable images (15 rows, 14 unique SHA-256 contents).** These
+carry `content_class: "unsupported-image"`, `status: "ok"` and
+`video_pct: null`; the loader rejects them or they are firmware/BIOS images.
+
+- **Enhancement-chip / BIOS images (11):** CX4 (World) (Enhancement Chip),
+  DSP1 (World) (Enhancement Chip), DSP1 B (World) (Enhancement Chip), DSP2
+  (World) (Enhancement Chip), DSP3 (Japan) (Enhancement Chip), DSP4 (World)
+  (Enhancement Chip), ST010 (Japan, USA) (Enhancement Chip), ST011 (Japan)
+  (Enhancement Chip), ST018 (Japan) (Enhancement Chip), Super Game Boy
+  SGB-CPU (World) (Enhancement Chip) and Super Game Boy 2 SGB2-CPU (Japan)
+  (Enhancement Chip). Their ledger note is "enhancement-chip image: the
+  archive holds a coprocessor or BIOS image, not a SNES ROM"; they are
+  firmware, not games, and have `path: null`.
+- **Headerless Satellaview program (2 rows, 1 unique content):** Cassette
+  Kensaki - NUS-you S Cassette (Japan) (En) and Cassette Kensaki - NUS-you S
+  Cassette (Japan) (En) (Program). Both rows share SHA-256
+  `ff5fd385c719e8bcd362c27ab84dec3a57e30e17d1848db9b973883873ba3df6` and path
+  `... (Program).zip`; the loader reports "no valid SNES header found". It is
+  a headerless broadcast program stream, not a loadable SNES game image, and
+  the two rows are title aliases for the same content.
+- **8 KiB throughput dumps (2):** Super 8 (USA) (Unl) (`07130e4e...`) and
+  Tri-Star (USA) (Unl) (`86487277...`); the loader reports "ROM image is too
+  small (8192 bytes)". They are throughput test dumps, not executable SNES
+  ROMs.
+
+A focused 120-frame re-run of the headerless Cassette, Super 8 and Tri-Star
+images reproduced the same loader errors (`ledger-unsupported-images.jsonl`);
+the 11 enhancement-chip/BIOS rows keep their 2026-11-25 catalogued state
+because they have no game path and are not SNES cartridges.
+
+**Real game rows with no score (3).** These are playable SNES games whose row
+has `video_pct: null`, so they are excluded from the scored count and are not
+below 100:
+
+| Title | Row rule | Class / revalidation (2026-12-19) | Why not below 100 |
+| --- | --- | --- | --- |
+| Aladdin 2000 (USA) (Pirate) | 120 / last | `ares-capture-failed`; focused 120-frame run reproduces the incomplete ares capture (missing `frame.raw`, `trace.txt`, `frame.raw.idxseq`; `ledger-aladdin.jsonl`) | ares produced no frame to compare, so there is no video score |
+| Natsume Championship Wrestling (USA) | 400 / last | `uniform: "excluded"` (blank-differing); focused 400-frame run reproduces both final frames uniform with different colours, audio 100.0 (`ledger-natsume.jsonl`) | the differing-blank frame is excluded because a blank screen has no hardware-defined colour |
+| Pocky & Rocky (USA) | 400 / first-both-rendered | `ours-never-rendered`; focused 400-frame run reproduces `ours_rendered_frames: 0`, `ares_rendered_frames: 297`, `co_rendered_frames: 0`, audio 100.0 (`ledger-pocky.jsonl`) | unko renders no frame, so there is no co-rendered frame to score; it is a rendering bug report, not a low score |
+
+The Pocky & Rocky reproduction conflicts with the 2026-12-11 DMA-fix control
+note above that recorded 100.000 under the first-both-rendered rule on that
+parent; the discrepancy is left open rather than guessed at or patched here.

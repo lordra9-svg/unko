@@ -345,12 +345,14 @@ and Beta, Super Family Tennis) were geometry-unsupported because unko returned
 $FFFF on the standard-pad JOY3/JOY4 auto-poll lines ($421C-$421F) while ares,
 MesenCE, Mednafen and the hardware documentation give $0000 with no multitap;
 the 2026-12-19 auto-poll fix (standard-pad data2 reads low) scores all three at
-100.000 video in a focused re-measure (Smash Tennis audio 98.7152, Super Family
-Tennis audio 100.000) and the full corrected refresh will update their ledger
-rows. The other unscored classes are
-unchanged: 15 unloadable or non-game images (8 KiB dumps, the headerless
-Satellaview program and the enhancement-chip images) and one oracle capture that
-dies (Aladdin 2000). The ledger has no error rows.
+100.000 video, and the rescore below updated their ledger rows (Smash Tennis
+audio 98.7152 twice, Super Family Tennis audio 100.000). After that rescore the
+ledger has 18 unscored rows: 15 non-game/unloadable images (11
+enhancement-chip/BIOS images, the headerless Satellaview program rows sharing
+one SHA and two 8 KiB throughput dumps) and 3 real game rows with no score
+(Aladdin 2000 ares capture failed, Natsume Championship Wrestling differing
+blank excluded, Pocky & Rocky ours-never-rendered). The ledger has no error
+rows.
 
 ### ST018 and BS-X retail validation (2026-12-19)
 
@@ -458,8 +460,52 @@ changed; 79 re-measured rows were byte-identical.
 | errors | 0 | 0 |
 | geometry_unsupported | 3 | 3 |
 
+The `geometry_unsupported: 3` entry in this table is the pre-rescore count;
+see the next section.
+
 Full root-cause narrative, per-title values and the 14-restored/15-rescored
 breakdown are in `docs/plans/snes-zero-triage.md` (2026-12-19 section).
+
+### Tennis rescore and unscored classification (2026-12-19)
+
+The three previously geometry-unsupported tennis rows were re-measured on
+`fix/snes-remaining-items` at `3c90a3af` with a release `snes-info` build,
+`UNKO_ACC_FRAMES=120` and the default last-frame rule (`tools/snes-accuracy/run.py`;
+evidence under `/var/home/Lordra/.cache/opencode-work/snes-unscored-2026-12-19/`):
+
+| Title | Before video / audio | After video / audio |
+| --- | ---: | ---: |
+| Smash Tennis (Europe) | null / 85.4655 | 100.0 / 98.7152 |
+| Smash Tennis (Europe) (Beta) | null / 85.4655 | 100.0 / 98.7152 |
+| Super Family Tennis (Japan) | null / 82.5852 | 100.0 / 100.0 |
+
+Only those three ledger rows changed (identity, frames, rule and metadata
+preserved; `content_class: "geometry-unsupported"` replaced by
+`uniform: "no"`). Focused revalidation reproduced the three remaining
+real-game unscored rows: Aladdin 2000 (USA) (Pirate) at 120/last is
+`ares-capture-failed`, Natsume Championship Wrestling (USA) at 400/last is
+`uniform: "excluded"` (blank-differing) and Pocky & Rocky (USA) at
+400/first-both-rendered is `ours-never-rendered` (`ours_rendered_frames: 0`,
+`ares_rendered_frames: 297`), all status ok. The 15 unsupported-image rows are
+non-game/unloadable images (11 enhancement-chip/BIOS images, 2 headerless
+Satellaview title rows for one SHA, 2 throughput dumps).
+
+| metric | before rescore | current |
+| --- | ---: | ---: |
+| rows | 4,317 | 4,317 |
+| scored | 4,296 | 4,299 |
+| exact video | 4,227 | 4,230 |
+| exact audio (all rows) | 4,092 | 4,093 |
+| exact audio (scored) | 4,090 | 4,091 |
+| both exact | 4,029 | 4,030 |
+| below 100 | 69 | 69 |
+| below 100 unique contents | 67 | 67 |
+| unscored | 21 | 18 |
+| errors | 0 | 0 |
+| geometry_unsupported | 3 | 0 |
+
+Complete per-row classification is in `docs/plans/snes-zero-triage.md`
+(Tennis geometry rescore and unscored/non-game classification, 2026-12-19).
 
 ### SNES definition of done (recorded 2026-11-19)
 

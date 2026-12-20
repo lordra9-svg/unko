@@ -617,6 +617,28 @@ The SNES oracle is the calibrated ares capture pipeline in
 > both exact and 68 below 100 (66 unique contents). The remaining 4,114 rows
 > measured on 2026-12-13 still carry their earlier-rule measurements and await
 > the full corrected refresh.
+>
+> **Full corrected refresh and tennis rescore (2026-12-19):** the 4,114 rows
+> still carrying 2026-12-13 measurements were re-measured under the corrected
+> no-skip rule. The pass exposed 14 video regressions and 15 newly unscored
+> rows from an ungated ST018 firmware attach; gating
+> `Snes::load_st018_firmware` on the ST018 cartridge header restored all 14
+> videos and rescored all 15 rows (116 SA-1, GSU and ST018 rows re-measured;
+> 37 ledger lines changed, 79 byte-identical). The three geometry-unsupported
+> tennis rows were then re-measured at 120/last after the standard-gamepad
+> data2 auto-poll fix: Smash Tennis (Europe) and (Beta) 100.000 video /
+> 98.7152 audio, Super Family Tennis (Japan) 100.000 video / 100.000 audio,
+> updated in place. Current counts are **4,299 scored, 4,230 exact video
+> (98.4%), 4,093 audio exact over all rows (4,091 scored), 4,030 both exact
+> (93.7%), 69 below 100 (67 unique contents), 18 unscored, 0 errors and 0
+> geometry-unsupported**. The 18 unscored are 15 non-game/unloadable images
+> (11 enhancement-chip/BIOS images, the headerless Satellaview program with
+> two Cassette Kensaki rows sharing one SHA, and two 8 KiB throughput dumps)
+> and 3 real game rows with no score (Aladdin 2000 ares capture failed,
+> Natsume Championship Wrestling blank-differing excluded, Pocky & Rocky
+> ours-never-rendered), none counted below 100. See
+> [`accuracy-status.md`](accuracy-status.md) and
+> [`plans/snes-zero-triage.md`](plans/snes-zero-triage.md).
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

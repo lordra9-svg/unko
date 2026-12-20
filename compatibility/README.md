@@ -88,9 +88,12 @@ or edited by hand:
 `accuracy-ares.jsonl` (**primary** ares NES, full 7,101-ROM pass),
 `accuracy.jsonl` (secondary RustyNES NES) and `accuracy-snes.jsonl`
 (ares SNES; 2026-12-13 refresh plus the 2026-12-15 corrected-alignment
-re-measure of 66 rows, the 2026-12-15 timing follow-ups and the 2026-12-15
-full below-100 refresh of 130 rows: 4,292 scored, 4,224 exact, 68 below 100)
-are resumable
+re-measure of 66 rows, the 2026-12-15 timing follow-ups, the 2026-12-15 full
+below-100 refresh of 130 rows, the 2026-12-19 full corrected refresh of the
+remaining 4,114 rows and ST018 attach-gate re-measure, and the 2026-12-19
+tennis rescore: current ledger 4,299 scored, 4,230 exact video, 4,093 audio
+exact over all rows (4,091 scored), 4,030 both exact, 69 below 100, 18
+unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
@@ -124,10 +127,9 @@ Sonic Blast Man II (99.845), Super Professional Baseball II (99.003), Super
 Cup Soccer (99.297) and Super Goal! (99.416) remain below 100, while Donald in
 Maui Mallard (93.492), Hayazashi Nidan Morita Shougi (91.614), Res Arcana
 (96.221) and Morita Shougi 2 (94.132) are remaining core-timing residuals
-under the corrected alignment, not harness offsets. Only those 66 rows use the
-corrected no-skip capture rule; the remaining 2026-12-13 rows have not yet
-been re-measured and still carry their earlier-rule measurements, so a full
-corrected refresh remains a follow-up.
+under the corrected alignment, not harness offsets. Only those 66 rows used the
+corrected no-skip capture rule at that point; the remaining 2026-12-13 rows
+were re-measured in the 2026-12-19 full corrected refresh below.
 
 A later 2026-12-15 follow-up re-measured the two Morita rows after the ST018
 ARM cycle-timing alignment, DRAM refresh/HDMA phase alignment and HDMA
@@ -149,21 +151,46 @@ Power Rangers Zeo - Battle Racers 97.393 -> 92.892 and World Class Rugby
 (Europe) (Beta) 59.199 -> 52.300 moved lower; only below-100 rows were
 selected, so no previously perfect ledger row was altered and perfect rows
 were not re-measured). The
-ledger now stands at 4,292 scored, 4,224 exact (98.4%), 4,018 audio exact
-(93.6%), 3,958 both exact (92.2%) and 68 below 100 (66 unique contents); the
-remaining 2026-12-13 rows still await a full corrected refresh.
+ledger at that point stood at 4,292 scored, 4,224 exact (98.4%), 4,018
+audio exact (93.6%), 3,958 both exact (92.2%) and 68 below 100 (66 unique
+contents); the remaining 2026-12-13 rows were re-measured in the 2026-12-19
+full corrected refresh below.
 All 49 rows that reported harness errors are resolved. The hires rows were
 recovered by a DMA fix, not by the comparator: unko's mode-4 DMA added the whole
 transfer index to the B-bus address instead of the 2-bit position within the
 4-byte group, so a long transfer to $2116 drifted through $211A-$2133 and
 spuriously wrote SETINI (turning hires and interlace on). With the B offset
 masked, 16 of the 19 affected rows measure: 15 at 100.000, Nintama Rantarou 2 at
-96.429 and SD Hiryuu no Ken at 98.439. Three remain geometry-unsupported (Smash
-Tennis Europe and Beta, Super Family Tennis), where the engines still present
-different video modes at the final frame. The other unscored classes are
-unchanged: 15 unloadable or non-game images (8 KiB dumps, the headerless
-Satellaview program and the enhancement-chip images) and one oracle capture that
-dies (Aladdin 2000). The ledger has no error rows.
+96.429 and SD Hiryuu no Ken at 98.439. The three remaining tennis rows (Smash
+Tennis Europe and Beta, Super Family Tennis) were geometry-unsupported because
+unko returned $FFFF on the standard-pad JOY3/JOY4 auto-poll lines ($421C-$421F)
+while ares, MesenCE, Mednafen and the hardware documentation give $0000 with no
+multitap; the 2026-12-19 auto-poll fix and rescore scored them 100.000 video
+(Smash Tennis audio 98.7152 twice, Super Family Tennis audio 100.000).
+
+The 2026-12-19 full corrected refresh re-measured the 4,114 rows still carrying
+2026-12-13 measurements and exposed 14 video regressions and 15 newly unscored
+rows from an ungated ST018 firmware attach (`Snes::load_st018_firmware`);
+gating it on `header().is_st018()` restored all 14 videos and rescored all 15
+rows. The 116 SA-1, GSU and ST018 rows were re-measured under the corrected
+alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
+rows were then re-measured on the fixed core at 120/last and their
+`geometry-unsupported` rows were replaced in place.
+
+Current ledger state: 4,317 rows, 4,299 scored, 4,230 exact video (98.4%),
+4,093 audio exact over all rows (4,091 scored; 95.2%), 4,030 both exact
+(93.7%), 69 below 100 (67 unique contents), 18 unscored, 0 errors and 0
+geometry-unsupported. The 18 unscored rows are 15 non-game/unloadable images
+(11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
+ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the
+headerless Satellaview program with two Cassette Kensaki title rows sharing one
+SHA; and 2 8 KiB throughput dumps, Super 8 and Tri-Star) plus 3 real game rows
+with no score: Aladdin 2000 (USA) (Pirate) (`ares-capture-failed`), Natsume
+Championship Wrestling (USA) (`uniform: "excluded"`, blank-differing) and
+Pocky & Rocky (USA) (`ours-never-rendered`, 0 unko vs 297 ares rendered
+frames). None is counted below 100. Focused revalidation on the fixed core
+reproduced all three game rows. Full classification and evidence are in
+`docs/plans/snes-zero-triage.md` (2026-12-19).
 
 ## Arbitration display
 

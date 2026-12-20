@@ -120,27 +120,23 @@ accuracy). The first full ares NES pass (7,101 headered images) measured 7,069
 with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
-while ares matched Unko. Full SNES stage (2026-12-13 refresh plus the 2026-12-15 corrected-alignment
-re-measure of 66 rows and the 2026-12-15 full below-100 refresh of 130 rows,
-ares; 4,642 archives, one ledger row per unique content): **4,292 scored, no
-harness errors**, **98.4%** exact on the row own metric, **93.6%** raw-audio
-exact, **92.2%** both exact, **68** rows below 100 (66 unique contents).
-Only the re-measured rows use the corrected no-skip capture rule; the
-remaining 2026-12-13 rows have not yet been re-measured and still carry their
-earlier-rule measurements, so a full corrected refresh remains a follow-up.
-On 2026-12-15 the two Morita rows, Donald in Maui Mallard (Europe) and Res
-Arcana - Diana Ray - Uranai no Meikyuu (Japan) were re-measured to 100.000%
-video and audio at 120 frames under the corrected no-skip rule after the ST018
-ARM cycle-timing alignment, DRAM refresh/HDMA phase alignment, HDMA idle-edge
-APU peer synchronization, ares-exact auto-joypad start edge and NMI latch/hold
-timing fixes. The 8-title regression is 100.0 video for all titles, with
-Super Metroid, Donkey Kong Country and Secret of Mana audio also 100.0. The
-full below-100 refresh on 2026-12-15 then re-measured all 130 below-100 rows
-(116 at 120 frames, 14 at 400): 62 moved to 100.000% video, 60 kept the same
-below-100 score and 8 changed while staying below 100 (three lower; only
-below-100 rows were selected, so no previously perfect ledger row was altered,
-and perfect rows were not re-measured). The remaining 2026-12-13 rows still
-await the full corrected refresh.
+while ares matched Unko. Full SNES stage (2026-12-19 corrected refresh,
+ares; 4,642 archives, one ledger row per unique content): **4,299 scored, no
+harness errors**, **98.4%** exact video on the row own metric (4,230),
+**95.2%** raw-audio exact over scored rows (4,091; 4,093 over all rows),
+**93.7%** both exact (4,030), **69** rows below 100 (67 unique contents) and
+**18** unscored. The unscored split is 15 non-game/unloadable images (11
+enhancement-chip/BIOS images, a headerless Satellaview program with two
+Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
+plus 3 real game rows with no score (Aladdin 2000 ares capture failed, Natsume
+Championship Wrestling blank-differing excluded, Pocky & Rocky
+ours-never-rendered). The 2026-12-19 full corrected refresh re-measured the
+4,114 rows still carrying 2026-12-13 measurements; the ST018 attach gate was
+fixed (14 regressions and 15 newly unscored rows restored), and the three
+Smash Tennis / Super Family Tennis rows were rescored 100.000 video after the
+standard-gamepad data2 auto-poll fix (Smash Tennis audio 98.7152 twice, Super
+Family Tennis audio 100.000). The 2026-12-15 corrected-alignment and
+below-100 passes remain in the ledger history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
 crop/alignment fixes and the index-metric rows; the ledger is the source of
 truth. Details:
