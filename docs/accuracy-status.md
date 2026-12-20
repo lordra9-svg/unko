@@ -4094,3 +4094,47 @@ Per-mapper aggregate: 0:3, 1:15, 2:2, 3:1, 4:22, 5:3, 7:2, 9:1, 10:2, 11:2,
   Games) 120-frame subset: 87/90 exact frames 30..119 at shift +1 (frames
   82..84 boot blank transition, uniform colour 14 vs 15), consistent with the
   previous 358/370 shift +1 result.
+- Commit `ba104053` honors the mapper 268 submapper 8/9 CHR-RAM
+  write-protect: Coolboy stores the submapper, `$xxx0` bit 4 write-protects
+  CHR-RAM via `Mapper::chr_ram_writable` gating the PPU `$2007` CHR-RAM
+  writes, and submapper 8/9 `outer_bits` drops the phantom outer0 A23/A24
+  and outer1 KK bits 3:2 while keeping outer1 bit 4 (A20/J). Tests:
+  `coolboy_submapper8_chr_ram_write_protect`,
+  `coolboy_submapper8_bit4_does_not_bank_prg` and
+  `system::tests::coolboy_submapper8_chr_ram_write_protect_through_2007`;
+  Coolboy 9/9 pass, the full `unko-nes` run passes 595 lib tests plus the
+  integration and doc suites, clippy/fmt clean.
+- Star Wars - The Empire Strikes Back (USA) (Limited Run Games): the FCEUX
+  write log shows `$6000=06/$6001=90/$6002=00/$6003=00` at frame 10 and
+  `$6000=10/$6001=80/$6002=00/$6003=80` at frame 142 (submapper 8 `$xxx0`
+  bit 4 write-protect, `$xxx3` bit 7 lockout), explaining the constant
+  144-pixel star diff (bbox x32..229, y33..166; unko background 15 vs
+  FCEUX/puNES foreground 23/18 or 7/2) while FCEUX vs puNES matched 370/370
+  frames 30..399. After the fix the 400-frame unko capture matches puNES
+  370/370 exact frames 30..399 at raw idxseq shift -1 (22,732,800/22,732,800
+  pixels) and FCEUX 369/369 comparable frames at raw shift +1 (all
+  22,671,360 comparable pixels equal; frame 399 has no +1 capture frame),
+  with the 144-pixel diff gone. Spot checks Exploding Fist and Metal Storm
+  remain 370/370 vs FCEUX shift 0; the 120-frame Star Wars LRG trace is
+  identical to the previous unko capture (120/120, 89/90 vs FCEUX best).
+- ares still cannot score mapper 268; the ESB row stays status `ok` with
+  `video_pct` null, `excluded_frames` 90 and `scored_frames` 0, so the
+  headline (97 below 100, 36 unmeasured) and generated docs are unchanged.
+- Commit `2e99d2b3` initializes `Coolboy::bank_data` to the MMC3 power-on
+  defaults `[0, 2, 4, 5, 6, 7, 0, 1]` (R0=0, R1=2, R2=4, R3=5, R4=6,
+  R5=7, R6=0, R7=1, matching FCEUX and puNES), previously all zero
+  (CHR map [0,1,0,1,0,0,0,0] instead of flat [0,1,2,3,4,5,6,7]). Tests:
+  `cart::tests::coolboy_power_on_chr_ram_map_is_flat`,
+  `cart::tests::coolboy_power_on_prg_map` and
+  `cart::tests::coolboy_mmc3_writes_override_power_on_defaults`; 9/9
+  Coolboy tests and 595 `unko-nes` lib tests pass, clippy/fmt clean.
+  Fengchen Yixialu (China) (Unl) (never writes MMC3 CHR registers) goes
+  from 19.351% (1,070,010/5,529,600 pixels) to 90/90 exact frames 30..119
+  vs FCEUX at shift 0 and 90/90 vs puNES at shift -3 (5,529,600/5,529,600
+  pixels; 99.886% same-index, matching the FCEUX vs puNES capture offset);
+  Saiwai Qixia Zhuan (China) (Unl) goes from 0/90 to 90/90 exact frames
+  30..119 vs FCEUX at shift 0. Existing m268 captures (Metal Storm,
+  Exploding Fist, Data East, 8 Eyes, Shadow of the Ninja LRG, Star Wars
+  LRG, Rod Land 512/256 KiB) are unchanged. ares cannot score mapper 268;
+  both title rows stay status `ok` with the geometry metric unchanged and
+  the headline is unchanged.
