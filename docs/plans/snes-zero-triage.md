@@ -4255,7 +4255,7 @@ is the committed ledger at `e4f45123`; remaining scores are current after the
 
 | Title(s) (rows) | Current video / audio | Classification / status | Evidence |
 | --- | ---: | --- | --- |
-| Deae Tonosama Appare Ichiban (Japan) (1) | 0.0 / 99.4279 | Known oracle-side open-bus/no-SRAM difference; unko renders frame 176, ares 105 | 120/last: unko 0 rendered frames at 119, ares renders; documented $70:0038 read-back open-bus finding above |
+| Deae Tonosama Appare Ichiban (Japan) (1) | 0.0 / 99.4291 | Known oracle-side open-bus/no-SRAM difference; unko renders frame 176, ares 105 | 120/last: unko 0 rendered frames at 119, ares renders; documented $70:0038 read-back open-bus finding above |
 | Pipe Dream (Japan) (1) | 0.0 / 71.0171 | Real content/colour difference; cause open | Both render 81-341 vs 91-341; index 9.748% vs RGBA 0.0%; ares blue field (34 colours) vs unko dark (6) |
 | Pro Action Replay MK2 (Europe) (Unl) [b], (v1.1) (2) | 0.0 / 100.0 | Oracle/header-heuristic difference, unlicensed utility; open | Unko never renders in 400; ares renders 11-399; trace diverges at canonical 29308 on DP $61AC read/write (A=ACAC vs 6600); ares derives 256 KiB SRAM from header text byte, unko has none |
 | Super Bomberman - Panic Bomber World (Japan) (1) | 0.0 / 100.0 | Known SA-1 synchronisation/timing residual; open | Unko renders from 93, ares from 190; SA-1 I-RAM conflict condition fixed 2026-12-14 but S-CPU/SA-1 credit granularity still differs |
@@ -4270,9 +4270,9 @@ is the committed ledger at `e4f45123`; remaining scores are current after the
 | Super Siika (World) (Aftermarket) (Unl) (1) | 60.915 / 100.0 | Real rendering/content difference; cause open | Both render 6-399; index = RGBA 60.915%; distinct colour palettes (18 vs 20 colours) |
 | Derby Stallion 96 (Japan) (1) | 68.867 / 100.0 | Hires geometry unsupported by RGBA metric; open geometry | Unko switches to 512-wide hires (512x224f1, 394/400 frames); ares 564x242; earlier 400 pass class hires-unsupported |
 | Zool (USA) (Beta) (1) | 70.918 / 100.0 | ares-side never-rendered; open oracle-side | Unko renders 24-399; ares never renders in 400; earlier 3000-frame probe blank |
-| PowerFest 94 (USA) (Competition Cart, 10k points), (1m points) (2) | 71.402 / audio 25.2978 | Unko-never-rendered candidate; cause open | Unko 0 render frames / 400; ares 99-399; PC trace differs at canonical 16406 in boot loop $81F8-$8203 (A=3030 vs 0000) |
+| PowerFest 94 (USA) (Competition Cart, 10k points), (1m points) (2) | 71.402 / audio 25.2826 | Unko-never-rendered candidate; cause open | Unko 0 render frames / 400; ares 99-399; PC trace differs at canonical 16406 in boot loop $81F8-$8203 (A=3030 vs 0000) |
 | Porky Pig's Haunted Holiday (USA) (Beta 2) (Subgames) (1) | 79.688 / 100.0 | Hires geometry plus ares blank; open | Unko 256x224 for 192 frames then 512x224 hires for 208; ares never renders in 400; earlier hires-unsupported |
-| Killer Instinct (USA) (Beta) (1) | 88.088 / 58.7107 | ares-side never-rendered; open oracle-side | Unko renders 92-399; ares never renders in 400; earlier 3000-frame probe blank; audio residual |
+| Killer Instinct (USA) (Beta) (1) | 88.088 / 58.7933 | ares-side never-rendered; open oracle-side | Unko renders 92-399; ares never renders in 400; earlier 3000-frame probe blank; audio residual |
 | Bug's Life, A (USA) (Pirate) (1) | 89.732 / 100.0 | ares-never-rendered plus unko index/RGBA discrepancy; open | Unko index renders only frame 23, RGBA FRAME_OUT has 3 colours vs ares all black; ares never renders in 400 |
 | JWP Joshi Pro Wres - Pure Wrestle Queens (Japan) (1) | 90.47 / 100.0 | One-frame timing/phase residual; open | Both render ~90-399 (unko geometry 256x240 overscan); index at delta -1 = 100.0% vs 89.79 at 0 |
 | Shodan Morita Shougi (Japan) (1) | 91.445 / 100.0 | One-frame timing/phase residual; open | Both render ~53-399; index at delta -1 = 100.0% vs 91.445 at 0 |
@@ -4295,3 +4295,222 @@ is the committed ledger at `e4f45123`; remaining scores are current after the
 | Itoi Shigesato no Bass Tsuri No. 1 (Japan) (1) | 99.648 / 100.0 | Known SA-1 close 1-2 frame phase residual; open | Unko renders 119-317, ares 118-322; index delta -2 99.97%, -1 99.91%, 0 99.648%; reproduces 99.648 |
 | Emmitt Smith Football (USA) (1) | 99.721 / 100.0 (400/last) | Minor real content difference; open | Both render 15-399 (385/385); index 99.721% |
 | 16 BIT XMAS 2012 - Snowball Fight (World) (Aftermarket) (Unl) (1) | 99.55/81.7626 -> 99.824/100.0 | Current-build re-measure; minor video residual; open | Deterministic serial re-run; both render 35-399; index 99.824%; audio recovered to 100.0 |
+
+
+## SNES raw-audio alignment: probe tie-break and tail coverage (2026-12-19)
+
+The 206 ledger rows with numeric `audio_pct < 100` were re-measured after fixing two
+harness defects in `tools/snes-oracle/diff-audio-raw.py`. No emulator source changed.
+
+**Defect 1: equal probe differences chose the -max_offset boundary.** The probe
+search loop started at `-max_offset` and kept the first minimum differing count.
+When the probe was silent or all-equal, every offset tied at 0, so it selected
+`-256` instead of `0` and compared the whole stream at that shifted offset.
+`Final Fantasy II (USA)` at 120/last is the canonical case: offset 0 is 0 differing
+samples over 127,860 (100.0000%), while the old tool reported `offset -256: 155
+differing samples over 127604 (99.8785%)` (the ledger value). `Arcana (USA)`
+(old 97.0267%) and `Mystic Quest Legend (Germany)` (PAL, old 84.5397%) fail the
+same way. The loop now keys `(difference, abs(offset), offset)`, breaking ties
+toward the smallest `|offset|`; genuine phase offsets still win on a lower
+difference count (MSU1 +2 sample lead, blargg -2, synthetic +/-2 tests).
+
+**Defect 2: the probe loop skipped the end of the comparison range.**
+`range(0, max(1, total_window - probe), probe)` only examined windows starting at
+multiples of `probe` before `total_window - probe`, never the final window ending at
+`total_window` (PAL 120/last leaves 33,474 of 153,474 samples after the last window;
+NTSC 400 leaves 26,408 of 426,408), and energy used a 64-sample stride that could
+miss a short tail. The loop now covers every window plus the final window ending at
+`total_window` and sums full-window energy. This not only keeps silent-out-of-probe
+rows aligned; it recovers genuine non-zero offsets: `Super Bomberman 3 (Europe)`
+is bit-exact at offset +44 (0/153,474 differing = 100.0000%), which both the old
+tool and the tie-break-only pass reported at 99.037% / 99.038%, and it improves
+tail-onset alignment such as `Final Fantasy - Mystic Quest (USA)` (99.5777% at 0
+-> 99.9335% at -4) and `Itou Hatasu Rokudan no Shougi Doujou (Japan)` (99.9765%
+at 0 -> 99.9984% at +2, 2 residual samples).
+
+**Tests.** `tools/snes-oracle/test_diff_audio_raw.py` adds 7 first-party synthetic
+tests: equal streams with a silent probe choose offset 0 and 100% over the full
+window; fully silent streams choose offset 0; genuine positive and negative
+offsets; a tail-only +2 probe; a real mismatch still reports <100% and exit 1; and
+the `--ours-i16`/`--window` CLI contract stays unchanged. The old script fails
+the silent test (it reports offset -256 over a shortened 344-sample overlap)
+and the tail test (offset -150, 66.6667%). `ruff` and `typos` pass on the
+touched scripts/README.
+
+**Measurement.** All 206 target rows were re-measured at their stored `frames` and
+`frame_rule` (157 120/last, 38 400/first-both-rendered, 11 400/last; 204 unique
+captures after two duplicate-SHA pairs) with fresh per-group manifests/ledgers and
+8 parallel shards using `/var/tmp` temp dirs: 204/204 fresh records status `ok`, 0
+errors, 0 missing. The tie-break-only pass recovered 91 rows (exact audio all rows
+4,095 -> 4,186); the final tail-probe pass recovered one more and changed 21 rows
+relative to the tie-break-only numbers. Fresh video did not change on any target
+row (the only field drift was `NFL Football Game (USA) (Proto)` country: stored
+`Japan`, fresh `Unknown`, preserved per the brief). The ledger update changed 119
+lines (119 of 206 targeted; 87 already identical), `audio_pct` and `tested` only,
+preserving order/title/path/sha/frames/frame_rule/region/country and every
+unrelated line byte-identically; duplicate-SHA rows stayed consistent and 0 errors
+remain. A spot-check of 8 previously-100 rows (Super Mario World (USA), Donkey Kong
+Country (USA), Chrono Trigger (USA), Final Fantasy III (USA), Secret of Mana (USA),
+Star Fox (USA), F-Zero (USA), '96 Zenkoku Koukou Soccer Senshuken (Japan)) stayed
+100.0 video/audio.
+
+| metric | before | tie-break only | current |
+| --- | ---: | ---: | ---: |
+| rows | 4,317 | 4,317 | 4,317 |
+| scored | 4,299 | 4,299 | 4,299 |
+| exact video | 4,250 | 4,250 | 4,250 |
+| exact audio (all rows) | 4,095 | 4,186 | **4,187** |
+| exact audio (scored) | 4,093 | 4,184 | **4,185** |
+| both exact | 4,050 | 4,141 | **4,142** |
+| video rows below 100 | 49 | 49 | 49 |
+| audio rows below 100 | 206 | 115 | **114** |
+| audio rows below 100 unique | 204 | 114 | **113** |
+| unscored | 18 | 18 | 18 |
+| errors | 0 | 0 | 0 |
+
+**Recovered rows to 100.000 audio (92).** All 91 tie-break recoveries are listed
+here; `Super Bomberman 3 (Europe)` is the additional tail-probe recovery
+(bit-exact at offset +44). Recovered rows keep their stored rule and frames.
+
+| Title | Rule | Before audio | Recovered by |
+| --- | --- | ---: | --- |
+| Arcana (USA) | 120/last | 97.0267 | tie-break (offset 0) |
+| Arcana (USA) (Beta) | 120/last | 97.0267 | tie-break (offset 0) |
+| Arkanoid (Europe) | 120/last | 99.9543 | tie-break (offset 0) |
+| Ayrton Senna Revival Show (World) (Pt) (Demo) (Unl) | 120/last | 94.5503 | tie-break (offset 0) |
+| Beethoven - The Ultimate Canine Caper! (Europe) | 120/last | 94.0373 | tie-break (offset 0) |
+| Card Master - Rimusaria no Fuuin (Japan) | 120/last | 99.9984 | tie-break (offset 0) |
+| Dark Half (Japan) | 400/first-both-rendered | 96.3905 | tie-break (offset 0) |
+| DuckTales (World) (2023-07-28) (Beta) (Aftermarket) (Unl) | 120/last | 96.7665 | tie-break (offset 0) |
+| DuckTales (World) (2023-08-10) (Beta) (Aftermarket) (Unl) | 120/last | 96.7807 | tie-break (offset 0) |
+| DuckTales (World) (REV-A) (NES Conversion) (Aftermarket) (Unl) | 120/last | 96.7807 | tie-break (offset 0) |
+| DuckTales (World) (REV-B) (NES Conversion) (Aftermarket) (Unl) | 120/last | 96.7807 | tie-break (offset 0) |
+| DuckTales (World) (REV-C) (NES Conversion) (Aftermarket) (Unl) | 120/last | 96.7807 | tie-break (offset 0) |
+| DuckTales (World) (REV-F) (NES Conversion) (Aftermarket) (Unl) | 120/last | 96.779 | tie-break (offset 0) |
+| Dungeon Master (Europe) | 120/last | 90.212 | tie-break (offset 0) |
+| Eien no Filerna (Japan) | 120/last | 98.9945 | tie-break (offset 0) |
+| Euro Football Champ (Europe) | 120/last | 89.607 | tie-break (offset 0) |
+| Fatal Fury 2 (Europe) | 120/last | 96.4247 | tie-break (offset 0) |
+| Final Fantasy II (USA) | 120/last | 99.8785 | tie-break (offset 0) |
+| Final Fantasy II (USA) (Rev 1) | 120/last | 99.8785 | tie-break (offset 0) |
+| Final Fantasy II (USA, Europe) (Rev 1) (Virtual Console) | 120/last | 99.8785 | tie-break (offset 0) |
+| Final Fantasy IV (Japan) | 120/last | 99.8785 | tie-break (offset 0) |
+| Final Fantasy IV (Japan) (Rev 1) | 120/last | 99.8785 | tie-break (offset 0) |
+| Final Fantasy IV (Japan) (Rev 1) (Virtual Console) | 120/last | 99.8785 | tie-break (offset 0) |
+| Final Fantasy IV - Easy Type (Japan) | 120/last | 99.8785 | tie-break (offset 0) |
+| Flashback (Europe) (En,Fr) (Beta) | 120/last | 86.3854 | tie-break (offset 0) |
+| Hoshi no Kirby 3 (Japan) | 120/last | 99.8809 | tie-break (offset 0) |
+| Idea no Hi (Japan) | 120/last | 94.2 | tie-break (offset 0) |
+| Iron Commando (Europe) (Piko Interactive) | 120/last | 89.4647 | tie-break (offset 0) |
+| Iron Commando (Europe) (Proto) | 120/last | 89.4647 | tie-break (offset 0) |
+| Iron Commando (World) (QUByte Classics) (PAL) | 120/last | 89.4647 | tie-break (offset 0) |
+| Iron Commando (World) (Steam) (NTSC) | 120/last | 99.3605 | tie-break (offset 0) |
+| Iron Commando (World) (v1.1) (Steam) (NTSC) | 120/last | 99.3605 | tie-break (offset 0) |
+| Itou Hatasu Rokudan no Shougi Doujou (Japan) (Rev 1) | 120/last | 99.9702 | tie-break (offset 0) |
+| J.League Soccer - Prime Goal (Japan) | 400/first-both-rendered | 96.036 | tie-break (offset 0) |
+| J.League Soccer - Prime Goal (Japan) (Rev 1) | 400/first-both-rendered | 94.0195 | tie-break (offset 0) |
+| Jack Nicklaus Golf (Europe) | 120/last | 91.6224 | tie-break (offset 0) |
+| Jack Nicklaus Golf (France) | 120/last | 91.6224 | tie-break (offset 0) |
+| James Bond Jr (Europe) | 120/last | 90.6016 | tie-break (offset 0) |
+| Jerry Boy (Japan) | 120/last | 99.8417 | tie-break (offset 0) |
+| Kashiwagi Shigetaka no Top Water Bassing (Japan) | 120/last | 95.5189 | tie-break (offset 0) |
+| Kevin Keegan's Player Manager (Europe) (Auto Demo) | 120/last | 97.9167 | tie-break (offset 0) |
+| Kirby no Kirakira Kids (Japan) | 120/last | 99.9624 | tie-break (offset 0) |
+| Kirby's Dream Land 3 (USA) | 120/last | 99.8809 | tie-break (offset 0) |
+| Legend (Europe) | 120/last | 90.9593 | tie-break (offset 0) |
+| Legend (World) (Piko Interactive) | 120/last | 99.8276 | tie-break (offset 0) |
+| Legend (World) (QUByte Classics) | 120/last | 99.8276 | tie-break (offset 0) |
+| Legend of Zelda, The (World) (REV-F) (Digital) (NES Conversion) (Aftermarket) (Pirate) | 120/last | 98.638 | tie-break (offset 0) |
+| Legend of Zelda, The (World) (REV-G) (Digital) (NES Conversion) (Aftermarket) (Pirate) | 120/last | 98.638 | tie-break (offset 0) |
+| Magical Quest Starring Mickey Mouse, The (Europe) | 120/last | 98.6053 | tie-break (offset 0) |
+| Magical Quest Starring Mickey Mouse, The (Europe) (Rev 1) | 120/last | 98.6053 | tie-break (offset 0) |
+| Monopoly (Japan) | 400/first-both-rendered | 99.9939 | tie-break (offset 0) |
+| Mr. Nutz (Europe) (En,Fr) | 120/last | 91.1577 | tie-break (offset 0) |
+| Mystic Quest Legend (Europe) | 120/last | 84.5397 | tie-break (offset 0) |
+| Mystic Quest Legend (France) | 120/last | 84.5397 | tie-break (offset 0) |
+| Mystic Quest Legend (Germany) | 120/last | 84.5397 | tie-break (offset 0) |
+| NBA Pro Basketball '94 - Bulls vs Suns (Japan) | 120/last | 98.3731 | tie-break (offset 0) |
+| NCAA Football (USA) | 120/last | 78.0307 | tie-break (offset 0) |
+| Nightmare Busters (Europe) (Proto 2) (1994-09-04) | 120/last | 96.1454 | tie-break (offset 0) |
+| Nightmare Busters (World) (Super Fighter Team) (Unl) | 120/last | 91.005 | tie-break (offset 0) |
+| Pink Goes to Hollywood (Europe) | 120/last | 99.9282 | tie-break (offset 0) |
+| REM (World) (Demo) (Aftermarket) (Unl) | 120/last | 96.5533 | tie-break (offset 0) |
+| Ren & Stimpy Show, The - Veediots! (Europe) | 120/last | 92.7972 | tie-break (offset 0) |
+| Rock 'N' Roll Racing (Europe) | 120/last | 95.5906 | tie-break (offset 0) |
+| Rockman 7 - Shukumei no Taiketsu! (Japan) (Beta) | 120/last | 99.6803 | tie-break (offset 0) |
+| SM Choukyoushi Hitomi Vol. 2 (Japan) (Unl) | 120/last | 97.0737 | tie-break (offset 0) |
+| Sankyo Fever! Fever! - Pachinko Jikki Simulation Game (Japan) | 120/last | 96.8308 | tie-break (offset 0) |
+| Shadowhawk (USA) (Proto) | 120/last | 97.3739 | tie-break (offset 0) |
+| Shanghai II - Dragon's Eye (Europe) | 120/last | 88.4785 | tie-break (offset 0) |
+| Shanghai II - Dragon's Eye (USA) | 120/last | 94.9053 | tie-break (offset 0) |
+| Shin Shougi Club (Japan) | 400/first-both-rendered | 94.4926 | tie-break (offset 0) |
+| Silva Saga II - The Legend of Light and Darkness (Japan) | 120/last | 97.1192 | tie-break (offset 0) |
+| Star Glider (Japan) (Demo) | 120/last | 97.0447 | tie-break (offset 0) |
+| Star Glider (Japan) (Demo) (1992-09-23) | 120/last | 97.0447 | tie-break (offset 0) |
+| Super Battleship (Europe) | 120/last | 79.7622 | tie-break (offset 0) |
+| Super Battleship (USA) | 120/last | 95.7086 | tie-break (offset 0) |
+| Super Battletank 2 (Europe) | 120/last | 92.3469 | tie-break (offset 0) |
+| Super Battletank 2 (Spain) | 120/last | 92.3469 | tie-break (offset 0) |
+| Super Bomberman (Europe) | 120/last | 86.204 | tie-break (offset 0) |
+| Super Bomberman 3 (Europe) | 120/last | 99.038 | tail probe (+44) |
+| Super Conflict (Europe) | 120/last | 89.0241 | tie-break (offset 0) |
+| Super Formation Soccer 95 - della Serie A (Japan) | 120/last | 99.4013 | tie-break (offset 0) |
+| Super Formation Soccer 95 - della Serie A - UCC Xaqua Version (Japan) | 120/last | 99.4013 | tie-break (offset 0) |
+| Super Full Metal Planet (Europe) (En) (Proto) | 120/last | 95.4973 | tie-break (offset 0) |
+| Super Ghouls 'N Ghosts (Europe) | 120/last | 85.2504 | tie-break (offset 0) |
+| Super Tetris 2 + Bombliss Gentei Ban (Japan) (En) | 120/last | 97.5141 | tie-break (offset 0) |
+| Tetris Battle Gaiden (Japan) (Beta) | 120/last | 96.8982 | tie-break (offset 0) |
+| Tetris Flash (Japan) (En) | 120/last | 97.1882 | tie-break (offset 0) |
+| Toys - Let the Toy Wars begin! (Europe) | 120/last | 87.7978 | tie-break (offset 0) |
+| Uniracers (USA) | 120/last | 99.1019 | tie-break (offset 0) |
+| Unirally (Europe) | 120/last | 82.8767 | tie-break (offset 0) |
+| Unirally (Europe) (Beta) | 120/last | 82.8767 | tie-break (offset 0) |
+| Whirlo (Europe) | 120/last | 91.3809 | tie-break (offset 0) |
+
+**Tail-probe changes vs the tie-break-only pass (21 rows).** One recovered to 100,
+14 improved and 6 moved slightly lower (partial-overlap/boundary effects on
+already-divergent streams; the required tie-break ordering is unchanged).
+
+| Title | Tie-break-only -> final audio | Effect |
+| --- | ---: | --- |
+| 2048 (World) (Aftermarket) (Unl) | 36.9885 -> 53.6525 | improved |
+| Clay Fighter (Europe) | 87.4721 -> 87.6157 | improved |
+| Fighter's History - Mizoguchi Kikiippatsu!! (Japan) | 88.9413 -> 88.9347 | lower |
+| Final Fantasy - Mystic Quest (USA) | 99.5777 -> 99.9335 | improved |
+| Final Fantasy - Mystic Quest (USA) (Rev 1) | 99.5777 -> 99.9335 | improved |
+| Final Fantasy USA - Mystic Quest (Japan) | 98.7517 -> 99.8146 | improved |
+| Head-On Soccer (USA) | 51.9903 -> 52.0879 | improved |
+| Hercules (USA) (Pirate) | 71.8606 -> 71.7026 | lower |
+| HyperZone (Europe) | 93.206 -> 98.7248 | improved |
+| Itou Hatasu Rokudan no Shougi Doujou (Japan) | 99.9765 -> 99.9984 | improved |
+| Keeper (Japan) | 95.4903 -> 99.9945 | improved |
+| Kirby's Fun Pak (Europe) | 87.6982 -> 97.3705 | improved |
+| NFL Football Game (USA) (Proto) | 94.7443 -> 95.0774 | improved |
+| Nosferatu (USA) | 23.1902 -> 23.1898 | lower |
+| Peace Keepers, The (USA) | 94.5951 -> 94.6524 | improved |
+| Star Trek - Deep Space Nine - Crossroads of Time (USA) (Beta 1) | 78.936 -> 79.0944 | improved |
+| Stunt Race FX (USA) (Rev 1) | 54.6486 -> 54.5988 | lower |
+| Super Bomberman 3 (Europe) | 99.037 -> 100.0 | recovered |
+| Super Off Road (Europe) | 67.9724 -> 67.4353 | lower |
+| Super Shadow of the Beast (USA) (Proto) | 95.5763 -> 97.1692 | improved |
+| Wild Trax (Japan) (En) (Rev 1) | 54.6477 -> 54.5988 | lower |
+
+**Remaining audio rows below 100 (114 rows, 113 unique contents).** They split
+70 at 120/last, 33 at 400/first-both-rendered and 11 at 400/last; the two
+`Radical Psycho Machine Racing (USA) (Beta)` rows share one SHA and both read
+82.3966. Value buckets: 99.9-100: 8, 99-99.9: 14, 95-99: 21, 90-95: 12, 70-90: 32,
+50-70: 17, <50: 10. These remain below 100 after both alignment fixes; the
+sample captures (preserved under the evidence directory) show the classes below.
+
+| Class | Sample rows and evidence |
+| --- | --- |
+| One side silent/missing audio | `Killer Instinct (USA) (Beta)` 58.7933@0: ares is all zero vs unko 52,686 nonzero samples (52,686/127,858 differing); `Clay Fighter (Europe)` 87.6157@-256: unko 0 nonzero vs ares 20,501 (offset boundary shortens the overlap; offset 0 87.4721); `N-Warp Daisakusen (World) (Aftermarket) (Unl)` 24.3536@0: unko 0 vs ares 97,788; `PowerFest 94 (USA) (Competition Cart, 10k points)` 25.2826@0: unko 0 vs ares 319,670. Alignment cannot create audio one engine never emitted. |
+| Late-onset/tail differences on matching active audio | `16 Zhang Mahjong II - Xingzuo Nulang Pian (Hong Kong) (Unl)` 99.9061@0: 120/127,860 diffs all in the last quarter, first diff 105,116; `Borderline (World) (Aftermarket) (Unl)` 99.9789@0: 27 diffs (7+20 in the last two quarters); `Wario's Woods (Europe)` 95.5934@0: 6,763/153,474 diffs in the tail; `Big Sky Trooper (Europe)` 99.4155@0: 897 diffs in tail; `Final Fantasy - Mystic Quest (USA)` 99.9335@-4: 85 residual diffs after tail probe; `Itou Hatasu Rokudan no Shougi Doujou (Japan)` 99.9984@+2: 2 residual diffs. These are genuine timing/waveform residuals, not offset ties. |
+| Localized or widespread active-audio divergence | `Smash Tennis (Europe)` 98.7152@0: 1,974 diff in second quarter; `NHL 97 (USA)` 97.928@0 (400/fbr): 8,835 diffs confined to second quarter; `Young Merlin (Europe)` 99.0324@+8 (400/fbr): 4,957 diffs across first half; `Super Battletank (Europe)` 61.0397@0: 59,794 diffs in second half; `Head-On Soccer (USA)` 52.0879 (400/last): 204,179/426,153; `Kouryuu Densetsu Villgust - Kieta Shoujo (Japan)` 19.026@-202 (400/fbr): 345,116/426,206 across all quarters; `Nosferatu (USA)` 23.1898@+25 (400/last): 327,525/426,408 across all quarters. |
+| Alignment ambiguity on heavily divergent probes | The probe minimum still chooses spurious offsets on noisy mismatch probes: `Secret of Mana (Europe)` reports 27.8693@-2 (369,504/512,270) while offset 0 gives 212,709/512,272 = 58.4773%; the probe itself is ~99.7% different at both -2 and 0. `Kouryuu` picks -202, `Nosferatu` +25 (vs -16 23.1972), `Head-On Soccer` -255 (vs -15 52.0041); boundary offsets can also trim partial probe overlap (Clay Fighter -256 vs offset 0 87.4721). This affects residual scores only: an exact stream has zero probe differences and is always selected, so the 92 recoveries are complete for exact PCM. Fixing the residual score policy (e.g. ignoring nonzero offsets when probe mismatch is high) is a follow-up design decision, not changed here. |
+
+**Recovered-row and remaining-row evidence files.** `/var/home/Lordra/.cache/opencode-work/snes-audio-2026-12-19/`
+contains the initial ledger backup (`ledger-before-2026-12-19.jsonl`), tie-break-only
+and final shard ledgers/logs (`ledgers-tiebreak-only-2026-12-19/`, `ledgers/`),
+the manifests, `analysis-final-report.json`, and preserved audio + summary for the
+21 sampled captures (`samples/`, `sample-audio/`, `sample-summary.json`).

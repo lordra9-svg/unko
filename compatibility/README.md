@@ -91,10 +91,12 @@ or edited by hand:
 re-measure of 66 rows, the 2026-12-15 timing follow-ups, the 2026-12-15 full
 below-100 refresh of 130 rows, the 2026-12-19 full corrected refresh of the
 remaining 4,114 rows and ST018 attach-gate re-measure, the 2026-12-19
-tennis rescore, and the 2026-12-19 layout-detection and DSP firmware-selection
-re-measure: current ledger 4,299 scored, **4,250 exact video**, **4,093 audio
-exact over scored rows (4,095 over all rows)**, **4,050 both exact**, **49
-below 100 (48 unique contents)**, 18 unscored, 0 errors) are resumable
+tennis rescore, the 2026-12-19 layout-detection and DSP firmware-selection
+re-measure, and the 2026-12-19 raw-audio alignment tie-break/tail-probe
+re-measure: current ledger 4,299 scored, **4,250 exact video**, **4,185 audio
+exact over scored rows (4,187 over all rows)**, **4,142 both exact**, **49
+video rows below 100 (48 unique contents)**, **114 audio rows below 100 (113
+unique contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
@@ -179,13 +181,16 @@ rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
 Current ledger state: 4,317 rows, 4,299 scored, **4,250 exact video (98.8%)**,
-**4,095 audio exact over all rows (4,093 scored; 95.2%)**, **4,050 both exact
-(94.2%)**, **49 below 100 (48 unique contents)**, 18 unscored, 0 errors and 0
+**4,187 audio exact over all rows (4,185 scored; 97.3%)**, **4,142 both exact
+(96.3%)**, **49 video rows below 100 (48 unique contents)**, **114 audio rows
+below 100 (113 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
-re-measured, 17 below-100 rows recovered) and DSP firmware-selection fix
+re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
-recovered) are described in `docs/plans/snes-zero-triage.md`; the complete
-triage of the original 69 below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
+recovered) and the raw-audio alignment fix (206 audio-below-100 rows
+re-measured, 92 rows recovered to 100.000 audio) are described in
+`docs/plans/snes-zero-triage.md`; the complete triage of the original 69
+video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the
 headerless Satellaview program with two Cassette Kensaki title rows sharing one

@@ -171,7 +171,16 @@ stereo frames.
 
 `diff-audio-raw.py` now searches alignment on the loudest 40,000-sample probe
 inside the comparison window (the opening seconds of most games are silent and
-match at every offset) and then compares the whole requested overlap. Example:
+match at every offset) and then compares the whole requested overlap. The probe
+search covers every window including one ending at the end of the comparison
+range, using the full window sum rather than a 64-sample stride, so audio that
+starts only in the final frames is not skipped. When the probe ties at every
+offset (silent or constant), it breaks the tie toward the smallest `|offset|`
+so it selects 0 instead of the `-max-offset` boundary; a genuine phase offset
+still wins on fewer differing samples. Synthetic tests in
+`test_diff_audio_raw.py` cover the silent-probe tie, a tail-only +2 probe,
+real +/-2 offsets, a real mismatch and the `--ours-i16`/`--window` CLI
+contract. Example:
 
 ```sh
 tools/snes-oracle/diff-audio-raw.py /tmp/ours/audio.f32 /tmp/ares/raw.i16 \

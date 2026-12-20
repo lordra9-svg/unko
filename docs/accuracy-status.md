@@ -559,6 +559,75 @@ The complete per-row triage of the original 69 rows is in
 `docs/plans/snes-zero-triage.md` (2026-12-19 below-100 triage section: 20
 resolved, 49 remaining with classifications and evidence).
 
+### Raw-audio alignment tie-break and tail-probe coverage (2026-12-19)
+
+Two harness defects in `tools/snes-oracle/diff-audio-raw.py` mis-scored exact
+S-DSP PCM streams. The probe alignment search kept the first minimum over
+offsets `-max_offset..+max_offset`; when the probe was silent/all-equal every
+offset tied at 0 and it selected the boundary `-256` instead of `0` (for
+`Final Fantasy II (USA)` 120/last, offset 0 is 0 differing samples over
+127,860 = 100.0000%, while the old tool reported offset -256, 155 differing =
+99.8785%). It also looped `range(0, total_window - probe, probe)`, which
+skips the final window ending at `total_window` (PAL 120 frames leaves ~33k
+of 153k samples unprobed, NTSC 400 ~26k of 426k) and sampled energy on a
+64-sample stride. The loop now keys `(difference, abs(offset), offset)` so
+ties pick the smallest `|offset|` (genuine +2/-2 offsets still win), covers
+every window plus the final window ending at `total_window`, and sums full
+window energy.
+
+- New first-party tests in `tools/snes-oracle/test_diff_audio_raw.py` (7
+  tests) cover silent-probe ties, fully silent streams, genuine +/-2 offsets,
+  a tail-only +2 offset probe, a real mismatch (<100%, exit 1) and the
+  `--ours-i16`/`--window` CLI contract. The old script fails those tests (it reports
+  offset -256 over a shortened 344-sample overlap for the silent stream, and
+  offset -150 / 66.6667% for the tail probe).
+- All 206 ledger rows with numeric `audio_pct` below 100 were re-measured at
+  their stored `frames`/`frame_rule` (157 120/last, 38 400/first-both-rendered,
+  11 400/last; 204 unique captures after two duplicate-SHA pairs): 204/204
+  status ok, 0 errors. The tie-break-only pass recovered 91 rows (exact audio
+  all rows 4,095 -> 4,186); the final tail-probe pass recovered one more
+  (`Super Bomberman 3 (Europe)`, bit-exact at +44) and improved 14 more rows,
+  for 92 recovered rows and 119 changed ledger lines (changed `audio_pct` and
+  `tested` only; identity/order/frames/rules/region/country preserved; 0
+  unintended changes; duplicate-SHA rows consistent). Fresh video did not
+  change on any target row; only the stored country of `NFL Football Game (USA)
+  (Proto)` differed (Japan -> fresh Unknown) and was preserved per the brief.
+- Evidence:
+  `/var/home/Lordra/.cache/opencode-work/snes-audio-2026-12-19/` (manifests,
+  tie-break-only and final shard ledgers/logs, `analysis-final-report.json`,
+  preserved 21-row sample audio and `sample-summary.json`). Spot-check of 8
+  previously-100 rows (including Super Mario World, Donkey Kong Country,
+  Chrono Trigger, Secret of Mana (USA)) remained 100.0 video/audio; focused
+  `unko-snes --lib` tests 324 passed, clippy/fmt clean.
+
+| metric | before | current |
+| --- | ---: | ---: |
+| rows | 4,317 | 4,317 |
+| scored | 4,299 | 4,299 |
+| exact video | 4,250 | 4,250 |
+| exact audio (all rows) | 4,095 | **4,187** |
+| exact audio (scored) | 4,093 | **4,185** |
+| both exact | 4,050 | **4,142** |
+| below 100 (video) | 49 | 49 |
+| audio rows below 100 | 206 | **114** |
+| audio rows below 100 unique | 204 | **113** |
+| unscored | 18 | 18 |
+| errors | 0 | 0 |
+| geometry_unsupported | 0 | 0 |
+
+The 4,250 exact-audio target remains 63 rows short (all-rows count 4,187).
+The 114 remaining audio rows are 70 at 120/last, 33 at 400/first-both-rendered
+and 11 at 400/last; the biggest remaining evidence classes (sample captures in
+`snes-zero-triage.md`) are one-side silence/missing audio (Killer Instinct
+(USA) (Beta): ares 0 nonzero vs unko 52,686; Clay Fighter (Europe), N-Warp,
+PowerFest), late-onset or localized timing/waveform differences (Borderline 27
+diffs, 16 Zhang Mahjong 120, Wario's Woods 6,763, Super Battletank 59,794,
+Head-On Soccer 204,179, Kouryuu 345,116, Nosferatu 327,525, NHL 97 localized
+to the second quarter), and alignment ambiguity on heavily divergent probes
+(Secret of Mana (Europe) reports 27.87% at offset -2 while offset 0 gives
+58.48%; exact streams are unaffected because an exact alignment always has zero
+probe differences). No emulator core code changed.
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:

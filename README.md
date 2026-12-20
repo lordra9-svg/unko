@@ -121,11 +121,12 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
 while ares matched Unko. Full SNES stage (2026-12-19 corrected refresh
-plus the layout/DSP below-100 pass, ares; 4,642 archives, one ledger row per
-unique content): **4,299 scored, no harness errors**, **98.8%** exact video on
-the row own metric (4,250), **95.2%** raw-audio exact over scored rows (4,093;
-4,095 over all rows), **94.2%** both exact (4,050), **49** rows below 100 (48
-unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
+plus the layout/DSP below-100 pass and raw-audio alignment pass, ares; 4,642
+archives, one ledger row per unique content): **4,299 scored, no harness
+errors**, **98.8%** exact video on the row own metric (4,250), **97.3%**
+raw-audio exact over scored rows (4,185; 4,187 over all rows), **96.3%** both
+exact (4,142), **49** rows below 100 (48 unique contents), **114** audio rows
+below 100 (113 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
 plus 3 real game rows with no score (Aladdin 2000 ares capture failed, Natsume
@@ -137,8 +138,15 @@ recovered 17 below-100 rows, the DSP firmware selection fix recovered Planet's
 Champ and Top Gear 3000 (Europe), and the three
 Smash Tennis / Super Family Tennis rows were rescored 100.000 video after the
 standard-gamepad data2 auto-poll fix (Smash Tennis audio 98.7152 twice, Super
-Family Tennis audio 100.000). The 2026-12-15 corrected-alignment and
-below-100 passes remain in the ledger history.
+Family Tennis audio 100.000). The raw-audio alignment pass fixed the
+equal-probe offset tie in `tools/snes-oracle/diff-audio-raw.py` (offset 0
+instead of the -max_offset boundary) and its skipped final probe window,
+re-measured all 206 rows with numeric audio below 100 at their stored frame
+rules and recovered 92 rows to 100.000 audio (4,095 -> 4,187 exact audio over
+all rows); the 4,250 exact-audio target is still short by 63 rows, with the
+remaining 114 audio rows characterised in `docs/plans/snes-zero-triage.md`.
+The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
+history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
 crop/alignment fixes and the index-metric rows; the ledger is the source of
 truth. Details:
