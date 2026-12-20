@@ -114,9 +114,10 @@ Miracle Piano. `set_port_device` selects the device on a port.
 
 ## Save states and battery RAM
 
-`save_state()` returns an opaque `Vec<u8>` (`UNKOST24` format, including a ROM
+`save_state()` returns an opaque `Vec<u8>` (`UNKOST25` format, including a ROM
 fingerprint). `load_state(&bytes)` restores it and rejects a state from a
-different cartridge.
+different cartridge, as well as older `UNKOST24` states at the magic/version
+check.
 
 Safety limits (enforced by the core):
 

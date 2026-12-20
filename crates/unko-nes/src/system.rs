@@ -2126,7 +2126,7 @@ impl System {
     #[cfg(feature = "save-states")]
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"UNKOST24");
+        out.extend_from_slice(b"UNKOST25");
         out.extend_from_slice(&self.cart.fingerprint().to_le_bytes());
         let mut cart_state = Vec::new();
         self.cart.save_state(&mut cart_state)?;
@@ -2180,7 +2180,7 @@ impl System {
         if data.len() > MAX_STATE_BYTES {
             return Err("save state is larger than the 64 MiB limit".into());
         }
-        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST24" {
+        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST25" {
             return Err("not an Unko state (bad magic/version)".into());
         }
         let fingerprint = u64::from_le_bytes(
@@ -6096,21 +6096,21 @@ mod tests {
     fn state_magic_is_current() {
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let state = system.save_state().expect("state");
-        assert_eq!(&state[..8], b"UNKOST24");
+        assert_eq!(&state[..8], b"UNKOST25");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         restored.load_state(&state).expect("restore");
     }
 
     #[cfg(feature = "save-states")]
     #[test]
-    fn load_state_rejects_an_older_unkost23_magic() {
+    fn load_state_rejects_an_older_unkost24_magic() {
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let mut state = system.save_state().expect("state");
-        state[..8].copy_from_slice(b"UNKOST23");
+        state[..8].copy_from_slice(b"UNKOST24");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         let err = restored
             .load_state(&state)
-            .expect_err("UNKOST23 state must be rejected by load_state");
+            .expect_err("UNKOST24 state must be rejected by load_state");
         assert!(err.contains("bad magic/version"), "err: {err}");
     }
 

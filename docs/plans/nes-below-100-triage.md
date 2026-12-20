@@ -6169,12 +6169,19 @@ probe now reports the `$A001` fields as `12 00 00 12 12 12 12 00`
 (disabled read modelled as 0 per the existing `Mmc3` convention; puNES
 returns open bus there).
 
-For UNKOST24 compatibility, `Coolboy` keeps the pre-`$A001` fields as the
-serialized prefix and appends the two flags, accepting the shorter legacy
-mapper state by defaulting them to enabled/unprotected. Tests
-`coolboy_state_loads_pre_a001_layout_with_defaults` and
-`coolboy_state_preserves_a001_prg_ram_gating` cover old-state loading and
-round-trip preservation of both `$A001` bits.
+Because the new `$A001` fields change the state payload, the NES state magic is
+bumped to `UNKOST25`: older builds reject it at the magic/version check, and
+new builds reject old `UNKOST24` save files the same way. `Coolboy` still
+keeps the pre-`$A001` fields as the serialized prefix and appends the two
+flags. The mapper-level fallback for two-byte-short legacy payloads remains
+defensive: it defaults the missing flags to enabled/unprotected and decodes
+the padded payload with `reject_trailing_bytes`, so an exact legacy payload
+loads while a one-byte-short current payload fails without replacing live
+state. Tests `coolboy_state_loads_pre_a001_layout_with_defaults`,
+`coolboy_state_rejects_one_byte_short_payload_without_replacing_live_state`
+and `coolboy_state_preserves_a001_prg_ram_gating` cover mapper-level old-state
+loading, malformed short data and round-trip preservation of both `$A001`
+bits.
 
 ### Shuihu Xin Zhuan 2-pixel residual: frame timing, not scroll/priority (2026-12-18)
 

@@ -30827,8 +30827,8 @@ pub struct Coolboy {
     irq_reload: bool,
     irq_enabled: bool,
     irq_pending: bool,
-    // Appended after the pre-$A001 fields so UNKOST24 mapper states saved by
-    // older builds remain a valid prefix of the layout.
+    // Appended after the pre-$A001 fields so pre-$A001 mapper payloads remain
+    // a valid prefix of the layout.
     ram_enabled: bool,
     ram_write_protect: bool,
 }
@@ -31246,15 +31246,21 @@ impl MapperState for Coolboy {
                 Ok(())
             }
             Err(current_err) => {
-                // UNKOST24 states saved before $A001 gating are two bytes
+                // Mapper payloads saved before $A001 gating are two bytes
                 // shorter; default the missing flags to enabled/unprotected.
+                // Old UNKOST24 save files are rejected by the system
+                // magic/version check, so this stays a mapper-level fallback.
                 if data.len() + 2 > crate::system::MAX_STATE_BYTES {
                     return Err(current_err.to_string());
                 }
+                let legacy_options = bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .reject_trailing_bytes()
+                    .with_limit(crate::system::MAX_STATE_BYTES as u64);
                 let mut legacy = Vec::with_capacity(data.len() + 2);
                 legacy.extend_from_slice(data);
                 legacy.extend_from_slice(&[1, 0]);
-                let state: Self = options
+                let state: Self = legacy_options
                     .deserialize(&legacy)
                     .map_err(|_| current_err.to_string())?;
                 *self = state;
@@ -40245,6 +40251,51 @@ pub(crate) mod tests {
         assert_eq!(restored.cpu_read(0x6FF7), 0x12);
         restored.cpu_write(0x6FF7, 0x34);
         assert_eq!(restored.cpu_read(0x6FF7), 0x34);
+    }
+
+    #[test]
+    fn coolboy_state_rejects_one_byte_short_payload_without_replacing_live_state() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut source = Cartridge::from_ines(&rom).expect("source");
+        source.cpu_write(0x6FF7, 0x12);
+        source.cpu_write(0x6000, 0x41);
+        let mut state = Vec::new();
+        source.save_state(&mut state).expect("save");
+
+        // Drop only ram_write_protect. The legacy retry appends [1, 0]; with
+        // trailing bytes allowed that appended 1 would be read as
+        // ram_write_protect and the trailing 0 ignored.
+        let length = u32::from_le_bytes(state[..4].try_into().expect("length")) as usize;
+        assert_eq!(length, state.len() - 4);
+        let mut short = state[..state.len() - 1].to_vec();
+        short[..4].copy_from_slice(&((length - 1) as u32).to_le_bytes());
+
+        let mut target = Cartridge::from_ines(&rom).expect("target");
+        target.cpu_write(0x6FF7, 0x77);
+        target.cpu_write(0x6000, 0x40);
+        assert_eq!(target.cpu_read(0x8000), 0);
+
+        let err = target
+            .load_state(&short)
+            .expect_err("one-byte-short mapper state must be rejected");
+        assert!(!err.is_empty());
+        assert_eq!(
+            target.cpu_read(0x8000),
+            0,
+            "failed load must not replace live mapper state"
+        );
+        assert_eq!(
+            target.cpu_read(0x6FF7),
+            0x77,
+            "failed load must not replace live PRG-RAM"
+        );
+        target.cpu_write(0x6FF7, 0x88);
+        assert_eq!(
+            target.cpu_read(0x6FF7),
+            0x88,
+            "live PRG-RAM must stay writable after a rejected load"
+        );
     }
 
     #[test]
