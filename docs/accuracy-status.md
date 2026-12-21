@@ -604,29 +604,47 @@ window energy.
 | --- | ---: | ---: |
 | rows | 4,317 | 4,317 |
 | scored | 4,299 | 4,299 |
-| exact video | 4,250 | 4,250 |
-| exact audio (all rows) | 4,095 | **4,187** |
-| exact audio (scored) | 4,093 | **4,185** |
-| both exact | 4,050 | **4,142** |
-| below 100 (video) | 49 | 49 |
-| audio rows below 100 | 206 | **114** |
-| audio rows below 100 unique | 204 | **113** |
+| exact video | 4,250 | **4,248** |
+| exact audio (all rows) | 4,095 | **4,192** |
+| exact audio (scored) | 4,093 | **4,190** |
+| both exact | 4,050 | **4,145** |
+| below 100 (video) | 49 | **51** |
+| audio rows below 100 | 206 | **109** |
+| audio rows below 100 unique | 204 | **108** |
 | unscored | 18 | 18 |
 | errors | 0 | 0 |
 | geometry_unsupported | 0 | 0 |
 
-The 4,250 exact-audio target remains 63 rows short (all-rows count 4,187).
-The 114 remaining audio rows are 70 at 120/last, 33 at 400/first-both-rendered
-and 11 at 400/last; the biggest remaining evidence classes (sample captures in
-`snes-zero-triage.md`) are one-side silence/missing audio (Killer Instinct
-(USA) (Beta): ares 0 nonzero vs unko 52,686; Clay Fighter (Europe), N-Warp,
-PowerFest), late-onset or localized timing/waveform differences (Borderline 27
-diffs, 16 Zhang Mahjong 120, Wario's Woods 6,763, Super Battletank 59,794,
-Head-On Soccer 204,179, Kouryuu 345,116, Nosferatu 327,525, NHL 97 localized
-to the second quarter), and alignment ambiguity on heavily divergent probes
-(Secret of Mana (Europe) reports 27.87% at offset -2 while offset 0 gives
-58.48%; exact streams are unaffected because an exact alignment always has zero
-probe differences). No emulator core code changed.
+The 4,250 exact-audio target remains 58 rows short (all-rows count 4,192).
+
+**2026-12-21 (WAI cadence + DSP echo `_readonly` full refresh).** The
+corrected full rescan of the final branch (WAI+echo, serial-verified artifact
+corrections, existing frame methods preserved) was merged into the ledger.
+Audio gained 100 on Final Fantasy - Mystic Quest (USA), (USA) (Rev 1), Final
+Fantasy USA - Mystic Quest (Japan), Jungle Strike (Europe) and Jungle Strike
+(USA) (5 rows). Jungle Strike - Uketsugareta Kyouki (Japan) declined 98.8839 ->
+98.4819 audio (already non-exact). Stale video rows corrected (reproduced on
+pre-WAI `4ed0dd2b`, WAI-only `ad990cb4`, and final `d147b1a1`): Krusty's
+Super Fun House (Europe) and (Europe) (Rev 1) video 100 -> 1.454 (audio 100;
+pre-existing brightness/quantization delta 10/159 vs 9/143); Rockfall (World)
+(Unl) video 43.192 -> 2.935; Zombies (Europe) (Beta) uniform equal -> no.
+Three stale pass-B method changes (Hayazashi Nidan Morita Shougi (Japan), Mega
+Man X2 (USA), Mega Man X3 (USA)) were intentionally skipped (4 rows kept
+old method/values). Three rescan concurrency artifacts (River City Girls Zero
+(World) (Es) (Switch), Pachio-kun Special 2 (Japan), Power Rangers Zeo - Battle
+Racers (USA)) were re-run serially at 100/100 and remain 100.
+The 109 remaining audio rows are 64 at 120/na, 1 at 120/last, 33 at
+400/first-both-rendered and 11 at 400/na (by stored frame rule); the biggest
+remaining evidence classes (sample captures in `snes-zero-triage.md`) are
+one-side silence/missing audio (Killer Instinct (USA) (Beta): ares 0 nonzero
+vs unko 52,686; Clay Fighter (Europe), N-Warp, PowerFest), late-onset or
+localized timing/waveform differences (Borderline 27 diffs, 16 Zhang Mahjong
+120, Wario's Woods 6,763, Super Battletank 59,794, Head-On Soccer 204,179,
+Kouryuu 345,116, Nosferatu 327,525, NHL 97 localized to the second quarter),
+and alignment ambiguity on heavily divergent probes (Secret of Mana (Europe)
+reports 27.87% at offset -2 while offset 0 gives 58.48%; exact streams are
+unaffected because an exact alignment always has zero probe differences). No
+emulator core code changed.
 
 ### SNES definition of done (recorded 2026-11-19)
 
