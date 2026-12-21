@@ -31091,7 +31091,10 @@ impl Coolboy {
             // Registers overlay, but are independent of, PRG-RAM at
             // $6000-$7FFF; a write in the register window still reaches RAM
             // when the chip is enabled and not write-protected.
-            let ram_accepted = address >= 0x6000 && self.ram_enabled && !self.ram_write_protect;
+            let ram_accepted = address >= 0x6000
+                && !self.prg_ram.is_empty()
+                && self.ram_enabled
+                && !self.ram_write_protect;
             if ram_accepted {
                 wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             }
@@ -31101,7 +31104,7 @@ impl Coolboy {
             return false;
         }
         if address < 0x8000 {
-            if self.ram_enabled && !self.ram_write_protect {
+            if !self.prg_ram.is_empty() && self.ram_enabled && !self.ram_write_protect {
                 wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
                 return true;
             }
@@ -40276,6 +40279,22 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x8000), 16);
         assert!(cart.cpu_write_accepted(0x6002, 0x05));
         assert!(!cart.cpu_write_accepted(0x5000, 0x01));
+    }
+
+    #[test]
+    fn coolboy_prg_write_acceptance_rejects_ram_when_absent() {
+        // Mapper 224 is the < 0x100 Coolboy alias; NES 2.0 byte 10 = 0
+        // means no PRG-RAM is populated (mapper 268 takes the >= 0x100
+        // legacy path and ignores byte 10).
+        let mut rom = synth_banked(224, 512, 0);
+        rom[7] |= 0x08; // NES 2.0
+        rom[10] = 0x00; // no PRG-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+
+        assert!(!cart.cpu_write_accepted(0x7000, 0x12));
+        // Outer-register writes remain accepted even without PRG-RAM.
+        assert!(cart.cpu_write_accepted(0x5000, 0x41));
+        assert_eq!(cart.cpu_read(0x7000), 0);
     }
 
     #[test]
