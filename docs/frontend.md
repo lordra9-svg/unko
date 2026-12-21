@@ -288,18 +288,25 @@ fails, stderr reports the original checkpoint error; when every slot is
 occupied and the fallback below does not apply, the fallback error is
 recorded internally with no separate visible notice that no empty slot was
 available. If all slots are occupied and the active slot holds a readable
-legacy Unko state, the exit path writes the new `UNKOST25` checkpoint to a
-unique temp file first (`.tmp`, `.tmp.1`, ... if taken), creates exclusive
-copy backups of the legacy state and any `.thumb`/`.meta` sidecars using
-one `.legacy` suffix group (`.legacy.1`, ... when any backup path is
-taken) without overwriting existing files, removes the old sidecars once the
-backups exist, and replaces the live legacy state only after its identity is
-verified. On success it reports the backup location on stderr; other slots
-are untouched. If the active slot is unreadable, foreign or current-format,
-or backup, sidecar removal or publish fails, no existing file is
-overwritten: the prior legacy state stays live or its exclusive backup
-remains intact, and a concurrent successor on the active path is preserved
-with the temp/backup locations reported when applicable. A failed replacement
+legacy Unko state, the exit path takes a transient per-slot `.legacy.lock`
+(so a concurrent recovery refuses instead of racing), writes the new
+`UNKOST25` checkpoint to a unique temp file first (`.tmp`, `.tmp.1`, ...
+if taken), creates exclusive copy backups of the legacy state and any
+`.thumb`/`.meta` sidecars using one `.legacy` suffix group
+(`.legacy.1`, ... when any backup path is taken) without overwriting
+existing files, and fsyncs the backup files and slot directory before any
+original is removed. Before sidecar removal it re-verifies the captured
+sidecar identity; only matching sidecars are removed, and the live legacy
+state is replaced only after its captured identity is re-verified at publish.
+The directory is fsynced again after a successful rename. On success it
+reports the backup location on stderr; other slots are untouched. If the
+active slot is unreadable, foreign or current-format, or lock, backup,
+backup sync, sidecar identity check, sidecar removal or publish fails, no
+existing file is overwritten: the prior legacy state stays live or its
+exclusive backup remains intact, and a concurrent successor on the active path
+is preserved with the temp/backup locations reported when applicable. A failed
+post-rename directory sync still reports the replaced checkpoint and preserved
+backup. A failed replacement
 load leaves the running game intact. Rolling back an exit checkpoint created
 by this fallback requires moving the current
 `UNKOST25` slot file aside and restoring the `.state.legacy` (or

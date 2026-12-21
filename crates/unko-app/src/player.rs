@@ -190,18 +190,100 @@ fn exit_temp_path(path: &Path, index: usize) -> PathBuf {
     suffixed_path(path, "tmp", index)
 }
 
-/// Whether `path` already names an entry, counting unreadable metadata as
-/// occupied so a backup never overwrites or guesses past an unknown entry.
-fn path_occupied(path: &Path) -> std::io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
+/// Per-slot lock path for legacy exit-recovery work.
+fn legacy_lock_path(state_path: &Path) -> PathBuf {
+    suffixed_path(state_path, "legacy.lock", 0)
+}
+
+/// Captured identity of a readable regular file used to detect replacement.
+#[derive(Clone)]
+#[cfg(unix)]
+struct EntryIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone)]
+#[cfg(not(unix))]
+struct EntryIdentity {
+    bytes: Vec<u8>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(unix)]
+impl EntryIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+
+    fn matches_path(&self, path: &Path) -> bool {
+        let Ok(metadata) = fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        self.dev == {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        } && self.ino == {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        } && self.len == metadata.len()
+            && self.modified == metadata.modified().ok()
     }
 }
 
-/// Reads the 8-byte magic and file identity of a readable Unko state file.
-fn read_unko_state(path: &Path) -> Option<([u8; 8], fs::Metadata)> {
+#[cfg(not(unix))]
+impl EntryIdentity {
+    fn matches_path(&self, path: &Path) -> bool {
+        let Ok(metadata) = fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        if metadata.len() != self.len || metadata.modified().ok() != self.modified {
+            return false;
+        }
+        fs::read(path).ok().as_deref() == Some(self.bytes.as_slice())
+    }
+}
+
+fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        Ok(EntryIdentity::from_metadata(&metadata))
+    }
+    #[cfg(not(unix))]
+    {
+        let bytes = fs::read(path)?;
+        Ok(EntryIdentity {
+            bytes,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// Reads the 8-byte magic and captured identity of a readable Unko state file.
+fn read_unko_state(path: &Path) -> Option<([u8; 8], EntryIdentity)> {
     let mut file = fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
@@ -210,23 +292,50 @@ fn read_unko_state(path: &Path) -> Option<([u8; 8], fs::Metadata)> {
     let mut header = [0u8; 8];
     file.read_exact(&mut header).ok()?;
     unko_magic(&header)?;
-    Some((header, metadata))
+    let identity = capture_entry(path).ok()?;
+    Some((header, identity))
 }
 
-#[cfg(unix)]
-fn same_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev()
-        && left.ino() == right.ino()
-        && left.len() == right.len()
-        && left.modified().ok() == right.modified().ok()
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let dir = fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
-#[cfg(not(unix))]
-fn same_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    left.file_type() == right.file_type()
-        && left.len() == right.len()
-        && left.modified().ok() == right.modified().ok()
+struct RecoveryLock {
+    path: PathBuf,
+}
+
+impl RecoveryLock {
+    fn acquire(state_path: &Path) -> Result<Self, String> {
+        let path = legacy_lock_path(state_path);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_file) => Ok(Self { path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "slot legacy recovery already in progress (lock {})",
+                path.display()
+            )),
+            Err(err) => Err(format!("legacy recovery lock: {err}")),
+        }
+    }
+}
+
+impl Drop for RecoveryLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Writes the replacement checkpoint into a uniquely created temp file.
@@ -245,8 +354,16 @@ fn create_exit_temp_state(state_path: &Path, state: &[u8]) -> Result<PathBuf, St
                     let _ = fs::remove_file(&path);
                     return Err(format!("state temp write: {err}"));
                 }
-                let _ = file.flush();
-                let _ = file.sync_all();
+                if let Err(err) = file.flush() {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("state temp sync: {err}"));
+                }
+                if let Err(err) = file.sync_all() {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("state temp sync: {err}"));
+                }
                 return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
@@ -279,8 +396,16 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
         let _ = fs::remove_file(backup);
         return Err(BackupCopyError::Io(err));
     }
-    let _ = backup_file.flush();
-    let _ = backup_file.sync_all();
+    if let Err(err) = backup_file.flush() {
+        drop(backup_file);
+        let _ = fs::remove_file(backup);
+        return Err(BackupCopyError::Io(err));
+    }
+    if let Err(err) = backup_file.sync_all() {
+        drop(backup_file);
+        let _ = fs::remove_file(backup);
+        return Err(BackupCopyError::Io(err));
+    }
     Ok(())
 }
 
@@ -294,16 +419,9 @@ enum PublishExitError {
 fn publish_exit_checkpoint(
     temp: &Path,
     state_path: &Path,
-    original: &fs::Metadata,
+    original: &EntryIdentity,
 ) -> Result<(), PublishExitError> {
-    let current = match fs::metadata(state_path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(PublishExitError::Occupied)
-        }
-        Err(err) => return Err(PublishExitError::Io(err)),
-    };
-    if !same_entry(&current, original) {
+    if !original.matches_path(state_path) {
         return Err(PublishExitError::Occupied);
     }
     fs::rename(temp, state_path).map_err(PublishExitError::Io)
@@ -2379,6 +2497,14 @@ impl Player {
         &mut self,
         before_publish: &dyn Fn(&Path),
     ) -> bool {
+        self.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks(&|_| {}, before_publish)
+    }
+
+    fn save_exit_checkpoint_evicting_legacy_active_slot_with_hooks(
+        &mut self,
+        before_sidecar_cleanup: &dyn Fn(&Path),
+        before_publish: &dyn Fn(&Path),
+    ) -> bool {
         let mut state = Vec::new();
         if let Err(err) = self.core.save_state(&mut state) {
             self.message = err.to_string();
@@ -2390,6 +2516,13 @@ impl Player {
         };
         let store = self.slots();
         let state_path = store.state_path(self.slot);
+        let _recovery_lock = match RecoveryLock::acquire(&state_path) {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.message = err;
+                return false;
+            }
+        };
         let temp_path = match create_exit_temp_state(&state_path, &state) {
             Ok(path) => path,
             Err(err) => {
@@ -2397,7 +2530,7 @@ impl Player {
                 return false;
             }
         };
-        let Some((header, original_metadata)) = read_unko_state(&state_path) else {
+        let Some((header, original_identity)) = read_unko_state(&state_path) else {
             let _ = fs::remove_file(&temp_path);
             self.message = format!("slot {} does not hold a readable legacy state", self.slot);
             return false;
@@ -2408,11 +2541,18 @@ impl Player {
             return false;
         }
 
-        let mut sidecars = Vec::new();
+        let mut sidecars: Vec<(PathBuf, EntryIdentity)> = Vec::new();
         for sidecar in [store.thumb_path(self.slot), store.meta_path(self.slot)] {
-            match path_occupied(&sidecar) {
-                Ok(true) => sidecars.push(sidecar),
-                Ok(false) => {}
+            match fs::symlink_metadata(&sidecar) {
+                Ok(_) => match capture_entry(&sidecar) {
+                    Ok(identity) => sidecars.push((sidecar, identity)),
+                    Err(err) => {
+                        let _ = fs::remove_file(&temp_path);
+                        self.message = format!("legacy state backup check: {err}");
+                        return false;
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
                     let _ = fs::remove_file(&temp_path);
                     self.message = format!("legacy state backup check: {err}");
@@ -2422,7 +2562,7 @@ impl Player {
         }
 
         let mut sources = vec![state_path.clone()];
-        sources.extend(sidecars.iter().cloned());
+        sources.extend(sidecars.iter().map(|(path, _)| path.clone()));
         let mut attempt = 0usize;
         let backups = loop {
             let mut created = Vec::with_capacity(sources.len());
@@ -2451,7 +2591,30 @@ impl Player {
             break created;
         };
 
-        for sidecar in &sidecars {
+        if let Err(err) = sync_parent_dir(&state_path) {
+            let _ = fs::remove_file(&temp_path);
+            self.message = format!(
+                "legacy state backup sync: {err}; backup preserved at {}",
+                backups[0].display()
+            );
+            return false;
+        }
+
+        before_sidecar_cleanup(&state_path);
+
+        for (sidecar, identity) in &sidecars {
+            if !identity.matches_path(sidecar) {
+                self.message = format!(
+                    "legacy sidecar changed before cleanup: {}; backup preserved at {}; new checkpoint {}",
+                    sidecar.display(),
+                    backups[0].display(),
+                    temp_path.display()
+                );
+                return false;
+            }
+        }
+
+        for (sidecar, _) in &sidecars {
             match fs::remove_file(sidecar) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2467,8 +2630,15 @@ impl Player {
         }
 
         before_publish(&state_path);
-        match publish_exit_checkpoint(&temp_path, &state_path, &original_metadata) {
+        match publish_exit_checkpoint(&temp_path, &state_path, &original_identity) {
             Ok(()) => {
+                if let Err(err) = sync_parent_dir(&state_path) {
+                    self.message = format!(
+                        "state publish directory sync: {err}; checkpoint replaced, backup preserved at {}",
+                        backups[0].display()
+                    );
+                    return false;
+                }
                 self.message = format!(
                     "Saved exit state slot {}; legacy slot backed up to {}",
                     self.slot,
@@ -3267,6 +3437,91 @@ mod tests {
         assert!(store.thumb_path(0).is_dir());
         assert!(!legacy_backup_path(&store.state_path(0), 0).exists());
         assert!(!exit_temp_path(&store.state_path(0), 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_recovery_lock_blocks_concurrent_and_is_released() {
+        let (dir, mut player) = debug_player("exit-evict-lock");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let lock_path = legacy_lock_path(&store.state_path(0));
+        let sentinel = b"sentinel-lock".to_vec();
+        fs::write(&lock_path, &sentinel).expect("write sentinel lock");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta"), meta);
+        assert!(!legacy_backup_path(&store.state_path(0), 0).exists());
+        assert!(!legacy_backup_path(&store.thumb_path(0), 0).exists());
+        assert!(!legacy_backup_path(&store.meta_path(0), 0).exists());
+        assert!(!exit_temp_path(&store.state_path(0), 0).exists());
+        assert_eq!(fs::read(&lock_path).expect("sentinel lock"), sentinel);
+        assert!(player.message.contains("recovery already in progress"));
+
+        fs::remove_file(&lock_path).expect("remove sentinel lock");
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(!lock_path.exists(), "recovery lock must be released");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_sidecar_successor_is_detected_before_cleanup() {
+        let (dir, mut player) = debug_player("exit-evict-sidecar-successor");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        let hook = {
+            let state_path = state_path.clone();
+            let thumb_path = thumb_path.clone();
+            let meta_path = meta_path.clone();
+            move |_live: &Path| {
+                let successor_state = state_path.with_extension("successor-state");
+                let successor_thumb = thumb_path.with_extension("successor-thumb");
+                let successor_meta = meta_path.with_extension("successor-meta");
+                fs::write(&successor_state, b"UNKOST25successor").expect("write successor state");
+                fs::write(&successor_thumb, b"successor-thumb").expect("write successor thumb");
+                fs::write(&successor_meta, b"successor-meta").expect("write successor meta");
+                fs::rename(&successor_state, &state_path).expect("swap successor state");
+                fs::rename(&successor_thumb, &thumb_path).expect("swap successor thumb");
+                fs::rename(&successor_meta, &meta_path).expect("swap successor meta");
+            }
+        };
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks(&hook, &|_| {}));
+        assert_eq!(
+            fs::read(&state_path).expect("successor state stays live"),
+            b"UNKOST25successor"
+        );
+        assert_eq!(
+            fs::read(&thumb_path).expect("successor thumb stays live"),
+            b"successor-thumb"
+        );
+        assert_eq!(
+            fs::read(&meta_path).expect("successor meta stays live"),
+            b"successor-meta"
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&state_path, 0)).expect("state backup"),
+            legacy
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&thumb_path, 0)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&meta_path, 0)).expect("meta backup"),
+            meta
+        );
+        assert!(
+            exit_temp_path(&state_path, 0).exists(),
+            "temp checkpoint preserved"
+        );
+        assert!(!legacy_lock_path(&state_path).exists(), "lock released");
+        assert!(player.message.contains("sidecar changed before cleanup"));
         let _ = fs::remove_dir_all(&dir);
     }
 
