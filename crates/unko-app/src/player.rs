@@ -243,6 +243,11 @@ impl EntryIdentity {
     }
 }
 
+/// Upper bound for non-Unix identity snapshots, matching the 64 MiB save-state
+/// size limit enforced by the cores.
+#[cfg(not(unix))]
+const MAX_ENTRY_IDENTITY_BYTES: u64 = 64 * 1024 * 1024;
+
 #[cfg(not(unix))]
 impl EntryIdentity {
     fn matches_path(&self, path: &Path) -> bool {
@@ -252,10 +257,24 @@ impl EntryIdentity {
         if !metadata.is_file() {
             return false;
         }
-        if metadata.len() != self.len || metadata.modified().ok() != self.modified {
+        if metadata.len() > MAX_ENTRY_IDENTITY_BYTES
+            || metadata.len() != self.len
+            || metadata.modified().ok() != self.modified
+        {
             return false;
         }
-        fs::read(path).ok().as_deref() == Some(self.bytes.as_slice())
+        let Ok(file) = fs::File::open(path) else {
+            return false;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_ENTRY_IDENTITY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return false;
+        }
+        bytes.len() as u64 <= MAX_ENTRY_IDENTITY_BYTES && bytes == self.bytes
     }
 }
 
@@ -273,7 +292,7 @@ fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
     }
     #[cfg(not(unix))]
     {
-        let mut file = fs::File::open(path)?;
+        let file = fs::File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(std::io::Error::new(
@@ -281,8 +300,21 @@ fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
                 "not a regular file",
             ));
         }
+        if metadata.len() > MAX_ENTRY_IDENTITY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "state file exceeds the 64 MiB identity limit",
+            ));
+        }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.take(MAX_ENTRY_IDENTITY_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_ENTRY_IDENTITY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "state file exceeds the 64 MiB identity limit",
+            ));
+        }
         Ok(EntryIdentity {
             bytes,
             len: metadata.len(),
@@ -308,8 +340,15 @@ fn read_unko_state(path: &Path) -> Option<([u8; 8], EntryIdentity)> {
     }
     #[cfg(not(unix))]
     {
+        if metadata.len() > MAX_ENTRY_IDENTITY_BYTES {
+            return None;
+        }
         let mut bytes = header.to_vec();
-        file.read_to_end(&mut bytes).ok()?;
+        let remaining = MAX_ENTRY_IDENTITY_BYTES - header.len() as u64 + 1;
+        file.take(remaining).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_ENTRY_IDENTITY_BYTES {
+            return None;
+        }
         Some((
             header,
             EntryIdentity {
@@ -321,6 +360,12 @@ fn read_unko_state(path: &Path) -> Option<([u8; 8], EntryIdentity)> {
     }
 }
 
+/// Syncs the slot directory entry after a state file write.
+///
+/// Callers sync the file contents on every platform. Directory fsync is only
+/// available on Unix in std; Windows has no portable Rust directory fsync, so
+/// directory-entry durability after power loss cannot be confirmed there and
+/// this is a no-op.
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -342,6 +387,74 @@ struct RecoveryLock {
 }
 
 impl RecoveryLock {
+    /// Acquires the per-slot writer lock for routine slot mutations.
+    ///
+    /// Returns `Ok(Some(lock))` when the lock was acquired and `Ok(None)` when
+    /// the lock file cannot be created or opened because the directory or
+    /// filesystem restricts it, so routine saves still work in such
+    /// directories. A lock held by another owner is an error.
+    fn acquire_writer(state_path: &Path) -> Result<Option<Self>, String> {
+        let path = legacy_lock_path(state_path);
+        #[cfg(unix)]
+        {
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(_) => return Ok(None),
+            };
+            match flock_exclusive_nb(&file) {
+                Ok(()) => Ok(Some(Self { _file: file })),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Err(format!(
+                    "slot legacy recovery already in progress (lock {})",
+                    path.display()
+                )),
+                Err(err) => Err(format!("legacy recovery lock: {err}")),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // share_mode(0) denies all sharing, giving an exclusive OS lock.
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
+                    return Err(format!(
+                        "slot legacy recovery already in progress (lock {})",
+                        path.display()
+                    ));
+                }
+                Err(_) => return Ok(None),
+            };
+            Ok(Some(Self { _file: file }))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(_) => return Ok(None),
+            };
+            Ok(Some(Self { _file: file }))
+        }
+    }
+
     fn acquire(state_path: &Path) -> Result<Self, String> {
         let path = legacy_lock_path(state_path);
         #[cfg(unix)]
@@ -2487,13 +2600,24 @@ impl Player {
     /// Returns `true` only when the state was persisted.
     pub fn save_state(&mut self, slot: u8) -> bool {
         let store = self.slots();
-        let _lock = match RecoveryLock::acquire(&store.state_path(slot)) {
+        let lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
             Ok(lock) => lock,
             Err(err) => {
                 self.message = err;
                 return false;
             }
         };
+        self.save_state_with_lock(slot, &store, lock.as_ref())
+    }
+
+    /// Saves the current state into `slot` while the caller already holds the
+    /// writer lock (if one could be acquired).
+    fn save_state_with_lock(
+        &mut self,
+        slot: u8,
+        store: &SlotStore,
+        _held: Option<&RecoveryLock>,
+    ) -> bool {
         let mut state = Vec::new();
         match self.core.save_state(&mut state) {
             Ok(()) => {
@@ -2530,9 +2654,20 @@ impl Player {
     }
 
     /// Saves a state into `slot` with a new name, returning save success.
+    ///
+    /// Holds one writer lock across saving the state and renaming the slot so
+    /// a concurrent writer cannot make the rename fail after the save.
     pub fn save_state_named(&mut self, slot: u8, name: &str) -> bool {
-        if self.save_state(slot) {
-            self.rename_slot(slot, name);
+        let store = self.slots();
+        let lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.message = err;
+                return false;
+            }
+        };
+        if self.save_state_with_lock(slot, &store, lock.as_ref()) {
+            self.rename_slot_with_lock(slot, name, &store);
             true
         } else {
             false
@@ -2762,13 +2897,17 @@ impl Player {
     /// Renames a saved slot. Empty or whitespace-only names reset the default.
     pub fn rename_slot(&mut self, slot: u8, name: &str) {
         let store = self.slots();
-        let _lock = match RecoveryLock::acquire(&store.state_path(slot)) {
+        let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
             Ok(lock) => lock,
             Err(err) => {
                 self.message = err;
                 return;
             }
         };
+        self.rename_slot_with_lock(slot, name, &store);
+    }
+
+    fn rename_slot_with_lock(&mut self, slot: u8, name: &str, store: &SlotStore) {
         if !store.state_path(slot).is_file() {
             return;
         }
@@ -2783,7 +2922,7 @@ impl Player {
     /// Deletes one slot's state, thumbnail and metadata.
     pub fn delete_state(&mut self, slot: u8) {
         let store = self.slots();
-        let _lock = match RecoveryLock::acquire(&store.state_path(slot)) {
+        let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
             Ok(lock) => lock,
             Err(err) => {
                 self.message = err;
@@ -2799,10 +2938,11 @@ impl Player {
     /// Deletes every frontend slot for this game.
     pub fn clear_slots(&mut self) {
         let store = self.slots();
-        let mut _locks = Vec::with_capacity(usize::from(SLOT_COUNT));
+        let mut _locks: Vec<RecoveryLock> = Vec::with_capacity(usize::from(SLOT_COUNT));
         for slot in 0..SLOT_COUNT {
-            match RecoveryLock::acquire(&store.state_path(slot)) {
-                Ok(lock) => _locks.push(lock),
+            match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+                Ok(Some(lock)) => _locks.push(lock),
+                Ok(None) => {}
                 Err(err) => {
                     self.message = err;
                     return;
@@ -2951,25 +3091,23 @@ impl Player {
         if flush {
             self.flush_persistent()?;
         }
-        let path = self.state_path(self.slot);
-        let _lock = RecoveryLock::acquire(&path)?;
         let mut state = Vec::new();
         let save_state = match self.core.save_state(&mut state) {
-            Ok(()) => {
-                if slot_state_conflicts(&path, &state) {
-                    return Err(format!(
-                        "slot {} holds an older-format state; state not auto-saved",
-                        self.slot
-                    ));
-                }
-                true
-            }
+            Ok(()) => true,
             Err(CoreError::Unsupported(_)) => false,
             Err(_) => false,
         };
         if !save_state {
             self.recorder.stop();
             return Ok(());
+        }
+        let path = self.state_path(self.slot);
+        let _lock = RecoveryLock::acquire_writer(&path)?;
+        if slot_state_conflicts(&path, &state) {
+            return Err(format!(
+                "slot {} holds an older-format state; state not auto-saved",
+                self.slot
+            ));
         }
         match write_slot_state(&path, &state) {
             Ok(()) => {
@@ -3645,6 +3783,71 @@ mod tests {
         assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
         // The lock file name may persist; ownership must not.
         let _ = fs::remove_file(&lock_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uncreatable_lock_path_does_not_block_routine_saves() {
+        let (dir, mut player) = debug_player("slot-lock-uncreatable");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let lock_path = legacy_lock_path(&state_path);
+        // A directory at the lock path makes opening the lock fail (EISDIR on
+        // Unix, open failure on Windows), like a directory that denies file
+        // creation.
+        fs::create_dir_all(&lock_path).expect("lock dir");
+        assert!(
+            RecoveryLock::acquire(&state_path).is_err(),
+            "strict recovery lock must still fail"
+        );
+        assert!(
+            player.save_state(0),
+            "routine save must proceed without the lock: {}",
+            player.message
+        );
+        assert!(state_path.is_file());
+        assert!(
+            player.save_state_named(0, "Unlocked"),
+            "named save must proceed without the lock: {}",
+            player.message
+        );
+        assert_eq!(store.read_meta(0).name, "Unlocked");
+        assert!(
+            RecoveryLock::acquire_writer(&state_path)
+                .expect("writer lock error must only be contention")
+                .is_none(),
+            "uncreatable lock must degrade to no lock"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_named_holds_writer_lock_across_save_and_rename() {
+        let (dir, mut player) = debug_player("save-named-lock");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let held = RecoveryLock::acquire(&state_path).expect("hold lock");
+        assert!(!player.save_state_named(0, "Blocked"));
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !state_path.exists(),
+            "blocked named save must not write state"
+        );
+        assert!(
+            !store.meta_path(0).exists(),
+            "blocked named save must not write metadata"
+        );
+        drop(held);
+        assert!(
+            player.save_state_named(0, "Named"),
+            "named save after release: {}",
+            player.message
+        );
+        assert_eq!(store.read_meta(0).name, "Named");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4406,9 +4609,21 @@ mod tests {
         );
         assert_eq!(adapter.inner().machine().expect("machine").frames, 1);
         let state_path = player.state_path(player.slot);
+        fs::create_dir_all(&player.save_dir).expect("save dir");
+        // A held slot lock or an uncreatable lock path must not break an N64
+        // stop: there is no state to write, so no lock is needed.
+        let held = RecoveryLock::acquire(&state_path).expect("hold lock");
         player
             .shutdown()
             .expect("N64 stop should succeed without a state");
+        assert!(!state_path.exists(), "N64 must not write a state file");
+        drop(held);
+        let lock_path = legacy_lock_path(&state_path);
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir_all(&lock_path).expect("lock dir");
+        player
+            .shutdown()
+            .expect("N64 stop should succeed with uncreatable lock path");
         assert!(!state_path.exists(), "N64 must not write a state file");
         let _ = fs::remove_dir_all(&dir);
     }

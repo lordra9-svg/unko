@@ -291,17 +291,24 @@ available. If all slots are occupied and the active slot holds a readable
 legacy Unko state, the exit path takes a per-slot OS-owned advisory
 `.legacy.lock` (the lock file name may persist, but process exit releases
 the lock so a stale file is harmless), and normal slot saves/renames/deletes/
-clears take the same lock so recovery cannot overwrite a concurrent
-successor. Recovery writes the new `UNKOST25` checkpoint to a unique temp
+clears take the same lock when it can be created so recovery cannot overwrite
+a concurrent successor. If the lock file cannot be created or opened because
+the directory or filesystem restricts it, routine slot saves proceed
+unlocked, while legacy recovery still refuses rather than run without the
+lock. Recovery writes the new `UNKOST25` checkpoint to a unique temp
 file first (`.tmp`, `.tmp.1`, ... if taken), creates exclusive copy
 backups of the legacy state and any `.thumb`/`.meta` sidecars using one
 `.legacy` suffix group (`.legacy.1`, ... when any backup path is taken)
-without overwriting existing files, and fsyncs the backup files and slot
-directory before any original is removed. Before sidecar removal it
+without overwriting existing files, and fsyncs the backup files before any
+original is removed. File contents are synced on all platforms; the slot
+directory is fsynced as well on platforms that support directory fsync
+(Unix), while Windows syncs file contents only and cannot confirm
+directory-entry durability after power loss. Before sidecar removal it
 re-verifies the captured sidecar identity; only matching sidecars are removed,
 and the live legacy state is replaced only after its captured identity is
 re-verified at publish. The directory is fsynced again after a successful
-rename. On success it reports the backup location on stderr; other slots are
+rename on platforms that support directory fsync. On success it reports the
+backup location on stderr; other slots are
 untouched. If the active slot is unreadable, foreign or current-format, or
 lock, backup, backup sync, sidecar identity check, sidecar removal or publish
 fails, no existing file is overwritten: the prior legacy state stays live or
