@@ -260,21 +260,27 @@ impl EntryIdentity {
 }
 
 fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
-    let mut file = fs::File::open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
     #[cfg(unix)]
     {
-        let _ = &mut file;
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
         Ok(EntryIdentity::from_metadata(&metadata))
     }
     #[cfg(not(unix))]
     {
+        let mut file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(EntryIdentity {
@@ -3554,6 +3560,14 @@ mod tests {
         }
 
         assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        // Identity capture is metadata-only on Unix, so a write-only sidecar
+        // passes capture and fails during backup copy. The state backup was
+        // created first and must be rolled back by cleanup.
+        assert!(
+            player.message.contains("legacy state backup:"),
+            "message: {}",
+            player.message
+        );
         assert_eq!(
             fs::read(store.state_path(0)).expect("legacy stays live"),
             legacy
