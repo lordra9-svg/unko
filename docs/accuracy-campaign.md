@@ -709,6 +709,21 @@ The SNES oracle is the calibrated ares capture pipeline in
 > 52.0876 (still non-exact). Three stale pass-B method rows (Hayazashi Nidan
 > Morita Shougi (Japan), Mega Man X2 (USA), Mega Man X3 (USA)) were skipped;
 > serial-verified video rows and Super Power League 4 (Japan) remained 100.
+>
+> **2026-12-22 (0x69 deferred direct-direct compare I/O full rescan4).** After
+> the 0x69 deferred direct-direct compare I/O read fix (`ff58a6bb`), the full
+> corrected rescan4 was merged into the ledger. Audio gained 100 on 5 rows
+> (Borderline (World) (Aftermarket) (Unl), Little Medusa (USA) (Aftermarket)
+> (Unl), Little Medusa (USA) (Demo) (Aftermarket) (Unl), Super Shadow of the
+> Beast (USA) (Proto), Wario's Woods (Europe)); HyperZone (Europe) improved
+> 98.7248 -> 99.493, The Pagemaster (USA) 70.3226 -> 89.2848 and Star Trek -
+> Deep Space Nine - Crossroads of Time (USA) (Beta 1) 79.0944 -> 98.9066
+> without reaching 100; video was unchanged, no row regressed and 4 stale
+> pass-B method changes were skipped. Current counts are **4,299 scored,
+> 4,252 exact video (98.9%), 4,213 audio exact over all rows (4,211 scored;
+> 97.9%), 4,170 both exact (97.0%), 47 video rows below 100 (46 unique
+> contents), 88 audio rows below 100 (87 unique contents), 18 unscored, 0
+> errors**. The 4,250 exact-audio target remains 37 rows short.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

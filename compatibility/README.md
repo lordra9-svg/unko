@@ -94,10 +94,11 @@ remaining 4,114 rows and ST018 attach-gate re-measure, the 2026-12-19
 tennis rescore, the 2026-12-19 layout-detection and DSP firmware-selection
 re-measure, the 2026-12-19 raw-audio alignment tie-break/tail-probe
 re-measure, the 2026-12-21 WAI-cadence + DSP echo `_readonly` full
-re-measure, and the 2026-12-21 controller shared-shift full re-measure:
-current ledger 4,299 scored, **4,252 exact video**, **4,206 audio
-exact over scored rows (4,208 over all rows)**, **4,165 both exact**, **47
-video rows below 100 (46 unique contents)**, **93 audio rows below 100 (92
+re-measure, the 2026-12-21 controller shared-shift full re-measure, and the
+2026-12-22 0x69 deferred direct-direct compare I/O full rescan4:
+current ledger 4,299 scored, **4,252 exact video**, **4,211 audio
+exact over scored rows (4,213 over all rows)**, **4,170 both exact**, **47
+video rows below 100 (46 unique contents)**, **88 audio rows below 100 (87
 unique contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -183,9 +184,9 @@ rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
 Current ledger state: 4,317 rows, 4,299 scored, **4,252 exact video (98.9%)**,
-**4,208 audio exact over all rows (4,206 scored; 97.8%)**, **4,165 both exact
-(96.9%)**, **47 video rows below 100 (46 unique contents)**, **93 audio rows
-below 100 (92 unique contents)**, 18 unscored, 0 errors and 0
+**4,213 audio exact over all rows (4,211 scored; 97.9%)**, **4,170 both exact
+(97.0%)**, **47 video rows below 100 (46 unique contents)**, **88 audio rows
+below 100 (87 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -199,7 +200,16 @@ re-run serially at 100/100), and the 2026-12-21 full rescan3 after the
 controller auto-poll shared-shift fix (`56be9e8c`) recovered 16 audio rows and
 4 video rows to 100, improved Doom and NHL 96 without reaching 100, skipped 3
 stale pass-B method rows, and kept the serial-verified video rows and Super
-Power League 4 at 100. The complete triage of the original 69
+Power League 4 at 100. The 2026-12-22 full rescan4 after the 0x69 deferred
+direct-direct compare I/O fix (`ff58a6bb`) re-measured all 4,317 rows: 5
+audio rows gained 100 (Borderline (World) (Aftermarket) (Unl), Little Medusa
+(USA) (Aftermarket) (Unl), Little Medusa (USA) (Demo) (Aftermarket) (Unl),
+Super Shadow of the Beast (USA) (Proto), Wario's Woods (Europe)), HyperZone
+(Europe) 98.7248 -> 99.493, The Pagemaster (USA) 70.3226 -> 89.2848 and Star
+Trek - Deep Space Nine - Crossroads of Time (USA) (Beta 1) 79.0944 -> 98.9066
+improved without reaching 100, video was unchanged, and no row regressed;
+4 stale pass-B method changes were skipped. The 4,250 exact-audio target is
+now 37 rows short. The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the
