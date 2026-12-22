@@ -399,3 +399,255 @@ fn direct_direct_compare_ram_operands() {
     assert!(!cpu.flags.zero);
     assert!(!cpu.flags.negative);
 }
+
+#[test]
+fn direct_read_word_defers_both_io_operands_in_order() {
+    // MOVW YA,$F6 reads the low byte from port $F6, idles, then the high byte
+    // from port $F7. Each byte is sampled at its own access clock.
+    let (mut cpu, mut bus) = setup_deferred(&[0xBA, 0xF6]);
+    bus.io[2] = 0x34;
+    bus.io[3] = 0x12;
+    let start = cpu.cycles;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::DirectReadWordLow {
+            opcode: 0xBA,
+            address: 0xF6,
+        })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    // The S-CPU updates the low latch before its access clock.
+    bus.io[2] = 0x78;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::DirectReadWordHigh {
+            opcode: 0xBA,
+            low: 0x78,
+            address: 0xF7,
+        })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 1, 0]);
+    // The S-CPU updates the high latch before its access clock.
+    bus.io[3] = 0x56;
+    assert_eq!(cpu.step(&mut bus), 1);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [0, 0, 1, 1]);
+    assert_eq!(cpu.cycles - start, 5);
+    assert_eq!(cpu.a, 0x78);
+    assert_eq!(cpu.y, 0x56);
+}
+
+#[test]
+fn direct_read_word_defers_io_high_only() {
+    // MOVW YA,$EF: the low byte is RAM and the high byte crosses into the I/O
+    // page at $F0.
+    let (mut cpu, mut bus) = setup_deferred(&[0xBA, 0xEF]);
+    bus.data[0xEF] = 0x34;
+    bus.data[0xF0] = 0x12;
+    let start = cpu.cycles;
+    assert_eq!(cpu.step(&mut bus), 4);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::DirectReadWordHigh {
+            opcode: 0xBA,
+            low: 0x34,
+            address: 0xF0,
+        })
+    );
+    bus.data[0xF0] = 0x56;
+    assert_eq!(cpu.step(&mut bus), 1);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(cpu.cycles - start, 5);
+    assert_eq!(cpu.a, 0x34);
+    assert_eq!(cpu.y, 0x56);
+}
+
+#[test]
+fn direct_compare_word_defers_io_operands() {
+    // CMPW YA,$F6 compares against the I/O word read from $F6/$F7.
+    let (mut cpu, mut bus) = setup_deferred(&[0x5A, 0xF6]);
+    cpu.a = 0x34;
+    cpu.y = 0x12;
+    bus.io[2] = 0x34;
+    bus.io[3] = 0x12;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::DirectCompareWordLow { address: 0xF6 })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    assert_eq!(cpu.step(&mut bus), 1);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::DirectCompareWordHigh {
+            low: 0x34,
+            address: 0xF7,
+        })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 1, 0]);
+    bus.io[3] = 0x12;
+    assert_eq!(cpu.step(&mut bus), 1);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [0, 0, 1, 1]);
+    assert!(cpu.flags.zero);
+    assert!(cpu.flags.carry);
+    assert!(!cpu.flags.negative);
+}
+
+#[test]
+fn direct_direct_write_defers_io_source() {
+    // MOV $20,$F4 samples the port after the source's access clock.
+    let (mut cpu, mut bus) = setup_deferred(&[0xFA, 0xF4, 0x20]);
+    bus.io[0] = 0x11;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::DirectDirectWriteSource { source: 0xF4 })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    bus.io[0] = 0x22;
+    assert_eq!(cpu.step(&mut bus), 3);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [1, 0, 0, 0]);
+    assert_eq!(bus.data[0x20], 0x22);
+}
+
+#[test]
+fn direct_modify_defers_io_read_and_write() {
+    // INC $F4 reads the port at the access clock, then writes it back.
+    let (mut cpu, mut bus) = setup_deferred(&[0xAB, 0xF4]);
+    bus.io[0] = 0x10;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::Modify {
+            opcode: 0xAB,
+            address: 0x00F4,
+        })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    bus.io[0] = 0x20;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [1, 0, 0, 0]);
+    assert_eq!(bus.io[0], 0x21);
+}
+
+#[test]
+fn branch_not_direct_defers_io_operand() {
+    // CBNE $F4,rel branches on the port value sampled at the access clock.
+    let (mut cpu, mut bus) = setup_deferred(&[0x2E, 0xF4, 0x02, 0x00, 0x00]);
+    cpu.a = 0x11;
+    bus.io[0] = 0x11;
+    let start = cpu.cycles;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::BranchNotDirect { address: 0xF4 })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    // The updated latch differs from A, so the branch is taken.
+    bus.io[0] = 0x12;
+    assert_eq!(cpu.step(&mut bus), 5);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [1, 0, 0, 0]);
+    assert_eq!(cpu.cycles - start, 7);
+    assert_eq!(cpu.pc, 0x0205);
+}
+
+#[test]
+fn branch_not_direct_decrement_defers_io_operand() {
+    // DBNZ $F4,rel decrements the port value and branches on the result.
+    let (mut cpu, mut bus) = setup_deferred(&[0x6E, 0xF4, 0x02, 0x00, 0x00]);
+    bus.io[0] = 0x01;
+    let start = cpu.cycles;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::BranchNotDirectDecrement { address: 0xF4 })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    assert_eq!(bus.io[0], 0x01);
+    // The updated latch is 0x02; decrement yields 1 (non-zero) and branches.
+    bus.io[0] = 0x02;
+    assert_eq!(cpu.step(&mut bus), 5);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [1, 0, 0, 0]);
+    assert_eq!(bus.io[0], 0x01);
+    assert_eq!(cpu.cycles - start, 7);
+    assert_eq!(cpu.pc, 0x0205);
+}
+
+#[test]
+fn branch_bit_defers_io_operand() {
+    // BBC $F4.0,rel tests bit 0 of the port sampled at the access clock.
+    let (mut cpu, mut bus) = setup_deferred(&[0x13, 0xF4, 0x02, 0x00, 0x00]);
+    bus.io[0] = 0x01;
+    let start = cpu.cycles;
+    assert_eq!(cpu.step(&mut bus), 2);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::BranchBit {
+            address: 0xF4,
+            bit: 0,
+            match_value: false,
+        })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    // Bit 0 is clear on the updated latch, matching the BBC condition.
+    bus.io[0] = 0x02;
+    assert_eq!(cpu.step(&mut bus), 5);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [1, 0, 0, 0]);
+    assert_eq!(cpu.cycles - start, 7);
+    assert_eq!(cpu.pc, 0x0205);
+}
+
+#[test]
+fn absolute_bit_modify_defers_io_operand() {
+    // AN1 $00F4:0 clears carry when the port bit is clear at the access clock.
+    let (mut cpu, mut bus) = setup_deferred(&[0x4A, 0xF4, 0x00]);
+    bus.io[0] = 0x01;
+    cpu.flags.carry = true;
+    assert_eq!(cpu.step(&mut bus), 3);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::AbsoluteBitModify {
+            mode: 2,
+            address: 0x00F4,
+            bit: 0,
+        })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    bus.io[0] = 0x00;
+    assert_eq!(cpu.step(&mut bus), 1);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [1, 0, 0, 0]);
+    assert!(!cpu.flags.carry);
+}
+
+#[test]
+fn direct_indexed_read_defers_io_operand() {
+    // MOV A,$00+X with X=$F4 addresses the port $F4 at the access clock.
+    let (mut cpu, mut bus) = setup_deferred(&[0xF4, 0x00]);
+    cpu.x = 0xF4;
+    bus.io[0] = 0x11;
+    let start = cpu.cycles;
+    assert_eq!(cpu.step(&mut bus), 3);
+    assert_eq!(
+        cpu.pending,
+        Some(Pending::AbsoluteRead {
+            opcode: 0xF4,
+            address: 0x00F4,
+        })
+    );
+    assert_eq!(bus.port_reads, [0, 0, 0, 0]);
+    bus.io[0] = 0x44;
+    assert_eq!(cpu.step(&mut bus), 1);
+    assert_eq!(cpu.pending, None);
+    assert_eq!(bus.port_reads, [1, 0, 0, 0]);
+    assert_eq!(cpu.cycles - start, 4);
+    assert_eq!(cpu.a, 0x44);
+}

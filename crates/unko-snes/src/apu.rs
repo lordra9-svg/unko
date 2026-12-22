@@ -988,6 +988,20 @@ impl Apu {
             Some(crate::spc700::Pending::DirectDirectCompareTarget { target, .. }) => {
                 Some((u16::from(self.spc.flags.page) << 8) | u16::from(target))
             }
+            Some(crate::spc700::Pending::DirectReadWordLow { address, .. })
+            | Some(crate::spc700::Pending::DirectReadWordHigh { address, .. })
+            | Some(crate::spc700::Pending::DirectCompareWordLow { address })
+            | Some(crate::spc700::Pending::DirectCompareWordHigh { address, .. })
+            | Some(crate::spc700::Pending::DirectDirectWriteSource { source: address })
+            | Some(crate::spc700::Pending::DirectImmediateModify { address, .. })
+            | Some(crate::spc700::Pending::BranchNotDirect { address })
+            | Some(crate::spc700::Pending::BranchNotDirectDecrement { address })
+            | Some(crate::spc700::Pending::BranchBit { address, .. }) => {
+                Some((u16::from(self.spc.flags.page) << 8) | u16::from(address))
+            }
+            Some(crate::spc700::Pending::Modify { address, .. })
+            | Some(crate::spc700::Pending::BranchNotDirectIndexed { address })
+            | Some(crate::spc700::Pending::AbsoluteBitModify { address, .. }) => Some(address),
             Some(crate::spc700::Pending::AbsoluteRead { address, .. }) => Some(address),
             None => None,
         }
@@ -3071,14 +3085,35 @@ impl SpcBus for ContinuationBus<'_, '_> {
 
     fn write(&mut self, address: u16, value: u8) {
         let clocks = (self.inner.wait_cycles(Some(address)) * 2) as u8;
-        self.inner.write(address, value);
-        self.plan.push(PlanStep {
-            clocks,
-            port_write: None,
-            deferred: false,
-            split: false,
-            dsp_write: None,
-        });
+        if (0xF4..=0xF7).contains(&address) {
+            self.inner.write_ram(address, value);
+            self.plan.push(PlanStep {
+                clocks,
+                port_write: Some(((address - 0xF4) as u8, value)),
+                deferred: false,
+                split: false,
+                dsp_write: None,
+            });
+        } else if address == 0x00F3 && dsp_late() {
+            self.inner.write_ram(address, value);
+            let dsp_address = *self.inner.dsp_address;
+            self.plan.push(PlanStep {
+                clocks,
+                port_write: None,
+                deferred: false,
+                split: false,
+                dsp_write: Some((dsp_address, value)),
+            });
+        } else {
+            self.inner.write(address, value);
+            self.plan.push(PlanStep {
+                clocks,
+                port_write: None,
+                deferred: false,
+                split: false,
+                dsp_write: None,
+            });
+        }
     }
 
     fn idle(&mut self) {
@@ -3527,6 +3562,74 @@ mod tests {
         assert!(apu.spc.flags.carry);
         assert!(!apu.spc.flags.zero);
         assert!(!apu.spc.flags.negative);
+    }
+
+    #[test]
+    fn direct_read_word_samples_io_at_access_clock() {
+        // MOVW YA,$F6: both bytes are ports and each must be sampled at its
+        // own access clock, not when the instruction is recorded.
+        let mut apu = Apu::new();
+        apu.spc.pc = 0x0200;
+        apu.ram_mut()[0x0200] = 0xBA;
+        apu.ram_mut()[0x0201] = 0xF6;
+        apu.apu_ports[2] = 0x34;
+        apu.apu_ports[3] = 0x12;
+        let start = apu.spc.cycles;
+        apu.record_instruction();
+        assert_eq!(
+            apu.spc.pending,
+            Some(crate::spc700::Pending::DirectReadWordLow {
+                opcode: 0xBA,
+                address: 0xF6,
+            })
+        );
+        // The S-CPU latches a new low byte before the low access clock.
+        apu.apu_ports[2] = 0x78;
+        drain_plan(&mut apu);
+        assert_eq!(apu.spc.pending, None);
+        assert_eq!(apu.spc.cycles - start, 5);
+        assert_eq!(
+            apu.plan
+                .iter()
+                .map(|step| u32::from(step.clocks))
+                .sum::<u32>(),
+            10
+        );
+        assert_eq!(apu.plan.iter().filter(|step| step.deferred).count(), 2);
+        assert_eq!(apu.spc.a, 0x78);
+        assert_eq!(apu.spc.y, 0x12);
+        assert_eq!(apu.spc.pc, 0x0202);
+    }
+
+    #[test]
+    fn direct_direct_write_samples_io_source_at_access_clock() {
+        // MOV $20,$F4 must sample the source port after its access clock.
+        let mut apu = Apu::new();
+        apu.spc.pc = 0x0200;
+        apu.ram_mut()[0x0200] = 0xFA;
+        apu.ram_mut()[0x0201] = 0xF4;
+        apu.ram_mut()[0x0202] = 0x20;
+        apu.apu_ports[0] = 0x11;
+        let start = apu.spc.cycles;
+        apu.record_instruction();
+        assert_eq!(
+            apu.spc.pending,
+            Some(crate::spc700::Pending::DirectDirectWriteSource { source: 0xF4 })
+        );
+        // The S-CPU latches a new value before the source access clock.
+        apu.apu_ports[0] = 0x22;
+        drain_plan(&mut apu);
+        assert_eq!(apu.spc.pending, None);
+        assert_eq!(apu.spc.cycles - start, 5);
+        assert_eq!(
+            apu.plan
+                .iter()
+                .map(|step| u32::from(step.clocks))
+                .sum::<u32>(),
+            10
+        );
+        assert_eq!(apu.ram()[0x20], 0x22);
+        assert_eq!(apu.spc.pc, 0x0203);
     }
 }
 
