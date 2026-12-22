@@ -782,10 +782,11 @@ pub trait Mapper: fmt::Debug + MapperState {
     /// [`Mapper::prg_ram`] must be non-empty. The table in [`Mapper::work_ram`]
     /// describes the board capability, not whether this image populated the
     /// buffer, so a board whose image declares no PRG-RAM reports rejection
-    /// without calling [`Mapper::prg_write`]; ROM- and register-only boards
-    /// likewise have no side effects and no false acceptance. Boards whose
-    /// RAM is not exposed through [`Mapper::prg_ram`] or that silently
-    /// discard some writes override this for the debugger's acceptance result.
+    /// without calling [`Mapper::prg_write`]. Boards whose RAM is not exposed
+    /// through [`Mapper::prg_ram`], that silently discard some writes, or that
+    /// implement register writes in the `$6000-$7FFF` window (for example,
+    /// bank-select registers such as Coolboy, mapper 140 or mapper 193) override
+    /// this for the debugger's acceptance result.
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
         if !(0x6000..=0x7FFF).contains(&address) || self.prg_ram().is_empty() {
             return false;
@@ -3228,6 +3229,16 @@ impl Mapper for NtdTc112 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // `$6000-$7FFF` is a register window with no backed PRG-RAM; accept
+        // writes so debugger edits reach the banking latches.
+        if !(0x6000..=0x7FFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr.get(self.chr_offset(address)).copied().unwrap_or(0)
     }
@@ -4746,6 +4757,16 @@ impl Mapper for Jaleco140 {
             self.prg_bank = (value >> 4) & 0x03;
             self.chr_bank = value & 0x0F;
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // `$6000-$7FFF` is a register window with no backed PRG-RAM; accept
+        // writes so debugger edits reach the banking latches.
+        if !(0x6000..=0x7FFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -25157,6 +25178,22 @@ impl Mmc5 {
             _ => {}
         }
     }
+
+    /// Whether `address` is an MMC5 register implemented by
+    /// [`Mmc5::write_register`], excluding EXRAM which is gated separately.
+    fn register_writable(address: u16) -> bool {
+        matches!(
+            address,
+            0x5000..=0x5007
+                | 0x5010
+                | 0x5011
+                | 0x5100..=0x5107
+                | 0x5113..=0x5117
+                | 0x5120..=0x512B
+                | 0x5130
+                | 0x5200..=0x5206
+        )
+    }
 }
 
 impl Mapper for Mmc5 {
@@ -25285,8 +25322,9 @@ impl Mapper for Mmc5 {
             if self.exram_mode == 3 {
                 return false;
             }
-        } else if !(0x5000..=0x5BFF).contains(&address) {
-            // `$8000-$FFFF` PRG-ROM writes are ignored by this board.
+        } else if !(0x5000..=0x5BFF).contains(&address) || !Self::register_writable(address) {
+            // `$8000-$FFFF` PRG-ROM writes and unimplemented register
+            // addresses are ignored by this board.
             return false;
         }
         self.prg_write(address, value);
@@ -26853,6 +26891,21 @@ impl Mapper for Fme7 {
             0xE000..=0xFFFF => self.audio.write(value),
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            if !self.ram_selected || !self.ram_enabled || self.prg_ram.is_empty() {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0x8000..=0xFFFF).contains(&address) {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -31371,6 +31424,12 @@ impl MapperState for Coolboy {
             .allow_trailing_bytes()
             .with_limit(crate::system::MAX_STATE_BYTES as u64);
         let state: Self = options.deserialize(data).map_err(|err| err.to_string())?;
+        if state.prg.len() != self.prg.len()
+            || state.chr.len() != self.chr.len()
+            || state.prg_ram.len() != self.prg_ram.len()
+        {
+            return Err("mapper state vector length mismatch".into());
+        }
         *self = state;
         Ok(())
     }
@@ -39577,6 +39636,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn jaleco140_and_ntd_tc112_accept_register_window_writes() {
+        // Mapper 140: 128 KiB PRG = four 32 KiB banks; the upper nibble of a
+        // `$6000-$7FFF` write selects the 32 KiB PRG bank.
+        let rom = synth_banked(140, 128, 16);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart 140");
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert!(cart.cpu_write_accepted(0x6000, 0x10));
+        assert_eq!(cart.cpu_read(0x8000), 4);
+        assert!(cart.cpu_write_accepted(0x7FFF, 0x20));
+        assert_eq!(cart.cpu_read(0x8000), 8);
+        assert!(!cart.cpu_write_accepted(0x8000, 0x30));
+
+        // Mapper 193: register `$6003` selects the 8 KiB PRG bank at `$8000`.
+        let rom = synth_banked(193, 64, 16);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart 193");
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert!(cart.cpu_write_accepted(0x6003, 2));
+        assert_eq!(cart.cpu_read(0x8000), 2);
+        assert!(cart.cpu_write_accepted(0x6FFB, 3));
+        assert_eq!(cart.cpu_read(0x8000), 3);
+        assert!(!cart.cpu_write_accepted(0x8000, 4));
+    }
+
+    #[test]
     fn mmc5_prg_write_acceptance_tracks_protect_sequence() {
         let rom = synth_banked(5, 128, 64);
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
@@ -39600,6 +39683,40 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
         // PRG-ROM writes at $8000+ are ignored by the board.
         assert!(!cart.cpu_write_accepted(0x8000, 0x00));
+    }
+
+    #[test]
+    fn mmc5_prg_write_acceptance_rejects_unimplemented_registers() {
+        let rom = synth_banked(5, 128, 64);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Implemented registers (RAM/gate, banking, multiplier, audio) are
+        // accepted.
+        assert!(cart.cpu_write_accepted(0x5102, 0x02));
+        assert!(cart.cpu_write_accepted(0x5103, 0x01));
+        assert!(cart.cpu_write_accepted(0x5100, 0x00));
+        assert!(cart.cpu_write_accepted(0x5114, 0x00));
+        assert!(cart.cpu_write_accepted(0x5120, 0x00));
+        assert!(cart.cpu_write_accepted(0x5130, 0x00));
+        assert!(cart.cpu_write_accepted(0x5205, 0x03));
+        assert!(cart.cpu_write_accepted(0x5000, 0x00));
+        assert!(cart.cpu_write_accepted(0x5011, 0x7F));
+        // Unimplemented register addresses are rejected.
+        assert!(!cart.cpu_write_accepted(0x5108, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5112, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5118, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x512C, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5207, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5008, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5012, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5B00, 0x5A));
+        // PRG-RAM acceptance still tracks the protection gate.
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        // EXRAM acceptance still depends on the EXRAM mode (power-on mode 3
+        // rejects writes; mode 0 accepts).
+        assert!(!cart.cpu_write_accepted(0x5C00, 0x5A));
+        assert!(cart.cpu_write_accepted(0x5104, 0x00));
+        assert!(cart.cpu_write_accepted(0x5C00, 0x5A));
     }
 
     #[test]
@@ -40692,6 +40809,43 @@ pub(crate) mod tests {
             0x88,
             "live PRG-RAM must stay writable after a rejected load"
         );
+    }
+
+    #[test]
+    fn coolboy_state_rejects_mismatched_prg_vector_length() {
+        let mut rom = synth_banked(268, 512, 0);
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut source = Cartridge::from_ines(&rom).expect("source");
+        source.cpu_write(0x6FF7, 0x12);
+        let mut state = Vec::new();
+        source.save_state(&mut state).expect("save");
+
+        // Re-encode with the PRG vector one byte shorter while keeping the
+        // rest of the bincode payload aligned, so deserialization succeeds
+        // and only the length validation can reject it.
+        let outer_len = u32::from_le_bytes(state[..4].try_into().expect("outer len")) as usize;
+        assert_eq!(outer_len, state.len() - 4);
+        let bincode = &state[4..];
+        let prg_len = u64::from_le_bytes(bincode[..8].try_into().expect("prg len")) as usize;
+        assert_eq!(prg_len, 512 * 1024);
+        let mut corrupt = Vec::with_capacity(state.len() - 1);
+        corrupt.extend_from_slice(&((outer_len - 1) as u32).to_le_bytes());
+        corrupt.extend_from_slice(&((prg_len - 1) as u64).to_le_bytes());
+        corrupt.extend_from_slice(&bincode[8..8 + prg_len - 1]);
+        corrupt.extend_from_slice(&bincode[8 + prg_len..]);
+
+        let mut target = Cartridge::from_ines(&rom).expect("target");
+        target.cpu_write(0x6FF7, 0x77);
+        let err = target
+            .load_state(&corrupt)
+            .expect_err("mismatched PRG vector length must be rejected");
+        assert!(err.contains("vector length"), "err: {err}");
+        assert_eq!(target.cpu_read(0x6FF7), 0x77);
+        target.cpu_write(0x6FF7, 0x88);
+        assert_eq!(target.cpu_read(0x6FF7), 0x88);
+        assert_eq!(target.cpu_read(0x8000), 0, "live PRG banking stays usable");
+        target.load_state(&state).expect("valid state still loads");
+        assert_eq!(target.cpu_read(0x6FF7), 0x12);
     }
 
     #[test]
@@ -48135,6 +48289,29 @@ pub(crate) mod tests {
         cart.cpu_write(0x8000, 0);
         cart.cpu_write(0xA000, 0);
         assert_eq!(cart.ppu_read(0x0000), 0x80);
+    }
+
+    #[test]
+    fn fme7_prg_write_acceptance_requires_selected_enabled_ram() {
+        let rom = synth_banked(69, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Fresh mapper has RAM disabled and unselected.
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_ne!(cart.cpu_read(0x6000), 0x5A);
+        // Command and register writes at $8000+ stay accepted.
+        assert!(cart.cpu_write_accepted(0x8000, 8));
+        assert!(cart.cpu_write_accepted(0xC000, 0x00));
+        assert!(cart.cpu_write_accepted(0xE000, 0x00));
+        // Enable without RAM select, then RAM select without enable: both reject.
+        assert!(cart.cpu_write_accepted(0xA000, 0x80));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0xA000, 0x40));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        // Enable + RAM select opens the $6000-$7FFF window at bank 0.
+        assert!(cart.cpu_write_accepted(0xA000, 0xC0));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(!cart.cpu_write_accepted(0x5000, 0x5A));
     }
 
     #[test]

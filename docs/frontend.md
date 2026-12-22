@@ -349,18 +349,33 @@ directory is fsynced as well on platforms that support directory fsync
 directory-entry durability after power loss. Before publishing it
 re-verifies the captured sidecar identities; a changed sidecar aborts the
 takeover with the legacy state and sidecars still live. Once backups and these
-identity checks pass, it exclusively creates a synced pending-cleanup marker
+identity checks pass, it stages a pending-cleanup marker
 `.unko-slot-<hash>.cleanup` (bounded hash of the state basename) in the slot
-directory containing the new checkpoint magic. Marker creation uses
-create-exclusive semantics and never opens, follows or truncates an existing
-entry: if the marker path already exists, including a symlink or dangling
-symlink, the takeover aborts before publishing, leaves the legacy state,
-sidecars and backups intact, removes its staged temp file and reports that the
-pending cleanup marker already exists. The new checkpoint is
+directory containing the new checkpoint magic. The marker contents are written
+and synced in an exclusive temporary file in the same directory, created
+owner-only (`0o600`) on Unix, then installed at the final marker path with a
+hard link and the temp removed; a hard link atomically refuses to overwrite any
+existing entry, so a marker path never exposes a zero-byte or partial marker
+and an existing file or symlink (including a dangling symlink) is never opened,
+followed or truncated. If the marker path already exists the takeover aborts
+before publishing, leaves the legacy state, sidecars and backups intact, removes
+its staged temp file and reports that the pending cleanup marker already exists.
+The parent directory is synced where supported after installing the marker.
+Marker provenance is authenticated before it is trusted: on Unix the marker
+must be a regular file (checked without following symlinks) owned by the current
+effective uid with no group or other permission bits; untrusted markers are
+ignored when deciding whether sidecars are hidden and are rejected by
+reconciliation without side effects (other platforms require a regular file;
+owner and mode checks are Unix-only). The new checkpoint is
 published first (after the legacy state's captured identity is re-verified at
 publish), and the directory is fsynced on platforms that support directory
-fsync; only after a successful publish are matching `.thumb`/`.meta` sidecars
-removed, the marker removed, and the directory fsynced again after cleanup. A
+fsync. If that publish directory sync fails, the sidecars and marker are kept
+so power loss cannot restore the legacy state without its sidecars, and the
+result reports the publish sync diagnostic with the preserved backup while
+counting the live checkpoint as saved. Only after the publish sync succeeds
+are matching `.thumb`/`.meta` sidecars removed, the directory fsynced again,
+then the marker removed and the directory synced again; a cleanup sync or
+sidecar removal failure keeps the marker for the next-start reconciliation. A
 failed publish (occupied or I/O error) removes the marker and leaves the legacy
 state and all sidecars untouched, with the temp removed or its location
 preserved as before. If the process stops after publish before sidecar cleanup,
@@ -369,10 +384,15 @@ per-slot writer lock: when the readable live state header begins with the
 recorded magic, it removes the legacy sidecars and marker; when the readable
 header differs or the state is confirmed absent, it discards only the marker
 and keeps the legacy state and sidecars. An unreadable or truncated state
-header is an error: reconciliation keeps the marker and retries later. While a
+header is an error: reconciliation keeps the marker and retries later. A
+malformed (not eight-byte) marker never deletes sidecars: with a readable state
+header the marker is discarded while sidecars stay, except that a current-format
+`UNKOST25` state requires a legacy backup sibling before the incomplete marker
+is discarded; an unreadable state header keeps the marker. While a trusted
 marker matches the live state's magic or the state header cannot be read,
-`SlotStore::info` and `read_meta` ignore the sidecars so the app does not
-present mixed metadata. `Player` save, named save, rename and shutdown
+`SlotStore::info`, `read_meta` and `Player::thumbnail` ignore the sidecars so
+the app does not present mixed metadata or a stale thumbnail. `Player` save,
+named save, rename and shutdown
 reconcile a pending marker under the held writer lock before writing any state
 or sidecar; a reconciliation failure refuses the operation with the diagnostic
 instead of writing fresh files that the marker would later delete. On
@@ -387,9 +407,9 @@ next-start reconciliation; if sidecar removal fails or a sidecar changed after a
 successful publish, the published checkpoint stays saved and the backup is
 preserved; the result reports the diagnostic with the backup location instead
 of claiming the state is unsaved. A failed post-publish directory sync likewise
-reports the diagnostic, keeps the replaced checkpoint and preserved backup, and
-counts as recovered so shutdown does not also report the state as not
-auto-saved. A failed replacement
+reports the diagnostic, keeps the replaced checkpoint, sidecars, marker and
+preserved backup, and counts as recovered so shutdown does not also report the
+state as not auto-saved. A failed replacement
 load leaves the running game intact. Rolling back an exit checkpoint created
 by this fallback requires moving the current
 `UNKOST25` slot file aside and restoring the `.state.legacy` (or
@@ -426,8 +446,11 @@ state, backups or temp files on lock contention or error. Under the lock it
 syncs the actual on-disk `.fds` file contents (read+write, falling back to
 read-only, refusing if neither can be synced), fsyncs its parent directory
 when supported (refusing on failure), then reads the image and compares it
-against the session-start fingerprint; it refuses when the disk changed, is
-damaged/missing or cannot be synced/read, keeping the legacy slot alive
+against the session-start fingerprint (hashed from the canonical in-memory
+`disk_image()` after loading, so a headerless input `.fds` matches the
+header-bearing image written by the first flush); it refuses when the disk
+changed, is damaged/missing or cannot be synced/read, keeping the legacy slot
+alive
 because the new checkpoint would not load against the flushed disk. Older
 input movies that embed legacy NES
 start states are also not playable in the new build, and GGRS sessions need

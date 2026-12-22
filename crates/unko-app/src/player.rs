@@ -1883,9 +1883,11 @@ impl Player {
             } else {
                 rom.clone()
             };
-            let fingerprint = rom_fingerprint(&disk);
             core.load_fds(&disk, &bios, &options)
                 .map_err(|err| err.to_string())?;
+            // Hash the canonical (header-normalized) in-memory disk image so a
+            // headerless input file and the flushed FDS image compare equal.
+            let fingerprint = rom_fingerprint(&core.disk_image());
             (Some(disk_path), Some(fingerprint))
         } else {
             core.load(&rom, &options).map_err(|err| err.to_string())?;
@@ -3660,14 +3662,20 @@ impl Player {
         before_publish(&state_path);
         match publish_exit_checkpoint(&temp_path, &state_path, &original_identity) {
             Ok(()) => {
-                // The new checkpoint is live. Keep it even if the directory
-                // sync or sidecar cleanup below fails, and report diagnostics
-                // with the preserved backup instead of claiming the state is
-                // unsaved.
-                let mut diagnostics: Vec<String> = Vec::new();
+                // The new checkpoint is live, but sidecars and marker must
+                // remain until the publish rename is durable. If the publish
+                // directory sync fails, keep both so power loss cannot restore
+                // the legacy state without its sidecars, and report the
+                // diagnostic with the preserved backup.
                 if let Err(err) = sync_parent_dir(&state_path) {
-                    diagnostics.push(format!("state publish directory sync: {err}"));
+                    self.message = format!(
+                        "Saved exit state slot {}; state publish directory sync: {err}; backup preserved at {}",
+                        self.slot,
+                        backups[0].display()
+                    );
+                    return true;
                 }
+                let mut diagnostics: Vec<String> = Vec::new();
                 let mut sidecar_cleanup_failed = false;
                 let mut directory_changed = false;
                 for (sidecar, identity) in &sidecars {
@@ -3690,19 +3698,30 @@ impl Player {
                         }
                     }
                 }
-                if !sidecar_cleanup_failed {
-                    match fs::remove_file(&marker_path) {
-                        Ok(()) => directory_changed = true,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => diagnostics.push(format!(
-                            "legacy cleanup marker removal: {err}; {}",
-                            marker_path.display()
-                        )),
-                    }
-                }
-                if directory_changed || !sidecars.is_empty() {
+                if directory_changed {
                     if let Err(err) = sync_parent_dir(&state_path) {
                         diagnostics.push(format!("sidecar cleanup directory sync: {err}"));
+                        // Keep the marker so a later reconciliation can retry
+                        // if the sidecar removals were not durable.
+                        sidecar_cleanup_failed = true;
+                    }
+                }
+                if !sidecar_cleanup_failed {
+                    let marker_changed = match fs::remove_file(&marker_path) {
+                        Ok(()) => true,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(err) => {
+                            diagnostics.push(format!(
+                                "legacy cleanup marker removal: {err}; {}",
+                                marker_path.display()
+                            ));
+                            false
+                        }
+                    };
+                    if marker_changed {
+                        if let Err(err) = sync_parent_dir(&state_path) {
+                            diagnostics.push(format!("cleanup marker directory sync: {err}"));
+                        }
                     }
                 }
                 if diagnostics.is_empty() {
@@ -3864,8 +3883,14 @@ impl Player {
     }
 
     /// Saved thumbnail (`64x60` RGBA) for `slot`, if one exists.
+    ///
+    /// Returns `None` while a trusted pending-cleanup marker hides the slot's
+    /// legacy sidecars, so a stale thumbnail is never presented.
     #[must_use]
     pub fn thumbnail(&self, slot: u8) -> Option<Vec<u8>> {
+        if self.slots().pending_cleanup_hides_sidecars(slot) {
+            return None;
+        }
         fs::read(self.thumb_path(slot)).ok()
     }
 
@@ -4724,6 +4749,55 @@ mod tests {
     }
 
     #[test]
+    fn exit_checkpoint_fds_headerless_start_fingerprint_matches_canonical_disk() {
+        let (dir, mut player) = fds_debug_player("exit-evict-fds-headerless");
+        let (legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        let canonical = player.core.disk_image();
+        assert_eq!(
+            player.fds_initial_disk_fingerprint,
+            Some(rom_fingerprint(&canonical)),
+            "start fingerprint must hash the canonical header-normalized disk"
+        );
+        // The headerless input disk differs from the canonical image until the
+        // first flush writes the FDS header, but the fingerprint must still
+        // match after the flush.
+        assert_ne!(
+            fs::read(dir.join("game.fds")).expect("raw source disk"),
+            canonical,
+            "test source must be a headerless FDS image"
+        );
+        assert!(
+            !disk_path.exists(),
+            "flush has not written the save-dir disk yet"
+        );
+        player.flush_persistent().expect("flush FDS disk");
+        assert_eq!(
+            fs::read(&disk_path).expect("flushed disk"),
+            canonical,
+            "flush must write the canonical FDS image"
+        );
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "headerless FDS eviction must proceed after flush: {}",
+            player.message
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("published checkpoint")
+            .starts_with(b"UNKOST25"));
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.state_path(0), 0)).expect("state backup"),
+            legacy
+        );
+        assert!(!store.has_cleanup_marker(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn exit_checkpoint_refuses_when_on_disk_fds_disk_is_damaged_or_missing() {
         let (dir, mut player) = fds_debug_player("exit-evict-fds-damaged-disk");
         let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
@@ -5378,7 +5452,19 @@ mod tests {
         assert!(fs::read(&state_path)
             .expect("checkpoint")
             .starts_with(b"UNKOST25"));
-        assert!(!store.has_cleanup_marker(0));
+        assert!(
+            store.has_cleanup_marker(0),
+            "marker must be kept when the publish directory sync fails"
+        );
+        assert!(
+            store.thumb_path(0).exists() && store.meta_path(0).exists(),
+            "sidecars must be kept when the publish directory sync fails"
+        );
+        assert!(
+            player.message.contains("state publish directory sync"),
+            "message must report the publish sync failure: {}",
+            player.message
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5794,6 +5880,25 @@ mod tests {
         assert!(fs::read(store.state_path(0))
             .expect("saved state")
             .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_hides_sidecars_while_cleanup_pending_and_ordinary_stays_visible() {
+        let (dir, mut player) = debug_player("thumbnail-pending-cleanup");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        assert!(
+            player.thumbnail(0).is_none(),
+            "pending cleanup must hide the legacy thumbnail"
+        );
+        assert!(player.save_state(1), "second slot save");
+        assert!(
+            player.thumbnail(1).is_some(),
+            "ordinary thumbnail must stay visible"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

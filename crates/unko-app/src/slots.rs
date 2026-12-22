@@ -86,6 +86,122 @@ fn path_name_hash(path: &Path) -> u64 {
     hash
 }
 
+/// Magic prefix of the current-format Unko save state.
+const CURRENT_STATE_MAGIC: &[u8; 8] = b"UNKOST25";
+
+/// Effective user id of the current process on Unix.
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments, cannot fail and has no side effects.
+    #[allow(unsafe_code)]
+    let euid = unsafe { geteuid() };
+    euid
+}
+
+/// Whether marker metadata names a trusted regular file owned by this user
+/// with owner-only permissions.
+fn marker_metadata_trusted(metadata: &fs::Metadata) -> bool {
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != current_euid() {
+            return false;
+        }
+        if metadata.mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the entry at `path` is a trusted cleanup marker.
+///
+/// On Unix this requires a regular file (checked without following symlinks),
+/// owned by the current effective uid with no group or other permission bits.
+/// Other platforms require a regular file; ownership and mode cannot be
+/// checked portably there.
+fn marker_entry_trusted(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(marker_metadata_trusted(&metadata)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Syncs the directory containing `path` where the platform supports it.
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Bounded FNV-1a hash matching the backup naming used by the player.
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Whether a legacy backup sibling exists for `state_path`.
+///
+/// Checks the plain `<state>.legacy[.N]` names and the bounded
+/// `.unko-<hash>.legacy[.N]` names used when the plain basename would exceed
+/// the filesystem component limit.
+fn has_legacy_backup(state_path: &Path) -> bool {
+    let Some(name) = state_path.file_name() else {
+        return false;
+    };
+    let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
+    for index in 0..=64usize {
+        let suffix = if index == 0 {
+            ".legacy".to_string()
+        } else {
+            format!(".legacy.{index}")
+        };
+        let mut candidate = name.to_os_string();
+        candidate.push(&suffix);
+        let candidate_path = PathBuf::from(&candidate);
+        if parent.join(&candidate_path).is_file() {
+            return true;
+        }
+        let candidate_name = candidate_path
+            .file_name()
+            .unwrap_or(candidate_path.as_os_str());
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            candidate_name.as_bytes()
+        };
+        #[cfg(not(unix))]
+        let lossy = candidate_name.to_string_lossy();
+        #[cfg(not(unix))]
+        let bytes = lossy.as_bytes();
+        if bytes.len() > 255 {
+            let hash = fnv1a_hash(bytes);
+            if parent.join(format!(".unko-{hash:016x}{suffix}")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Default display name for a slot.
 #[must_use]
 pub fn default_slot_name(slot: u8) -> String {
@@ -194,36 +310,81 @@ impl SlotStore {
         parent.join(format!(".unko-slot-{hash:016x}.cleanup"))
     }
 
-    /// Whether a pending-sidecar-cleanup marker exists for `slot`.
+    /// Whether a trusted pending-sidecar-cleanup marker exists for `slot`.
+    ///
+    /// Untrusted entries (symlinks, non-files, or on Unix files with a
+    /// different owner or group/other permission bits) are ignored.
     #[must_use]
     pub fn has_cleanup_marker(&self, slot: u8) -> bool {
-        self.cleanup_marker_path(slot).exists()
+        marker_entry_trusted(&self.cleanup_marker_path(slot)).unwrap_or(false)
+    }
+
+    /// Temporary path used to stage a cleanup marker before installing it.
+    fn cleanup_marker_temp_path(&self, slot: u8, attempt: u32) -> PathBuf {
+        let state = self.state_path(slot);
+        let hash = path_name_hash(&state);
+        let parent = state.parent().unwrap_or_else(|| Path::new("."));
+        parent.join(format!(".unko-slot-{hash:016x}.cleanup.tmp{attempt}"))
     }
 
     /// Writes the pending-cleanup marker with the published checkpoint magic.
     ///
-    /// The marker is created exclusively: an existing entry (including a
-    /// symlink, even a dangling one) is never opened, followed, or truncated.
-    /// That keeps a marker directory entry controlled by another principal
-    /// from truncating a target file before publication. The file contents
-    /// are synced before returning, so recovery can tell whether the
-    /// replacement publish happened by comparing the marker with the live
-    /// state header.
+    /// The marker contents are staged in an exclusive temporary file in the
+    /// same directory, written and synced, and only then installed at the final
+    /// marker path with a hard link, which atomically refuses to overwrite an
+    /// existing entry (including a symlink or dangling symlink). A marker path
+    /// therefore never exposes a partial or zero-byte marker, and an existing
+    /// entry is never opened, followed, or truncated. On Unix the staged file is
+    /// created owner-only (`0o600`), and the parent directory is synced where
+    /// supported after installation.
     ///
     /// # Errors
     ///
     /// Returns `AlreadyExists` with a pending-cleanup diagnostic when the
     /// marker path already exists, and any other filesystem error when the
-    /// marker cannot be written or synced. A marker created here is removed on
-    /// write or sync failure.
+    /// marker cannot be staged, written, synced or installed. Temporary files
+    /// created here are removed on both success and failure, and an installed
+    /// marker is removed if the final directory sync fails.
     pub fn write_cleanup_marker(&self, slot: u8, magic: &[u8]) -> io::Result<()> {
         let path = self.cleanup_marker_path(slot);
-        let mut file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => file,
+        let mut staged: Option<(PathBuf, fs::File)> = None;
+        for attempt in 0..64u32 {
+            let candidate = self.cleanup_marker_temp_path(slot, attempt);
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(file) => {
+                    staged = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let Some((temp_path, mut file)) = staged else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "could not stage pending cleanup marker temp for {}",
+                    path.display()
+                ),
+            ));
+        };
+        let write_result = file.write_all(magic).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        let link_result = fs::hard_link(&temp_path, &path);
+        let _ = fs::remove_file(&temp_path);
+        match link_result {
+            Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -231,20 +392,21 @@ impl SlotStore {
                 ));
             }
             Err(err) => return Err(err),
-        };
-        let result = file.write_all(magic).and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(err) = result {
+        }
+        if let Err(err) = sync_parent_dir(&path) {
             let _ = fs::remove_file(&path);
             return Err(err);
         }
         Ok(())
     }
 
-    /// Whether a marker hides legacy sidecars: either it records a matching
-    /// published state or the state header cannot be read while a marker
-    /// exists, so mixed legacy metadata must not be presented.
+    /// Whether a trusted marker hides legacy sidecars: either it records a
+    /// matching published state or the state header cannot be read while a
+    /// marker exists, so mixed legacy metadata must not be presented.
     fn cleanup_pending_for_live_state(&self, slot: u8) -> bool {
+        if !marker_entry_trusted(&self.cleanup_marker_path(slot)).unwrap_or(false) {
+            return false;
+        }
         let Ok(expected) = fs::read(self.cleanup_marker_path(slot)) else {
             return false;
         };
@@ -262,8 +424,18 @@ impl SlotStore {
         }
     }
 
+    /// Whether a trusted pending-cleanup marker hides `slot`'s legacy
+    /// `.thumb` and `.meta` sidecars.
+    #[must_use]
+    pub fn pending_cleanup_hides_sidecars(&self, slot: u8) -> bool {
+        self.cleanup_pending_for_live_state(slot)
+    }
+
     /// Reconciles a pending cleanup marker, returning whether one existed.
     ///
+    /// Only a trusted marker (regular file, and on Unix owned by the current
+    /// effective uid with owner-only permissions) is acted on; an untrusted
+    /// entry is left untouched and reported as an error without side effects.
     /// When the live state header matches the magic recorded in the marker,
     /// the replacement checkpoint was published and any legacy sidecars still
     /// live are removed before the marker. When the state header is readable
@@ -272,23 +444,37 @@ impl SlotStore {
     /// only the marker is discarded. An unreadable or short state header is
     /// an error: the marker is kept until the state can be read again.
     ///
+    /// A malformed marker (not exactly eight bytes) is never allowed to delete
+    /// sidecars. If the live state header is readable, the marker is discarded
+    /// without touching sidecars, except that a current-format state must have
+    /// a legacy backup sibling before an incomplete marker is discarded; if the
+    /// header is unreadable the marker is kept for a later retry.
+    ///
     /// # Errors
     ///
     /// Returns any filesystem error other than "not found", including
-    /// unreadable or truncated state headers; the marker is left in place so
-    /// reconciliation can retry.
+    /// untrusted markers, unreadable or truncated state headers, and a
+    /// malformed marker over a current-format state with no legacy backup; the
+    /// marker is left in place so reconciliation can retry.
     pub fn reconcile_cleanup_marker(&self, slot: u8) -> io::Result<bool> {
         let marker = self.cleanup_marker_path(slot);
-        let expected = match fs::read(&marker) {
-            Ok(bytes) => bytes,
+        let metadata = match fs::symlink_metadata(&marker) {
+            Ok(metadata) => metadata,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
-        if expected.len() != 8 {
+        if !marker_metadata_trusted(&metadata) {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("pending cleanup marker is malformed: {}", marker.display()),
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "pending cleanup marker is not a trusted owner-only regular file: {}",
+                    marker.display()
+                ),
             ));
+        }
+        let expected = fs::read(&marker)?;
+        if expected.len() != 8 {
+            return self.reconcile_incomplete_marker(slot, &marker);
         }
         let mut live = [0u8; 8];
         let published = match fs::File::open(self.state_path(slot)) {
@@ -321,6 +507,47 @@ impl SlotStore {
             }
         }
         match fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        Ok(true)
+    }
+
+    /// Recovers a trusted but incomplete/malformed marker without deleting any
+    /// sidecars.
+    fn reconcile_incomplete_marker(&self, slot: u8, marker: &Path) -> io::Result<bool> {
+        let state_path = self.state_path(slot);
+        let mut live = [0u8; 8];
+        match fs::File::open(&state_path) {
+            Ok(mut file) => {
+                file.read_exact(&mut live).map_err(|err| {
+                    if err.kind() == io::ErrorKind::UnexpectedEof {
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "state header unreadable for pending cleanup: {}",
+                                state_path.display()
+                            ),
+                        )
+                    } else {
+                        err
+                    }
+                })?;
+                if &live[..] == CURRENT_STATE_MAGIC && !has_legacy_backup(&state_path) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "pending cleanup marker is malformed over a current-format state without a legacy backup: {}",
+                            marker.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        match fs::remove_file(marker) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
@@ -860,6 +1087,195 @@ mod tests {
             fs::read(store.meta_path(0)).expect("meta"),
             b"name=Legacy\n"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn has_marker_temp(dir: &Path) -> bool {
+        fs::read_dir(dir).expect("read temp dir").any(|entry| {
+            entry
+                .expect("temp entry")
+                .file_name()
+                .to_string_lossy()
+                .contains(".cleanup.tmp")
+        })
+    }
+
+    #[test]
+    fn cleanup_marker_staging_installs_complete_owner_only_marker_and_removes_temp() {
+        let (dir, store) = temp_store("marker-staging");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        assert_eq!(fs::read(&marker).expect("marker"), b"UNKOST25");
+        assert!(
+            !has_marker_temp(&dir),
+            "staging temp must be removed on success"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&marker)
+                .expect("marker metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "marker must be owner-only");
+        }
+
+        // Refusing an existing marker must also clean up its staged temp.
+        let err = store
+            .write_cleanup_marker(0, b"UNKOST25")
+            .expect_err("existing marker must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&marker).expect("marker"), b"UNKOST25");
+        assert!(
+            !has_marker_temp(&dir),
+            "staging temp must be removed on refusal"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_malformed_legacy_or_absent_state_removes_only_marker() {
+        let (dir, store) = temp_store("marker-malformed-legacy");
+        fs::write(store.state_path(0), b"UNKOST24 legacy").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"")
+            .expect("zero-byte marker");
+        assert_eq!(store.read_meta(0).name, "Legacy");
+        assert!(store.info(0).has_thumb);
+        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST24 legacy"
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+
+        // Absent state with a short marker: pre-publish attempt, keep sidecars.
+        fs::write(store.thumb_path(1), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(1), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(1, b"UNK").expect("short marker");
+        assert!(store.reconcile_cleanup_marker(1).expect("reconcile"));
+        assert!(!store.has_cleanup_marker(1));
+        assert!(!store.state_path(1).exists());
+        assert_eq!(
+            fs::read(store.thumb_path(1)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(1)).expect("meta"),
+            b"name=Legacy\n"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_malformed_current_state_requires_legacy_backup() {
+        let (dir, store) = temp_store("marker-malformed-current");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNK").expect("short marker");
+
+        let err = store
+            .reconcile_cleanup_marker(0)
+            .expect_err("current-format state without backup must not be stranded");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(store.has_cleanup_marker(0));
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+
+        // With a legacy backup sibling present, discard only the incomplete
+        // marker and keep the sidecars.
+        let mut backup = store.state_path(0).into_os_string();
+        backup.push(".legacy");
+        fs::write(PathBuf::from(backup), b"UNKOST24 legacy").expect("backup");
+        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_non_regular_entry_is_not_trusted() {
+        let (dir, store) = temp_store("marker-non-regular");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        fs::create_dir(store.cleanup_marker_path(0)).expect("marker dir");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Legacy");
+        assert!(store.info(0).has_thumb);
+        let err = store
+            .reconcile_cleanup_marker(0)
+            .expect_err("non-regular marker must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(store.cleanup_marker_path(0).is_dir());
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_marker_untrusted_symlink_or_mode_is_ignored_and_untouched() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let (dir, store) = temp_store("marker-untrusted");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+
+        let victim = dir.join("victim");
+        fs::write(&victim, b"UNKOST25").expect("victim");
+        let marker = store.cleanup_marker_path(0);
+        symlink(&victim, &marker).expect("symlink marker");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Legacy");
+        assert!(store.info(0).has_thumb);
+        let err = store
+            .reconcile_cleanup_marker(0)
+            .expect_err("symlink marker must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(fs::symlink_metadata(&marker)
+            .expect("marker")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&victim).expect("victim"), b"UNKOST25");
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        fs::remove_file(&marker).expect("remove symlink");
+
+        // Group/world-readable marker mode is not owner-only and is untrusted.
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).expect("chmod marker");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Legacy");
+        assert!(store.info(0).has_thumb);
+        let err = store
+            .reconcile_cleanup_marker(0)
+            .expect_err("group-readable marker must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(marker.exists());
+        assert_eq!(fs::read(&marker).expect("marker"), b"UNKOST25");
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
         let _ = fs::remove_dir_all(dir);
     }
 }
