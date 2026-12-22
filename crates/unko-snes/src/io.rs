@@ -510,7 +510,6 @@ struct ControllerPort {
     device: PortDevice,
     gamepad: u16,
     gamepad_shift: u16,
-    gamepad_auto_shift: u16,
     latched: bool,
     multitap: MultitapState,
     mouse: MouseState,
@@ -523,7 +522,6 @@ impl ControllerPort {
             device: PortDevice::Gamepad,
             gamepad: 0,
             gamepad_shift: 0,
-            gamepad_auto_shift: 0,
             latched: false,
             multitap: MultitapState::new(),
             mouse: MouseState::new(),
@@ -533,17 +531,10 @@ impl ControllerPort {
 
     fn reset_runtime(&mut self) {
         self.gamepad_shift = 0;
-        self.gamepad_auto_shift = 0;
         self.latched = false;
         self.multitap.reset_runtime();
         self.mouse.reset_runtime();
         self.scope.reset_runtime();
-    }
-
-    fn reload_gamepad(&mut self) {
-        if self.device == PortDevice::Gamepad {
-            self.gamepad_shift = self.gamepad;
-        }
     }
 
     fn apply_latch(&mut self, combined: bool) {
@@ -552,7 +543,13 @@ impl ControllerPort {
         }
         self.latched = combined;
         match self.device {
-            PortDevice::Gamepad => {}
+            // ares `Gamepad::latch` resets the serial counter on a latch
+            // transition; load the shared shift register on the rising edge.
+            PortDevice::Gamepad => {
+                if combined {
+                    self.gamepad_shift = self.gamepad;
+                }
+            }
             PortDevice::SuperMultitap => self.multitap.latch(),
             PortDevice::Mouse => self.mouse.latch(combined),
             PortDevice::SuperScope => self.scope.latch(combined),
@@ -573,18 +570,6 @@ impl ControllerPort {
             PortDevice::Mouse => self.mouse.data(),
             PortDevice::SuperScope => self.scope.data(vdisp),
         }
-    }
-
-    fn auto_poll_gamepad(&mut self, cpu_latch: bool) -> u8 {
-        let bit = u8::from(self.gamepad_auto_shift & 0x8000 != 0);
-        if !cpu_latch {
-            self.gamepad_auto_shift <<= 1;
-        }
-        // A standard gamepad leaves the port D1/data2 line unconnected, so the
-        // console reads it low and JOY3/JOY4 ($421C-$421F) stay $0000 when no
-        // multitap is attached. Match the serial path above, which already
-        // returns 0 on data2 for a Gamepad.
-        bit
     }
 }
 
@@ -875,9 +860,6 @@ impl CpuIo {
         self.auto_joy2 = 0;
         self.auto_joy3 = 0;
         self.auto_joy4 = 0;
-        for port in &mut self.ports {
-            port.gamepad_auto_shift = port.gamepad;
-        }
         self.auto_latch = true;
         self.apply_latches();
     }
@@ -940,21 +922,14 @@ impl CpuIo {
             return;
         }
         // Bits are shifted in from counter 2 onward, one per two ticks.
+        // Auto-poll and manual $4016/$4017 reads share the controller's
+        // serial shift state, as on hardware and in ares.
         if self.auto_counter >= 2 && self.auto_counter & 1 == 0 {
             let iobit0 = self.pio & 0x40 != 0;
             let iobit1 = self.pio & 0x80 != 0;
             let vdisp = self.vdisp;
-            let cpu_latch = self.cpu_latch;
-            let data0 = if self.ports[0].device == PortDevice::Gamepad {
-                self.ports[0].auto_poll_gamepad(cpu_latch)
-            } else {
-                self.ports[0].data(iobit0, vdisp)
-            };
-            let data1 = if self.ports[1].device == PortDevice::Gamepad {
-                self.ports[1].auto_poll_gamepad(cpu_latch)
-            } else {
-                self.ports[1].data(iobit1, vdisp)
-            };
+            let data0 = self.ports[0].data(iobit0, vdisp);
+            let data1 = self.ports[1].data(iobit1, vdisp);
             self.auto_joy1 = (self.auto_joy1 << 1) | u16::from(data0 & 1);
             self.auto_joy3 = (self.auto_joy3 << 1) | u16::from((data0 >> 1) & 1);
             self.auto_joy2 = (self.auto_joy2 << 1) | u16::from(data1 & 1);
@@ -1060,13 +1035,7 @@ impl CpuIo {
     pub fn write(&mut self, address: u16, value: u8) {
         match address {
             0x4016 => {
-                let level = value & 0x01 != 0;
-                self.cpu_latch = level;
-                if level {
-                    for port in &mut self.ports {
-                        port.reload_gamepad();
-                    }
-                }
+                self.cpu_latch = value & 0x01 != 0;
                 self.apply_latches();
             }
             0x4200 => {
@@ -1146,6 +1115,29 @@ mod tests {
         }
         assert_eq!(io.auto_poll_joy1(), button::A | button::LEFT);
         assert!(!io.auto_poll_busy());
+    }
+
+    #[test]
+    fn auto_poll_and_manual_reads_share_the_gamepad_shift_register() {
+        // Auto-polling shifts the same serial counter that $4016/$4017 read,
+        // as in ares (`Gamepad::data` advances one shared `counter`). After a
+        // full 16-bit poll the port therefore idles at 1 for manual reads.
+        let mut io = CpuIo::new();
+        io.set_joypad(0, button::B | button::A);
+        finish_auto_poll(&mut io);
+        assert_eq!(io.auto_poll_joy1(), button::B | button::A);
+        assert_eq!(io.read(0x4016).unwrap() & 0x03, 0x01);
+
+        // Conversely, manual reads that leave the shift register partway
+        // through are reset by the auto-poll latch so the poll still sees all
+        // sixteen bits from the start.
+        let mut io = CpuIo::new();
+        io.set_joypad(0, button::B | button::START | button::R);
+        io.write(0x4016, 1);
+        io.write(0x4016, 0);
+        assert_eq!(io.read(0x4016).unwrap() & 1, 1, "first manual bit is B");
+        finish_auto_poll(&mut io);
+        assert_eq!(io.auto_poll_joy1(), button::B | button::START | button::R);
     }
 
     #[test]
