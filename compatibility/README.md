@@ -94,11 +94,12 @@ remaining 4,114 rows and ST018 attach-gate re-measure, the 2026-12-19
 tennis rescore, the 2026-12-19 layout-detection and DSP firmware-selection
 re-measure, the 2026-12-19 raw-audio alignment tie-break/tail-probe
 re-measure, the 2026-12-21 WAI-cadence + DSP echo `_readonly` full
-re-measure, the 2026-12-21 controller shared-shift full re-measure, and the
-2026-12-22 0x69 deferred direct-direct compare I/O full rescan4:
-current ledger 4,299 scored, **4,252 exact video**, **4,211 audio
-exact over scored rows (4,213 over all rows)**, **4,170 both exact**, **47
-video rows below 100 (46 unique contents)**, **88 audio rows below 100 (87
+re-measure, the 2026-12-21 controller shared-shift full re-measure, the
+2026-12-22 0x69 deferred direct-direct compare I/O full rescan4, and the
+2026-12-22 remaining inline SPC700 I/O deference (`7155eb95`) full rescan5:
+current ledger 4,299 scored, **4,254 exact video**, **4,222 audio
+exact over scored rows (4,224 over all rows)**, **4,183 both exact**, **45
+video rows below 100 (44 unique contents)**, **77 audio rows below 100 (76
 unique contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -183,10 +184,10 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, **4,252 exact video (98.9%)**,
-**4,213 audio exact over all rows (4,211 scored; 97.9%)**, **4,170 both exact
-(97.0%)**, **47 video rows below 100 (46 unique contents)**, **88 audio rows
-below 100 (87 unique contents)**, 18 unscored, 0 errors and 0
+Current ledger state: 4,317 rows, 4,299 scored, **4,254 exact video (99.0%)**,
+**4,224 audio exact over all rows (4,222 scored; 97.8%)**, **4,183 both exact
+(97.3%)**, **45 video rows below 100 (44 unique contents)**, **77 audio rows
+below 100 (76 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -208,8 +209,22 @@ Super Shadow of the Beast (USA) (Proto), Wario's Woods (Europe)), HyperZone
 (Europe) 98.7248 -> 99.493, The Pagemaster (USA) 70.3226 -> 89.2848 and Star
 Trek - Deep Space Nine - Crossroads of Time (USA) (Beta 1) 79.0944 -> 98.9066
 improved without reaching 100, video was unchanged, and no row regressed;
-4 stale pass-B method changes were skipped. The 4,250 exact-audio target is
-now 37 rows short. The complete triage of the original 69
+4 stale pass-B method changes were skipped. The 2026-12-22 full rescan5 after
+deferring the remaining inline SPC700 I/O reads to access clocks (`7155eb95`)
+re-measured all 4,317 rows: 11 audio rows gained 100 (Big Sky Trooper
+(Europe), Fun 'n Games (Europe), Head-On Soccer (USA), Kouryuu Densetsu
+Villgust - Kieta Shoujo (Japan) and (Japan) (Rev 1), Kunio no Oden (Japan)
+and (Japan) (Beta), Lion King, The (Japan) and (World) (Ja) (Disney Classic
+Games), Noughts & Crosses (USA) (Possible Proto) (Nintendo Gateway System),
+Super Family Gelaende (Japan) (NP)), 2 video rows gained 100 (Super Formation
+Soccer 94 - World Cup Edition (Japan) and Super Formation Soccer 94 - World
+Cup Final Data (Japan)), Air Cavalry (Europe) 97.5733 -> 99.2194 and Isozuri
+- Ritou Hen (Japan) 78.3638 -> 82.2353 improved without reaching 100, Doom
+(USA) 92.5264 -> 92.5262 was a 1-sample non-exact change, 4 stale pass-B
+method rows were skipped, and serial reverify confirmed Hercules (USA)
+(Pirate) and Wizardry VI remained 100 audio, the two video gains, and the 11
+enhancement-chip rows were kept. The 4,250 exact-audio target is now 26 rows
+short. The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the

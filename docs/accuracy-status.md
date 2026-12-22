@@ -681,6 +681,28 @@ Little Medusa (USA) (Aftermarket) (Unl), Little Medusa (USA) (Demo)
 4 stale pass-B method changes were skipped. The 4,250 exact-audio target
 remains 37 rows short.
 
+**2026-12-22 (remaining inline SPC700 I/O deference full rescan5).** After
+deferring the remaining inline SPC700 I/O reads to access clocks (`7155eb95`),
+the full corrected rescan5 was merged into the ledger: 4,317 rows, 4,299
+scored, **4,254 exact video (99.0%)**, **4,224 exact audio over all rows
+(4,222 scored; 97.8%)**, **4,183 both exact (97.3%)**, **45 video rows below
+100 (44 unique contents)**, **77 audio rows below 100 (76 unique contents)**,
+18 unscored, 0 errors. Audio gained 100 on 11 rows (Big Sky Trooper (Europe),
+Fun 'n Games (Europe), Head-On Soccer (USA), Kouryuu Densetsu Villgust -
+Kieta Shoujo (Japan) and (Japan) (Rev 1), Kunio no Oden (Japan) and (Japan)
+(Beta), Lion King, The (Japan) and (World) (Ja) (Disney Classic Games),
+Noughts & Crosses (USA) (Possible Proto) (Nintendo Gateway System), Super
+Family Gelaende (Japan) (NP)) and video gained 100 on 2 rows (Super Formation
+Soccer 94 - World Cup Edition (Japan) and Super Formation Soccer 94 - World
+Cup Final Data (Japan)); Air Cavalry (Europe) improved 97.5733 -> 99.2194
+and Isozuri - Ritou Hen (Japan) 78.3638 -> 82.2353 without reaching 100, and
+Doom (USA) moved 92.5264 -> 92.5262 (1 sample, non-exact). Four stale pass-B
+method rows (Hayazashi Nidan Morita Shougi (Japan), Mega Man X2 (USA), Mega
+Man X3 (USA), Power Rangers Zeo - Battle Racers (USA)) were skipped; serial
+reverify confirmed Hercules (USA) (Pirate) and Wizardry VI remained 100 audio
+and the two video gains, and the 11 enhancement-chip rows were kept. The
+4,250 exact-audio target remains 26 rows short.
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:
