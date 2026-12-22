@@ -302,8 +302,11 @@ lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (a
 bounded hash of the state basename, so long ROM stems stay under the
 filesystem filename limit; the lock file name may persist, but process exit
 releases the lock so a stale file is harmless), and normal slot
-saves/renames/deletes/clears take the same lock when it can be created so
-recovery cannot overwrite a concurrent successor. If the lock path exists but
+saves/renames/deletes/clears/prunes take the same lock when it can be created
+so recovery cannot overwrite a concurrent successor. Pruning takes the
+per-slot writer locks for every slot in fixed slot order and holds them across
+orphan removal; on contention or any lock error it reports the message and
+prunes nothing. If the lock path exists but
 cannot be opened read-write (for example because it is read-only), it is
 opened read-only and still locked exclusively when free; if another owner
 holds it, contention is reported. If the lock path cannot be opened or
@@ -332,10 +335,10 @@ descriptor with no exposure window, and the source file contents are synced
 through the shared inode (read+write, falling back to read-only, refusing the
 backup and removing the new link if neither can be synced) before the link is
 accepted; if a hard link is unavailable the fallback
-copies into a new file that starts `0o600` on Unix and takes the source mode
-bits only when its group matches the source's group (a different group or
-inherited ACL stays owner-only, and ACLs are not copied); non-Unix platforms
-apply the source permissions after creation. File contents are synced on all platforms; the slot
+copies into a new file that is created and left owner-only (`0o600`) on Unix
+(source mode bits and ACLs are not copied; the hard-link path preserves them);
+non-Unix platforms apply the source permissions after creation. File contents
+are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
 directory-entry durability after power loss. Before sidecar removal it
@@ -371,20 +374,26 @@ BIOS. FDS writes and legacy-eviction verification share a per-disk OS-owned
 advisory lock file named `.unko-<hash>.fds.lock` in the disk's directory (a
 bounded hash of the disk basename; the lock file may persist and the OS
 releases the lock on close). `flush_persistent` uses that lock opportunistically
-and writes the `.fds` image durably (create+truncate, write, fsync file, fsync
-parent directory): if the lock path cannot be created, opened, or locked for a
-non-contention reason (for example a read-only directory or a non-file lock
-path) it falls back to a direct durable write, while active contention with
-another session is retried briefly and then reported as an error; write or
-sync failures are also reported. Exit legacy eviction requires the same lock,
-acquires it before verifying the disk, and holds it through temp creation,
-backup, promotion and the final directory sync, refusing without changing
-legacy state, backups or temp files on lock contention or error. Under the lock it syncs the actual on-disk
-`.fds` file contents (read+write, falling back to read-only, refusing if
-neither can be synced), fsyncs its parent directory when supported, then reads
-the image and compares it against the session-start fingerprint; it refuses
-when the disk changed, is damaged/missing or cannot be synced/read, keeping
-the legacy slot alive because the new checkpoint would not load against the
-flushed disk. Older input movies that embed legacy NES
+and writes the `.fds` image durably (create+truncate, write, fsync file, and
+best-effort fsync parent directory): if the lock path is absent and cannot be
+created (for example a read-only directory) or is an existing non-file path
+(such as a directory), it falls back to a direct durable write; an existing
+regular lock file that is inaccessible or cannot be locked is reported as an
+error rather than bypassed, matching the slot writer, and active contention
+with another session is retried briefly and then reported as an error. File
+write and file sync errors are always reported; the ordinary flush's
+parent-directory sync is attempted best-effort so a save directory that
+allows updating an existing image but cannot be opened for reading does not
+block the flush. Exit legacy eviction requires the same lock, acquires it
+before verifying the disk, and holds it through temp creation, backup,
+promotion and the final directory sync, refusing without changing legacy
+state, backups or temp files on lock contention or error. Under the lock it
+syncs the actual on-disk `.fds` file contents (read+write, falling back to
+read-only, refusing if neither can be synced), fsyncs its parent directory
+when supported (refusing on failure), then reads the image and compares it
+against the session-start fingerprint; it refuses when the disk changed, is
+damaged/missing or cannot be synced/read, keeping the legacy slot alive
+because the new checkpoint would not load against the flushed disk. Older
+input movies that embed legacy NES
 start states are also not playable in the new build, and GGRS sessions need
 both peers on matching builds.

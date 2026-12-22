@@ -494,25 +494,54 @@ struct RecoveryLock {
     _file: fs::File,
 }
 
-/// A writer-lock acquisition failure, marked retryable only for contention.
+/// Why a writer-lock acquisition failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterLockFailure {
+    /// Another owner holds the lock; retryable until the timeout.
+    Contention,
+    /// An existing regular lock file could not be opened or locked.
+    InaccessibleExistingFile,
+    /// The lock path is absent and could not be created.
+    Unavailable,
+    /// The lock path exists but is not a regular file.
+    NonRegularPath,
+    /// Any other filesystem or metadata error.
+    Other,
+}
+
+/// A writer-lock acquisition failure with its classification and message.
 struct WriterLockError {
-    retryable: bool,
+    kind: WriterLockFailure,
     message: String,
 }
 
 impl WriterLockError {
+    fn new(kind: WriterLockFailure, message: String) -> Self {
+        Self { kind, message }
+    }
+
     fn contention(message: String) -> Self {
-        Self {
-            retryable: true,
-            message,
-        }
+        Self::new(WriterLockFailure::Contention, message)
+    }
+
+    fn inaccessible(message: String) -> Self {
+        Self::new(WriterLockFailure::InaccessibleExistingFile, message)
+    }
+
+    fn unavailable(message: String) -> Self {
+        Self::new(WriterLockFailure::Unavailable, message)
+    }
+
+    fn non_regular(message: String) -> Self {
+        Self::new(WriterLockFailure::NonRegularPath, message)
     }
 
     fn other(message: String) -> Self {
-        Self {
-            retryable: false,
-            message,
-        }
+        Self::new(WriterLockFailure::Other, message)
+    }
+
+    fn retryable(&self) -> bool {
+        self.kind == WriterLockFailure::Contention
     }
 }
 
@@ -573,7 +602,7 @@ impl RecoveryLock {
         loop {
             match Self::acquire_writer_once_at(lock_path, naming) {
                 Ok(lock) => return Ok(lock),
-                Err(err) if err.retryable && Instant::now() < deadline => {
+                Err(err) if err.retryable() && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => return Err(err.message),
@@ -598,7 +627,7 @@ impl RecoveryLock {
         loop {
             match Self::strict_lock_at(lock_path, naming) {
                 Ok(lock) => return Ok(lock),
-                Err(err) if err.retryable && Instant::now() < deadline => {
+                Err(err) if err.retryable() && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => return Err(err.message),
@@ -629,14 +658,28 @@ impl RecoveryLock {
         loop {
             match Self::strict_lock_at(&lock_path, FDS_DISK_LOCK_NAMING) {
                 Ok(lock) => return Ok(Some(lock)),
-                Err(err) if err.retryable => {
+                Err(err) if err.retryable() => {
                     if Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     }
                     return Err(err.message);
                 }
-                Err(_err) => return Ok(None),
+                Err(err) => {
+                    return match err.kind {
+                        // An existing regular lock file that cannot be opened
+                        // or locked is refused rather than bypassed, matching
+                        // the slot writer. A lock path that cannot exist
+                        // (uncreatable directory) or is a non-file path
+                        // (directory) falls back to an unlocked durable write.
+                        WriterLockFailure::Unavailable | WriterLockFailure::NonRegularPath => {
+                            Ok(None)
+                        }
+                        WriterLockFailure::Contention
+                        | WriterLockFailure::InaccessibleExistingFile
+                        | WriterLockFailure::Other => Err(err.message),
+                    };
+                }
             }
         }
     }
@@ -650,7 +693,7 @@ impl RecoveryLock {
         err: &std::io::Error,
         naming: LockNaming,
     ) -> WriterLockError {
-        WriterLockError::other(format!(
+        WriterLockError::inaccessible(format!(
             "{} exists but is inaccessible (lock {}): {err}",
             naming.prefix,
             path.display()
@@ -799,23 +842,30 @@ impl RecoveryLock {
                         }
                     };
                     if !exists {
-                        return Err(WriterLockError::other(format!(
+                        return Err(WriterLockError::unavailable(format!(
                             "{}: {rw_err}",
                             naming.prefix
                         )));
                     }
-                    let file = fs::OpenOptions::new()
-                        .read(true)
-                        .open(path)
-                        .map_err(|err| {
-                            WriterLockError::other(format!(
+                    let file = match fs::OpenOptions::new().read(true).open(path) {
+                        Ok(file) => file,
+                        Err(err) => {
+                            let non_regular =
+                                matches!(fs::metadata(path), Ok(meta) if !meta.is_file());
+                            let message = format!(
                                 "{} exists but is inaccessible (lock {}): {err}",
                                 naming.prefix,
                                 path.display()
-                            ))
-                        })?;
+                            );
+                            return Err(if non_regular {
+                                WriterLockError::non_regular(message)
+                            } else {
+                                WriterLockError::inaccessible(message)
+                            });
+                        }
+                    };
                     if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
-                        return Err(WriterLockError::other(format!(
+                        return Err(WriterLockError::non_regular(format!(
                             "{} exists but is inaccessible (lock {}): {rw_err}",
                             naming.prefix,
                             path.display()
@@ -828,7 +878,10 @@ impl RecoveryLock {
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     return Err(Self::contention_error(path, naming));
                 }
-                return Err(WriterLockError::other(format!("{}: {err}", naming.prefix)));
+                return Err(WriterLockError::inaccessible(format!(
+                    "{}: {err}",
+                    naming.prefix
+                )));
             }
             Ok(Self { _file: file })
         }
@@ -861,7 +914,10 @@ impl RecoveryLock {
                         }
                     };
                     if !exists {
-                        return Err(WriterLockError::other(format!("{}: {err}", naming.prefix)));
+                        return Err(WriterLockError::unavailable(format!(
+                            "{}: {err}",
+                            naming.prefix
+                        )));
                     }
                     match fs::OpenOptions::new().read(true).share_mode(0).open(path) {
                         Ok(file) => file,
@@ -869,11 +925,18 @@ impl RecoveryLock {
                             return Err(Self::contention_error(path, naming));
                         }
                         Err(ro_err) => {
-                            return Err(WriterLockError::other(format!(
+                            let non_regular =
+                                matches!(fs::metadata(path), Ok(meta) if !meta.is_file());
+                            let message = format!(
                                 "{} exists but is inaccessible (lock {}): {ro_err}",
                                 naming.prefix,
                                 path.display()
-                            )))
+                            );
+                            return Err(if non_regular {
+                                WriterLockError::non_regular(message)
+                            } else {
+                                WriterLockError::inaccessible(message)
+                            });
                         }
                     }
                 }
@@ -882,13 +945,45 @@ impl RecoveryLock {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let file = fs::OpenOptions::new()
+            let file = match fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .open(path)
-                .map_err(|err| WriterLockError::other(format!("{}: {err}", naming.prefix)))?;
+            {
+                Ok(file) => file,
+                Err(err) => {
+                    let exists = match fs::symlink_metadata(path) {
+                        Ok(_) => true,
+                        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(meta_err) => {
+                            return Err(WriterLockError::other(format!(
+                                "{} check (lock {}): {meta_err}",
+                                naming.prefix,
+                                path.display()
+                            )))
+                        }
+                    };
+                    if !exists {
+                        return Err(WriterLockError::unavailable(format!(
+                            "{}: {err}",
+                            naming.prefix
+                        )));
+                    }
+                    let non_regular = matches!(fs::metadata(path), Ok(meta) if !meta.is_file());
+                    let message = format!(
+                        "{} exists but is inaccessible (lock {}): {err}",
+                        naming.prefix,
+                        path.display()
+                    );
+                    return Err(if non_regular {
+                        WriterLockError::non_regular(message)
+                    } else {
+                        WriterLockError::inaccessible(message)
+                    });
+                }
+            };
             Ok(Self { _file: file })
         }
     }
@@ -1046,12 +1141,16 @@ fn sync_and_read_fds_disk(disk_path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// Writes the FDS disk image while holding the per-disk advisory lock when
-/// it can be acquired, then syncs the file and its parent directory so a later
-/// verification or power loss sees a durable image.
+/// it can be acquired, then syncs the file and attempts to sync its parent
+/// directory so a later verification or power loss sees a durable image.
 ///
 /// The lock is best-effort for ordinary flushes: an unavailable lock path (for
-/// example an unwritable directory) falls back to a direct durable write,
-/// while active contention with another session is still reported as an error.
+/// example an unwritable directory) or a non-file lock path falls back to a
+/// direct durable write, while active contention and an inaccessible existing
+/// regular lock file are reported as errors. File write and file sync errors
+/// are always reported; the parent-directory sync is attempted best-effort so
+/// a save directory that allows updating an existing image but cannot be
+/// opened for reading does not block the flush.
 fn write_fds_disk_locked(disk_path: &Path, image: &[u8]) -> Result<(), String> {
     let _lock = RecoveryLock::acquire_fds_disk_optional(disk_path)?;
     let mut file = fs::OpenOptions::new()
@@ -1062,7 +1161,7 @@ fn write_fds_disk_locked(disk_path: &Path, image: &[u8]) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     file.write_all(image).map_err(|err| err.to_string())?;
     file.sync_all().map_err(|err| err.to_string())?;
-    sync_parent_dir(disk_path).map_err(|err| err.to_string())?;
+    let _ = sync_parent_dir(disk_path);
     Ok(())
 }
 
@@ -1094,11 +1193,12 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
 
 /// Fallback copy used when an exclusive hard link cannot be made.
 ///
-/// On Unix the backup is opened owner-only (`0o600`) and only takes the source
-/// mode bits when its group matches the source's group; a different group or
-/// inherited ACL stays owner-only. ACLs are not copied by the fallback.
+/// On Unix the backup is created owner-only (`0o600`) and stays owner-only:
+/// source mode bits and ACLs are not copied (the hard-link path preserves
+/// them). Non-Unix platforms apply the source permissions after creation.
 fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
+    #[cfg(not(unix))]
     let source_metadata = source_file.metadata().map_err(BackupCopyError::Io)?;
     let mut backup_options = fs::OpenOptions::new();
     backup_options.write(true).create_new(true);
@@ -1119,24 +1219,8 @@ fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCo
         let _ = fs::remove_file(backup);
         return Err(BackupCopyError::Io(err));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let same_group = backup_file
-            .metadata()
-            .map(|meta| meta.gid() == source_metadata.gid())
-            .unwrap_or(false);
-        if same_group {
-            if let Err(err) = backup_file.set_permissions(source_metadata.permissions()) {
-                drop(backup_file);
-                let _ = fs::remove_file(backup);
-                return Err(BackupCopyError::Io(err));
-            }
-        }
-    }
     #[cfg(not(unix))]
     {
-        let _ = &source_metadata;
         if let Err(err) = backup_file.set_permissions(source_metadata.permissions()) {
             drop(backup_file);
             let _ = fs::remove_file(backup);
@@ -3609,7 +3693,19 @@ impl Player {
 
     /// Removes sidecars whose state file is missing.
     pub fn prune_slots(&mut self) {
-        match self.slots().prune_orphans() {
+        let store = self.slots();
+        let mut _locks: Vec<RecoveryLock> = Vec::with_capacity(usize::from(SLOT_COUNT));
+        for slot in 0..SLOT_COUNT {
+            match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+                Ok(Some(lock)) => _locks.push(lock),
+                Ok(None) => {}
+                Err(err) => {
+                    self.message = err;
+                    return;
+                }
+            }
+        }
+        match store.prune_orphans() {
             Ok(0) => self.message = "No orphaned save-state files".into(),
             Ok(pruned) => self.message = format!("Removed {pruned} orphaned save-state file(s)"),
             Err(err) => self.message = format!("slot prune: {err}"),
@@ -4654,6 +4750,80 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn flush_persistent_writes_existing_fds_disk_without_parent_dir_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = fds_debug_player("flush-fds-no-dir-read");
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        let save_dir = disk_path
+            .parent()
+            .expect("disk must have a parent directory")
+            .to_path_buf();
+        player.flush_persistent().expect("create FDS disk");
+        let expected = player.core.disk_image();
+        let stale = vec![0xAA; expected.len()];
+        assert_ne!(stale, expected, "stale image must differ from core image");
+        fs::write(&disk_path, &stale).expect("stale disk image");
+        fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o300)).expect("chmod save dir");
+        if fs::File::open(&save_dir).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still open the directory.
+            let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let result = player.flush_persistent();
+        let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o700));
+        result.expect("ordinary flush must succeed without parent dir read");
+        assert_eq!(fs::read(&disk_path).expect("on-disk FDS disk"), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_persistent_refuses_inaccessible_existing_fds_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = fds_debug_player("flush-fds-lock-inaccessible");
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        player.flush_persistent().expect("create FDS disk");
+        let disk_before = fs::read(&disk_path).expect("on-disk FDS disk");
+        let lock_path = fds_disk_lock_path(&disk_path);
+        fs::write(&lock_path, b"").expect("precreate lock file");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).expect("chmod lock");
+        if fs::File::open(&lock_path).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still open the lock file.
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let err = player
+            .flush_persistent()
+            .expect_err("inaccessible existing lock file must fail the flush");
+        assert!(err.contains("FDS disk write"), "err: {err}");
+        assert!(err.contains("inaccessible"), "err: {err}");
+        assert_eq!(
+            fs::read(&disk_path).expect("disk unchanged after refused flush"),
+            disk_before
+        );
+
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
+            .expect("restore lock mode");
+        player
+            .flush_persistent()
+            .expect("flush must succeed once the lock is readable again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn exit_checkpoint_refuses_when_fds_disk_lock_is_unavailable() {
         let (dir, mut player) = fds_debug_player("exit-evict-fds-lock-unavailable");
         let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
@@ -4733,12 +4903,26 @@ mod tests {
         let (dir, mut player) = debug_player("exit-evict-current");
         assert!(player.save_state(0), "create current-format slot");
         let store = player.slots();
+        for slot in 1..SLOT_COUNT {
+            fs::write(
+                store.state_path(slot),
+                format!("occupied slot {slot}").into_bytes(),
+            )
+            .expect("fill slot");
+        }
         let before = (
             fs::read(store.state_path(0)).expect("state"),
             fs::read(store.thumb_path(0)).expect("thumb"),
             fs::read(store.meta_path(0)).expect("meta"),
         );
         assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player
+                .message
+                .contains("already holds the current state format"),
+            "message: {}",
+            player.message
+        );
         assert_eq!(fs::read(store.state_path(0)).expect("state"), before.0);
         assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), before.1);
         assert_eq!(fs::read(store.meta_path(0)).expect("meta"), before.2);
@@ -4749,7 +4933,22 @@ mod tests {
         let (dir, mut player) = debug_player("exit-evict-unreadable");
         fs::write(player.state_path(0), b"foreign state").expect("foreign state");
         fs::write(player.slots().thumb_path(0), b"keep thumb").expect("thumb");
+        let store = player.slots();
+        for slot in 1..SLOT_COUNT {
+            fs::write(
+                store.state_path(slot),
+                format!("occupied slot {slot}").into_bytes(),
+            )
+            .expect("fill slot");
+        }
         assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player
+                .message
+                .contains("does not hold a readable legacy state"),
+            "message: {}",
+            player.message
+        );
         assert_eq!(
             fs::read(player.state_path(0)).expect("foreign state"),
             b"foreign state"
@@ -4847,7 +5046,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn backup_fallback_copy_preserves_mode_and_fails_cleanly_on_unreadable_source() {
+    fn backup_fallback_copy_is_owner_only_and_fails_cleanly_on_unreadable_source() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!("unko-backup-fallback-{}", std::process::id()));
@@ -4864,7 +5063,10 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o640, "same-group fallback preserves source mode");
+        assert_eq!(
+            mode, 0o600,
+            "Unix fallback copy stays owner-only and must not copy source mode"
+        );
 
         let unreadable = dir.join("unreadable.state");
         fs::write(&unreadable, b"unreadable").expect("write unreadable");
@@ -5085,6 +5287,39 @@ mod tests {
             "named save must also refuse"
         );
         assert_eq!(fs::read(&state_path).expect("state"), saved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_slots_respects_slot_writer_lock_and_refuses_on_contention() {
+        let (dir, mut player) = debug_player("prune-locked-slot");
+        let store = player.slots();
+        let orphan = store.thumb_path(3);
+        fs::write(&orphan, b"orphan thumb").expect("orphan sidecar");
+        let held = RecoveryLock::acquire(&store.state_path(3)).expect("hold slot lock");
+
+        player.prune_slots();
+        assert!(
+            orphan.exists(),
+            "prune must not remove a sidecar while its slot lock is held"
+        );
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+
+        drop(held);
+        player.prune_slots();
+        assert!(
+            !orphan.exists(),
+            "prune must remove the orphan after release"
+        );
+        assert!(
+            player.message.contains("Removed 1"),
+            "message: {}",
+            player.message
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -777,10 +777,16 @@ pub trait Mapper: fmt::Debug + MapperState {
     fn prg_write(&mut self, address: u16, value: u8);
     /// Writes a PRG address and reports whether the board accepted the write.
     ///
-    /// Defaults to the plain [`Mapper::prg_write`] path and returns true so
-    /// existing boards keep their CPU-bus behaviour; boards that silently
+    /// The default only accepts writes when the board has writable storage at
+    /// `$6000-$7FFF` (non-empty [`Mapper::prg_ram`] or a present
+    /// [`Mapper::work_ram`]); when it does not, the write is reported rejected
+    /// without calling [`Mapper::prg_write`], so ROM- or register-only boards
+    /// have no side effects and no false acceptance. Boards that silently
     /// discard some writes override this for the debugger's acceptance result.
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if self.prg_ram().is_empty() && self.work_ram() == WorkRam::None {
+            return false;
+        }
         self.prg_write(address, value);
         true
     }

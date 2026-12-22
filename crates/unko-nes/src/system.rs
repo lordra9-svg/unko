@@ -5565,6 +5565,31 @@ mod tests {
 
     #[cfg(feature = "debug")]
     #[test]
+    fn debug_poke_cpu_rejects_6000_on_generic_board_without_prg_ram() {
+        let rom = crate::cart::tests::synth_banked(0, 32, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 0);
+        assert!(system.cart.prg_ram().is_empty());
+        assert_eq!(system.cart.work_ram(), WorkRam::None);
+        let before_6000 = system.debug_peek(DebugSpace::Cpu, 0x6000);
+        let before_7000 = system.debug_peek(DebugSpace::Cpu, 0x7000);
+
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A),
+            "NROM without PRG-RAM must report the debug write rejected"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), before_6000);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), before_7000);
+
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x7000, 0xA5),
+            "NROM without PRG-RAM must reject writes in the rest of the window"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), before_7000);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
     fn debug_poke_cpu_6000_syncs_chr_ram_write_protect_to_the_ppu() {
         let mut system = coolboy_submapper8_system();
         assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0xA5));
