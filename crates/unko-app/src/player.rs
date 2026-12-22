@@ -170,14 +170,38 @@ fn remove_created_file_if_same(file: &fs::File, path: &Path) {
 }
 
 /// Appends a dotted suffix group: `.<tag>`, then `.<tag>.1`, and so on.
+///
+/// When the resulting basename would exceed the 255-byte component limit, the
+/// basename is replaced with a bounded FNV-1a hash of the full candidate name
+/// (including the suffix group) in the same directory, keeping the suffix
+/// markers visible and distinct per source, tag and index.
 fn suffixed_path(path: &Path, tag: &str, index: usize) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    if index == 0 {
-        name.push(format!(".{tag}"));
+    let suffix = if index == 0 {
+        format!(".{tag}")
     } else {
-        name.push(format!(".{tag}.{index}"));
+        format!(".{tag}.{index}")
+    };
+    let mut name = path.as_os_str().to_os_string();
+    name.push(&suffix);
+    let candidate = PathBuf::from(name);
+    let candidate_name = candidate
+        .file_name()
+        .unwrap_or_else(|| candidate.as_os_str());
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        candidate_name.as_bytes()
+    };
+    #[cfg(not(unix))]
+    let lossy = candidate_name.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+    if bytes.len() <= 255 {
+        return candidate;
     }
-    PathBuf::from(name)
+    let hash = rom_fingerprint(bytes);
+    let parent = candidate.parent().unwrap_or_else(|| Path::new(""));
+    parent.join(format!(".unko-{hash:016x}{suffix}"))
 }
 
 /// Backup path for a legacy active-slot file under suffix attempt `index`.
@@ -767,20 +791,46 @@ fn flock_exclusive_nb(file: &fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Applies the legacy state's permissions to the staged temp checkpoint.
+#[cfg(unix)]
+fn fchown_group(file: &fs::File, gid: u32) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn fchown(fd: i32, owner: u32, group: u32) -> i32;
+    }
+    // SAFETY: fd is a live file descriptor owned by the caller for the
+    // duration of this call; u32::MAX leaves the owner unchanged.
+    #[allow(unsafe_code)]
+    let rc = unsafe { fchown(file.as_raw_fd(), u32::MAX, gid) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Applies the legacy state's group and permissions to the staged temp
+/// checkpoint.
 ///
-/// On Unix the temp file starts at 0o600 and only takes the source mode when
-/// it shares the source file's group; otherwise it stays owner-only so a
-/// different group or inherited ACL is never widened.
+/// On Unix the temp file starts at 0o600, adopts the source file's group when
+/// it differs (so collaborator group access is preserved), and then takes the
+/// source mode. If the group cannot be adopted the error propagates so the
+/// temp file is removed and recovery refuses rather than silently narrowing
+/// access.
 fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if file.metadata()?.gid() == source.gid {
-            file.set_permissions(source.permissions.clone())
-        } else {
-            Ok(())
+        if file.metadata()?.gid() != source.gid {
+            fchown_group(file, source.gid).map_err(|err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "preserving legacy state group {} and permissions: {err}",
+                        source.gid
+                    ),
+                )
+            })?;
         }
+        file.set_permissions(source.permissions.clone())
     }
     #[cfg(not(unix))]
     {
@@ -790,9 +840,9 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 
 /// Writes the replacement checkpoint into a uniquely created temp file.
 ///
-/// On Unix the temp file is created owner-only (0o600) and then given the
-/// verified legacy state's permissions when the group matches, before the
-/// contents are flushed and synced.
+/// On Unix the temp file is created owner-only (0o600), then adopts the
+/// verified legacy state's group and permissions (refusing if the group cannot
+/// be preserved) before the contents are flushed and synced.
 fn create_exit_temp_state(
     state_path: &Path,
     state: &[u8],
@@ -1295,6 +1345,10 @@ pub struct Player {
     run_ahead: u32,
     /// Persisted FDS disk path, when this machine is a disk system.
     fds_disk: Option<PathBuf>,
+    /// Fingerprint of the FDS disk image loaded at session start, so exit
+    /// legacy eviction can refuse a checkpoint that would not load against a
+    /// changed flushed disk.
+    fds_initial_disk_fingerprint: Option<u64>,
     sample_rate: f32,
     gamepad: [InputState; 4],
     keyboard_ports: [bool; 4],
@@ -1520,7 +1574,7 @@ impl Player {
             region: properties.region.unwrap_or(settings.region),
             sample_rate: settings.sample_rate,
         };
-        let fds_disk = if entry.is_fds() {
+        let (fds_disk, fds_initial_disk_fingerprint) = if entry.is_fds() {
             let bios_path = &settings.fds_bios;
             let bios = fs::read(bios_path).map_err(|err| {
                 format!(
@@ -1534,12 +1588,13 @@ impl Player {
             } else {
                 rom.clone()
             };
+            let fingerprint = rom_fingerprint(&disk);
             core.load_fds(&disk, &bios, &options)
                 .map_err(|err| err.to_string())?;
-            Some(disk_path)
+            (Some(disk_path), Some(fingerprint))
         } else {
             core.load(&rom, &options).map_err(|err| err.to_string())?;
-            None
+            (None, None)
         };
         core.set_fds_speed(settings.fds_speed);
         core.set_fds_auto_side_swap(settings.fds_auto_side);
@@ -1631,6 +1686,7 @@ impl Player {
             movie_playback: None,
             run_ahead: settings.run_ahead,
             fds_disk,
+            fds_initial_disk_fingerprint,
             netplay: None,
             ggrs: None,
         };
@@ -3130,6 +3186,16 @@ impl Player {
             self.message = format!("slot {} already holds the current state format", self.slot);
             return false;
         }
+        if self.fds_disk.is_some() {
+            let current = rom_fingerprint(&self.core.disk_image());
+            if self.fds_initial_disk_fingerprint != Some(current) {
+                self.message = format!(
+                    "slot {} legacy state kept: FDS disk image changed since session start; the new checkpoint would not load against the flushed disk",
+                    self.slot
+                );
+                return false;
+            }
+        }
         let temp_path = match create_exit_temp_state(&state_path, &state, &original_identity) {
             Ok(path) => path,
             Err(err) => {
@@ -3722,6 +3788,26 @@ mod tests {
         (dir, player)
     }
 
+    fn fds_debug_player(name: &str) -> (PathBuf, Player) {
+        let dir = std::env::temp_dir().join(format!("unko-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let disk = dir.join("game.fds");
+        std::fs::write(&disk, vec![0u8; 65_500]).expect("disk");
+        let bios = dir.join("disksys.rom");
+        std::fs::write(&bios, vec![0u8; 8192]).expect("bios");
+        let entries = unko_rom::probe_path(&disk).expect("probe");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            fds_bios: bios,
+            ..Settings::default()
+        };
+        let player = Player::start_with(&entries[0], &settings, GameProperties::default())
+            .expect("FDS starts");
+        std::fs::create_dir_all(&player.save_dir).expect("save dir");
+        (dir, player)
+    }
+
     fn legacy_state() -> Vec<u8> {
         let mut state = b"UNKOST24".to_vec();
         state.extend_from_slice(b"legacy payload");
@@ -4059,6 +4145,50 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn exit_checkpoint_refuses_when_fds_disk_image_changed() {
+        let (dir, mut player) = fds_debug_player("exit-evict-fds-changed");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        assert!(
+            player.fds_initial_disk_fingerprint.is_some(),
+            "FDS player must record the session-start disk fingerprint"
+        );
+
+        player.fds_initial_disk_fingerprint = Some(0);
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("FDS disk image changed"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+
+        let current = rom_fingerprint(&player.core.disk_image());
+        player.fds_initial_disk_fingerprint = Some(current);
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "matching disk fingerprint must still evict: {}",
+            player.message
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("published checkpoint")
+            .starts_with(b"UNKOST25"));
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.state_path(0), 0)).expect("state backup"),
+            legacy
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4545,6 +4675,66 @@ mod tests {
             .expect("state")
             .starts_with(b"UNKOST25"));
         let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_backup_and_temp_paths_are_bounded_for_long_state_basenames() {
+        let dir = std::env::temp_dir().join(format!("unko-suffix-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join(format!("{}.state", "a".repeat(240)));
+        assert!(
+            state_path
+                .file_name()
+                .expect("state file name")
+                .to_string_lossy()
+                .len()
+                < 255
+        );
+
+        let long_candidates = [
+            legacy_backup_path(&state_path, 0),
+            legacy_backup_path(&state_path, 10),
+            exit_temp_path(&state_path, 0),
+            exit_temp_path(&state_path, 10),
+        ];
+        for (path, marker) in [
+            (&long_candidates[0], ".legacy"),
+            (&long_candidates[1], ".legacy.10"),
+            (&long_candidates[2], ".tmp"),
+            (&long_candidates[3], ".tmp.10"),
+        ] {
+            assert_eq!(path.parent(), state_path.parent());
+            let name = path
+                .file_name()
+                .expect("candidate file name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(name.len() <= 255, "basename too long: {name}");
+            assert!(name.ends_with(marker), "missing {marker} in {name}");
+        }
+        for i in 0..long_candidates.len() {
+            for j in (i + 1)..long_candidates.len() {
+                assert_ne!(
+                    long_candidates[i], long_candidates[j],
+                    "suffix candidates must stay distinct"
+                );
+            }
+        }
+        let other = dir.join(format!("{}.state", "b".repeat(240)));
+        assert_ne!(
+            legacy_backup_path(&state_path, 10),
+            legacy_backup_path(&other, 10),
+            "different source basenames must hash differently"
+        );
+        // The bounded/hashed names round-trip through ordinary filesystem use.
+        for (index, path) in long_candidates.iter().enumerate() {
+            let payload = format!("payload {index}");
+            fs::write(path, payload.as_bytes()).expect("write candidate");
+            assert_eq!(fs::read(path).expect("read candidate"), payload.as_bytes());
+            fs::remove_file(path).expect("remove candidate");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

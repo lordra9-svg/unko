@@ -308,9 +308,11 @@ and the matching-format checkpoint is written normally, while other slot
 operations remain non-blocking. Recovery requires opening the existing legacy
 state read+write; a read-only legacy state is reported as not writable and
 left untouched. Recovery writes the new `UNKOST25` checkpoint to a unique temp
-file (created owner-only `0o600` on Unix and given the verified legacy state
-mode only when the temp file shares the legacy state's group, otherwise left
-owner-only; permissions are applied before the write is flushed and synced)
+file (created owner-only `0o600` on Unix, then given the verified legacy
+state's group and mode where permitted (adopting the source group with
+`fchown` when it differs; if the group cannot be preserved the temp file is
+removed and recovery refuses rather than silently dropping collaborator group
+access; permissions are applied before the write is flushed and synced)
 (`.tmp`, `.tmp.1`, ... if taken), creates exclusive backups of the legacy
 state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
 (`.legacy.1`, ... when any backup path is taken) without overwriting
@@ -342,7 +344,10 @@ load leaves the running game intact. Rolling back an exit checkpoint created
 by this fallback requires moving the current
 `UNKOST25` slot file aside and restoring the `.state.legacy` (or
 `.state.legacy.N`) backup and matching `.thumb.legacy`/`.meta.legacy`
-sidecars to their original names. Rolling back to a copied legacy slot
+sidecars to their original names; for very long state basenames, backup and
+temp names use a bounded hashed `.unko-<hash>.legacy`/`.unko-<hash>.tmp`
+form in the same directory while keeping the `.legacy`/`.tmp` markers.
+Rolling back to a copied legacy slot
 otherwise requires moving the current `UNKOST25` slot file aside (preserve
 it) before placing that legacy slot back at the live
 `<rom>.<core>.slotN.state` path; there is no automatic backup outside the
@@ -350,6 +355,8 @@ exit fallback. For
 FDS games the slot checkpoint's fingerprint depends on the disk image, so
 preserve the accompanying FDS disk image as it was at session start (not a
 copy taken after shutdown) with the slot; rollback also requires the same FDS
-BIOS. Older input movies that embed legacy NES start states are also not
-playable in the new build, and GGRS sessions need both peers on matching
-builds.
+BIOS. Exit legacy eviction also refuses when the FDS disk image changed since
+session start, keeping the legacy slot alive because the new checkpoint would
+not load against the flushed disk. Older input movies that embed legacy NES
+start states are also not playable in the new build, and GGRS sessions need
+both peers on matching builds.
