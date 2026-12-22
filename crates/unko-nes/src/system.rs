@@ -5636,6 +5636,123 @@ mod tests {
         assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
     }
 
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_tec9719_lock_applies_to_mapper126() {
+        let rom = crate::cart::tests::synth_banked(126, 128, 0);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 126);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x41));
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6003, 0x80));
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6000, 0x00),
+            "mapper 126 outer register 0 must be locked"
+        );
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6003, 0x00),
+            "mapper 126 outer register 3 must be locked"
+        );
+        assert!(
+            system.debug_poke(DebugSpace::Cpu, 0x6001, 0x22),
+            "locked Tec9719 still accepts index 1"
+        );
+        assert!(
+            system.debug_poke(DebugSpace::Cpu, 0x6002, 0x33),
+            "locked Tec9719 still accepts index 2"
+        );
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_vrc4_ram_gate() {
+        let rom = crate::cart::tests::synth_banked(21, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 21);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        CpuBus::write(&mut system, 0x9004, 0x01);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_unbacked_vrc2_latch_accepted() {
+        let mut rom = crate::cart::tests::synth_banked(22, 64, 8);
+        rom[7] |= 0x08;
+        rom[10] = 0x00;
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 22);
+        assert!(system.cart.prg_ram().is_empty());
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x01));
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6FFF, 0x01));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x7000, 0x01));
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_ks202_rom_gate() {
+        let rom = crate::cart::tests::synth_banked(56, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 56);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        CpuBus::write(&mut system, 0xE000, 5);
+        CpuBus::write(&mut system, 0xF000, 0x04);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x99));
+        CpuBus::write(&mut system, 0xF000, 0x00);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x99));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x99);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_vrc7_wram_gate() {
+        let rom = crate::cart::tests::synth_banked(85, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 85);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        CpuBus::write(&mut system, 0xE000, 0x80);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+        CpuBus::write(&mut system, 0xE000, 0x00);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x99));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_mapper170_register_accepted() {
+        let rom = crate::cart::tests::synth_banked(170, 64, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 170);
+        assert!(system.cart.prg_ram().is_empty());
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x01));
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6502, 0x40));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7777), 0xF7);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6503, 0x01));
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_lh32_and_ks7030_decoded_windows() {
+        let rom = crate::cart::tests::synth_banked(125, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 125);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x02));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6001, 0x02));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x7000, 0x02));
+
+        let rom = crate::cart::tests::synth_banked(347, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 347);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6BFF, 0xA5));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6BFF), 0xA5);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6C00, 0x5A));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x7000, 0x5A));
+    }
+
     #[test]
     fn taito80_mirror_register_selects_the_ciram_line() {
         // Taito X1-005 $7EF6 bit 0 selects the CIRAM address line: 0 drives

@@ -6565,6 +6565,14 @@ impl Mapper for Mapper170 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address == 0x6502 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address & 0x1FFF))
@@ -16123,6 +16131,23 @@ impl Mapper for Ks202 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        match address {
+            0x6000..=0x7FFF => {
+                if self.use_rom || self.prg_ram.is_empty() {
+                    return false;
+                }
+                self.prg_write(address, value);
+                true
+            }
+            0x8000..=0xFFFF => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x400).max(1);
         let slot = usize::from(address) / 0x400;
@@ -16733,6 +16758,23 @@ impl Mapper for Lh32 {
             0x6000 => self.bank = value,
             0xC000..=0xDFFF => self.prg_ram[usize::from(address - 0xC000)] = value,
             _ => {}
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        match address {
+            0x6000 => {
+                self.prg_write(address, value);
+                true
+            }
+            0xC000..=0xDFFF => {
+                if self.prg_ram.is_empty() {
+                    return false;
+                }
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -17702,12 +17744,10 @@ impl Mapper for Tec9719 {
             if !self.inner.ram_enabled {
                 return false;
             }
-            if self.board == 534 {
-                let index = usize::from(address & 0x03);
-                let locked = self.ex[3] & 0x80 != 0;
-                if (index == 0 || index == 3) && locked {
-                    return false;
-                }
+            let index = usize::from(address & 0x03);
+            let locked = self.ex[3] & 0x80 != 0;
+            if (index == 0 || index == 3) && locked {
+                return false;
             }
             self.prg_write(address, value);
             return true;
@@ -17948,6 +17988,16 @@ impl Mapper for Ks7030 {
             }
             0x9000..=0x9FFF => self.bank_c000 = (address & 0x0F) as u8,
             _ => {}
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        match address {
+            0x6000..=0x6BFF | 0x8000..=0x9FFF | 0xB800..=0xBFFF | 0xCC00..=0xD7FF => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -25164,6 +25214,28 @@ impl Mapper for Vrc {
             },
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address < 0x6000 {
+            return false;
+        }
+        if address < 0x8000 {
+            if self.variant.is_vrc4() {
+                if !self.wram_enable || self.prg_ram.is_empty() {
+                    return false;
+                }
+                self.prg_write(address, value);
+                return true;
+            }
+            if !self.prg_ram.is_empty() || address < 0x7000 {
+                self.prg_write(address, value);
+                return true;
+            }
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -36472,6 +36544,25 @@ impl Mapper for Vrc7 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        match address {
+            0x6000..=0x7FFF => {
+                if !self.wram_enabled || self.prg_ram.is_empty() {
+                    return false;
+                }
+                self.prg_write(address, value);
+                true
+            }
+            0x8000 | 0x8008 | 0x8010 | 0x9000 | 0x9010 | 0x9030 | 0xA000 | 0xA008 | 0xA010
+            | 0xB000 | 0xB008 | 0xB010 | 0xC000 | 0xC008 | 0xC010 | 0xD000 | 0xD008 | 0xD010
+            | 0xE000 | 0xE008 | 0xE010 | 0xF000 | 0xF008 | 0xF010 => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         if let Some(aux) = &self.chr_aux {
             return aux.borrow().read(address);
@@ -40638,6 +40729,109 @@ pub(crate) mod tests {
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
         assert!(cart.cpu_write_accepted(0x6000, 0x5A));
         assert!(cart.cpu_write_accepted(0x8000, 0x80));
+    }
+
+    #[test]
+    fn decoded_prg_write_acceptance_for_lh32_and_ks7030_windows() {
+        // LH32 decodes only $6000 and its $C000-$DFFF PRG-RAM window.
+        let mut cart = Cartridge::from_ines(&synth_banked(125, 128, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x6001, 0x01));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0xC000, 0x5A));
+        assert_eq!(cart.cpu_read(0xC000), 0x5A);
+        assert!(cart.cpu_write_accepted(0xDFFF, 0xA5));
+        assert_eq!(cart.cpu_read(0xDFFF), 0xA5);
+        assert!(!cart.cpu_write_accepted(0xBFFF, 0x5A));
+        assert!(!cart.cpu_write_accepted(0xE000, 0x5A));
+
+        // KS7030 decodes three RAM windows and two register windows.
+        let mut cart = Cartridge::from_ines(&synth_banked(347, 256, 8)).expect("cart");
+        for address in [
+            0x6000u16, 0x6BFF, 0x8000, 0x9000, 0x9FFF, 0xB800, 0xBFFF, 0xCC00, 0xD7FF,
+        ] {
+            assert!(
+                cart.cpu_write_accepted(address, 0x5A),
+                "KS7030 must accept ${address:04X}"
+            );
+        }
+        for address in [
+            0x6C00u16, 0x7000, 0x7FFF, 0xA000, 0xB7FF, 0xC000, 0xCBFF, 0xD800, 0xE000,
+        ] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x5A),
+                "KS7030 must reject ${address:04X}"
+            );
+        }
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert_eq!(cart.cpu_read(0xB800), 0x5A);
+        assert_eq!(cart.cpu_read(0xCC00), 0x5A);
+    }
+
+    #[test]
+    fn vrc4_ks202_vrc7_and_unbacked_vrc2_prg_write_acceptance() {
+        // VRC4 with populated RAM but the write gate closed rejects.
+        let mut cart = Cartridge::from_ines(&synth_banked(21, 128, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        // Mapper 21 legacy defaults to VRC4a; $9004 writes chip register 2,
+        // which opens the WRAM gate (bit 0).
+        assert!(cart.cpu_write_accepted(0x9004, 0x01));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+
+        // VRC4 with the gate open but no populated RAM still rejects.
+        let mut rom = synth_banked(21, 128, 0);
+        rom[7] |= 0x08;
+        rom[10] = 0x00;
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.prg_ram().is_empty());
+        cart.cpu_write(0x9004, 0x01);
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+
+        // Unbacked VRC2 accepts its $6000-$6FFF latch and nothing above.
+        let mut rom = synth_banked(22, 64, 8);
+        rom[7] |= 0x08;
+        rom[10] = 0x00;
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.prg_ram().is_empty());
+        assert!(cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(cart.cpu_write_accepted(0x6FFF, 0x01));
+        assert!(!cart.cpu_write_accepted(0x7000, 0x01));
+
+        // KS202 accepts WRAM while ROM is not mapped over $6000-$7FFF.
+        let mut cart = Cartridge::from_ines(&synth_banked(56, 128, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(cart.cpu_write_accepted(0xE000, 5));
+        assert!(cart.cpu_write_accepted(0xF000, 0x04));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert!(cart.cpu_write_accepted(0xF000, 0x00));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(cart.cpu_write_accepted(0x6000, 0x99));
+        assert_eq!(cart.cpu_read(0x6000), 0x99);
+
+        // VRC7 accepts WRAM only while $E000 bit 7 enables it, and still
+        // accepts only its decoded register addresses above $8000.
+        let mut cart = Cartridge::from_ines(&synth_banked(85, 128, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 0x05));
+        assert!(!cart.cpu_write_accepted(0x8001, 0x05));
+        assert!(cart.cpu_write_accepted(0xE000, 0x80));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(cart.cpu_write_accepted(0xE000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+
+        // Mapper 170's only decoded register write is $6502; the board has no
+        // PRG-RAM, so the rest of the window stays rejected.
+        let mut cart = Cartridge::from_ines(&synth_banked(170, 64, 8)).expect("cart");
+        assert!(cart.prg_ram().is_empty());
+        assert!(cart.cpu_write_accepted(0x6502, 0x40));
+        assert_eq!(cart.cpu_read(0x7777), 0xF7);
+        assert!(!cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x6503, 0x01));
     }
 
     #[test]

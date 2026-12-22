@@ -285,6 +285,41 @@ fn open_regular_file(path: &Path) -> io::Result<Option<fs::File>> {
     Ok(Some(file))
 }
 
+/// Opens a regular state file for header reads without blocking on a FIFO or
+/// device and, on Unix, without following a final symlink.
+///
+/// Returns `Ok(None)` only when the path does not exist. A non-regular entry
+/// (a directory, FIFO, device or symlink) is reported as `InvalidInput` so
+/// callers cannot mistake it for confirmed absence.
+fn open_state_regular_file(path: &Path) -> io::Result<Option<fs::File>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(OPEN_READ_SAFE_FLAGS);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(LOOP_ERRNO) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("state path is not a regular file: {}", path.display()),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("state path is not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(Some(file))
+}
+
 /// Reads a regular file's contents without blocking on non-regular entries.
 ///
 /// Missing or non-regular paths return `Ok(None)`.
@@ -594,6 +629,23 @@ impl SlotStore {
         let meta = sidecar_fingerprint(&self.meta_path(slot))?;
         let payload = encode_cleanup_marker(magic, thumb, meta);
         self.install_cleanup_marker_payload(slot, &path, &payload, hard_link)?;
+        let trusted = match marker_entry_trusted(&path) {
+            Ok(trusted) => trusted,
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                return Err(err);
+            }
+        };
+        if !trusted {
+            let _ = fs::remove_file(&path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "pending cleanup marker is not trusted after install: {}",
+                    path.display()
+                ),
+            ));
+        }
         if let Err(err) = sync_parent_dir(&path) {
             let _ = fs::remove_file(&path);
             return Err(err);
@@ -730,12 +782,12 @@ impl SlotStore {
             return false;
         };
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
-        match fs::File::open(self.state_path(slot)) {
-            Ok(mut file) => match file.read_exact(&mut live) {
+        match open_state_regular_file(&self.state_path(slot)) {
+            Ok(Some(mut file)) => match file.read_exact(&mut live) {
                 Ok(()) => live[..] == marker.magic[..],
                 Err(_) => true,
             },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Ok(None) => false,
             Err(_) => true,
         }
     }
@@ -843,16 +895,17 @@ impl SlotStore {
         let Some(parsed) = parse_cleanup_marker(&bytes) else {
             return self.reconcile_incomplete_marker(slot, &marker, &bytes, &sync);
         };
+        let state_path = self.state_path(slot);
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
-        let published = match fs::File::open(self.state_path(slot)) {
-            Ok(mut file) => {
+        let published = match open_state_regular_file(&state_path)? {
+            Some(mut file) => {
                 file.read_exact(&mut live).map_err(|err| {
                     if err.kind() == io::ErrorKind::UnexpectedEof {
                         io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             format!(
                                 "state header unreadable for pending cleanup: {}",
-                                self.state_path(slot).display()
+                                state_path.display()
                             ),
                         )
                     } else {
@@ -861,8 +914,7 @@ impl SlotStore {
                 })?;
                 live[..] == parsed.magic[..]
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err),
+            None => false,
         };
         if published {
             for (sidecar, recorded) in [
@@ -934,33 +986,29 @@ impl SlotStore {
     {
         let state_path = self.state_path(slot);
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
-        match fs::File::open(&state_path) {
-            Ok(mut file) => {
-                file.read_exact(&mut live).map_err(|err| {
-                    if err.kind() == io::ErrorKind::UnexpectedEof {
-                        io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!(
-                                "state header unreadable for pending cleanup: {}",
-                                state_path.display()
-                            ),
-                        )
-                    } else {
-                        err
-                    }
-                })?;
-                if &live[..] == CURRENT_STATE_MAGIC && !has_legacy_backup(&state_path) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
+        if let Some(mut file) = open_state_regular_file(&state_path)? {
+            file.read_exact(&mut live).map_err(|err| {
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
                         format!(
-                            "pending cleanup marker is malformed over a current-format state without a legacy backup: {}",
-                            marker.display()
+                            "state header unreadable for pending cleanup: {}",
+                            state_path.display()
                         ),
-                    ));
+                    )
+                } else {
+                    err
                 }
+            })?;
+            if &live[..] == CURRENT_STATE_MAGIC && !has_legacy_backup(&state_path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "pending cleanup marker is malformed over a current-format state without a legacy backup: {}",
+                        marker.display()
+                    ),
+                ));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
         }
         let removed = match fs::remove_file(marker) {
             Ok(()) => true,
@@ -1443,6 +1491,58 @@ mod tests {
                 .is_symlink(),
             "marker entry must remain the original symlink"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_marker_untrusted_install_is_removed_and_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = temp_store("marker-untrusted-install");
+        let err = store
+            .write_cleanup_marker_with_installer(0, b"UNKOST25", |temp, path| {
+                fs::hard_link(temp, path)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+                Ok(())
+            })
+            .expect_err("permissive marker must be rejected after install");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string()
+                .contains("pending cleanup marker is not trusted after install"),
+            "err: {err}"
+        );
+        assert!(
+            !store.cleanup_marker_path(0).exists(),
+            "untrusted marker must be removed after install"
+        );
+        assert!(!has_marker_temp(&dir), "staged temp must be removed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_non_regular_state_is_unreadable_and_keeps_marker() {
+        let (dir, store) = temp_store("marker-non-regular-state");
+        fs::create_dir(store.state_path(0)).expect("state dir");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        assert!(!store.info(0).has_thumb);
+
+        let err = store
+            .reconcile_cleanup_marker(0)
+            .expect_err("non-regular state must fail reconciliation");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            store.has_cleanup_marker(0),
+            "marker must be kept while the state is not a regular file"
+        );
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
         let _ = fs::remove_dir_all(dir);
     }
 

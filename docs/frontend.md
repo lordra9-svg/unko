@@ -460,8 +460,9 @@ exit fallback. For
 FDS games the slot checkpoint's fingerprint depends on the shared disk image,
 so preserve the accompanying FDS disk image as it was at session start (not a
 copy taken after shutdown) with the slot; rollback also requires the same FDS
-BIOS. `flush_persistent` writes the `.fds` image normally when it changed (a
-plain file write, best-effort on the shared disk). Exit legacy active-slot
+BIOS. `flush_persistent` writes the `.fds` disk image on every flush whenever the
+supplied image is nonempty, whether or not its contents changed (a plain file
+write, best-effort on the shared disk). Exit legacy active-slot
 eviction is refused entirely for FDS sessions: the checkpoint's validity
 depends on the shared disk image, which another session can legitimately
 change after this session flushes or publishes, so no checkpoint that
