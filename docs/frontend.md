@@ -287,19 +287,28 @@ or recovered in another slot. If the active checkpoint fails and recovery also
 fails, stderr reports the original checkpoint error; when every slot is
 occupied and the fallback below does not apply, the fallback error is
 recorded internally with no separate visible notice that no empty slot was
-available. If all slots are occupied and the active slot holds a readable
-legacy Unko state, the exit path takes a per-slot OS-owned advisory
+available. If all slots are occupied and the active slot holds a readable and
+writable legacy Unko state, the exit path takes a per-slot OS-owned advisory
 `.legacy.lock` (the lock file name may persist, but process exit releases
 the lock so a stale file is harmless), and normal slot saves/renames/deletes/
 clears take the same lock when it can be created so recovery cannot overwrite
-a concurrent successor. If the lock file cannot be created or opened because
-the directory or filesystem restricts it, routine slot saves proceed
-unlocked, while legacy recovery still refuses rather than run without the
-lock. Recovery writes the new `UNKOST25` checkpoint to a unique temp
+a concurrent successor. If the lock path already exists but cannot be opened
+or acquired (for example because of permissions), routine slot saves and
+legacy recovery refuse rather than bypass it; routine slot saves proceed
+unlocked only when the lock path does not exist and cannot be created because
+the directory or filesystem restricts it, while legacy recovery still refuses
+rather than run without the lock. During app exit shutdown retries short
+writer-lock contention for a few seconds so a metadata-only rename can finish
+and the matching-format checkpoint is written normally, while other slot
+operations remain non-blocking. Recovery requires opening the existing legacy
+state read+write; a read-only legacy state is reported as not writable and
+left untouched. Recovery writes the new `UNKOST25` checkpoint to a unique temp
 file first (`.tmp`, `.tmp.1`, ... if taken), creates exclusive copy
 backups of the legacy state and any `.thumb`/`.meta` sidecars using one
 `.legacy` suffix group (`.legacy.1`, ... when any backup path is taken)
-without overwriting existing files, and fsyncs the backup files before any
+without overwriting existing files, carries forward each source file's
+permission bits onto its backup (created restrictively on Unix so there is no
+exposure window), and fsyncs the backup files before any
 original is removed. File contents are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
@@ -309,13 +318,14 @@ and the live legacy state is replaced only after its captured identity is
 re-verified at publish. The directory is fsynced again after a successful
 rename on platforms that support directory fsync. On success it reports the
 backup location on stderr; other slots are
-untouched. If the active slot is unreadable, foreign or current-format, or
-lock, backup, backup sync, sidecar identity check, sidecar removal or publish
-fails, no existing file is overwritten: the prior legacy state stays live or
-its exclusive backup remains intact, and a concurrent successor on the active
-path is preserved with the temp/backup locations reported when applicable. A
-failed post-rename directory sync still reports the replaced checkpoint and
-preserved backup. A failed replacement
+untouched. If the active slot is unreadable, not writable, foreign or
+current-format, or lock, backup, backup sync, sidecar identity check, sidecar
+removal or publish fails, no existing file is overwritten: the prior legacy
+state stays live or its exclusive backup remains intact, and a concurrent
+successor on the active path is preserved with the temp/backup locations
+reported when applicable. A failed post-rename directory sync still reports
+the replaced checkpoint and preserved backup and counts as recovered so
+shutdown does not also report the state as not auto-saved. A failed replacement
 load leaves the running game intact. Rolling back an exit checkpoint created
 by this fallback requires moving the current
 `UNKOST25` slot file aside and restoring the `.state.legacy` (or

@@ -323,33 +323,55 @@ fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
     }
 }
 
-/// Reads the 8-byte magic and captured identity of a readable Unko state file.
-fn read_unko_state(path: &Path) -> Option<([u8; 8], EntryIdentity)> {
-    let mut file = fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
+enum LegacyStateReadError {
+    NotWritable,
+    Unreadable,
+}
+
+/// Reads the 8-byte magic and captured identity of a legacy Unko state file
+/// with both read and write access (replacing an existing NES state requires
+/// opening it read+write, matching the slot writer).
+fn read_unko_state(path: &Path) -> Result<([u8; 8], EntryIdentity), LegacyStateReadError> {
+    let mut file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(_) => {
+            if fs::File::open(path).is_ok() {
+                return Err(LegacyStateReadError::NotWritable);
+            }
+            return Err(LegacyStateReadError::Unreadable);
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|_| LegacyStateReadError::Unreadable)?;
     if !metadata.is_file() {
-        return None;
+        return Err(LegacyStateReadError::Unreadable);
     }
     let mut header = [0u8; 8];
-    file.read_exact(&mut header).ok()?;
-    unko_magic(&header)?;
+    file.read_exact(&mut header)
+        .map_err(|_| LegacyStateReadError::Unreadable)?;
+    if unko_magic(&header).is_none() {
+        return Err(LegacyStateReadError::Unreadable);
+    }
     #[cfg(unix)]
     {
         let identity = EntryIdentity::from_metadata(&metadata);
-        Some((header, identity))
+        Ok((header, identity))
     }
     #[cfg(not(unix))]
     {
         if metadata.len() > MAX_ENTRY_IDENTITY_BYTES {
-            return None;
+            return Err(LegacyStateReadError::Unreadable);
         }
         let mut bytes = header.to_vec();
         let remaining = MAX_ENTRY_IDENTITY_BYTES - header.len() as u64 + 1;
-        file.take(remaining).read_to_end(&mut bytes).ok()?;
+        file.take(remaining)
+            .read_to_end(&mut bytes)
+            .map_err(|_| LegacyStateReadError::Unreadable)?;
         if bytes.len() as u64 > MAX_ENTRY_IDENTITY_BYTES {
-            return None;
+            return Err(LegacyStateReadError::Unreadable);
         }
-        Some((
+        Ok((
             header,
             EntryIdentity {
                 bytes,
@@ -386,14 +408,80 @@ struct RecoveryLock {
     _file: fs::File,
 }
 
+/// A writer-lock acquisition failure, marked retryable only for contention.
+struct WriterLockError {
+    retryable: bool,
+    message: String,
+}
+
+impl WriterLockError {
+    fn contention(message: String) -> Self {
+        Self {
+            retryable: true,
+            message,
+        }
+    }
+
+    fn other(message: String) -> Self {
+        Self {
+            retryable: false,
+            message,
+        }
+    }
+}
+
+/// How long shutdown waits for a short metadata-only slot rename to release
+/// the writer lock before reporting contention.
+const SHUTDOWN_WRITER_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
 impl RecoveryLock {
     /// Acquires the per-slot writer lock for routine slot mutations.
     ///
-    /// Returns `Ok(Some(lock))` when the lock was acquired and `Ok(None)` when
-    /// the lock file cannot be created or opened because the directory or
-    /// filesystem restricts it, so routine saves still work in such
-    /// directories. A lock held by another owner is an error.
+    /// Returns `Ok(Some(lock))` when the lock was acquired and `Ok(None)` only
+    /// when the lock path does not exist and cannot be created because the
+    /// directory or filesystem restricts it, so routine saves still work in
+    /// such directories. A lock held by another owner, or a lock path that
+    /// exists but cannot be opened or acquired, is an error.
     fn acquire_writer(state_path: &Path) -> Result<Option<Self>, String> {
+        Self::acquire_writer_once(state_path).map_err(|err| err.message)
+    }
+
+    /// Like `acquire_writer`, but retries contention for up to `timeout`.
+    ///
+    /// Only shutdown uses this so a short metadata-only rename from another
+    /// instance can release the lock; exclusion is not weakened.
+    fn acquire_writer_wait(state_path: &Path, timeout: Duration) -> Result<Option<Self>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match Self::acquire_writer_once(state_path) {
+                Ok(lock) => return Ok(lock),
+                Err(err) if err.retryable && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.message),
+            }
+        }
+    }
+
+    fn inaccessible_lock_error(path: &Path, err: &std::io::Error) -> WriterLockError {
+        WriterLockError::other(format!(
+            "legacy recovery lock exists but is inaccessible (lock {}): {err}",
+            path.display()
+        ))
+    }
+
+    fn open_error_is_missing(path: &Path, err: &std::io::Error) -> Result<(), WriterLockError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Err(Self::inaccessible_lock_error(path, err)),
+            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(meta_err) => Err(WriterLockError::other(format!(
+                "legacy recovery lock check (lock {}): {meta_err}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn acquire_writer_once(state_path: &Path) -> Result<Option<Self>, WriterLockError> {
         let path = legacy_lock_path(state_path);
         #[cfg(unix)]
         {
@@ -405,15 +493,22 @@ impl RecoveryLock {
                 .open(&path)
             {
                 Ok(file) => file,
-                Err(_) => return Ok(None),
+                Err(err) => {
+                    Self::open_error_is_missing(&path, &err)?;
+                    return Ok(None);
+                }
             };
             match flock_exclusive_nb(&file) {
                 Ok(()) => Ok(Some(Self { _file: file })),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Err(format!(
-                    "slot legacy recovery already in progress (lock {})",
-                    path.display()
-                )),
-                Err(err) => Err(format!("legacy recovery lock: {err}")),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(WriterLockError::contention(format!(
+                        "slot legacy recovery already in progress (lock {})",
+                        path.display()
+                    )))
+                }
+                Err(err) => Err(WriterLockError::other(format!(
+                    "legacy recovery lock: {err}"
+                ))),
             }
         }
         #[cfg(windows)]
@@ -430,12 +525,15 @@ impl RecoveryLock {
             {
                 Ok(file) => file,
                 Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
-                    return Err(format!(
+                    return Err(WriterLockError::contention(format!(
                         "slot legacy recovery already in progress (lock {})",
                         path.display()
-                    ));
+                    )));
                 }
-                Err(_) => return Ok(None),
+                Err(err) => {
+                    Self::open_error_is_missing(&path, &err)?;
+                    return Ok(None);
+                }
             };
             Ok(Some(Self { _file: file }))
         }
@@ -449,7 +547,10 @@ impl RecoveryLock {
                 .open(&path)
             {
                 Ok(file) => file,
-                Err(_) => return Ok(None),
+                Err(err) => {
+                    Self::open_error_is_missing(&path, &err)?;
+                    return Ok(None);
+                }
             };
             Ok(Some(Self { _file: file }))
         }
@@ -577,13 +678,21 @@ enum BackupCopyError {
 }
 
 /// Copies `source` into a brand-new backup path, never overwriting anything.
+///
+/// The backup is created with restrictive permissions on Unix (no exposure
+/// window) and then given the source file's own permissions so restrictions
+/// are carried forward.
 fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
-    let mut backup_file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(backup)
+    let source_metadata = source_file.metadata().map_err(BackupCopyError::Io)?;
+    let mut backup_options = fs::OpenOptions::new();
+    backup_options.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        backup_options.mode(0o600);
+    }
+    let mut backup_file = match backup_options.open(backup) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(BackupCopyError::Collision)
@@ -601,6 +710,11 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
         return Err(BackupCopyError::Io(err));
     }
     if let Err(err) = backup_file.sync_all() {
+        drop(backup_file);
+        let _ = fs::remove_file(backup);
+        return Err(BackupCopyError::Io(err));
+    }
+    if let Err(err) = backup_file.set_permissions(source_metadata.permissions()) {
         drop(backup_file);
         let _ = fs::remove_file(backup);
         return Err(BackupCopyError::Io(err));
@@ -2758,10 +2872,18 @@ impl Player {
                 return false;
             }
         };
-        let Some((header, original_identity)) = read_unko_state(&state_path) else {
-            let _ = fs::remove_file(&temp_path);
-            self.message = format!("slot {} does not hold a readable legacy state", self.slot);
-            return false;
+        let (header, original_identity) = match read_unko_state(&state_path) {
+            Ok(read) => read,
+            Err(LegacyStateReadError::NotWritable) => {
+                let _ = fs::remove_file(&temp_path);
+                self.message = format!("slot {} legacy state is not writable", self.slot);
+                return false;
+            }
+            Err(LegacyStateReadError::Unreadable) => {
+                let _ = fs::remove_file(&temp_path);
+                self.message = format!("slot {} does not hold a readable legacy state", self.slot);
+                return false;
+            }
         };
         if &header[..] == new_magic {
             let _ = fs::remove_file(&temp_path);
@@ -2865,7 +2987,10 @@ impl Player {
                         "state publish directory sync: {err}; checkpoint replaced, backup preserved at {}",
                         backups[0].display()
                     );
-                    return false;
+                    // The live checkpoint was published; report the directory
+                    // sync diagnostic without letting the caller claim the
+                    // state was not auto-saved.
+                    return true;
                 }
                 self.message = format!(
                     "Saved exit state slot {}; legacy slot backed up to {}",
@@ -3102,7 +3227,7 @@ impl Player {
             return Ok(());
         }
         let path = self.state_path(self.slot);
-        let _lock = RecoveryLock::acquire_writer(&path)?;
+        let _lock = RecoveryLock::acquire_writer_wait(&path, SHUTDOWN_WRITER_LOCK_TIMEOUT)?;
         if slot_state_conflicts(&path, &state) {
             return Err(format!(
                 "slot {} holds an older-format state; state not auto-saved",
@@ -3564,6 +3689,48 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_waits_for_short_writer_lock_contention() {
+        let (dir, mut player) = debug_player("shutdown-lock-wait");
+        player.slot = 0;
+        assert!(player.save_state(0), "create current-format active slot");
+        let path = player.state_path(0);
+        let before = fs::read(&path).expect("first state");
+        player.core.run_frame().expect("advance");
+        let held = RecoveryLock::acquire(&path).expect("hold lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+            let _ = tx.send(());
+        });
+        player
+            .shutdown()
+            .expect("shutdown must wait for short lock contention");
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("releaser ran");
+        releaser.join().expect("releaser joined");
+        let after = fs::read(&path).expect("updated state");
+        assert!(after.starts_with(b"UNKOST25"));
+        assert_ne!(before, after, "shutdown must write updated state");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_writer_wait_times_out_while_lock_is_held() {
+        let (dir, player) = debug_player("writer-wait-timeout");
+        let state_path = player.state_path(0);
+        let held = RecoveryLock::acquire(&state_path).expect("hold lock");
+        let start = Instant::now();
+        let err =
+            RecoveryLock::acquire_writer_wait(&state_path, std::time::Duration::from_millis(20))
+                .expect_err("held lock must stay exclusive");
+        assert!(err.contains("recovery already in progress"), "err: {err}");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(10));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn exit_checkpoint_evicts_legacy_active_slot_when_all_slots_occupied() {
         let (dir, mut player) = debug_player("exit-evict-legacy");
         let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
@@ -3598,6 +3765,38 @@ mod tests {
             .map(|slot| fs::read(store.state_path(slot)).expect("other slot"))
             .collect();
         assert_eq!(other_slots_before, other_slots_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_backups_preserve_source_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-evict-backup-modes");
+        let _ = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640)).expect("chmod state");
+        fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o600)).expect("chmod thumb");
+        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o644)).expect("chmod meta");
+
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        for (source, expected) in [
+            (&state_path, 0o640),
+            (&thumb_path, 0o600),
+            (&meta_path, 0o644),
+        ] {
+            let backup = legacy_backup_path(source, 0);
+            let mode = fs::metadata(&backup)
+                .expect("backup metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, expected, "backup mode for {}", source.display());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3673,6 +3872,42 @@ mod tests {
         );
         assert!(!legacy_backup_path(&player.state_path(0), 0).exists());
         assert!(!exit_temp_path(&player.state_path(0), 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_refuses_read_only_legacy_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-evict-read-only");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o400)).expect("chmod state");
+        if fs::OpenOptions::new().write(true).open(&state_path).is_ok() {
+            // Root or an equivalent capability can still open it writable.
+            let _ = fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("not writable"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(&state_path).expect("state"), legacy);
+        assert_eq!(fs::read(&thumb_path).expect("thumb"), thumb);
+        assert_eq!(fs::read(&meta_path).expect("meta"), meta);
+        assert!(!legacy_backup_path(&state_path, 0).exists());
+        assert!(!legacy_backup_path(&thumb_path, 0).exists());
+        assert!(!legacy_backup_path(&meta_path, 0).exists());
+        assert!(!exit_temp_path(&state_path, 0).exists());
+        let _ = fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3786,38 +4021,198 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn uncreatable_lock_path_does_not_block_routine_saves() {
-        let (dir, mut player) = debug_player("slot-lock-uncreatable");
+    fn exit_checkpoint_post_publish_sync_failure_counts_as_recovered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-evict-sync-fail");
+        let _ = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let save_dir = player.save_dir.clone();
+        let original_mode = fs::metadata(&save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        // Probe whether this process can bypass directory read permission.
+        fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o333)).expect("chmod probe dir");
+        if fs::File::open(&save_dir).is_ok() {
+            let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(original_mode));
+
+        let hook = {
+            let save_dir = save_dir.clone();
+            move |_live: &Path| {
+                // Rename works with write+execute, but opening the directory
+                // for fsync requires read permission and fails.
+                fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o333))
+                    .expect("chmod save dir");
+            }
+        };
+        let result = player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook);
+        let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(original_mode));
+        assert!(
+            result,
+            "published checkpoint must count as recovered: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("directory sync"),
+            "message must report the sync error: {}",
+            player.message
+        );
+        assert!(player.message.contains("checkpoint replaced"));
+        let backup = legacy_backup_path(&state_path, 0);
+        assert!(
+            player.message.contains(&backup.display().to_string()),
+            "message must point to preserved backup: {}",
+            player.message
+        );
+        assert!(backup.exists(), "backup must be preserved");
+        assert!(fs::read(&state_path)
+            .expect("checkpoint")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_lock_path_blocks_routine_saves() {
+        let (dir, mut player) = debug_player("slot-lock-existing");
         let store = player.slots();
         let state_path = store.state_path(0);
         let lock_path = legacy_lock_path(&state_path);
-        // A directory at the lock path makes opening the lock fail (EISDIR on
-        // Unix, open failure on Windows), like a directory that denies file
-        // creation.
+        assert!(player.save_state(0), "initial save");
+        let saved = fs::read(&state_path).expect("state");
+        // A directory at the lock path exists but cannot be opened as a lock
+        // file (EISDIR on Unix, open failure on Windows).
+        let _ = fs::remove_file(&lock_path);
         fs::create_dir_all(&lock_path).expect("lock dir");
         assert!(
             RecoveryLock::acquire(&state_path).is_err(),
             "strict recovery lock must still fail"
         );
+        let err = RecoveryLock::acquire_writer(&state_path)
+            .expect_err("existing inaccessible lock must not be bypassed");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        assert!(
+            !player.save_state(0),
+            "routine save must refuse while the lock path exists inaccessible"
+        );
+        assert!(
+            player.message.contains("exists but is inaccessible"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !player.save_state_named(0, "Unlocked"),
+            "named save must also refuse"
+        );
+        assert_eq!(fs::read(&state_path).expect("state"), saved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_inaccessible_lock_file_blocks_routine_saves() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("slot-lock-mode");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let lock_path = legacy_lock_path(&state_path);
+        assert!(player.save_state(0), "initial save");
+        fs::write(&lock_path, b"lock").expect("lock file");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).expect("chmod lock");
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .is_ok()
+        {
+            // Root or an equivalent capability can still open it.
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = RecoveryLock::acquire_writer(&state_path)
+            .expect_err("existing inaccessible lock must not be bypassed");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        assert!(
+            !player.save_state(0),
+            "routine save must refuse while the lock is inaccessible"
+        );
+        assert!(
+            player.message.contains("exists but is inaccessible"),
+            "message: {}",
+            player.message
+        );
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_uncreatable_lock_path_still_allows_routine_saves() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("slot-lock-uncreatable");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let lock_path = legacy_lock_path(&state_path);
+        assert!(player.save_state(0), "initial save");
+        let _ = fs::remove_file(&lock_path);
+        assert!(!lock_path.exists());
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        // State exists and the lock file is absent; removing write permission
+        // from the directory makes creating the lock impossible.
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            // Root or an equivalent capability can still create files.
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&state_path)
+            .is_err()
+        {
+            // Environment cannot rewrite the existing state file.
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        match RecoveryLock::acquire_writer(&state_path) {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("absent uncreatable lock must degrade to no lock"),
+            Err(err) => panic!("absent uncreatable lock must not error: {err}"),
+        }
+        assert!(!lock_path.exists());
+        player.core.run_frame().expect("advance");
         assert!(
             player.save_state(0),
             "routine save must proceed without the lock: {}",
             player.message
         );
-        assert!(state_path.is_file());
-        assert!(
-            player.save_state_named(0, "Unlocked"),
-            "named save must proceed without the lock: {}",
-            player.message
-        );
-        assert_eq!(store.read_meta(0).name, "Unlocked");
-        assert!(
-            RecoveryLock::acquire_writer(&state_path)
-                .expect("writer lock error must only be contention")
-                .is_none(),
-            "uncreatable lock must degrade to no lock"
-        );
+        assert!(fs::read(&state_path)
+            .expect("state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
         let _ = fs::remove_dir_all(&dir);
     }
 
