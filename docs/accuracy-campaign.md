@@ -668,11 +668,11 @@ The SNES oracle is the calibrated ares capture pipeline in
 > at +44), for **92 audio rows recovered to 100.000** and 119 changed ledger
 > lines. Fresh video did not change; only `audio_pct` and `tested` changed in
 > the ledger, with identity/order/duplicate-SHA consistency preserved. Current
-> counts are **4,299 scored, 4,248 exact video (98.8%), 4,192 audio exact over
-> all rows (4,190 scored; 97.5%), 4,145 both exact (96.4%), 51 video rows below
-> 100 (50 unique contents), 109 audio rows below 100 (108 unique contents), 18
-> unscored, 0 errors**. The 4,250 exact-audio target remains 58 rows short; the
-> 109 remaining audio rows and sample evidence are triaged in
+> counts are **4,299 scored, 4,252 exact video (98.9%), 4,208 audio exact over
+> all rows (4,206 scored; 97.8%), 4,165 both exact (96.9%), 47 video rows below
+> 100 (46 unique contents), 93 audio rows below 100 (92 unique contents), 18
+> unscored, 0 errors**. The 4,250 exact-audio target remains 42 rows short; the
+> 93 remaining audio rows and sample evidence are triaged in
 > [`plans/snes-zero-triage.md`](plans/snes-zero-triage.md).
 >
 > **2026-12-21 (WAI cadence + DSP echo `_readonly` full refresh).** The
@@ -691,6 +691,24 @@ The SNES oracle is the calibrated ares capture pipeline in
 > old method/values). Three rescan concurrency artifacts (River City Girls Zero
 > (World) (Es) (Switch), Pachio-kun Special 2 (Japan), Power Rangers Zeo -
 > Battle Racers (USA)) were re-run serially at 100/100 and remain 100.
+>
+> **2026-12-21/22 (controller auto-poll shared-shift full rescan3).** After the
+> controller auto-poll shared-shift fix (`56be9e8c`), the full corrected
+> rescan3 was merged into the ledger. Audio gained 100 on 16 rows (Crystal
+> Beans from Dungeon Explorer (Japan), Fever Pitch Soccer (Europe) (Beta) and
+> (En,Fr,De,Es,It), Itou Hatasu Rokudan no Shougi Doujou (Japan), Kunio-kun no
+> Dodge Ball Da yo Zenin Shuugou! - Tournament Special (Japan), MazezaM
+> (World) (Proto 2) (Aftermarket) (Unl), NHL '97 (USA) (Beta), NHL 95 (Europe)
+> and (USA), NHL 97 (USA) and (USA) (Rev 1), Smash Tennis (Europe) and (Beta),
+> Super Power League 2 (Japan) and (Japan) (Rev 1), and Tetris & Dr. Mario
+> (USA)) and video gained 100 on 4 rows (16 BIT XMAS 2012 - Snowball Fight
+> (World) (Aftermarket) (Unl), Daibakushou Jinsei Gekijou - Zukkoke Salaryman
+> Hen (Japan) and (Japan) (Rev 1) (NP), and Super Bomberman - Panic Bomber
+> World (Japan)). Doom (USA) improved 89.1735 -> 92.5264 and NHL 96 (USA)
+> 89.5145 -> 94.494 without reaching 100; Head-On Soccer (USA) moved 52.0879 ->
+> 52.0876 (still non-exact). Three stale pass-B method rows (Hayazashi Nidan
+> Morita Shougi (Japan), Mega Man X2 (USA), Mega Man X3 (USA)) were skipped;
+> serial-verified video rows and Super Power League 4 (Japan) remained 100.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

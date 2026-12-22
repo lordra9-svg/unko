@@ -93,10 +93,11 @@ below-100 refresh of 130 rows, the 2026-12-19 full corrected refresh of the
 remaining 4,114 rows and ST018 attach-gate re-measure, the 2026-12-19
 tennis rescore, the 2026-12-19 layout-detection and DSP firmware-selection
 re-measure, the 2026-12-19 raw-audio alignment tie-break/tail-probe
-re-measure, and the 2026-12-21 WAI-cadence + DSP echo `_readonly` full
-re-measure: current ledger 4,299 scored, **4,248 exact video**, **4,190 audio
-exact over scored rows (4,192 over all rows)**, **4,145 both exact**, **51
-video rows below 100 (50 unique contents)**, **109 audio rows below 100 (108
+re-measure, the 2026-12-21 WAI-cadence + DSP echo `_readonly` full
+re-measure, and the 2026-12-21 controller shared-shift full re-measure:
+current ledger 4,299 scored, **4,252 exact video**, **4,206 audio
+exact over scored rows (4,208 over all rows)**, **4,165 both exact**, **47
+video rows below 100 (46 unique contents)**, **93 audio rows below 100 (92
 unique contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -181,10 +182,10 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, **4,248 exact video (98.8%)**,
-**4,192 audio exact over all rows (4,190 scored; 97.5%)**, **4,145 both exact
-(96.4%)**, **51 video rows below 100 (50 unique contents)**, **109 audio rows
-below 100 (108 unique contents)**, 18 unscored, 0 errors and 0
+Current ledger state: 4,317 rows, 4,299 scored, **4,252 exact video (98.9%)**,
+**4,208 audio exact over all rows (4,206 scored; 97.8%)**, **4,165 both exact
+(96.9%)**, **47 video rows below 100 (46 unique contents)**, **93 audio rows
+below 100 (92 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -194,7 +195,11 @@ re-measured, 92 rows recovered to 100.000 audio) are described in
 cadence + DSP echo `_readonly` fixes re-measured the whole scored ledger (5
 audio rows gained 100, 2 stale Krusty video rows corrected to 1.454, and
 Rockfall/Zombies stale rows corrected; 3 rescan concurrency artifacts were
-re-run serially at 100/100). The complete triage of the original 69
+re-run serially at 100/100), and the 2026-12-21 full rescan3 after the
+controller auto-poll shared-shift fix (`56be9e8c`) recovered 16 audio rows and
+4 video rows to 100, improved Doom and NHL 96 without reaching 100, skipped 3
+stale pass-B method rows, and kept the serial-verified video rows and Super
+Power League 4 at 100. The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the

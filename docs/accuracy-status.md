@@ -604,18 +604,18 @@ window energy.
 | --- | ---: | ---: |
 | rows | 4,317 | 4,317 |
 | scored | 4,299 | 4,299 |
-| exact video | 4,250 | **4,248** |
-| exact audio (all rows) | 4,095 | **4,192** |
-| exact audio (scored) | 4,093 | **4,190** |
-| both exact | 4,050 | **4,145** |
-| below 100 (video) | 49 | **51** |
-| audio rows below 100 | 206 | **109** |
-| audio rows below 100 unique | 204 | **108** |
+| exact video | 4,250 | **4,252** |
+| exact audio (all rows) | 4,095 | **4,208** |
+| exact audio (scored) | 4,093 | **4,206** |
+| both exact | 4,050 | **4,165** |
+| below 100 (video) | 49 | **47** |
+| audio rows below 100 | 206 | **93** |
+| audio rows below 100 unique | 204 | **92** |
 | unscored | 18 | 18 |
 | errors | 0 | 0 |
 | geometry_unsupported | 0 | 0 |
 
-The 4,250 exact-audio target remains 58 rows short (all-rows count 4,192).
+The 4,250 exact-audio target remains 42 rows short (all-rows count 4,208).
 
 **2026-12-21 (WAI cadence + DSP echo `_readonly` full refresh).** The
 corrected full rescan of the final branch (WAI+echo, serial-verified artifact
@@ -633,18 +633,38 @@ Man X2 (USA), Mega Man X3 (USA)) were intentionally skipped (4 rows kept
 old method/values). Three rescan concurrency artifacts (River City Girls Zero
 (World) (Es) (Switch), Pachio-kun Special 2 (Japan), Power Rangers Zeo - Battle
 Racers (USA)) were re-run serially at 100/100 and remain 100.
-The 109 remaining audio rows are 64 at 120/na, 1 at 120/last, 33 at
-400/first-both-rendered and 11 at 400/na (by stored frame rule); the biggest
+The 93 remaining audio rows are 56 at 120/na, 1 at 120/last, 26 at
+400/first-both-rendered and 10 at 400/na (by stored frame rule); the biggest
 remaining evidence classes (sample captures in `snes-zero-triage.md`) are
 one-side silence/missing audio (Killer Instinct (USA) (Beta): ares 0 nonzero
 vs unko 52,686; Clay Fighter (Europe), N-Warp, PowerFest), late-onset or
 localized timing/waveform differences (Borderline 27 diffs, 16 Zhang Mahjong
 120, Wario's Woods 6,763, Super Battletank 59,794, Head-On Soccer 204,179,
-Kouryuu 345,116, Nosferatu 327,525, NHL 97 localized to the second quarter),
-and alignment ambiguity on heavily divergent probes (Secret of Mana (Europe)
-reports 27.87% at offset -2 while offset 0 gives 58.48%; exact streams are
-unaffected because an exact alignment always has zero probe differences). No
-emulator core code changed.
+Kouryuu 345,116, Nosferatu 327,525), and alignment ambiguity on heavily
+divergent probes (Secret of Mana (Europe) reports 27.87% at offset -2 while
+offset 0 gives 58.48%; exact streams are unaffected because an exact alignment
+always has zero probe differences). No emulator core code changed.
+
+**2026-12-21/22 (controller auto-poll shared-shift full rescan3).** After the
+controller auto-poll shared-shift fix (`56be9e8c`), the full corrected rescan3
+was merged into the ledger: 4,317 rows, 4,299 scored, **4,252 exact video**,
+**4,208 exact audio over all rows (4,206 scored)**, **4,165 both exact**,
+**47 video rows below 100 (46 unique contents)**, **93 audio rows below 100
+(92 unique contents)**, 18 unscored, 0 errors. Audio gained 100 on 16 rows
+(Crystal Beans from Dungeon Explorer (Japan), Fever Pitch Soccer (Europe)
+(Beta) and (En,Fr,De,Es,It), Itou Hatasu Rokudan no Shougi Doujou (Japan),
+Kunio-kun no Dodge Ball Da yo Zenin Shuugou! - Tournament Special (Japan),
+MazezaM (World) (Proto 2) (Aftermarket) (Unl), NHL '97 (USA) (Beta), NHL 95
+(Europe) and (USA), NHL 97 (USA) and (USA) (Rev 1), Smash Tennis (Europe) and
+(Beta), Super Power League 2 (Japan) and (Japan) (Rev 1), and Tetris & Dr.
+Mario (USA)); video gained 100 on 4 rows (16 BIT XMAS 2012 - Snowball Fight
+(World) (Aftermarket) (Unl), Daibakushou Jinsei Gekijou - Zukkoke Salaryman
+Hen (Japan) and (Japan) (Rev 1) (NP), and Super Bomberman - Panic Bomber
+World (Japan)). Doom (USA) 89.1735 -> 92.5264 and NHL 96 (USA) 89.5145 ->
+94.494 improved without reaching 100; Head-On Soccer (USA) moved 52.0879 ->
+52.0876 (still non-exact). Three stale pass-B method rows (Hayazashi Nidan
+Morita Shougi (Japan), Mega Man X2 (USA), Mega Man X3 (USA)) were skipped;
+serial-verified video rows and Super Power League 4 (Japan) remained 100.
 
 ### SNES definition of done (recorded 2026-11-19)
 
