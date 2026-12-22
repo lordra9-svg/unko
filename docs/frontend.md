@@ -289,27 +289,39 @@ occupied and the fallback below does not apply, the fallback error is
 recorded internally with no separate visible notice that no empty slot was
 available. If all slots are occupied and the active slot holds a readable and
 writable legacy Unko state, the exit path takes a per-slot OS-owned advisory
-`.legacy.lock` (the lock file name may persist, but process exit releases
-the lock so a stale file is harmless), and normal slot saves/renames/deletes/
-clears take the same lock when it can be created so recovery cannot overwrite
-a concurrent successor. If the lock path already exists but cannot be opened
-or acquired (for example because of permissions), routine slot saves and
-legacy recovery refuse rather than bypass it; routine slot saves proceed
-unlocked only when the lock path does not exist and cannot be created because
-the directory or filesystem restricts it, while legacy recovery still refuses
+lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (a
+bounded hash of the state basename, so long ROM stems stay under the
+filesystem filename limit; the lock file name may persist, but process exit
+releases the lock so a stale file is harmless), and normal slot
+saves/renames/deletes/clears take the same lock when it can be created so
+recovery cannot overwrite a concurrent successor. If the lock path exists but
+cannot be opened read-write (for example because it is read-only), it is
+opened read-only and still locked exclusively when free; if another owner
+holds it, contention is reported. If the lock path cannot be opened or
+acquired at all (or is not a regular file), routine slot saves and legacy
+recovery refuse rather than bypass it; routine slot saves proceed unlocked
+only when the lock path does not exist and cannot be created because the
+directory or filesystem restricts it, while legacy recovery still refuses
 rather than run without the lock. During app exit shutdown retries short
 writer-lock contention for a few seconds so a metadata-only rename can finish
 and the matching-format checkpoint is written normally, while other slot
 operations remain non-blocking. Recovery requires opening the existing legacy
 state read+write; a read-only legacy state is reported as not writable and
 left untouched. Recovery writes the new `UNKOST25` checkpoint to a unique temp
-file first (`.tmp`, `.tmp.1`, ... if taken), creates exclusive copy
-backups of the legacy state and any `.thumb`/`.meta` sidecars using one
-`.legacy` suffix group (`.legacy.1`, ... when any backup path is taken)
-without overwriting existing files, carries forward each source file's
-permission bits onto its backup (created restrictively on Unix so there is no
-exposure window), and fsyncs the backup files before any
-original is removed. File contents are synced on all platforms; the slot
+file (created owner-only `0o600` on Unix and given the verified legacy state
+mode only when the temp file shares the legacy state's group, otherwise left
+owner-only; permissions are applied before the write is flushed and synced)
+(`.tmp`, `.tmp.1`, ... if taken), creates exclusive backups of the legacy
+state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
+(`.legacy.1`, ... when any backup path is taken) without overwriting
+existing files, and fsyncs the backup files before any original is removed.
+Backups are made as exclusive hard links where the filesystem supports them,
+preserving the source file's inode, owner, group, mode and ACL/security
+descriptor with no exposure window; if a hard link is unavailable the fallback
+copies into a new file that starts `0o600` on Unix and takes the source mode
+bits only when its group matches the source's group (a different group or
+inherited ACL stays owner-only, and ACLs are not copied); non-Unix platforms
+apply the source permissions after creation. File contents are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
 directory-entry durability after power loss. Before sidecar removal it
