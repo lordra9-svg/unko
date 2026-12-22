@@ -303,7 +303,11 @@ bounded hash of the state basename, so long ROM stems stay under the
 filesystem filename limit; the lock file name may persist, but process exit
 releases the lock so a stale file is harmless), and normal slot
 saves/renames/deletes/clears/prunes take the same lock when it can be created
-so recovery cannot overwrite a concurrent successor. Pruning takes the
+so recovery cannot overwrite a concurrent successor. Empty-slot exit recovery
+holds the candidate slot's writer lock while creating its checkpoint (falling
+back to an unlocked create only when the lock path cannot be created, and
+treating lock contention or errors as a failed slot so it never reports
+`Saved` without the lock). Pruning takes the
 per-slot writer locks for every slot in fixed slot order and holds them across
 orphan removal; on contention or any lock error it reports the message and
 prunes nothing. If the lock path exists but
@@ -332,9 +336,10 @@ existing files, and fsyncs the backup files before any original is removed.
 Backups are made as exclusive hard links where the filesystem supports them,
 preserving the source file's inode, owner, group, mode and ACL/security
 descriptor with no exposure window, and the source file contents are synced
-through the shared inode (read+write, falling back to read-only, refusing the
-backup and removing the new link if neither can be synced) before the link is
-accepted; if a hard link is unavailable the fallback
+through the shared inode (read+write, falling back to read-only only when the
+read+write open fails; a sync failure on a successful read+write open is
+reported rather than retried through a read-only handle, refusing the backup
+and removing the new link) before the link is accepted; if a hard link is unavailable the fallback
 copies into a new file that is created and left owner-only (`0o600`) on Unix
 (source mode bits and ACLs are not copied; the hard-link path preserves them);
 non-Unix platforms apply the source permissions after creation. File contents
@@ -343,20 +348,31 @@ directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
 directory-entry durability after power loss. Before publishing it
 re-verifies the captured sidecar identities; a changed sidecar aborts the
-takeover with the legacy state and sidecars still live. The new checkpoint is
+takeover with the legacy state and sidecars still live. Once backups and these
+identity checks pass, it writes a synced pending-cleanup marker
+`.unko-slot-<hash>.cleanup` (bounded hash of the state basename) in the slot
+directory containing the new checkpoint magic. The new checkpoint is
 published first (after the legacy state's captured identity is re-verified at
 publish), and the directory is fsynced on platforms that support directory
 fsync; only after a successful publish are matching `.thumb`/`.meta` sidecars
-removed, and the directory is fsynced again after cleanup. A failed publish
-(occupied or I/O error) leaves the legacy state and all sidecars untouched, with
-the temp removed or its location preserved as before. On success it reports the
-backup location on stderr; other slots are
+removed, the marker removed, and the directory fsynced again after cleanup. A
+failed publish (occupied or I/O error) removes the marker and leaves the legacy
+state and all sidecars untouched, with the temp removed or its location
+preserved as before. If the process stops after publish before sidecar cleanup,
+the marker remains and the next `Player::start_with` reconciles it under the
+per-slot writer lock: when the live state begins with the recorded magic, it
+removes the legacy sidecars and marker; when the live state still has the old
+or legacy magic, it discards only the marker and keeps the legacy state and
+sidecars. While a marker matches the live state's magic, `SlotStore::info` and
+`read_meta` ignore the sidecars so the app does not present mixed metadata. On
+success it reports the backup location on stderr; other slots are
 untouched. If the active slot is unreadable, not writable, foreign or
 current-format, or lock, backup, backup sync, sidecar identity check or publish
 fails, no existing file is overwritten: the prior legacy state stays live with
 its sidecars and its exclusive backup remains intact, and a concurrent
 successor on the active path is preserved with the temp/backup locations
-reported when applicable. If sidecar removal fails or a sidecar changed after a
+reported when applicable. If sidecar removal fails, the marker is kept for the
+next-start reconciliation; if sidecar removal fails or a sidecar changed after a
 successful publish, the published checkpoint stays saved and the backup is
 preserved; the result reports the diagnostic with the backup location instead
 of claiming the state is unsaved. A failed post-publish directory sync likewise

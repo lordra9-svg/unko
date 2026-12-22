@@ -273,6 +273,32 @@ fn fds_disk_lock_path(disk_path: &Path) -> PathBuf {
     parent.join(format!(".unko-{hash:016x}.fds.lock"))
 }
 
+/// Reconciles pending legacy-sidecar cleanup markers under each slot's writer
+/// lock, so a takeover interrupted after publish cannot leave legacy sidecars
+/// presented as metadata for the replacement checkpoint.
+fn reconcile_pending_slot_cleanups(store: &SlotStore) {
+    for slot in 0..SLOT_COUNT {
+        if !store.has_cleanup_marker(slot) {
+            continue;
+        }
+        let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+            Ok(lock) => lock,
+            Err(_) => continue,
+        };
+        let _ = store.reconcile_cleanup_marker(slot);
+    }
+}
+
+/// Removes a pending cleanup marker after a failed publish, returning a
+/// diagnostic suffix when the marker could not be removed.
+fn remove_cleanup_marker_best_effort(marker_path: &Path) -> String {
+    match fs::remove_file(marker_path) {
+        Ok(()) => String::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => format!("; cleanup marker removal: {err}"),
+    }
+}
+
 /// Captured identity of a readable regular file used to detect replacement,
 /// plus the permissions intended for the replacement checkpoint.
 #[derive(Clone)]
@@ -1115,24 +1141,28 @@ enum BackupCopyError {
 
 /// Syncs a backup source's contents so a hard-linked backup is durable before
 /// the live file is removed. Tries a read+write handle first and falls back to
-/// read-only (for read-only sources where the filesystem permits fsync on a
-/// read-only handle); if both fail, the caller refuses the backup.
+/// read-only only when the read+write open fails (for read-only sources where
+/// the filesystem permits fsync on a read-only handle). If the read+write open
+/// succeeds, its sync result is returned directly so a writeback failure is
+/// never hidden by retrying through another handle; if the fallback fails, the
+/// caller refuses the backup.
 fn sync_backup_source_contents(source: &Path) -> std::io::Result<()> {
-    if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(source) {
-        if file.sync_all().is_ok() {
-            return Ok(());
+    match fs::OpenOptions::new().read(true).write(true).open(source) {
+        Ok(file) => file.sync_all(),
+        Err(_) => {
+            let file = fs::File::open(source)?;
+            file.sync_all()
         }
     }
-    let file = fs::File::open(source)?;
-    file.sync_all()
 }
 
 /// Durably syncs and reads the FDS disk image at its save path.
 ///
 /// Mirrors [`sync_backup_source_contents`]: the contents are synced through a
-/// read+write handle, falling back to read-only, then read and followed by a
-/// parent-directory sync. Any failure means the on-disk image cannot be
-/// verified, so callers refuse rather than trust a cached in-memory image.
+/// read+write handle, falling back to read-only only when that open fails, then
+/// read and followed by a parent-directory sync. Any failure means the on-disk
+/// image cannot be verified, so callers refuse rather than trust a cached
+/// in-memory image.
 fn sync_and_read_fds_disk(disk_path: &Path) -> std::io::Result<Vec<u8>> {
     sync_backup_source_contents(disk_path)?;
     let bytes = fs::read(disk_path)?;
@@ -1955,6 +1985,7 @@ impl Player {
             netplay: None,
             ggrs: None,
         };
+        reconcile_pending_slot_cleanups(&player.slots());
         player.push_rewind_keyframe();
         Ok(player)
     }
@@ -3362,9 +3393,26 @@ impl Player {
             return NewSlotOutcome::WriteFailed;
         }
         let store = self.slots();
-        let mut last_error = None;
+        let mut last_error: Option<String> = None;
         for slot in 0..SLOT_COUNT {
             let path = store.state_path(slot);
+            let occupied =
+                path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
+            if occupied {
+                continue;
+            }
+            // Hold the candidate slot's writer lock while creating the file so
+            // a concurrent clear/delete cannot remove it between create and
+            // reporting the slot as saved. An uncreatable lock path still
+            // permits the save (Ok(None)); contention or an inaccessible lock
+            // fails this slot and lets the loop try another empty candidate.
+            let _lock = match RecoveryLock::acquire_writer(&path) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    last_error = Some(err);
+                    continue;
+                }
+            };
             let occupied =
                 path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
             if occupied {
@@ -3379,7 +3427,7 @@ impl Player {
                     return NewSlotOutcome::Saved(slot);
                 }
                 Err(CreateSlotError::Taken) => continue,
-                Err(CreateSlotError::Io(err)) => last_error = Some(err),
+                Err(CreateSlotError::Io(err)) => last_error = Some(err.to_string()),
             }
         }
         match last_error {
@@ -3578,6 +3626,29 @@ impl Player {
             }
         }
 
+        // Record a pending sidecar-cleanup marker before publishing. If the
+        // process stops after the publish and before sidecar cleanup, the next
+        // start matches this magic against the live state and removes the
+        // legacy sidecars.
+        let marker_path = store.cleanup_marker_path(self.slot);
+        if let Err(err) = store.write_cleanup_marker(self.slot, new_magic) {
+            let _ = fs::remove_file(&temp_path);
+            self.message = format!(
+                "legacy cleanup marker: {err}; backup preserved at {}",
+                backups[0].display()
+            );
+            return false;
+        }
+        if let Err(err) = sync_parent_dir(&state_path) {
+            let _ = fs::remove_file(&marker_path);
+            let _ = fs::remove_file(&temp_path);
+            self.message = format!(
+                "legacy cleanup marker sync: {err}; backup preserved at {}",
+                backups[0].display()
+            );
+            return false;
+        }
+
         before_publish(&state_path);
         match publish_exit_checkpoint(&temp_path, &state_path, &original_identity) {
             Ok(()) => {
@@ -3589,6 +3660,8 @@ impl Player {
                 if let Err(err) = sync_parent_dir(&state_path) {
                     diagnostics.push(format!("state publish directory sync: {err}"));
                 }
+                let mut sidecar_cleanup_failed = false;
+                let mut directory_changed = false;
                 for (sidecar, identity) in &sidecars {
                     if !identity.matches_path(sidecar) {
                         diagnostics.push(format!(
@@ -3598,15 +3671,28 @@ impl Player {
                         continue;
                     }
                     match fs::remove_file(sidecar) {
-                        Ok(()) => {}
+                        Ok(()) => directory_changed = true,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            sidecar_cleanup_failed = true;
+                            diagnostics.push(format!(
+                                "legacy sidecar removal: {err}; {}",
+                                sidecar.display()
+                            ));
+                        }
+                    }
+                }
+                if !sidecar_cleanup_failed {
+                    match fs::remove_file(&marker_path) {
+                        Ok(()) => directory_changed = true,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                         Err(err) => diagnostics.push(format!(
-                            "legacy sidecar removal: {err}; {}",
-                            sidecar.display()
+                            "legacy cleanup marker removal: {err}; {}",
+                            marker_path.display()
                         )),
                     }
                 }
-                if !sidecars.is_empty() {
+                if directory_changed || !sidecars.is_empty() {
                     if let Err(err) = sync_parent_dir(&state_path) {
                         diagnostics.push(format!("sidecar cleanup directory sync: {err}"));
                     }
@@ -3628,19 +3714,23 @@ impl Player {
                 true
             }
             Err(PublishExitError::Occupied) => {
+                let marker_error = remove_cleanup_marker_best_effort(&marker_path);
                 self.message = format!(
-                    "slot {} changed before publish; kept current file, legacy backup {}, new checkpoint {}",
+                    "slot {} changed before publish; kept current file, legacy backup {}, new checkpoint {}{}",
                     self.slot,
                     backups[0].display(),
-                    temp_path.display()
+                    temp_path.display(),
+                    marker_error
                 );
                 false
             }
             Err(PublishExitError::Io(err)) => {
                 let _ = fs::remove_file(&temp_path);
+                let marker_error = remove_cleanup_marker_best_effort(&marker_path);
                 self.message = format!(
-                    "state publish: {err}; legacy state untouched, backup preserved at {}",
-                    backups[0].display()
+                    "state publish: {err}; legacy state untouched, backup preserved at {}{}",
+                    backups[0].display(),
+                    marker_error
                 );
                 false
             }
@@ -4417,6 +4507,10 @@ mod tests {
         assert!(!store.thumb_path(0).exists());
         assert!(!store.meta_path(0).exists());
         assert!(
+            !store.has_cleanup_marker(0),
+            "successful takeover must clear its cleanup marker"
+        );
+        assert!(
             player.message.contains(&state_backup.display().to_string()),
             "message must point to the rollback backup: {}",
             player.message
@@ -4450,6 +4544,7 @@ mod tests {
         assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
         assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
         assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
         for attempt in [0, 1] {
             assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
@@ -5268,6 +5363,7 @@ mod tests {
         assert!(fs::read(&state_path)
             .expect("checkpoint")
             .starts_with(b"UNKOST25"));
+        assert!(!store.has_cleanup_marker(0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5648,6 +5744,108 @@ mod tests {
     }
 
     #[test]
+    fn save_state_new_slot_holds_candidate_lock_and_retries_after_release() {
+        let (dir, mut player) = debug_player("save-new-slot-lock");
+        let store = player.slots();
+        for slot in 1..SLOT_COUNT {
+            fs::write(store.state_path(slot), b"occupied").expect("fill slot");
+        }
+        let held = RecoveryLock::acquire(&store.state_path(0)).expect("hold only free slot");
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::WriteFailed,
+            "a locked free slot must not be reported as saved"
+        );
+        assert!(
+            player.message.starts_with("state write:"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !store.state_path(0).exists(),
+            "locked slot must not be left with a partial state"
+        );
+        drop(held);
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::Saved(0),
+            "save must succeed after the writer lock is released"
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_pending_slot_cleanups_handles_interrupted_takeover() {
+        let (dir, player) = debug_player("reconcile-pending-cleanup");
+        let store = player.slots();
+        // Process stopped after publish before sidecar cleanup: published
+        // state, marker and legacy sidecars must reconcile to just the state.
+        fs::write(store.state_path(0), b"UNKOST25 published").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        reconcile_pending_slot_cleanups(&store);
+        assert!(store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(!store.has_cleanup_marker(0));
+
+        // Process stopped before publish: the legacy state and sidecars stay.
+        fs::write(store.state_path(1), b"UNKOST24 legacy").expect("legacy state");
+        fs::write(store.thumb_path(1), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(1), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(1, b"UNKOST25").expect("marker");
+        reconcile_pending_slot_cleanups(&store);
+        assert!(store.state_path(1).exists());
+        assert!(store.thumb_path(1).exists());
+        assert!(store.meta_path(1).exists());
+        assert!(!store.has_cleanup_marker(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_with_reconciles_pending_cleanup_markers() {
+        let dir = std::env::temp_dir().join(format!("unko-start-reconcile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("debug.nes");
+        std::fs::write(&path, debug_nrom()).expect("write rom");
+        let entry = crate::library::probe_path(&path)
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            ..Settings::default()
+        };
+        let first =
+            Player::start_with(&entry, &settings, GameProperties::default()).expect("start");
+        let store = first.slots();
+        drop(first);
+        fs::write(store.state_path(0), b"UNKOST25 published").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let restarted =
+            Player::start_with(&entry, &settings, GameProperties::default()).expect("restart");
+        let store = restarted.slots();
+        assert!(store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(!store.has_cleanup_marker(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_state_named_holds_writer_lock_across_save_and_rename() {
         let (dir, mut player) = debug_player("save-named-lock");
         let store = player.slots();
@@ -5781,6 +5979,10 @@ mod tests {
             exit_temp_path(&state_path, 0).exists(),
             "temp checkpoint preserved"
         );
+        assert!(
+            !store.has_cleanup_marker(0),
+            "a pre-publish sidecar abort must not leave a cleanup marker"
+        );
         // The lock file name may persist, but the OS-owned lock must be released.
         drop(RecoveryLock::acquire(&state_path).expect("lock must be released"));
         assert!(player.message.contains("sidecar changed before cleanup"));
@@ -5830,6 +6032,10 @@ mod tests {
         assert!(player.message.contains("changed before publish"));
         assert!(player.message.contains(&state_backup.display().to_string()));
         assert!(player.message.contains(&temp.display().to_string()));
+        assert!(
+            !store.has_cleanup_marker(0),
+            "a failed publish must remove its cleanup marker"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5864,8 +6070,19 @@ mod tests {
             legacy_backup_path(&state_path, 0).exists(),
             "backup group was created before the stop"
         );
+        assert!(
+            store.has_cleanup_marker(0),
+            "marker must be staged before publish so recovery can reconcile"
+        );
         // The process-wide locks are released when the unwind drops them.
         drop(RecoveryLock::acquire(&state_path).expect("slot lock must be released"));
+        // Reconciliation after a pre-publish stop discards the marker and
+        // leaves the legacy state and sidecars untouched.
+        reconcile_pending_slot_cleanups(&store);
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(fs::read(&state_path).expect("legacy state intact"), legacy);
+        assert_eq!(fs::read(&thumb_path).expect("thumb intact"), thumb);
+        assert_eq!(fs::read(&meta_path).expect("meta intact"), meta);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5906,6 +6123,10 @@ mod tests {
         assert_eq!(
             fs::read(&meta_path).expect("successor meta survives"),
             b"successor-meta"
+        );
+        assert!(
+            !store.has_cleanup_marker(0),
+            "changed sidecars are successors, not pending legacy cleanup"
         );
         let state_backup = legacy_backup_path(&state_path, 0);
         assert_eq!(fs::read(&state_backup).expect("backup preserved"), legacy);

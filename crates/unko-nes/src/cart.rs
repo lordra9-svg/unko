@@ -2733,6 +2733,20 @@ impl Mapper for Mmc1 {
         1
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // MMC1 gates its PRG-RAM through SNROM's CHR-register bit 4 or the
+        // PRG-bank bit 4; serial register writes live at `$8000-$FFFF`.
+        if (0x6000..=0x7FFF).contains(&address) {
+            if self.prg_ram.is_empty() || self.prg_ram_disabled() {
+                return false;
+            }
+        } else if address < 0x8000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn prg_ram(&self) -> &[u8] {
         &self.prg_ram
     }
@@ -22444,6 +22458,20 @@ impl Mapper for Mmc3 {
     fn chr_mapping_write(&self, address: u16) -> bool {
         (0x8000..=0x9FFF).contains(&address)
     }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // `$A001` bit 7 removes the RAM from the bus and bit 6 write-protects
+        // it; register writes at `$8000-$FFFF` remain accepted.
+        if (0x6000..=0x7FFF).contains(&address) {
+            if !self.ram_enabled || self.ram_write_protect || self.prg_ram.is_empty() {
+                return false;
+            }
+        } else if address < 0x8000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
 }
 
 /// MMC3 clone with a PRG-address scrambler and security key (mapper 123).
@@ -25812,8 +25840,23 @@ impl Mapper for Nina {
         34
     }
 
-    fn prg_ram(&self) -> &[u8] {
-        &self.prg_ram
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if self.nina001 {
+            match address {
+                0x7FFD..=0x7FFF => {}
+                0x6000..=0x7FFF => {
+                    if self.prg_ram.is_empty() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else if address < 0x8000 {
+            // BNROM ignores the `$6000-$7FFF` window and banks at `$8000+`.
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 }
 
@@ -33386,13 +33429,17 @@ impl Mapper for Taito80 {
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
         // Taito80 holds its 128-byte RAM at `$7F00-$7FFF` in a private field
         // and gates it behind `ram_enabled`; its ordinary registers live in
-        // the same `$6000-$7FFF` window. Accept only writes the board acts on.
+        // the same `$6000-$7FFF` window. Accept only writes the board acts on:
+        // the implemented register indices are 0..=6, 8, 0xA, 0xC and 0xE.
         if (0x7F00..=0x7FFF).contains(&address) {
             if !self.ram_enabled {
                 return false;
             }
-        } else if Self::register(address).is_none() {
-            return false;
+        } else {
+            match Self::register(address) {
+                Some(0..=6 | 8 | 0xA | 0xC | 0xE) => {}
+                _ => return false,
+            }
         }
         self.prg_write(address, value);
         true
@@ -39354,8 +39401,10 @@ pub(crate) mod tests {
         // default `prg_write_accepted` relies on that buffer being present.
         // vs_system_wram_is_gated_by_out1_and_mirrored and the Taito80
         // acceptance test cover the boards that hold the RAM outside
-        // `prg_ram()` and override acceptance explicitly.
-        let explicit_overrides: &[u16] = &[80, 99, 207];
+        // `prg_ram()` and override acceptance explicitly. Mapper 34 (Nina)
+        // keeps its PRG-RAM private so it is not exposed through
+        // `System::sram()`; its acceptance override handles the window.
+        let explicit_overrides: &[u16] = &[34, 80, 99, 207];
         let mut missing = Vec::new();
         for number in 0..=0xFFFFu16 {
             if work_ram_for(number) == WorkRam::None {
@@ -39394,7 +39443,107 @@ pub(crate) mod tests {
             assert!(cart.cpu_write_accepted(0x7F7F, 0xA5), "mapper {mapper}");
             assert_eq!(cart.cpu_read(0x7F7F), 0xA5, "mapper {mapper}");
             assert!(!cart.cpu_write_accepted(0x7000, 0x5A), "mapper {mapper}");
+            // Register indices 7, 9, 11, 13 and 15 decode to no register and
+            // must be reported rejected; implemented indices are accepted.
+            for ignored in [7u16, 9, 11, 13, 15] {
+                assert!(
+                    !cart.cpu_write_accepted(0x7EF0 + ignored, 0x5A),
+                    "mapper {mapper} ignored register {ignored}"
+                );
+            }
+            for implemented in [0u16, 1, 2, 3, 4, 5, 6, 8, 0xA, 0xC, 0xE] {
+                assert!(
+                    cart.cpu_write_accepted(0x7EF0 + implemented, 0x5A),
+                    "mapper {mapper} implemented register {implemented:#x}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn mmc1_prg_write_acceptance_tracks_ram_gate() {
+        // 128 KiB PRG, CHR-RAM: SNROM uses the CHR register's bit 4.
+        let rom = synth_banked(1, 128, 0);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        // Serial register writes at $8000+ are accepted; below $6000 is not.
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x00));
+        // Reset the shift register before the five-bit serial writes below.
+        cart.cpu_write(0x8000, 0x80);
+
+        // $A000 bit 4 deselects SNROM PRG-RAM: the window rejects writes.
+        mmc1_serial(&mut cart, 0xA000, 0x10);
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x99));
+        mmc1_serial(&mut cart, 0xA000, 0x00);
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+
+        // $E000 bit 4 also disables the RAM through the PRG-bank register.
+        mmc1_serial(&mut cart, 0xE000, 0x10);
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x99));
+        mmc1_serial(&mut cart, 0xE000, 0x0F);
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+    }
+
+    #[test]
+    fn mmc3_prg_write_acceptance_tracks_ram_gate_and_protect() {
+        let rom = synth_banked(4, 64, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(cart.cpu_write_accepted(0x8001, 0x02));
+
+        // $A001 bit 6 write-protects PRG-RAM while reads stay mapped.
+        cart.cpu_write(0xA001, 0x80);
+        assert!(cart.cpu_write_accepted(0x6000, 0x11));
+        cart.cpu_write(0xA001, 0xC0);
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x99));
+
+        // $A001 bit 7 removes the RAM from the bus entirely.
+        cart.cpu_write(0xA001, 0x00);
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x99));
+        // Register writes still succeed regardless of the RAM gate.
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+        assert!(cart.cpu_write_accepted(0xA001, 0x80));
+        assert!(cart.cpu_write_accepted(0x6000, 0xA5));
+        assert_eq!(cart.cpu_read(0x6000), 0xA5);
+    }
+
+    #[test]
+    fn nina_and_bnrom_prg_write_acceptance_match_handling() {
+        // NINA-001 (CHR > 8 KiB): registers at $7FFD-$7FFF and RAM at
+        // $6000-$7FFC are accepted; $8000+ is ignored.
+        let rom = synth_banked(34, 64, 16);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.prg_ram().is_empty(), "Nina keeps PRG-RAM private");
+        assert!(cart.cpu_write_accepted(0x7FFD, 0x01));
+        assert!(cart.cpu_write_accepted(0x7FFE, 0x01));
+        assert!(cart.cpu_write_accepted(0x7FFF, 0x02));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x7FFC, 0xA5));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert_eq!(cart.cpu_read(0x7FFC), 0xA5);
+        assert!(!cart.cpu_write_accepted(0x8000, 0x02));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x02));
+
+        // BNROM (CHR-RAM only): $6000-$7FFF is ignored and rejected, while
+        // $8000+ selects a PRG bank.
+        let mut rom = synth_banked(34, 128, 0);
+        rom[17] = 0xFF; // readable byte for the bus-conflict AND
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.prg_ram().is_empty(), "BNROM exposes no PRG-RAM");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8001, 2));
+        assert_eq!(cart.cpu_read(0x8000), 8);
     }
 
     #[test]

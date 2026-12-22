@@ -6,7 +6,7 @@
 //! three files of a slot in sync.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,6 +61,29 @@ impl SlotMeta {
         }
         meta
     }
+}
+
+/// Bounded FNV-1a hash of a path's basename, used for hidden sibling files.
+fn path_name_hash(path: &Path) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    if let Some(name) = path.file_name() {
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            name.as_bytes()
+        };
+        #[cfg(not(unix))]
+        let bytes = name.to_string_lossy();
+        #[cfg(not(unix))]
+        let bytes = bytes.as_bytes();
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    hash
 }
 
 /// Default display name for a slot.
@@ -159,16 +182,124 @@ impl SlotStore {
             .join(format!("{}.slot{slot}.meta", self.prefix))
     }
 
+    /// Pending-sidecar-cleanup marker path for a slot.
+    ///
+    /// Derived from a bounded hash of the state file basename so long ROM
+    /// stems keep the marker filename under the filesystem component limit.
+    #[must_use]
+    pub fn cleanup_marker_path(&self, slot: u8) -> PathBuf {
+        let state = self.state_path(slot);
+        let hash = path_name_hash(&state);
+        let parent = state.parent().unwrap_or_else(|| Path::new("."));
+        parent.join(format!(".unko-slot-{hash:016x}.cleanup"))
+    }
+
+    /// Whether a pending-sidecar-cleanup marker exists for `slot`.
+    #[must_use]
+    pub fn has_cleanup_marker(&self, slot: u8) -> bool {
+        self.cleanup_marker_path(slot).exists()
+    }
+
+    /// Writes the pending-cleanup marker with the published checkpoint magic.
+    ///
+    /// The file contents are synced before returning, so recovery can tell
+    /// whether the replacement publish happened by comparing the marker with
+    /// the live state header.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error when the marker cannot be written or synced.
+    pub fn write_cleanup_marker(&self, slot: u8, magic: &[u8]) -> io::Result<()> {
+        let path = self.cleanup_marker_path(slot);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        file.write_all(magic)?;
+        file.sync_all()
+    }
+
+    /// Whether a marker records a publish that matches the live state magic.
+    fn cleanup_pending_for_live_state(&self, slot: u8) -> bool {
+        let Ok(expected) = fs::read(self.cleanup_marker_path(slot)) else {
+            return false;
+        };
+        if expected.len() != 8 {
+            return false;
+        }
+        let mut live = [0u8; 8];
+        let Ok(mut file) = fs::File::open(self.state_path(slot)) else {
+            return false;
+        };
+        file.read_exact(&mut live).is_ok() && live[..] == expected[..]
+    }
+
+    /// Reconciles a pending cleanup marker, returning whether one existed.
+    ///
+    /// When the live state matches the magic recorded in the marker, the
+    /// replacement checkpoint was published and any legacy sidecars still
+    /// live are removed before the marker. Otherwise the process stopped
+    /// before publish, so the legacy state and its sidecars stay intact and
+    /// only the marker is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns any filesystem error other than "not found"; the marker is
+    /// left in place when sidecar removal fails so reconciliation can retry.
+    pub fn reconcile_cleanup_marker(&self, slot: u8) -> io::Result<bool> {
+        let marker = self.cleanup_marker_path(slot);
+        let expected = match fs::read(&marker) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let published = expected.len() == 8 && {
+            let mut live = [0u8; 8];
+            match fs::File::open(self.state_path(slot)) {
+                Ok(mut file) => file.read_exact(&mut live).is_ok() && live[..] == expected[..],
+                Err(_) => false,
+            }
+        };
+        if published {
+            for sidecar in [self.thumb_path(slot), self.meta_path(slot)] {
+                match fs::remove_file(&sidecar) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        match fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        Ok(true)
+    }
+
     /// Reads a slot's metadata, falling back to the default name.
+    ///
+    /// When a pending cleanup marker shows the live state was replaced by a
+    /// current-format checkpoint but sidecar cleanup was interrupted, legacy
+    /// sidecars are ignored so the app does not present mixed metadata.
     #[must_use]
     pub fn read_meta(&self, slot: u8) -> SlotMeta {
-        let mut meta = fs::read_to_string(self.meta_path(slot))
-            .map(|text| SlotMeta::from_text(&text))
-            .unwrap_or(SlotMeta {
+        let mut meta = if self.cleanup_pending_for_live_state(slot) {
+            SlotMeta {
                 name: String::new(),
                 frame: 0,
                 saved_unix: 0,
-            });
+            }
+        } else {
+            fs::read_to_string(self.meta_path(slot))
+                .map(|text| SlotMeta::from_text(&text))
+                .unwrap_or(SlotMeta {
+                    name: String::new(),
+                    frame: 0,
+                    saved_unix: 0,
+                })
+        };
         if meta.name.is_empty() {
             meta.name = default_slot_name(slot);
         }
@@ -213,7 +344,8 @@ impl SlotStore {
             frame: meta.frame,
             saved_unix,
             bytes,
-            has_thumb: self.thumb_path(slot).is_file(),
+            has_thumb: !self.cleanup_pending_for_live_state(slot)
+                && self.thumb_path(slot).is_file(),
         }
     }
 
@@ -223,7 +355,8 @@ impl SlotStore {
         (0..SLOT_COUNT).map(|slot| self.info(slot)).collect()
     }
 
-    /// Removes a state and both sidecars. Missing files are ignored.
+    /// Removes a state, both sidecars and any pending cleanup marker. Missing
+    /// files are ignored.
     ///
     /// # Errors
     ///
@@ -233,6 +366,7 @@ impl SlotStore {
             self.state_path(slot),
             self.thumb_path(slot),
             self.meta_path(slot),
+            self.cleanup_marker_path(slot),
         ] {
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -455,6 +589,110 @@ mod tests {
             assert!(!store.state_path(slot).exists());
             assert!(!store.thumb_path(slot).exists());
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_reconciles_published_state_and_hides_legacy_sidecars() {
+        let (dir, store) = temp_store("marker-published");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        assert!(store.has_cleanup_marker(0));
+
+        // Mixed legacy sidecars are not presented while cleanup is pending.
+        let meta = store.read_meta(0);
+        assert_eq!(meta.name, "Slot 0");
+        assert_eq!(meta.frame, 0);
+        let info = store.info(0);
+        assert!(info.exists);
+        assert_eq!(info.name, "Slot 0");
+        assert_eq!(info.frame, 0);
+        assert!(!info.has_thumb, "legacy thumbnail must be hidden");
+
+        // Reconciliation removes the sidecars and marker, keeping the state.
+        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(!store.has_cleanup_marker(0));
+        assert!(!store.reconcile_cleanup_marker(0).expect("repeat"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_before_publish_discards_marker_and_keeps_legacy_slot() {
+        let (dir, store) = temp_store("marker-pre-publish");
+        fs::write(store.state_path(0), b"UNKOST24 legacy").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+
+        // The live state still has the legacy magic, so the marker belongs to
+        // an interrupted pre-publish attempt; sidecars match the live state.
+        let info = store.info(0);
+        assert_eq!(info.name, "Legacy name");
+        assert_eq!(info.frame, 44);
+        assert!(info.has_thumb);
+
+        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST24 legacy"
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert!(store.meta_path(0).exists());
+        assert!(!store.has_cleanup_marker(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_path_is_bounded_and_delete_removes_it() {
+        let dir = std::env::temp_dir().join(format!("unko-marker-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let stem = "a".repeat(220);
+        let store = SlotStore::new(&dir, &stem, "nes_accuracy_core");
+        let marker = store.cleanup_marker_path(0);
+        assert_eq!(marker.parent(), Some(dir.as_path()));
+        let name = marker
+            .file_name()
+            .expect("marker name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.len() < 40, "marker basename must be bounded: {name}");
+        assert!(name.ends_with(".cleanup"));
+        assert_ne!(
+            store.cleanup_marker_path(0),
+            store.cleanup_marker_path(1),
+            "slots must have distinct marker paths"
+        );
+        fs::write(store.state_path(0), b"state").expect("state");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        store.delete(0).expect("delete");
+        assert!(!marker.exists());
         let _ = fs::remove_dir_all(dir);
     }
 }
