@@ -85,6 +85,24 @@ pub enum Pending {
         /// Direct-page operand (the page is taken from the P flag).
         address: u8,
     },
+    /// A direct-page compare between two direct operands (`CMP dp,dp`) whose
+    /// first (source) operand is an I/O read. The source value is sampled at
+    /// its own access clock, then the target byte is fetched and read.
+    DirectDirectCompareSource {
+        /// Direct-page address of the source operand (the page is taken from
+        /// the P flag).
+        source: u8,
+    },
+    /// A direct-page compare between two direct operands (`CMP dp,dp`) whose
+    /// source operand has been read and whose second (target) operand is an
+    /// I/O read.
+    DirectDirectCompareTarget {
+        /// Value read from the source operand.
+        right: u8,
+        /// Direct-page address of the target operand (the page is taken from
+        /// the P flag).
+        target: u8,
+    },
 }
 
 /// SPC700 processor status flags.
@@ -254,6 +272,26 @@ impl Spc700 {
                 let _ = self.apply_binary(0x78, value, immediate);
                 // The instruction's trailing idle cycle: the read was deferred,
                 // so the recorder never executed it.
+                self.idle(bus);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectDirectCompareSource { source }) => {
+                let right = self.load(bus, source);
+                // ares fetches the target byte only after loading the source.
+                let target = self.fetch(bus);
+                let effective = (u16::from(self.flags.page) << 8) | u16::from(target);
+                if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+                    self.pending = Some(Pending::DirectDirectCompareTarget { right, target });
+                    return (self.cycles - start) as u32;
+                }
+                let left = self.load(bus, target);
+                let _ = self.apply_binary(0x69, left, right);
+                self.idle(bus);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectDirectCompareTarget { right, target }) => {
+                let left = self.load(bus, target);
+                let _ = self.apply_binary(0x69, left, right);
                 self.idle(bus);
                 return (self.cycles - start) as u32;
             }
@@ -1013,8 +1051,20 @@ impl Spc700 {
 
     fn direct_direct_compare(&mut self, bus: &mut impl SpcBus, opcode: u8) {
         let source = self.fetch(bus);
+        let source_effective = (u16::from(self.flags.page) << 8) | u16::from(source);
+        if bus.defer_io_reads() && source_effective & 0xFFF0 == 0x00F0 {
+            // Sample the source operand at its own access clock; a target that
+            // is also I/O is deferred after the target-byte fetch.
+            self.pending = Some(Pending::DirectDirectCompareSource { source });
+            return;
+        }
         let right = self.load(bus, source);
         let target = self.fetch(bus);
+        let target_effective = (u16::from(self.flags.page) << 8) | u16::from(target);
+        if bus.defer_io_reads() && target_effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::DirectDirectCompareTarget { right, target });
+            return;
+        }
         let left = self.load(bus, target);
         let _ = self.apply_binary(opcode, left, right);
         self.idle(bus);

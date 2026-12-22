@@ -279,12 +279,6 @@ pub fn scheduler_cpu_scalar(rate: u64) -> u128 {
     SCHEDULER_SECOND / u128::from(ares_cpu_rate(rate))
 }
 
-thread_local! {
-    /// True while replaying a deferred read whose clocks were already
-    /// accounted at record time.
-    static SUPPRESS_APU_CLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// `SNES_PORT_LEAD`: on every S-CPU write to `$2140-$2143`, finish the
 /// S-SMP's current instruction before latching the value (ares
 /// `CPU::writeAPU`: `synchronize(smp); smp.portWrite(...)`). The overshoot is
@@ -981,35 +975,33 @@ impl Apu {
         self.cpu_ports[port & 3]
     }
 
-    /// S-CPU write to `$2140-$2143`.
-    pub fn cpu_write(&mut self, port: usize, value: u8) {
-        if std::env::var_os("SNES_WRITE_MIDREAD_LOG").is_some() {
-            let mid = match self.spc.pending {
-                Some(crate::spc700::Pending::DirectRead { address, .. })
-                | Some(crate::spc700::Pending::DirectCompareImmediate { address, .. }) => {
-                    let effective = (u16::from(self.spc.flags.page) << 8) | u16::from(address);
-                    (0x00F4..=0x00F7).contains(&effective)
-                }
-                Some(crate::spc700::Pending::AbsoluteRead { address, .. }) => {
-                    (0x00F4..=0x00F7).contains(&address)
-                }
-                None => false,
-            };
-            if mid {
-                eprintln!("WM {} {} {:02X}", self.smp_clock, port, value);
-            }
-        }
-        let mid_poll = match self.spc.pending {
+    /// Effective address of the pending deferred I/O read, if any.
+    fn pending_io_address(&self) -> Option<u16> {
+        match self.spc.pending {
             Some(crate::spc700::Pending::DirectRead { address, .. })
             | Some(crate::spc700::Pending::DirectCompareImmediate { address, .. }) => {
-                let effective = (u16::from(self.spc.flags.page) << 8) | u16::from(address);
-                (0x00F4..=0x00F7).contains(&effective)
+                Some((u16::from(self.spc.flags.page) << 8) | u16::from(address))
             }
-            Some(crate::spc700::Pending::AbsoluteRead { address, .. }) => {
-                (0x00F4..=0x00F7).contains(&address)
+            Some(crate::spc700::Pending::DirectDirectCompareSource { source }) => {
+                Some((u16::from(self.spc.flags.page) << 8) | u16::from(source))
             }
-            None => false,
-        };
+            Some(crate::spc700::Pending::DirectDirectCompareTarget { target, .. }) => {
+                Some((u16::from(self.spc.flags.page) << 8) | u16::from(target))
+            }
+            Some(crate::spc700::Pending::AbsoluteRead { address, .. }) => Some(address),
+            None => None,
+        }
+    }
+
+    /// S-CPU write to `$2140-$2143`.
+    pub fn cpu_write(&mut self, port: usize, value: u8) {
+        let mid = self
+            .pending_io_address()
+            .is_some_and(|address| (0x00F4..=0x00F7).contains(&address));
+        if std::env::var_os("SNES_WRITE_MIDREAD_LOG").is_some() && mid {
+            eprintln!("WM {} {} {:02X}", self.smp_clock, port, value);
+        }
+        let mid_poll = mid;
         if std::env::var_os("SNES_WRITE_OFFSET_LOG").is_some() {
             if let Some(cpu) = self.cpu_fixed_clock() {
                 let offset = cpu as i128 - self.smp_clock as i128;
@@ -1097,13 +1089,8 @@ impl Apu {
         if !self.master_clock_valid {
             return false;
         }
-        let effective = match self.spc.pending {
-            Some(crate::spc700::Pending::DirectRead { address, .. })
-            | Some(crate::spc700::Pending::DirectCompareImmediate { address, .. }) => {
-                (u16::from(self.spc.flags.page) << 8) | u16::from(address)
-            }
-            Some(crate::spc700::Pending::AbsoluteRead { address, .. }) => address,
-            None => return false,
+        let Some(effective) = self.pending_io_address() else {
+            return false;
         };
         if !(0x00F4..=0x00F7).contains(&effective) {
             return false;
@@ -1951,14 +1938,7 @@ impl Apu {
                 self.smp_clock,
             );
         }
-        let pending_address = match self.spc.pending {
-            Some(crate::spc700::Pending::DirectRead { address, .. })
-            | Some(crate::spc700::Pending::DirectCompareImmediate { address, .. }) => {
-                Some((u16::from(self.spc.flags.page) << 8) | u16::from(address))
-            }
-            Some(crate::spc700::Pending::AbsoluteRead { address, .. }) => Some(address),
-            None => None,
-        };
+        let pending_address = self.pending_io_address();
         let deferred = if let Some(effective) = pending_address {
             // ares `SMP::wait`: the I/O window uses the internal wait selector.
             const CYCLE_WAIT: [u8; 4] = [1, 2, 5, 10];
@@ -1982,23 +1962,6 @@ impl Apu {
                 split,
                 dsp_write: None,
             });
-            if matches!(
-                self.spc.pending,
-                Some(crate::spc700::Pending::DirectCompareImmediate { .. })
-            ) {
-                // `CMP dp,#imm` has a trailing idle cycle. The deferred replay
-                // executes it (`Cpu::idle` advances the clock/DSP), but the
-                // recorder never saw it, so add its plan clocks here. Without
-                // this the S-SMP boots two clocks per handshake poll early.
-                let idle = CYCLE_WAIT[usize::from(self.internal_wait.min(3))] * 2;
-                plan.push(PlanStep {
-                    clocks: idle,
-                    port_write: None,
-                    deferred: false,
-                    split: false,
-                    dsp_write: None,
-                });
-            }
             true
         } else {
             false
@@ -2187,14 +2150,7 @@ impl Apu {
                 self.smp_clock,
             );
         }
-        let pending_address = match self.spc.pending {
-            Some(crate::spc700::Pending::DirectRead { address, .. })
-            | Some(crate::spc700::Pending::DirectCompareImmediate { address, .. }) => {
-                Some((u16::from(self.spc.flags.page) << 8) | u16::from(address))
-            }
-            Some(crate::spc700::Pending::AbsoluteRead { address, .. }) => Some(address),
-            None => None,
-        };
+        let pending_address = self.pending_io_address();
         let deferred = if let Some(effective) = pending_address {
             // ares `SMP::wait`: the I/O window uses the internal wait selector.
             const CYCLE_WAIT: [u8; 4] = [1, 2, 5, 10];
@@ -2285,15 +2241,52 @@ impl Apu {
             spc_pc: self.spc.pc,
             debug: Some(&mut self.debug),
         };
-        let suppress = defer_clocks();
-        if suppress {
-            SUPPRESS_APU_CLOCK.with(|c| c.set(true));
+        let mut continuation = Vec::new();
+        {
+            let mut recorder = ContinuationBus {
+                inner: &mut bus,
+                plan: &mut continuation,
+                skip_reads: 1,
+                defer_first_clocks: defer_clocks(),
+                first_access_started: false,
+                first_clock_pairs: 0,
+                suppress_advance: false,
+            };
+            self.spc.step(&mut recorder);
         }
-        self.spc.step(&mut bus);
-        if suppress {
-            SUPPRESS_APU_CLOCK.with(|c| c.set(false));
+        // The deferred read was the last step the recorder produced; the
+        // accesses the recorder never saw (the rest of the instruction) follow
+        // it on the timeline.
+        self.plan.extend(continuation);
+        if let Some(effective) = self.pending_io_address() {
+            // The continuation stopped at a second I/O read (a direct-direct
+            // compare where both operands are I/O). Schedule its deferred step
+            // after the accesses already appended above.
+            const CYCLE_WAIT: [u8; 4] = [1, 2, 5, 10];
+            let clocks = CYCLE_WAIT[usize::from(self.internal_wait.min(3))] * 2;
+            let split = effective & 0xFFFC == 0x00F4;
+            if defer_clocks() {
+                // Account the second deferred access's clocks now, like the
+                // first deferred read is accounted at record time, so its
+                // replay suppresses them rather than advancing them twice.
+                let timer = {
+                    let mut bus = self.event_bus(false, self.spc.pc);
+                    bus.timer_cycles(Some(effective))
+                };
+                let mut bus = self.event_bus(false, self.spc.pc);
+                bus.step_clock(u32::from(clocks));
+                bus.advance(timer);
+            }
+            self.plan.push(PlanStep {
+                clocks,
+                port_write: None,
+                deferred: true,
+                split,
+                dsp_write: None,
+            });
+        } else {
+            self.instructions += 1;
         }
-        self.instructions += 1;
     }
 
     /// Drain one SMP clock from the recorded timeline.
@@ -2305,14 +2298,7 @@ impl Apu {
     /// SMP clock.
     /// Port index of the pending deferred read, if it is `$F4-$F7`.
     fn pending_read_port(&self) -> Option<usize> {
-        let address = match self.spc.pending {
-            Some(crate::spc700::Pending::DirectRead { address, .. })
-            | Some(crate::spc700::Pending::DirectCompareImmediate { address, .. }) => {
-                (u16::from(self.spc.flags.page) << 8) | u16::from(address)
-            }
-            Some(crate::spc700::Pending::AbsoluteRead { address, .. }) => address,
-            None => return None,
-        };
+        let address = self.pending_io_address()?;
         if (0x00F4..=0x00F7).contains(&address) {
             Some(usize::from(address - 0x00F4))
         } else {
@@ -2838,9 +2824,6 @@ impl ApuBus<'_> {
 
 impl SpcBus for ApuBus<'_> {
     fn advance(&mut self, clocks: u32) {
-        if SUPPRESS_APU_CLOCK.with(|c| c.get()) {
-            return;
-        }
         for (index, timer) in self.timers.iter_mut().enumerate() {
             let frequency = if index == 2 { 16 } else { 128 };
             timer.step(clocks, frequency, *self.timers_enable, *self.timers_disable);
@@ -2848,9 +2831,6 @@ impl SpcBus for ApuBus<'_> {
     }
 
     fn step_clock(&mut self, clocks: u32) {
-        if SUPPRESS_APU_CLOCK.with(|c| c.get()) {
-            return;
-        }
         if dsp_instr_sync() || sym_driver() {
             self.advance_smp_clock(clocks);
         } else {
@@ -3008,6 +2988,108 @@ impl SpcBus for ApuBus<'_> {
             }
             _ => {}
         }
+    }
+}
+
+/// Recording wrapper used to replay the remainder of a deferred-read
+/// instruction at its access clock. Every access is performed against the real
+/// [`ApuBus`] and the accesses the recorder never reached are added to the plan.
+struct ContinuationBus<'a, 'b> {
+    inner: &'a mut ApuBus<'b>,
+    plan: &'a mut Vec<PlanStep>,
+    /// The first read is the deferred read itself, already scheduled.
+    skip_reads: u8,
+    /// Whether the already-scheduled first access had its clocks accounted at
+    /// record time (`SNES_DEFER_CLOCKS`), so the replay must not advance them
+    /// again.
+    defer_first_clocks: bool,
+    /// Whether the first access's wait has been observed.
+    first_access_started: bool,
+    /// Remaining `step_clock`/`advance` pairs of the pre-accounted first
+    /// access (two when the `$F4-$F7` read is split around its data fetch).
+    first_clock_pairs: u8,
+    /// The next `advance` belongs to a suppressed `step_clock`.
+    suppress_advance: bool,
+}
+
+impl SpcBus for ContinuationBus<'_, '_> {
+    fn wait_cycles(&mut self, address: Option<u16>) -> u32 {
+        let cycles = self.inner.wait_cycles(address);
+        if self.defer_first_clocks && self.skip_reads == 1 && !self.first_access_started {
+            self.first_access_started = true;
+            let split = address.is_some_and(|address| self.inner.split_port_read(address));
+            self.first_clock_pairs = if split { 2 } else { 1 };
+        }
+        cycles
+    }
+
+    fn timer_cycles(&mut self, address: Option<u16>) -> u32 {
+        self.inner.timer_cycles(address)
+    }
+
+    fn split_port_read(&mut self, address: u16) -> bool {
+        self.inner.split_port_read(address)
+    }
+
+    fn defer_io_reads(&self) -> bool {
+        self.inner.defer_io_reads()
+    }
+
+    fn advance(&mut self, clocks: u32) {
+        if self.suppress_advance {
+            self.suppress_advance = false;
+        } else {
+            self.inner.advance(clocks);
+        }
+    }
+
+    fn step_clock(&mut self, clocks: u32) {
+        if self.first_clock_pairs > 0 {
+            self.first_clock_pairs -= 1;
+            self.suppress_advance = true;
+        } else {
+            self.inner.step_clock(clocks);
+        }
+    }
+
+    fn read(&mut self, address: u16) -> u8 {
+        let clocks = (self.inner.wait_cycles(Some(address)) * 2) as u8;
+        let value = self.inner.read(address);
+        if self.skip_reads > 0 {
+            self.skip_reads -= 1;
+        } else {
+            self.plan.push(PlanStep {
+                clocks,
+                port_write: None,
+                deferred: false,
+                split: false,
+                dsp_write: None,
+            });
+        }
+        value
+    }
+
+    fn write(&mut self, address: u16, value: u8) {
+        let clocks = (self.inner.wait_cycles(Some(address)) * 2) as u8;
+        self.inner.write(address, value);
+        self.plan.push(PlanStep {
+            clocks,
+            port_write: None,
+            deferred: false,
+            split: false,
+            dsp_write: None,
+        });
+    }
+
+    fn idle(&mut self) {
+        let clocks = (self.inner.wait_cycles(None) * 2) as u8;
+        self.plan.push(PlanStep {
+            clocks,
+            port_write: None,
+            deferred: false,
+            split: false,
+            dsp_write: None,
+        });
     }
 }
 
@@ -3364,6 +3446,87 @@ mod tests {
         let cycles = apu.step();
         assert!(cycles >= 2);
         assert_eq!(apu.spc.a, 0x42);
+    }
+
+    fn drain_plan(apu: &mut Apu) {
+        let mut guard = 0;
+        while apu.plan_pos < apu.plan.len() && guard < 64 {
+            let _ = apu.drain_unit();
+            guard += 1;
+        }
+        assert!(apu.plan_pos >= apu.plan.len());
+    }
+
+    #[test]
+    fn direct_direct_compare_samples_io_at_access_clock() {
+        // CMP $F4,$10: the source operand is the S-SMP port $F4. The read must
+        // observe the port at its own access clock, not when the instruction is
+        // recorded (Borderline polls `CMP $F5,$11` this way).
+        let mut apu = Apu::new();
+        apu.spc.pc = 0x0200;
+        apu.ram_mut()[0x0200] = 0x69;
+        apu.ram_mut()[0x0201] = 0xF4;
+        apu.ram_mut()[0x0202] = 0x10;
+        apu.ram_mut()[0x10] = 0x11;
+        apu.apu_ports[0] = 0x22;
+        let start = apu.spc.cycles;
+        apu.record_instruction();
+        assert_eq!(
+            apu.spc.pending,
+            Some(crate::spc700::Pending::DirectDirectCompareSource { source: 0xF4 })
+        );
+        // The S-CPU latches a new value before the source access clock.
+        apu.apu_ports[0] = 0x10;
+        drain_plan(&mut apu);
+        assert_eq!(apu.spc.pending, None);
+        assert_eq!(apu.spc.cycles - start, 6);
+        assert_eq!(
+            apu.plan
+                .iter()
+                .map(|step| u32::from(step.clocks))
+                .sum::<u32>(),
+            12
+        );
+        assert_eq!(apu.spc.pc, 0x0203);
+        // $11 - $10 = $01: no borrow, positive.
+        assert!(apu.spc.flags.carry);
+        assert!(!apu.spc.flags.zero);
+        assert!(!apu.spc.flags.negative);
+    }
+
+    #[test]
+    fn direct_direct_compare_plans_two_deferred_io_reads() {
+        // CMP $F4,$F5: both operands are I/O. Each read gets its own deferred
+        // plan step in instruction order.
+        let mut apu = Apu::new();
+        apu.spc.pc = 0x0200;
+        apu.ram_mut()[0x0200] = 0x69;
+        apu.ram_mut()[0x0201] = 0xF4;
+        apu.ram_mut()[0x0202] = 0xF5;
+        apu.apu_ports[0] = 0x33;
+        apu.apu_ports[1] = 0x44;
+        let start = apu.spc.cycles;
+        apu.record_instruction();
+        assert_eq!(
+            apu.spc.pending,
+            Some(crate::spc700::Pending::DirectDirectCompareSource { source: 0xF4 })
+        );
+        drain_plan(&mut apu);
+        assert_eq!(apu.spc.pending, None);
+        assert_eq!(apu.spc.cycles - start, 6);
+        assert_eq!(
+            apu.plan
+                .iter()
+                .map(|step| u32::from(step.clocks))
+                .sum::<u32>(),
+            12
+        );
+        assert_eq!(apu.plan.iter().filter(|step| step.deferred).count(), 2);
+        assert_eq!(apu.spc.pc, 0x0203);
+        // $44 - $33 = $11: no borrow, positive.
+        assert!(apu.spc.flags.carry);
+        assert!(!apu.spc.flags.zero);
+        assert!(!apu.spc.flags.negative);
     }
 }
 
