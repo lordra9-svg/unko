@@ -284,7 +284,13 @@ to creating a checkpoint in the first empty slot only if that fails (a slot
 with orphaned sidecars is treated as occupied). The legacy active-slot
 takeover below is attempted only when no empty slot exists; if an empty slot
 existed but its write failed, recovery reports that write error and leaves
-the legacy active slot untouched. Persistent-data flush failures are reported
+the legacy active slot untouched. Before mutating anything the takeover
+re-acquires the per-slot writer locks for all slots in fixed slot order and
+re-checks under those locks that every slot is still occupied (state or
+sidecar), holding them through temp creation, backup, publish and the final
+directory sync; if another slot became empty or any slot lock cannot be
+acquired, it reports that the legacy state was kept and leaves the legacy
+state, backups and temp files untouched. Persistent-data flush failures are reported
 independently on stderr even when the active checkpoint is saved or recovered
 in another slot. If the active checkpoint fails and recovery also fails,
 stderr reports the original checkpoint error; when every slot is occupied and
@@ -364,13 +370,16 @@ copy taken after shutdown) with the slot; rollback also requires the same FDS
 BIOS. FDS writes and legacy-eviction verification share a per-disk OS-owned
 advisory lock file named `.unko-<hash>.fds.lock` in the disk's directory (a
 bounded hash of the disk basename; the lock file may persist and the OS
-releases the lock on close). `flush_persistent` takes that lock and writes the
-`.fds` image durably (create+truncate, write, fsync file, fsync parent
-directory), reporting an error when the lock cannot be acquired or the write
-or sync fails. Exit legacy eviction acquires the same lock before verifying
-the disk and holds it through temp creation, backup, promotion and the final
-directory sync, refusing without changing legacy state, backups or temp files
-on lock contention or error. Under the lock it syncs the actual on-disk
+releases the lock on close). `flush_persistent` uses that lock opportunistically
+and writes the `.fds` image durably (create+truncate, write, fsync file, fsync
+parent directory): if the lock path cannot be created, opened, or locked for a
+non-contention reason (for example a read-only directory or a non-file lock
+path) it falls back to a direct durable write, while active contention with
+another session is retried briefly and then reported as an error; write or
+sync failures are also reported. Exit legacy eviction requires the same lock,
+acquires it before verifying the disk, and holds it through temp creation,
+backup, promotion and the final directory sync, refusing without changing
+legacy state, backups or temp files on lock contention or error. Under the lock it syncs the actual on-disk
 `.fds` file contents (read+write, falling back to read-only, refusing if
 neither can be synced), fsyncs its parent directory when supported, then reads
 the image and compares it against the session-start fingerprint; it refuses

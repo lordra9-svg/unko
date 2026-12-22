@@ -615,6 +615,32 @@ impl RecoveryLock {
         )
     }
 
+    /// Acquires the per-FDS-disk lock for an ordinary disk flush.
+    ///
+    /// Contention from another session's active lock is retried briefly and
+    /// then reported as an error, so a cooperative eviction cannot be raced by
+    /// a bypassing flush. When the lock cannot be created, opened, or locked
+    /// for any non-contention reason (for example an unwritable directory or a
+    /// lock path that is not a regular file), returns `Ok(None)` so the
+    /// caller can still perform the durable write unlocked.
+    fn acquire_fds_disk_optional(disk_path: &Path) -> Result<Option<Self>, String> {
+        let lock_path = fds_disk_lock_path(disk_path);
+        let deadline = Instant::now() + FDS_DISK_LOCK_TIMEOUT;
+        loop {
+            match Self::strict_lock_at(&lock_path, FDS_DISK_LOCK_NAMING) {
+                Ok(lock) => return Ok(Some(lock)),
+                Err(err) if err.retryable => {
+                    if Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    return Err(err.message);
+                }
+                Err(_err) => return Ok(None),
+            }
+        }
+    }
+
     fn contention_error(path: &Path, naming: LockNaming) -> WriterLockError {
         WriterLockError::contention(format!("{} (lock {})", naming.contention, path.display()))
     }
@@ -1019,11 +1045,15 @@ fn sync_and_read_fds_disk(disk_path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Writes the FDS disk image while holding the per-disk advisory lock, then
-/// syncs the file and its parent directory so a later verification or power
-/// loss sees a durable image.
+/// Writes the FDS disk image while holding the per-disk advisory lock when
+/// it can be acquired, then syncs the file and its parent directory so a later
+/// verification or power loss sees a durable image.
+///
+/// The lock is best-effort for ordinary flushes: an unavailable lock path (for
+/// example an unwritable directory) falls back to a direct durable write,
+/// while active contention with another session is still reported as an error.
 fn write_fds_disk_locked(disk_path: &Path, image: &[u8]) -> Result<(), String> {
-    let _lock = RecoveryLock::acquire_fds_disk(disk_path)?;
+    let _lock = RecoveryLock::acquire_fds_disk_optional(disk_path)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -3326,14 +3356,33 @@ impl Player {
             return false;
         };
         let store = self.slots();
-        let state_path = store.state_path(self.slot);
-        let _recovery_lock = match RecoveryLock::acquire(&state_path) {
-            Ok(lock) => lock,
-            Err(err) => {
-                self.message = err;
+        // Legacy takeover requires every slot to stay occupied until the new
+        // checkpoint is published. Acquire all slot writer locks in a fixed
+        // order so a concurrent delete or slot fill cannot race the capacity
+        // decision, and re-check capacity under those locks.
+        let mut _slot_locks = Vec::with_capacity(usize::from(SLOT_COUNT));
+        for slot in 0..SLOT_COUNT {
+            match RecoveryLock::acquire(&store.state_path(slot)) {
+                Ok(lock) => _slot_locks.push(lock),
+                Err(err) => {
+                    self.message = format!("slot {} legacy state kept: {err}", self.slot);
+                    return false;
+                }
+            }
+        }
+        for slot in 0..SLOT_COUNT {
+            let path = store.state_path(slot);
+            let occupied =
+                path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
+            if !occupied {
+                self.message = format!(
+                    "slot {} legacy state kept: another slot is available",
+                    self.slot
+                );
                 return false;
             }
-        };
+        }
+        let state_path = store.state_path(self.slot);
         let (header, original_identity) = match read_unko_state(&state_path) {
             Ok(read) => read,
             Err(LegacyStateReadError::NotWritable) => {
@@ -4268,6 +4317,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn exit_checkpoint_refuses_takeover_when_another_slot_is_empty() {
+        let (dir, mut player) = debug_player("exit-evict-empty-other-slot");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        fs::remove_file(store.state_path(2)).expect("free slot 2");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("legacy state kept"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("another slot is available"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+        assert!(!store.state_path(2).exists(), "empty slot stays empty");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_refuses_when_another_slot_lock_is_held() {
+        let (dir, mut player) = debug_player("exit-evict-other-slot-lock");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let held = RecoveryLock::acquire(&store.state_path(2)).expect("hold slot 2 lock");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("legacy state kept"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert_eq!(
+            fs::read(store.state_path(2)).expect("slot 2 state"),
+            b"occupied slot 2"
+        );
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+
+        drop(held);
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "eviction must succeed after the other slot lock is released: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn exit_checkpoint_backups_preserve_source_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -4504,6 +4626,65 @@ mod tests {
         player
             .flush_persistent()
             .expect("flush must succeed after the lock is released");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_persistent_writes_fds_disk_when_lock_is_unavailable() {
+        let (dir, mut player) = fds_debug_player("flush-fds-lock-unavailable");
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        let lock_path = fds_disk_lock_path(&disk_path);
+        fs::create_dir_all(&lock_path).expect("blocking lock dir");
+        let expected = player.core.disk_image();
+        let stale = vec![0xAA; expected.len()];
+        assert_ne!(stale, expected, "stale image must differ from core image");
+        fs::write(&disk_path, &stale).expect("stale disk image");
+
+        player
+            .flush_persistent()
+            .expect("unavailable lock must not fail ordinary flush");
+        assert_eq!(fs::read(&disk_path).expect("on-disk FDS disk"), expected);
+        assert!(lock_path.is_dir(), "blocking lock path stays a dir");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_refuses_when_fds_disk_lock_is_unavailable() {
+        let (dir, mut player) = fds_debug_player("exit-evict-fds-lock-unavailable");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        let lock_path = fds_disk_lock_path(&disk_path);
+        fs::create_dir_all(&lock_path).expect("blocking lock dir");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("legacy state kept"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("FDS disk lock"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
