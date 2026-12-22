@@ -2624,6 +2624,37 @@ impl Mmc1 {
             _ => self.prg_bank = value,
         }
     }
+
+    /// Handles one serial write to `$8000-$FFFF`, returning whether the board
+    /// accepted it. A write on the cycle immediately after another is rejected
+    /// but still records its cycle as the previous write.
+    fn serial_write(&mut self, address: u16, value: u8) -> bool {
+        // A serial write on the cycle immediately after another is ignored:
+        // the shift register needs a cycle to settle. This is what makes the
+        // `INC $addr` reset trick work (its dummy write resets the chip and
+        // the real write that follows is dropped).
+        let consecutive = self.last_write_cycle != u64::MAX
+            && self.cpu_cycle == self.last_write_cycle.wrapping_add(1);
+        self.last_write_cycle = self.cpu_cycle;
+        if value & 0x80 != 0 {
+            self.shift = 0;
+            self.count = 0;
+            self.control |= 0x0C;
+            return true;
+        }
+        if consecutive {
+            return false;
+        }
+        self.shift |= (value & 1) << self.count;
+        self.count += 1;
+        if self.count == 5 {
+            let register = self.shift & 0x1F;
+            self.write_register(address, register);
+            self.shift = 0;
+            self.count = 0;
+        }
+        true
+    }
 }
 
 impl Mapper for Mmc1 {
@@ -2650,30 +2681,7 @@ impl Mapper for Mmc1 {
             }
             return;
         }
-        // A serial write on the cycle immediately after another is ignored:
-        // the shift register needs a cycle to settle. This is what makes the
-        // `INC $addr` reset trick work (its dummy write resets the chip and
-        // the real write that follows is dropped).
-        let consecutive = self.last_write_cycle != u64::MAX
-            && self.cpu_cycle == self.last_write_cycle.wrapping_add(1);
-        self.last_write_cycle = self.cpu_cycle;
-        if value & 0x80 != 0 {
-            self.shift = 0;
-            self.count = 0;
-            self.control |= 0x0C;
-            return;
-        }
-        if consecutive {
-            return;
-        }
-        self.shift |= (value & 1) << self.count;
-        self.count += 1;
-        if self.count == 5 {
-            let register = self.shift & 0x1F;
-            self.write_register(address, register);
-            self.shift = 0;
-            self.count = 0;
-        }
+        let _ = self.serial_write(address, value);
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -2741,11 +2749,12 @@ impl Mapper for Mmc1 {
             if self.prg_ram.is_empty() || self.prg_ram_disabled() {
                 return false;
             }
+            self.prg_write(address, value);
+            return true;
         } else if address < 0x8000 {
             return false;
         }
-        self.prg_write(address, value);
-        true
+        self.serial_write(address, value)
     }
 
     fn prg_ram(&self) -> &[u8] {
@@ -4513,6 +4522,16 @@ impl Mapper for FongShenBang {
             0x6800..=0x6FFF => self.prg_ram[usize::from(address - 0x6800)] = value,
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Only the decoded register and PRG-RAM windows are implemented; the
+        // rest of `$6000-$7FFF` is ignored without side effects.
+        if !(0x6000..=0x6007).contains(&address) && !(0x6800..=0x6FFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -16515,7 +16534,7 @@ impl Mapper for Mmc1_155 {
             }
             return;
         }
-        self.inner.prg_write(address, value);
+        let _ = self.inner.prg_write_accepted(address, value);
         self.inner.prg_bank &= !0x10;
     }
 
@@ -16527,10 +16546,11 @@ impl Mapper for Mmc1_155 {
             self.prg_write(address, value);
             return true;
         }
-        // Delegate through the wrapper's prg_write so its post-write
-        // correction clearing the PRG-bank bit 4 is preserved.
-        self.prg_write(address, value);
-        true
+        // Delegate through the inner MMC1's serial acceptance while keeping
+        // the wrapper's post-write PRG-bank bit 4 correction.
+        let accepted = self.inner.prg_write_accepted(address, value);
+        self.inner.prg_bank &= !0x10;
+        accepted
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -37746,6 +37766,27 @@ impl NesEvent105 {
     fn wram_disabled(&self) -> bool {
         self.inner.prg_bank & 0x10 != 0
     }
+
+    /// Handles one serial write to `$8000-$FFFF` and applies the NES-EVENT
+    /// unlock/IRQ side effects on a committed `$A000` register write, returning
+    /// whether the inner MMC1 accepted the write.
+    fn serial_write(&mut self, address: u16, value: u8) -> bool {
+        let before = self.inner.count;
+        let accepted = self.inner.prg_write_accepted(address, value);
+        let committed = accepted && before == 4 && self.inner.count == 0 && value & 0x80 == 0;
+        if committed && address & 0xE000 == 0xA000 {
+            if self.i_bit() {
+                self.counter = 0;
+                self.irq_pending = false;
+                if self.seen_i_low {
+                    self.unlocked = true;
+                }
+            } else {
+                self.seen_i_low = true;
+            }
+        }
+        accepted
+    }
 }
 
 impl Mapper for NesEvent105 {
@@ -37780,21 +37821,7 @@ impl Mapper for NesEvent105 {
                 }
             }
             0x8000..=0xFFFF => {
-                let before = self.inner.count;
-                self.inner.prg_write(address, value);
-                let committed = before == 4 && self.inner.count == 0 && value & 0x80 == 0;
-                if !(committed && address & 0xE000 == 0xA000) {
-                    return;
-                }
-                if self.i_bit() {
-                    self.counter = 0;
-                    self.irq_pending = false;
-                    if self.seen_i_low {
-                        self.unlocked = true;
-                    }
-                } else {
-                    self.seen_i_low = true;
-                }
+                let _ = self.serial_write(address, value);
             }
             _ => {}
         }
@@ -37809,8 +37836,7 @@ impl Mapper for NesEvent105 {
             return true;
         }
         if address >= 0x8000 {
-            self.prg_write(address, value);
-            return true;
+            return self.serial_write(address, value);
         }
         false
     }
@@ -40230,6 +40256,56 @@ pub(crate) mod tests {
         mmc1_serial(&mut cart, 0xE000, 0x0F);
         assert!(cart.cpu_write_accepted(0x6000, 0x5A));
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
+    }
+
+    #[test]
+    fn mmc1_prg_write_acceptance_rejects_consecutive_serial_writes() {
+        let rom = synth_banked(1, 128, 0);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        cart.set_cpu_cycle(100);
+        assert!(
+            cart.cpu_write_accepted(0x8000, 0x80),
+            "reset write is accepted"
+        );
+        cart.set_cpu_cycle(101);
+        assert!(
+            !cart.cpu_write_accepted(0x8000, 0x01),
+            "consecutive serial write is rejected"
+        );
+        // The rejected attempt still records cycle 101, so cycle 102 is
+        // consecutive too (if the rejected write had not updated the cycle,
+        // this would be accepted).
+        cart.set_cpu_cycle(102);
+        assert!(
+            !cart.cpu_write_accepted(0x8000, 0x01),
+            "rejected attempt must update last_write_cycle"
+        );
+        // A gap after the last attempt accepts the write again.
+        cart.set_cpu_cycle(104);
+        assert!(
+            cart.cpu_write_accepted(0x8000, 0x01),
+            "non-consecutive write is accepted"
+        );
+    }
+
+    #[test]
+    fn mmc1_wrappers_propagate_consecutive_serial_rejection() {
+        for (mapper, prg_kib, chr_kib) in [(374u16, 128usize, 0usize), (155, 128, 8), (105, 256, 0)]
+        {
+            let rom = synth_banked(mapper, prg_kib, chr_kib);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.mapper(), mapper);
+            cart.set_cpu_cycle(100);
+            assert!(
+                cart.cpu_write_accepted(0x8000, 0x80),
+                "mapper {mapper} reset write"
+            );
+            cart.set_cpu_cycle(101);
+            assert!(
+                !cart.cpu_write_accepted(0x8000, 0x01),
+                "mapper {mapper} consecutive write must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -47216,6 +47292,36 @@ pub(crate) mod tests {
         );
 
         cart.cpu_write(0x6800, 0x5A);
+        assert_eq!(cart.cpu_read(0x6800), 0x5A);
+    }
+
+    #[test]
+    fn fong_shen_bang_246_acceptance_matches_decoded_windows() {
+        let rom = synth_banked(246, 64, 64);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 2));
+        assert_eq!(cart.cpu_read(0x8000), 2);
+        assert!(cart.cpu_write_accepted(0x6004, 3));
+        assert_eq!(
+            cart.ppu_read(0x0000),
+            0x86,
+            "accepted CHR bank register reaches PPU"
+        );
+        assert!(cart.cpu_write_accepted(0x6800, 0x5A));
+        assert_eq!(cart.cpu_read(0x6800), 0x5A);
+        assert!(cart.cpu_write_accepted(0x6FFF, 0xA5));
+        assert_eq!(cart.cpu_read(0x6FFF), 0xA5);
+
+        // Gaps in the decode reject without side effects.
+        assert!(!cart.cpu_write_accepted(0x6008, 0xFF));
+        assert!(!cart.cpu_write_accepted(0x67FF, 0xFF));
+        assert!(!cart.cpu_write_accepted(0x7000, 0xFF));
+        assert!(!cart.cpu_write_accepted(0x5000, 0xFF));
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            2,
+            "rejected $6008 write must not alias the $6000 bank register"
+        );
         assert_eq!(cart.cpu_read(0x6800), 0x5A);
     }
 

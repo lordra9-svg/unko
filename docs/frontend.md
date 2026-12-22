@@ -321,15 +321,25 @@ directory or filesystem restricts it, while legacy recovery still refuses
 rather than run without the lock. During app exit shutdown retries short
 writer-lock contention for a few seconds so a metadata-only rename can finish
 and the matching-format checkpoint is written normally, while other slot
-operations remain non-blocking. Recovery requires opening the existing legacy
+operations remain non-blocking. Operational requirement for legacy takeover in
+a shared save directory: stop any older or mixed-version Unko writer before
+allowing takeover. Current builds take per-slot OS-owned writer locks, but
+older builds take no writer locks and may still hold an open handle to the
+legacy state; an older writer whose write completes after takeover's final
+identity check can then rename its result over the new checkpoint even though
+takeover reported success. Code cannot enforce cooperation from an older
+build, so do not mix versions on the same save directory during takeover.
+Recovery requires opening the existing legacy
 state read+write; a read-only legacy state is reported as not writable and
 left untouched. Recovery writes the new `UNKOST25` checkpoint to a unique temp
 file (created owner-only `0o600` on Unix, then given the verified legacy
 state's group and mode where permitted (adopting the source group with
 `fchown` when it differs; if the group cannot be preserved the temp file is
 removed and recovery refuses rather than silently dropping collaborator group
-access; permissions are applied before the write is flushed and synced)
-(`.tmp`, `.tmp.1`, ... if taken), creates exclusive backups of the legacy
+access; permissions are applied before the write is flushed and synced); on
+Windows the temp file copies the verified legacy state's DACL before any
+contents are written) (`.tmp`, `.tmp.1`, ... if taken), creates exclusive
+backups of the legacy
 state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
 (`.legacy.1`, ... when any backup path is taken) without overwriting
 existing files, and fsyncs the backup files before any original is removed.
@@ -342,7 +352,10 @@ reported rather than retried through a read-only handle, refusing the backup
 and removing the new link) before the link is accepted; if a hard link is unavailable the fallback
 copies into a new file that is created and left owner-only (`0o600`) on Unix
 (source mode bits and ACLs are not copied; the hard-link path preserves them);
-non-Unix platforms apply the source permissions after creation. File contents
+on Windows the fallback copies the source file's DACL onto the new file before
+any contents are written (runtime Windows behavior is not exercised on the
+Linux test host); other non-Unix platforms apply the source permissions after
+creation. File contents
 are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
@@ -403,11 +416,13 @@ markers, short markers or any other incomplete content) never deletes
 sidecars: with a readable state header the marker is discarded while sidecars
 stay, except that a current-format `UNKOST25` state requires a legacy backup
 sibling before the incomplete marker is discarded; an unreadable state header
-keeps the marker. When reconciliation finds no marker at all it still syncs the
-slot directory before returning, so a previous marker unlink whose final sync
-failed is retried and blocks the next save/rename rather than allowing fresh
-sidecars to be written under a restored marker; on Unix this costs one
-directory fsync on ordinary saves with no pending marker. While a trusted
+keeps the marker. When reconciliation finds no marker at all it returns without opening or
+syncing the slot directory, so ordinary saves and renames work in
+write+execute-only directories with no pending cleanup history. If the final
+directory sync after removing a marker fails, reconciliation recreates the
+marker from its recorded bytes and returns an error, so a later reconciliation
+retries retirement and the next save/rename is refused rather than allowing
+fresh sidecars to be written under a restored marker. While a trusted
 well-formed marker matches the live state's magic or the state header cannot
 be read, `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy
 sidecar only while the current file still matches the marker-recorded legacy

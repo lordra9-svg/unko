@@ -186,19 +186,125 @@ struct CleanupMarker {
     meta: Option<SidecarFingerprint>,
 }
 
-/// Reads a sidecar's length and FNV-1a content fingerprint.
+/// Flags opening a sidecar or marker read-only without blocking on a
+/// non-regular entry and without following a final symlink.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+const OPEN_READ_SAFE_FLAGS: i32 = 0o4000 | 0o400_000;
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )
+))]
+const OPEN_READ_SAFE_FLAGS: i32 = 0x0004 | 0x0100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const OPEN_READ_SAFE_FLAGS: i32 = 0;
+
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+const LOOP_ERRNO: i32 = 40;
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )
+))]
+const LOOP_ERRNO: i32 = 62;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const LOOP_ERRNO: i32 = i32::MIN;
+
+/// Opens a regular file read-only without blocking on a FIFO or device and,
+/// on Unix, without following a final symlink.
 ///
-/// A missing or non-regular entry is reported as absent so reconciliation
-/// leaves anything unexpected untouched.
-fn sidecar_fingerprint(path: &Path) -> io::Result<Option<SidecarFingerprint>> {
-    let mut file = match fs::File::open(path) {
+/// Returns `Ok(None)` for a missing path or a non-regular entry (including a
+/// symlink rejected with `ELOOP`) so callers treat it as absent rather than
+/// hanging or reading an unexpected file.
+fn open_regular_file(path: &Path) -> io::Result<Option<fs::File>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(OPEN_READ_SAFE_FLAGS);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(LOOP_ERRNO) => return Ok(None),
         Err(err) => return Err(err),
     };
     if !file.metadata()?.is_file() {
         return Ok(None);
     }
+    Ok(Some(file))
+}
+
+/// Reads a regular file's contents without blocking on non-regular entries.
+///
+/// Missing or non-regular paths return `Ok(None)`.
+pub(crate) fn read_regular_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let Some(mut file) = open_regular_file(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Reads a sidecar's length and FNV-1a content fingerprint.
+///
+/// A missing or non-regular entry is reported as absent so reconciliation
+/// leaves anything unexpected untouched.
+fn sidecar_fingerprint(path: &Path) -> io::Result<Option<SidecarFingerprint>> {
+    let Some(mut file) = open_regular_file(path)? else {
+        return Ok(None);
+    };
     let mut hash = FNV1A_OFFSET;
     let mut len = 0u64;
     let mut buf = [0u8; 8192];
@@ -487,6 +593,28 @@ impl SlotStore {
         let thumb = sidecar_fingerprint(&self.thumb_path(slot))?;
         let meta = sidecar_fingerprint(&self.meta_path(slot))?;
         let payload = encode_cleanup_marker(magic, thumb, meta);
+        self.install_cleanup_marker_payload(slot, &path, &payload, hard_link)?;
+        if let Err(err) = sync_parent_dir(&path) {
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Stages `payload` in an exclusive owner-only temp file and installs it at
+    /// `path` with the supplied hard-link step, falling back to exclusive
+    /// direct create when hard links are unavailable. Does not sync the parent
+    /// directory; callers decide how a sync failure is handled.
+    fn install_cleanup_marker_payload<F>(
+        &self,
+        slot: u8,
+        path: &Path,
+        payload: &[u8],
+        hard_link: F,
+    ) -> io::Result<()>
+    where
+        F: FnOnce(&Path, &Path) -> io::Result<()>,
+    {
         let mut staged: Option<(PathBuf, fs::File)> = None;
         for attempt in 0..64u32 {
             let candidate = self.cleanup_marker_temp_path(slot, attempt);
@@ -515,13 +643,13 @@ impl SlotStore {
                 ),
             ));
         };
-        let write_result = file.write_all(&payload).and_then(|()| file.sync_all());
+        let write_result = file.write_all(payload).and_then(|()| file.sync_all());
         drop(file);
         if let Err(err) = write_result {
             let _ = fs::remove_file(&temp_path);
             return Err(err);
         }
-        let link_result = hard_link(&temp_path, &path);
+        let link_result = hard_link(&temp_path, path);
         let _ = fs::remove_file(&temp_path);
         match link_result {
             Ok(()) => {}
@@ -531,13 +659,22 @@ impl SlotStore {
                     format!("pending cleanup marker already exists: {}", path.display()),
                 ));
             }
-            Err(_) => self.install_cleanup_marker_direct(&path, &payload)?,
-        }
-        if let Err(err) = sync_parent_dir(&path) {
-            let _ = fs::remove_file(&path);
-            return Err(err);
+            Err(_) => self.install_cleanup_marker_direct(path, payload)?,
         }
         Ok(())
+    }
+
+    /// Restores a marker that was unlinked before its final directory sync
+    /// failed so a later reconciliation retries retirement. An entry already
+    /// present is left alone.
+    fn restore_cleanup_marker(&self, slot: u8, path: &Path, payload: &[u8]) -> io::Result<()> {
+        match self.install_cleanup_marker_payload(slot, path, payload, |temp, target| {
+            fs::hard_link(temp, target)
+        }) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// Installs the marker directly with exclusive create when hard links are
@@ -574,10 +711,13 @@ impl SlotStore {
     /// Untrusted entries and malformed/short markers return `None`.
     fn trusted_cleanup_marker(&self, slot: u8) -> Option<CleanupMarker> {
         let path = self.cleanup_marker_path(slot);
-        if !marker_entry_trusted(&path).unwrap_or(false) {
+        let file = open_regular_file(&path).ok().flatten()?;
+        if !marker_metadata_trusted(&file.metadata().ok()?) {
             return None;
         }
-        let bytes = fs::read(path).ok()?;
+        let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
+        let mut bytes = Vec::new();
+        limited.read_to_end(&mut bytes).ok()?;
         parse_cleanup_marker(&bytes)
     }
 
@@ -654,13 +794,14 @@ impl SlotStore {
     ///
     /// Durable retirement ordering: after sidecar removal the parent directory
     /// is synced before the marker is removed, and the marker removal is synced
-    /// before `Ok` is returned. A missing marker also syncs the parent
-    /// directory before returning so a previously failed marker-unlink sync is
-    /// retried before a caller writes fresh sidecars; on Unix that costs one
-    /// directory fsync on ordinary saves with no pending marker. A power loss
-    /// therefore cannot restore the marker over fresh sidecars: a later save
-    /// only writes new sidecars after reconciliation has durably retired the
-    /// marker.
+    /// before `Ok` is returned. If that final sync fails after the marker is
+    /// unlinked, the marker is recreated from the bytes already read and an
+    /// error is returned so a later reconciliation retries retirement and the
+    /// next save/rename is refused rather than writing fresh sidecars a
+    /// restored marker could delete. A missing marker returns `Ok(false)`
+    /// without opening or syncing the parent directory, so ordinary saves and
+    /// renames still work in write+execute-only directories with no pending
+    /// cleanup history.
     ///
     /// A malformed marker (older eight-byte or otherwise incomplete markers)
     /// is never allowed to delete sidecars. If the live state header is
@@ -674,31 +815,33 @@ impl SlotStore {
     /// Returns any filesystem error other than "not found", including
     /// unreadable or truncated state headers, a directory sync failure while
     /// retiring the marker, and a malformed marker over a current-format state
-    /// with no legacy backup; the marker is left in place so reconciliation can
-    /// retry.
+    /// with no legacy backup; the marker is left in place or recreated so
+    /// reconciliation can retry.
     pub fn reconcile_cleanup_marker(&self, slot: u8) -> io::Result<bool> {
+        self.reconcile_cleanup_marker_with_sync(slot, sync_parent_dir)
+    }
+
+    /// Reconciliation implementation with an injectable parent-directory sync
+    /// step so tests can exercise a failed final marker-removal sync.
+    fn reconcile_cleanup_marker_with_sync<F>(&self, slot: u8, sync: F) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+    {
         let marker = self.cleanup_marker_path(slot);
-        let metadata = match fs::symlink_metadata(&marker) {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // Sync the parent even on the missing-marker path so a
-                // previous marker unlink whose final sync failed is retried
-                // before a caller writes fresh sidecars that a restored
-                // marker could delete. On Unix this costs one directory
-                // fsync on saves/renames with no pending marker.
-                sync_parent_dir(&marker)?;
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
+        let Some(mut file) = open_regular_file(&marker)? else {
+            // No marker (or an entry that is not a trusted regular file): do
+            // not open or sync the parent directory.
+            return Ok(false);
         };
-        if !marker_metadata_trusted(&metadata) {
-            // Untrusted entries (another principal's symlink, directory or
-            // permissive/foreign-owned file) are not ours to remove or obey.
+        if !marker_metadata_trusted(&file.metadata()?) {
+            // Untrusted entries (another principal's symlink, directory,
+            // foreign-owned or permissive file) are not ours to remove or obey.
             return Ok(false);
         }
-        let bytes = fs::read(&marker)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
         let Some(parsed) = parse_cleanup_marker(&bytes) else {
-            return self.reconcile_incomplete_marker(slot, &marker);
+            return self.reconcile_incomplete_marker(slot, &marker, &bytes, &sync);
         };
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
         let published = match fs::File::open(self.state_path(slot)) {
@@ -740,21 +883,55 @@ impl SlotStore {
             // Make the sidecar removals durable before retiring the marker.
             // If this fails the marker stays so a later reconciliation retries
             // and no fresh save writes sidecars a restored marker could delete.
-            sync_parent_dir(&marker)?;
+            sync(&marker)?;
         }
-        match fs::remove_file(&marker) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        let removed = match fs::remove_file(&marker) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
             Err(err) => return Err(err),
-        }
+        };
         // Retire the marker durably before callers proceed to fresh saves.
-        sync_parent_dir(&marker)?;
+        if let Err(err) = sync(&marker) {
+            if removed {
+                return Err(self.restore_failed_marker_sync(slot, &marker, &bytes, err));
+            }
+            return Err(err);
+        }
         Ok(true)
+    }
+
+    /// Restores a marker unlinked before a failed final directory sync and
+    /// returns the sync error (or a combined error when recreation fails).
+    fn restore_failed_marker_sync(
+        &self,
+        slot: u8,
+        marker: &Path,
+        bytes: &[u8],
+        sync_err: io::Error,
+    ) -> io::Error {
+        match self.restore_cleanup_marker(slot, marker, bytes) {
+            Ok(()) => sync_err,
+            Err(restore_err) => io::Error::new(
+                sync_err.kind(),
+                format!(
+                    "directory sync after marker removal failed ({sync_err}) and marker recreation failed ({restore_err})"
+                ),
+            ),
+        }
     }
 
     /// Recovers a trusted but incomplete/malformed marker without deleting any
     /// sidecars.
-    fn reconcile_incomplete_marker(&self, slot: u8, marker: &Path) -> io::Result<bool> {
+    fn reconcile_incomplete_marker<F>(
+        &self,
+        slot: u8,
+        marker: &Path,
+        bytes: &[u8],
+        sync: &F,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+    {
         let state_path = self.state_path(slot);
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
         match fs::File::open(&state_path) {
@@ -785,12 +962,17 @@ impl SlotStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        match fs::remove_file(marker) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        let removed = match fs::remove_file(marker) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
             Err(err) => return Err(err),
+        };
+        if let Err(err) = sync(marker) {
+            if removed {
+                return Err(self.restore_failed_marker_sync(slot, marker, bytes, err));
+            }
+            return Err(err);
         }
-        sync_parent_dir(marker)?;
         Ok(true)
     }
 
@@ -808,7 +990,10 @@ impl SlotStore {
                 saved_unix: 0,
             }
         } else {
-            fs::read_to_string(self.meta_path(slot))
+            read_regular_file(&self.meta_path(slot))
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
                 .map(|text| SlotMeta::from_text(&text))
                 .unwrap_or(SlotMeta {
                     name: String::new(),
@@ -1753,6 +1938,100 @@ mod tests {
             fs::read(store.meta_path(0)).expect("meta"),
             b"name=Legacy\n"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_final_sync_failure_recreates_marker_for_retry() {
+        let (dir, store) = temp_store("marker-final-sync-fail");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let marker_bytes = fs::read(&marker).expect("marker bytes");
+
+        let calls = std::cell::Cell::new(0u32);
+        let err = store
+            .reconcile_cleanup_marker_with_sync(0, |_path| {
+                let call = calls.get() + 1;
+                calls.set(call);
+                if call == 2 {
+                    Err(io::Error::other("final sync failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("failed final marker sync must be reported");
+        assert_eq!(calls.get(), 2, "sidecar sync then failing marker sync");
+        assert!(err.to_string().contains("final sync failed"), "err: {err}");
+        assert!(
+            store.has_cleanup_marker(0),
+            "marker must be recreated so retirement can be retried"
+        );
+        assert_eq!(
+            fs::read(&marker).expect("restored marker bytes"),
+            marker_bytes,
+            "recreated marker must keep its recorded fingerprint"
+        );
+        assert!(
+            !store.thumb_path(0).exists(),
+            "the legacy sidecar was already removed before the failed sync"
+        );
+
+        // A later reconciliation retries and retires the restored marker.
+        assert!(store.reconcile_cleanup_marker(0).expect("retry"));
+        assert!(!store.has_cleanup_marker(0));
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_reconciliation_ignores_symlink_and_non_regular_sidecars() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, store) = temp_store("sidecar-non-regular");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+
+        // Replace the thumbnail with a symlink whose target has the recorded
+        // content, and the metadata with a directory.
+        let victim = dir.join("victim");
+        fs::write(&victim, b"legacy thumb").expect("victim");
+        fs::remove_file(store.thumb_path(0)).expect("remove thumb");
+        symlink(&victim, store.thumb_path(0)).expect("symlink thumb");
+        fs::remove_file(store.meta_path(0)).expect("remove meta");
+        fs::create_dir(store.meta_path(0)).expect("meta dir");
+
+        assert!(
+            !store.pending_cleanup_hides_thumb(0),
+            "a symlink sidecar must not be followed or matched"
+        );
+        assert!(
+            !store.pending_cleanup_hides_meta(0),
+            "a directory sidecar must be treated as absent"
+        );
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+
+        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(
+            fs::symlink_metadata(store.thumb_path(0))
+                .expect("thumb entry")
+                .file_type()
+                .is_symlink(),
+            "unexpected symlink sidecar must be left untouched"
+        );
+        assert_eq!(fs::read(&victim).expect("victim"), b"legacy thumb");
+        assert!(
+            store.meta_path(0).is_dir(),
+            "non-regular sidecar must be left untouched"
+        );
+        assert!(!store.has_cleanup_marker(0));
+
+        let _ = fs::remove_file(store.thumb_path(0));
+        let _ = fs::remove_dir(store.meta_path(0));
         let _ = fs::remove_dir_all(dir);
     }
 }

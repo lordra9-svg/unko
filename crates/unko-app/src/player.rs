@@ -965,6 +965,132 @@ fn fchown_group(file: &fs::File, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copies the source file's Windows DACL onto `target` before any contents
+/// are written so a restrictive legacy state's access control is not replaced
+/// by the save directory's inheritable DACL.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
+    const SE_DACL_PROTECTED: u16 = 0x0400;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> Dword;
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control: *mut u16,
+            revision: *mut Dword,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains an interior NUL",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let source_wide = wide(source)?;
+    let mut target_wide = wide(target)?;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: both wide paths are NUL terminated and outlive the call; the
+    // output pointers refer to valid local storage.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            source_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let result = (|| -> std::io::Result<()> {
+        if dacl.is_null() {
+            return Ok(());
+        }
+        let mut control: u16 = 0;
+        let mut revision: Dword = 0;
+        // SAFETY: descriptor is a valid security descriptor returned above and
+        // the output pointers refer to valid local storage.
+        let got_control =
+            unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+        if got_control == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let info = if control & SE_DACL_PROTECTED != 0 {
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            DACL_SECURITY_INFORMATION
+        };
+        // SAFETY: target_wide is NUL terminated and dacl points into the valid
+        // descriptor, which stays alive until LocalFree below.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                target_wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                info,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    })();
+    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
+    // been freed yet.
+    if !descriptor.is_null() {
+        unsafe {
+            LocalFree(descriptor);
+        }
+    }
+    result
+}
+
 /// Applies the legacy state's group and permissions to the staged temp
 /// checkpoint.
 ///
@@ -1000,7 +1126,9 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 ///
 /// On Unix the temp file is created owner-only (0o600), then adopts the
 /// verified legacy state's group and permissions (refusing if the group cannot
-/// be preserved) before the contents are flushed and synced.
+/// be preserved) before the contents are flushed and synced. On Windows the
+/// verified legacy state's DACL is copied onto the temp file before any
+/// contents are written.
 fn create_exit_temp_state(
     state_path: &Path,
     state: &[u8],
@@ -1018,6 +1146,12 @@ fn create_exit_temp_state(
         }
         match options.open(&path) {
             Ok(mut file) => {
+                #[cfg(windows)]
+                if let Err(err) = copy_windows_dacl(state_path, &path) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("state temp security: {err}"));
+                }
                 if let Err(err) = file.write_all(state) {
                     drop(file);
                     let _ = fs::remove_file(&path);
@@ -1099,7 +1233,9 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
 ///
 /// On Unix the backup is created owner-only (`0o600`) and stays owner-only:
 /// source mode bits and ACLs are not copied (the hard-link path preserves
-/// them). Non-Unix platforms apply the source permissions after creation.
+/// them). On Windows the source DACL is copied onto the backup before any
+/// contents are copied; other non-Unix platforms apply the source permissions
+/// after creation.
 fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
     #[cfg(not(unix))]
@@ -1118,6 +1254,12 @@ fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCo
         }
         Err(err) => return Err(BackupCopyError::Io(err)),
     };
+    #[cfg(windows)]
+    if let Err(err) = copy_windows_dacl(source, backup) {
+        drop(backup_file);
+        let _ = fs::remove_file(backup);
+        return Err(BackupCopyError::Io(err));
+    }
     if let Err(err) = std::io::copy(&mut source_file, &mut backup_file) {
         drop(backup_file);
         let _ = fs::remove_file(backup);
@@ -3736,7 +3878,9 @@ impl Player {
         if self.slots().pending_cleanup_hides_thumb(slot) {
             return None;
         }
-        fs::read(self.thumb_path(slot)).ok()
+        crate::slots::read_regular_file(&self.thumb_path(slot))
+            .ok()
+            .flatten()
     }
 
     fn thumbnail_bytes(&self) -> Vec<u8> {
@@ -4574,6 +4718,52 @@ mod tests {
         let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o700));
         result.expect("ordinary flush must succeed without parent dir read");
         assert_eq!(fs::read(&disk_path).expect("on-disk FDS disk"), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_save_and_rename_work_in_write_execute_only_save_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("ordinary-no-dir-read");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        assert!(player.save_state(1), "second slot save");
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o300))
+            .expect("chmod save dir");
+        if fs::File::open(&player.save_dir).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still open the directory.
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let save_ok = player.save_state(0);
+        let save_message = player.message.clone();
+        player.rename_slot(1, "Fresh");
+        let rename_message = player.message.clone();
+        let meta_text = fs::read_to_string(store.meta_path(1)).unwrap_or_default();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            save_ok,
+            "ordinary save must succeed without parent dir read: {save_message}"
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        assert!(
+            rename_message.contains("Renamed slot 1 to Fresh"),
+            "rename message: {rename_message}"
+        );
+        assert!(meta_text.contains("name=Fresh"), "meta: {meta_text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
