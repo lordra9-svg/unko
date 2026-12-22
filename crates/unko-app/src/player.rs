@@ -261,18 +261,6 @@ fn legacy_lock_path(state_path: &Path) -> PathBuf {
     parent.join(format!(".unko-slot-{hash:016x}.legacy.lock"))
 }
 
-/// Per-FDS-disk advisory lock path.
-///
-/// Serializes FDS disk image writes and legacy-eviction verification across
-/// sessions. Derived from a bounded FNV-1a hash of the disk file basename so
-/// long ROM stems keep the lock filename under the filesystem limit; the lock
-/// file may persist, and the OS releases the lock when the handle closes.
-fn fds_disk_lock_path(disk_path: &Path) -> PathBuf {
-    let hash = path_name_hash(disk_path);
-    let parent = disk_path.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(format!(".unko-{hash:016x}.fds.lock"))
-}
-
 /// Reconciles pending legacy-sidecar cleanup markers under each slot's writer
 /// lock, so a takeover interrupted after publish cannot leave legacy sidecars
 /// presented as metadata for the replacement checkpoint.
@@ -575,10 +563,6 @@ impl WriterLockError {
 /// the writer lock before reporting contention.
 const SHUTDOWN_WRITER_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long FDS disk writes and legacy eviction wait for another session's
-/// brief FDS disk write to release the per-disk lock before refusing.
-const FDS_DISK_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
-
 /// Message wording for an advisory recovery lock file.
 #[derive(Clone, Copy)]
 struct LockNaming {
@@ -591,11 +575,6 @@ struct LockNaming {
 const SLOT_LOCK_NAMING: LockNaming = LockNaming {
     contention: "slot legacy recovery already in progress",
     prefix: "legacy recovery lock",
-};
-
-const FDS_DISK_LOCK_NAMING: LockNaming = LockNaming {
-    contention: "FDS disk image is in use by another session",
-    prefix: "FDS disk lock",
 };
 
 impl RecoveryLock {
@@ -642,72 +621,6 @@ impl RecoveryLock {
 
     fn acquire_at(lock_path: &Path, naming: LockNaming) -> Result<Self, String> {
         Self::strict_lock_at(lock_path, naming).map_err(|err| err.message)
-    }
-
-    fn acquire_at_wait(
-        lock_path: &Path,
-        naming: LockNaming,
-        timeout: Duration,
-    ) -> Result<Self, String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match Self::strict_lock_at(lock_path, naming) {
-                Ok(lock) => return Ok(lock),
-                Err(err) if err.retryable() && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => return Err(err.message),
-            }
-        }
-    }
-
-    /// Acquires the per-FDS-disk lock, retrying brief contention.
-    fn acquire_fds_disk(disk_path: &Path) -> Result<Self, String> {
-        Self::acquire_at_wait(
-            &fds_disk_lock_path(disk_path),
-            FDS_DISK_LOCK_NAMING,
-            FDS_DISK_LOCK_TIMEOUT,
-        )
-    }
-
-    /// Acquires the per-FDS-disk lock for an ordinary disk flush.
-    ///
-    /// Contention from another session's active lock is retried briefly and
-    /// then reported as an error, so a cooperative eviction cannot be raced by
-    /// a bypassing flush. When the lock cannot be created, opened, or locked
-    /// for any non-contention reason (for example an unwritable directory or a
-    /// lock path that is not a regular file), returns `Ok(None)` so the
-    /// caller can still perform the durable write unlocked.
-    fn acquire_fds_disk_optional(disk_path: &Path) -> Result<Option<Self>, String> {
-        let lock_path = fds_disk_lock_path(disk_path);
-        let deadline = Instant::now() + FDS_DISK_LOCK_TIMEOUT;
-        loop {
-            match Self::strict_lock_at(&lock_path, FDS_DISK_LOCK_NAMING) {
-                Ok(lock) => return Ok(Some(lock)),
-                Err(err) if err.retryable() => {
-                    if Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    return Err(err.message);
-                }
-                Err(err) => {
-                    return match err.kind {
-                        // An existing regular lock file that cannot be opened
-                        // or locked is refused rather than bypassed, matching
-                        // the slot writer. A lock path that cannot exist
-                        // (uncreatable directory) or is a non-file path
-                        // (directory) falls back to an unlocked durable write.
-                        WriterLockFailure::Unavailable | WriterLockFailure::NonRegularPath => {
-                            Ok(None)
-                        }
-                        WriterLockFailure::Contention
-                        | WriterLockFailure::InaccessibleExistingFile
-                        | WriterLockFailure::Other => Err(err.message),
-                    };
-                }
-            }
-        }
     }
 
     fn contention_error(path: &Path, naming: LockNaming) -> WriterLockError {
@@ -1156,45 +1069,6 @@ fn sync_backup_source_contents(source: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Durably syncs and reads the FDS disk image at its save path.
-///
-/// Mirrors [`sync_backup_source_contents`]: the contents are synced through a
-/// read+write handle, falling back to read-only only when that open fails, then
-/// read and followed by a parent-directory sync. Any failure means the on-disk
-/// image cannot be verified, so callers refuse rather than trust a cached
-/// in-memory image.
-fn sync_and_read_fds_disk(disk_path: &Path) -> std::io::Result<Vec<u8>> {
-    sync_backup_source_contents(disk_path)?;
-    let bytes = fs::read(disk_path)?;
-    sync_parent_dir(disk_path)?;
-    Ok(bytes)
-}
-
-/// Writes the FDS disk image while holding the per-disk advisory lock when
-/// it can be acquired, then syncs the file and attempts to sync its parent
-/// directory so a later verification or power loss sees a durable image.
-///
-/// The lock is best-effort for ordinary flushes: an unavailable lock path (for
-/// example an unwritable directory) or a non-file lock path falls back to a
-/// direct durable write, while active contention and an inaccessible existing
-/// regular lock file are reported as errors. File write and file sync errors
-/// are always reported; the parent-directory sync is attempted best-effort so
-/// a save directory that allows updating an existing image but cannot be
-/// opened for reading does not block the flush.
-fn write_fds_disk_locked(disk_path: &Path, image: &[u8]) -> Result<(), String> {
-    let _lock = RecoveryLock::acquire_fds_disk_optional(disk_path)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(disk_path)
-        .map_err(|err| err.to_string())?;
-    file.write_all(image).map_err(|err| err.to_string())?;
-    file.sync_all().map_err(|err| err.to_string())?;
-    let _ = sync_parent_dir(disk_path);
-    Ok(())
-}
-
 /// Creates a brand-new backup path, never overwriting anything.
 ///
 /// Prefers an exclusive hard link to `source`, which keeps the same inode,
@@ -1370,7 +1244,7 @@ fn write_persistent_data(
     }
     if let Some((path, image)) = fds {
         if !image.is_empty() {
-            if let Err(err) = write_fds_disk_locked(path, image) {
+            if let Err(err) = fs::write(path, image) {
                 errors.push(format!("FDS disk write: {err}"));
             }
         }
@@ -1640,10 +1514,6 @@ pub struct Player {
     run_ahead: u32,
     /// Persisted FDS disk path, when this machine is a disk system.
     fds_disk: Option<PathBuf>,
-    /// Fingerprint of the FDS disk image loaded at session start, so exit
-    /// legacy eviction can refuse a checkpoint that would not load against a
-    /// changed flushed disk.
-    fds_initial_disk_fingerprint: Option<u64>,
     sample_rate: f32,
     gamepad: [InputState; 4],
     keyboard_ports: [bool; 4],
@@ -1869,7 +1739,7 @@ impl Player {
             region: properties.region.unwrap_or(settings.region),
             sample_rate: settings.sample_rate,
         };
-        let (fds_disk, fds_initial_disk_fingerprint) = if entry.is_fds() {
+        let fds_disk = if entry.is_fds() {
             let bios_path = &settings.fds_bios;
             let bios = fs::read(bios_path).map_err(|err| {
                 format!(
@@ -1885,22 +1755,10 @@ impl Player {
             };
             core.load_fds(&disk, &bios, &options)
                 .map_err(|err| err.to_string())?;
-            // Reload from the canonical (header-normalized) disk image when the
-            // input was headerless or otherwise non-canonical, so the core's
-            // cartridge identity (hashed from the loaded bytes and embedded in
-            // saved checkpoints) matches a restart that loads the flushed
-            // canonical FDS file. The start fingerprint likewise hashes the
-            // canonical image.
-            let canonical = core.disk_image();
-            if canonical != disk {
-                core.load_fds(&canonical, &bios, &options)
-                    .map_err(|err| err.to_string())?;
-            }
-            let fingerprint = rom_fingerprint(&core.disk_image());
-            (Some(disk_path), Some(fingerprint))
+            Some(disk_path)
         } else {
             core.load(&rom, &options).map_err(|err| err.to_string())?;
-            (None, None)
+            None
         };
         core.set_fds_speed(settings.fds_speed);
         core.set_fds_auto_side_swap(settings.fds_auto_side);
@@ -1992,7 +1850,6 @@ impl Player {
             movie_playback: None,
             run_ahead: settings.run_ahead,
             fds_disk,
-            fds_initial_disk_fingerprint,
             netplay: None,
             ggrs: None,
         };
@@ -3497,6 +3354,13 @@ impl Player {
         before_publish: &dyn Fn(&Path),
         backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
     ) -> bool {
+        if self.fds_disk.is_some() {
+            self.message = format!(
+                "slot {} legacy state kept: FDS checkpoint validity depends on the shared disk image, which another session can change",
+                self.slot
+            );
+            return false;
+        }
         let mut state = Vec::new();
         if let Err(err) = self.core.save_state(&mut state) {
             self.message = err.to_string();
@@ -3548,34 +3412,6 @@ impl Player {
         if &header[..] == new_magic {
             self.message = format!("slot {} already holds the current state format", self.slot);
             return false;
-        }
-        // Hold the per-disk FDS lock from verification through temp creation,
-        // backup, promotion and the final directory sync so another session
-        // cannot write the disk between the check and publishing a checkpoint
-        // bound to it.
-        let fds_disk = self.fds_disk.clone();
-        let _fds_disk_lock = match fds_disk.as_deref() {
-            Some(disk_path) => match RecoveryLock::acquire_fds_disk(disk_path) {
-                Ok(lock) => Some(lock),
-                Err(err) => {
-                    self.message = format!("slot {} legacy state kept: {err}", self.slot);
-                    return false;
-                }
-            },
-            None => None,
-        };
-        if let Some(disk_path) = fds_disk.as_deref() {
-            let verified = match sync_and_read_fds_disk(disk_path) {
-                Ok(bytes) => self.fds_initial_disk_fingerprint == Some(rom_fingerprint(&bytes)),
-                Err(_) => false,
-            };
-            if !verified {
-                self.message = format!(
-                    "slot {} legacy state kept: FDS disk image changed or could not be verified since session start; the new checkpoint would not load against the flushed disk",
-                    self.slot
-                );
-                return false;
-            }
         }
         let temp_path = match create_exit_temp_state(&state_path, &state, &original_identity) {
             Ok(path) => path,
@@ -3897,7 +3733,7 @@ impl Player {
     /// legacy sidecars, so a stale thumbnail is never presented.
     #[must_use]
     pub fn thumbnail(&self, slot: u8) -> Option<Vec<u8>> {
-        if self.slots().pending_cleanup_hides_sidecars(slot) {
+        if self.slots().pending_cleanup_hides_thumb(slot) {
             return None;
         }
         fs::read(self.thumb_path(slot)).ok()
@@ -4707,283 +4543,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn exit_checkpoint_refuses_when_fds_disk_image_changed() {
-        let (dir, mut player) = fds_debug_player("exit-evict-fds-changed");
-        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
-        let store = player.slots();
-        let disk_path = player
-            .fds_disk
-            .clone()
-            .expect("FDS player must have a disk path");
-        assert!(
-            player.fds_initial_disk_fingerprint.is_some(),
-            "FDS player must record the session-start disk fingerprint"
-        );
-        player.flush_persistent().expect("flush FDS disk");
-        let disk = fs::read(&disk_path).expect("on-disk FDS disk");
-        let disk_fingerprint = rom_fingerprint(&disk);
-
-        player.fds_initial_disk_fingerprint = Some(0);
-        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
-        assert!(
-            player.message.contains("FDS disk image changed"),
-            "message: {}",
-            player.message
-        );
-        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
-        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
-        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
-        for attempt in [0, 1] {
-            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
-            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
-            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
-        }
-
-        player.fds_initial_disk_fingerprint = Some(disk_fingerprint);
-        assert!(
-            player.save_exit_checkpoint_evicting_legacy_active_slot(),
-            "matching on-disk disk fingerprint must still evict: {}",
-            player.message
-        );
-        assert!(fs::read(store.state_path(0))
-            .expect("published checkpoint")
-            .starts_with(b"UNKOST25"));
-        assert_eq!(
-            fs::read(legacy_backup_path(&store.state_path(0), 0)).expect("state backup"),
-            legacy
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn exit_checkpoint_fds_headerless_start_fingerprint_matches_canonical_disk() {
-        let (dir, mut player) = fds_debug_player("exit-evict-fds-headerless");
-        let (legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
-        let store = player.slots();
-        let disk_path = player
-            .fds_disk
-            .clone()
-            .expect("FDS player must have a disk path");
-        let canonical = player.core.disk_image();
-        assert_eq!(
-            player.fds_initial_disk_fingerprint,
-            Some(rom_fingerprint(&canonical)),
-            "start fingerprint must hash the canonical header-normalized disk"
-        );
-        // The headerless input disk differs from the canonical image until the
-        // first flush writes the FDS header, but the fingerprint must still
-        // match after the flush.
-        assert_ne!(
-            fs::read(dir.join("game.fds")).expect("raw source disk"),
-            canonical,
-            "test source must be a headerless FDS image"
-        );
-        assert!(
-            !disk_path.exists(),
-            "flush has not written the save-dir disk yet"
-        );
-        player.flush_persistent().expect("flush FDS disk");
-        assert_eq!(
-            fs::read(&disk_path).expect("flushed disk"),
-            canonical,
-            "flush must write the canonical FDS image"
-        );
-        assert!(
-            player.save_exit_checkpoint_evicting_legacy_active_slot(),
-            "headerless FDS eviction must proceed after flush: {}",
-            player.message
-        );
-        assert!(fs::read(store.state_path(0))
-            .expect("published checkpoint")
-            .starts_with(b"UNKOST25"));
-        assert_eq!(
-            fs::read(legacy_backup_path(&store.state_path(0), 0)).expect("state backup"),
-            legacy
-        );
-        assert!(!store.has_cleanup_marker(0));
-
-        // Restarting from the flushed canonical FDS image must produce the
-        // same cartridge identity, so the recovered checkpoint loads.
-        let entry = crate::library::probe_path(&dir.join("game.fds"))
-            .expect("probe")
-            .into_iter()
-            .next()
-            .expect("entry");
-        let settings = Settings {
-            save_dir: player.save_dir.clone(),
-            fds_bios: dir.join("disksys.rom"),
-            ..Settings::default()
-        };
-        let mut restarted = Player::start_with(&entry, &settings, GameProperties::default())
-            .expect("restart from canonical disk");
-        assert_eq!(
-            fs::read(&disk_path).expect("flushed disk"),
-            restarted.core.disk_image(),
-            "restart must load the canonical disk"
-        );
-        let recovered = fs::read(store.state_path(0)).expect("published checkpoint");
-        restarted
-            .core
-            .load_state(&recovered)
-            .expect("recovered checkpoint must load after canonical FDS reload");
-        assert!(restarted.load_state(0), "message: {}", restarted.message);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn exit_checkpoint_refuses_when_on_disk_fds_disk_is_damaged_or_missing() {
-        let (dir, mut player) = fds_debug_player("exit-evict-fds-damaged-disk");
-        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
-        let store = player.slots();
-        let disk_path = player
-            .fds_disk
-            .clone()
-            .expect("FDS player must have a disk path");
-        player.flush_persistent().expect("flush FDS disk");
-        let initial = rom_fingerprint(&player.core.disk_image());
-        player.fds_initial_disk_fingerprint = Some(initial);
-
-        // Simulate a partial/corrupt write to the on-disk image while the
-        // in-memory core image still matches the session-start fingerprint.
-        let mut damaged = fs::read(&disk_path).expect("read FDS disk");
-        damaged.truncate(damaged.len() / 2);
-        damaged[0] ^= 0xff;
-        fs::write(&disk_path, &damaged).expect("damage on-disk FDS disk");
-        assert_eq!(
-            initial,
-            rom_fingerprint(&player.core.disk_image()),
-            "core image is unchanged even though the on-disk image is damaged"
-        );
-
-        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
-        assert!(
-            player
-                .message
-                .contains("FDS disk image changed or could not be verified"),
-            "message: {}",
-            player.message
-        );
-        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
-        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
-        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
-        for attempt in [0, 1] {
-            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
-            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
-            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
-        }
-        assert_eq!(
-            fs::read(&disk_path).expect("damaged disk untouched"),
-            damaged
-        );
-
-        // A missing on-disk image cannot be verified either, so it is refused.
-        fs::remove_file(&disk_path).expect("remove FDS disk");
-        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
-        assert!(
-            player
-                .message
-                .contains("FDS disk image changed or could not be verified"),
-            "message: {}",
-            player.message
-        );
-        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
-        assert!(!disk_path.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn exit_checkpoint_refuses_when_fds_disk_lock_is_held() {
-        let (dir, mut player) = fds_debug_player("exit-evict-fds-locked");
-        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
-        let store = player.slots();
-        let disk_path = player
-            .fds_disk
-            .clone()
-            .expect("FDS player must have a disk path");
-        player.flush_persistent().expect("flush FDS disk");
-        let disk_before = fs::read(&disk_path).expect("on-disk FDS disk");
-        player.fds_initial_disk_fingerprint = Some(rom_fingerprint(&disk_before));
-        let held = RecoveryLock::acquire_fds_disk(&disk_path).expect("hold FDS lock");
-        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
-        assert!(
-            player.message.contains("FDS disk image is in use"),
-            "message: {}",
-            player.message
-        );
-        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
-        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
-        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
-        for attempt in [0, 1] {
-            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
-            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
-            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
-        }
-        assert_eq!(
-            fs::read(&disk_path).expect("disk after refusal"),
-            disk_before
-        );
-        drop(held);
-        assert!(
-            player.save_exit_checkpoint_evicting_legacy_active_slot(),
-            "eviction must succeed after the lock is released: {}",
-            player.message
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn flush_persistent_reports_error_when_fds_disk_lock_is_held() {
-        let (dir, mut player) = fds_debug_player("flush-fds-locked");
-        let disk_path = player
-            .fds_disk
-            .clone()
-            .expect("FDS player must have a disk path");
-        player.flush_persistent().expect("create FDS disk");
-        let disk_before = fs::read(&disk_path).expect("on-disk FDS disk");
-        let held = RecoveryLock::acquire_fds_disk(&disk_path).expect("hold FDS lock");
-        let err = player
-            .flush_persistent()
-            .expect_err("held FDS lock must fail the flush");
-        assert!(err.contains("FDS disk write"), "err: {err}");
-        assert!(err.contains("FDS disk image is in use"), "err: {err}");
-        assert_eq!(
-            fs::read(&disk_path).expect("disk unchanged after refused flush"),
-            disk_before
-        );
-        drop(held);
-        player
-            .flush_persistent()
-            .expect("flush must succeed after the lock is released");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn flush_persistent_writes_fds_disk_when_lock_is_unavailable() {
-        let (dir, mut player) = fds_debug_player("flush-fds-lock-unavailable");
-        let disk_path = player
-            .fds_disk
-            .clone()
-            .expect("FDS player must have a disk path");
-        let lock_path = fds_disk_lock_path(&disk_path);
-        fs::create_dir_all(&lock_path).expect("blocking lock dir");
-        let expected = player.core.disk_image();
-        let stale = vec![0xAA; expected.len()];
-        assert_ne!(stale, expected, "stale image must differ from core image");
-        fs::write(&disk_path, &stale).expect("stale disk image");
-
-        player
-            .flush_persistent()
-            .expect("unavailable lock must not fail ordinary flush");
-        assert_eq!(fs::read(&disk_path).expect("on-disk FDS disk"), expected);
-        assert!(lock_path.is_dir(), "blocking lock path stays a dir");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     #[cfg(unix)]
     #[test]
     fn flush_persistent_writes_existing_fds_disk_without_parent_dir_read() {
@@ -5018,59 +4577,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn flush_persistent_refuses_inaccessible_existing_fds_lock_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (dir, mut player) = fds_debug_player("flush-fds-lock-inaccessible");
-        let disk_path = player
-            .fds_disk
-            .clone()
-            .expect("FDS player must have a disk path");
-        player.flush_persistent().expect("create FDS disk");
-        let disk_before = fs::read(&disk_path).expect("on-disk FDS disk");
-        let lock_path = fds_disk_lock_path(&disk_path);
-        fs::write(&lock_path, b"").expect("precreate lock file");
-        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).expect("chmod lock");
-        if fs::File::open(&lock_path).is_ok() {
-            // Root or CAP_DAC_OVERRIDE can still open the lock file.
-            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
-            let _ = fs::remove_dir_all(&dir);
-            return;
-        }
-
-        let err = player
-            .flush_persistent()
-            .expect_err("inaccessible existing lock file must fail the flush");
-        assert!(err.contains("FDS disk write"), "err: {err}");
-        assert!(err.contains("inaccessible"), "err: {err}");
-        assert_eq!(
-            fs::read(&disk_path).expect("disk unchanged after refused flush"),
-            disk_before
-        );
-
-        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
-            .expect("restore lock mode");
-        player
-            .flush_persistent()
-            .expect("flush must succeed once the lock is readable again");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn exit_checkpoint_refuses_when_fds_disk_lock_is_unavailable() {
-        let (dir, mut player) = fds_debug_player("exit-evict-fds-lock-unavailable");
+    fn exit_checkpoint_fds_refuses_legacy_eviction_keeping_legacy_state() {
+        let (dir, mut player) = fds_debug_player("exit-evict-fds-refused");
         let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
         let store = player.slots();
         let disk_path = player
             .fds_disk
             .clone()
             .expect("FDS player must have a disk path");
-        let lock_path = fds_disk_lock_path(&disk_path);
-        fs::create_dir_all(&lock_path).expect("blocking lock dir");
-
         assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
         assert!(
             player.message.contains("legacy state kept"),
@@ -5078,13 +4593,18 @@ mod tests {
             player.message
         );
         assert!(
-            player.message.contains("FDS disk lock"),
+            player.message.contains("shared disk image"),
             "message: {}",
             player.message
         );
         assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
         assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
         assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(
+            !disk_path.exists(),
+            "refusal must not flush or write the FDS disk"
+        );
+        assert!(!store.has_cleanup_marker(0));
         for attempt in [0, 1] {
             assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
@@ -5799,37 +5319,6 @@ mod tests {
         assert!(lock_path.is_file(), "lock file created at bounded path");
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fds_disk_lock_path_is_bounded_for_long_disk_basenames() {
-        let dir = std::env::temp_dir().join(format!("unko-fds-lock-long-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        let disk_path = dir.join(format!("{}.fds", "a".repeat(240)));
-        let lock_path = fds_disk_lock_path(&disk_path);
-        assert_eq!(lock_path.parent(), disk_path.parent());
-        let lock_name = lock_path
-            .file_name()
-            .expect("lock file name")
-            .to_string_lossy()
-            .into_owned();
-        assert!(
-            lock_name.len() < 40,
-            "FDS lock basename must stay bounded: {lock_name}"
-        );
-        assert!(lock_name.ends_with(".fds.lock"), "lock name: {lock_name}");
-        let other = dir.join(format!("{}.fds", "b".repeat(240)));
-        assert_ne!(
-            fds_disk_lock_path(&disk_path),
-            fds_disk_lock_path(&other),
-            "different disk basenames must hash differently"
-        );
-        fs::write(&disk_path, b"disk").expect("write disk");
-        let lock = RecoveryLock::acquire_fds_disk(&disk_path).expect("bounded FDS lock acquires");
-        assert!(lock_path.is_file(), "lock file created at bounded path");
-        drop(lock);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -4001,11 +4001,16 @@ impl Mapper for Mmc2 {
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
         // Writes below $6000 are ignored; $6000-$7FFF writes the PRG-RAM only
         // while non-empty and the PRG bank's bit 4 does not disable it.
-        // Register writes at $8000+ are accepted.
+        // Upper writes are accepted only for the implemented $A000-$F000
+        // registers; prg_write ignores $8000-$9FFF.
         if address < 0x6000 {
             return false;
         }
-        if address < 0x8000 && (self.prg_ram.is_empty() || self.prg_bank & 0x10 != 0) {
+        if address < 0x8000 {
+            if self.prg_ram.is_empty() || self.prg_bank & 0x10 != 0 {
+                return false;
+            }
+        } else if address < 0xA000 {
             return false;
         }
         self.prg_write(address, value);
@@ -6266,8 +6271,13 @@ impl Mapper for Mmc3_219 {
     }
 
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
-        // $6000-$7FFF writes are dropped by this clone; $8000+ registers work.
+        // $6000-$7FFF writes are dropped by this clone; $8000-$FFFF accepts
+        // only the implemented $A000+ registers and the $8000/$8001/$8002
+        // extension pair (checked with prg_write's decode mask).
         if address < 0x8000 {
+            return false;
+        }
+        if address < 0xA000 && !matches!(address & 0xE003, 0x8000..=0x8002) {
             return false;
         }
         self.prg_write(address, value);
@@ -10508,8 +10518,10 @@ impl Mapper for Xmas400 {
     }
 
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
-        // $7000-$7FFF outer PRG latches and $C000+ inner bank register.
-        if !((0x7000..=0x7FFF).contains(&address) || address >= 0xC000) {
+        // Accept only the addresses decoded by prg_write: the masked outer PRG
+        // latches ($7000-$73FF with low bits clear, $7800-$7FFF) and the
+        // $C000+ inner bank register.
+        if !(address & 0xF803 == 0x7000 || address & 0xF800 == 0x7800 || address >= 0xC000) {
             return false;
         }
         self.prg_write(address, value);
@@ -16515,7 +16527,10 @@ impl Mapper for Mmc1_155 {
             self.prg_write(address, value);
             return true;
         }
-        self.inner.prg_write_accepted(address, value)
+        // Delegate through the wrapper's prg_write so its post-write
+        // correction clearing the PRG-bank bit 4 is preserved.
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -17667,6 +17682,18 @@ impl Mapper for Tec9719 {
             if !self.inner.ram_enabled {
                 return false;
             }
+            if self.board == 534 {
+                let index = usize::from(address & 0x03);
+                let locked = self.ex[3] & 0x80 != 0;
+                if (index == 0 || index == 3) && locked {
+                    return false;
+                }
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if self.board == 534 && address & 0xE001 == 0xC000 {
+            // Preserve the inverted IRQ-latch transform applied by the wrapper.
             self.prg_write(address, value);
             return true;
         }
@@ -17713,6 +17740,10 @@ impl Mapper for Tec9719 {
 
     fn irq_line(&self) -> bool {
         self.inner.irq_line()
+    }
+
+    fn mmc3_irq_state(&self) -> Option<(u8, u8, bool, bool)> {
+        self.inner.mmc3_irq_state()
     }
 
     fn set_mmc3_alternate(&mut self, alternate: bool) {
@@ -19195,6 +19226,9 @@ impl Mapper for KaiserMisc {
                 return false;
             }
         } else if address < 0x8000 {
+            return false;
+        } else if self.board == 306 && !matches!(address & 0xD943, 0xD943 | 0xD903) {
+            // Board 306 accepts only its two address-decoded registers.
             return false;
         }
         self.prg_write(address, value);
@@ -32890,8 +32924,19 @@ impl Mapper for Mmc3_115 {
 
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
         // $4100-$7FFF is the address-decoded outer register block and $8000+
-        // holds the inner MMC3 registers.
-        if !((0x4100..=0x7FFF).contains(&address) || address >= 0x8000) {
+        // holds the inner MMC3 registers, restricted to the implemented
+        // decodes in prg_write (for example $8002 is ignored).
+        if (0x4100..=0x7FFF).contains(&address) {
+            self.prg_write(address, value);
+            return true;
+        }
+        if address < 0x8000 {
+            return false;
+        }
+        if !matches!(
+            address & 0xE003,
+            0x8000 | 0x8001 | 0xA000 | 0xC000 | 0xC001 | 0xE000 | 0xE001
+        ) {
             return false;
         }
         self.prg_write(address, value);
@@ -40322,13 +40367,21 @@ pub(crate) mod tests {
         // The latch selects 32 KiB PRG bank 1 (8 KiB sub-bank 4).
         assert_eq!(cart.cpu_read(0x8000), 4);
 
-        // Kaiser boards 305/306 do not decode the low window.
+        // Kaiser boards 305/306 do not decode the low window. Board 305
+        // accepts every upper write; board 306 accepts only its two
+        // address-decoded registers.
         for mapper in [305u16, 306] {
             let rom = synth_banked(mapper, 256, 8);
             let mut cart = Cartridge::from_ines(&rom).expect("cart");
             assert!(!cart.cpu_write_accepted(0x6000, 0x5A), "mapper {mapper}");
             assert!(!cart.cpu_write_accepted(0x7FFF, 0x5A), "mapper {mapper}");
-            assert!(cart.cpu_write_accepted(0x8000, 0x5A), "mapper {mapper}");
+            if mapper == 305 {
+                assert!(cart.cpu_write_accepted(0x8000, 0x5A), "mapper {mapper}");
+            } else {
+                assert!(!cart.cpu_write_accepted(0x8000, 0x5A), "mapper {mapper}");
+                assert!(cart.cpu_write_accepted(0xD943, 0x5A), "mapper {mapper}");
+                assert!(cart.cpu_write_accepted(0xD903, 0x5A), "mapper {mapper}");
+            }
         }
 
         // Caltron 41 ignores $8000+ until an address enables the inner register.
@@ -49533,6 +49586,96 @@ pub(crate) mod tests {
         }
         assert_eq!(cart.cpu_read(0x8000), 2);
         assert_eq!(cart.cpu_read(0xC000), 3);
+    }
+
+    #[test]
+    fn mapper400_acceptance_matches_outer_register_masks() {
+        let rom = synth_banked(400, 256, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 400);
+        assert!(cart.cpu_write_accepted(0x7000, 0x08));
+        assert!(!cart.cpu_write_accepted(0x7001, 0x08));
+        assert!(!cart.cpu_write_accepted(0x7003, 0x08));
+        assert!(cart.cpu_write_accepted(0x73FC, 0x08));
+        assert!(cart.cpu_write_accepted(0x7800, 0x80));
+        assert!(cart.cpu_write_accepted(0x7FFF, 0x80));
+        assert!(cart.cpu_write_accepted(0xC000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x8000, 0x01));
+    }
+
+    #[test]
+    fn mapper155_accepted_upper_write_clears_prg_bank_bit4() {
+        let rom = synth_banked(155, 128, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 155);
+        assert!(cart.cpu_write_accepted(0x8000, 0x80));
+        // Select bank 0x10 in the PRG bank register through accepted writes.
+        for bit in 0..5 {
+            cart.set_cpu_cycle(100 + bit * 2);
+            assert!(cart.cpu_write_accepted(0xE000, (0x10u8 >> bit) & 1));
+        }
+        // The wrapper clears bit 4, so the 8 KiB window stays enabled.
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+    }
+
+    #[test]
+    fn mapper534_acceptance_honours_lock_and_irq_latch_inversion() {
+        let rom = synth_banked(534, 1024, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 534);
+        assert!(cart.cpu_write_accepted(0x6000, 0x02));
+        assert!(cart.cpu_write_accepted(0x6003, 0x80));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x04));
+        assert!(!cart.cpu_write_accepted(0x6003, 0x00));
+        assert!(cart.cpu_write_accepted(0x6001, 0x22));
+        assert!(cart.cpu_write_accepted(0x6002, 0x33));
+        // C000 accepted writes still apply the wrapper's xor 0xFF transform.
+        assert!(cart.cpu_write_accepted(0xC000, 0x00));
+        assert_eq!(
+            cart.mmc3_irq_state().expect("MMC3 IRQ state").0,
+            0xFF,
+            "IRQ latch must be inverted"
+        );
+    }
+
+    #[test]
+    fn upper_register_acceptance_skips_ignored_decodes() {
+        // MMC2 ignores $8000-$9FFF.
+        let mut cart = Cartridge::from_ines(&synth_banked(9, 128, 8)).expect("cart 9");
+        assert!(!cart.cpu_write_accepted(0x8000, 1));
+        assert!(!cart.cpu_write_accepted(0x9000, 1));
+        assert!(cart.cpu_write_accepted(0xA000, 1));
+        assert!(cart.cpu_write_accepted(0xF000, 1));
+
+        // MMC3 clone 219 ignores $8003.
+        let mut cart = Cartridge::from_ines(&synth_banked(219, 256, 8)).expect("cart 219");
+        assert!(!cart.cpu_write_accepted(0x8003, 0));
+        assert!(cart.cpu_write_accepted(0x8000, 0));
+        assert!(cart.cpu_write_accepted(0x8001, 0));
+        assert!(cart.cpu_write_accepted(0x8002, 0));
+        assert!(cart.cpu_write_accepted(0xA000, 0));
+
+        // Kaiser board 306 accepts only its two address-decoded registers.
+        let mut cart = Cartridge::from_ines(&synth_banked(306, 128, 0)).expect("cart 306");
+        assert!(!cart.cpu_write_accepted(0x8000, 0));
+        assert!(!cart.cpu_write_accepted(0xD800, 0));
+        assert!(cart.cpu_write_accepted(0xD943, 0));
+        assert!(cart.cpu_write_accepted(0xD903, 0));
+
+        // Kasheng 115 ignores $8002.
+        let mut cart = Cartridge::from_ines(&synth_banked(115, 128, 32)).expect("cart 115");
+        assert!(!cart.cpu_write_accepted(0x8002, 0));
+        assert!(!cart.cpu_write_accepted(0x40FF, 0));
+        assert!(cart.cpu_write_accepted(0x4100, 0));
+        assert!(cart.cpu_write_accepted(0x7FFF, 0));
+        assert!(cart.cpu_write_accepted(0x8000, 0));
+        assert!(cart.cpu_write_accepted(0x8001, 0));
+        assert!(cart.cpu_write_accepted(0xA000, 0));
+        assert!(cart.cpu_write_accepted(0xC000, 0));
+        assert!(cart.cpu_write_accepted(0xC001, 0));
+        assert!(cart.cpu_write_accepted(0xE000, 0));
+        assert!(cart.cpu_write_accepted(0xE001, 0));
     }
 }
 

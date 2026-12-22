@@ -351,7 +351,9 @@ re-verifies the captured sidecar identities; a changed sidecar aborts the
 takeover with the legacy state and sidecars still live. Once backups and these
 identity checks pass, it stages a pending-cleanup marker
 `.unko-slot-<hash>.cleanup` (bounded hash of the state basename) in the slot
-directory containing the new checkpoint magic. The marker contents are written
+directory containing the new checkpoint magic together with a recorded
+fingerprint (length and FNV-1a hash) and presence flag for each legacy
+`.thumb`/`.meta` sidecar as it exists before publish. The marker contents are written
 and synced in an exclusive temporary file in the same directory, created
 owner-only (`0o600`) on Unix, then installed at the final marker path with a
 hard link and the temp removed; a hard link atomically refuses to overwrite any
@@ -387,21 +389,30 @@ state and all sidecars untouched, with the temp removed or its location
 preserved as before. If the process stops after publish before sidecar cleanup,
 the marker remains and the next `Player::start_with` reconciles it under the
 per-slot writer lock: when the readable live state header begins with the
-recorded magic, it removes the legacy sidecars, syncs the slot directory, then
-removes the marker and syncs the directory again; when the readable header
-differs or the state is confirmed absent, it discards only the marker and keeps
-the legacy state and sidecars. The marker is therefore durably retired before
-the caller can write fresh sidecars, so a power loss cannot restore the marker
-over later saves. An unreadable or truncated state header is an error:
-reconciliation keeps the marker and retries later. A
-malformed (not eight-byte) marker never deletes sidecars: with a readable state
-header the marker is discarded while sidecars stay, except that a current-format
-`UNKOST25` state requires a legacy backup sibling before the incomplete marker
-is discarded; an unreadable state header keeps the marker. While a trusted
-marker matches the live state's magic or the state header cannot be read,
-`SlotStore::info`, `read_meta` and `Player::thumbnail` ignore the sidecars so
-the app does not present mixed metadata or a stale thumbnail. `Player` save,
-named save, rename and shutdown
+recorded magic, it removes only those legacy sidecars whose current content
+still matches their marker-recorded fingerprint and length, syncs the slot
+directory, then removes the marker and syncs the directory again; a sidecar
+that differs (a successor saved new metadata or a thumbnail) or that was absent
+at marker creation is left untouched. When the readable header differs or the
+state is confirmed absent, it discards only the marker and keeps the legacy
+state and sidecars. The marker is therefore durably retired before the caller
+can write fresh sidecars, so a power loss cannot restore the marker over later
+saves. An unreadable or truncated state header is an error: reconciliation
+keeps the marker and retries later. A malformed marker (older eight-byte
+markers, short markers or any other incomplete content) never deletes
+sidecars: with a readable state header the marker is discarded while sidecars
+stay, except that a current-format `UNKOST25` state requires a legacy backup
+sibling before the incomplete marker is discarded; an unreadable state header
+keeps the marker. When reconciliation finds no marker at all it still syncs the
+slot directory before returning, so a previous marker unlink whose final sync
+failed is retried and blocks the next save/rename rather than allowing fresh
+sidecars to be written under a restored marker; on Unix this costs one
+directory fsync on ordinary saves with no pending marker. While a trusted
+well-formed marker matches the live state's magic or the state header cannot
+be read, `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy
+sidecar only while the current file still matches the marker-recorded legacy
+fingerprint and length; a successor-authored sidecar that differs is shown.
+`Player` save, named save, rename and shutdown
 reconcile a pending marker under the held writer lock before writing any state
 or sidecar; a reconciliation failure refuses the operation with the diagnostic
 instead of writing fresh files that the marker would later delete. On
@@ -431,39 +442,19 @@ otherwise requires moving the current `UNKOST25` slot file aside (preserve
 it) before placing that legacy slot back at the live
 `<rom>.<core>.slotN.state` path; there is no automatic backup outside the
 exit fallback. For
-FDS games the slot checkpoint's fingerprint depends on the disk image, so
-preserve the accompanying FDS disk image as it was at session start (not a
+FDS games the slot checkpoint's fingerprint depends on the shared disk image,
+so preserve the accompanying FDS disk image as it was at session start (not a
 copy taken after shutdown) with the slot; rollback also requires the same FDS
-BIOS. FDS writes and legacy-eviction verification share a per-disk OS-owned
-advisory lock file named `.unko-<hash>.fds.lock` in the disk's directory (a
-bounded hash of the disk basename; the lock file may persist and the OS
-releases the lock on close). `flush_persistent` uses that lock opportunistically
-and writes the `.fds` image durably (create+truncate, write, fsync file, and
-best-effort fsync parent directory): if the lock path is absent and cannot be
-created (for example a read-only directory) or is an existing non-file path
-(such as a directory), it falls back to a direct durable write; an existing
-regular lock file that is inaccessible or cannot be locked is reported as an
-error rather than bypassed, matching the slot writer, and active contention
-with another session is retried briefly and then reported as an error. File
-write and file sync errors are always reported; the ordinary flush's
-parent-directory sync is attempted best-effort so a save directory that
-allows updating an existing image but cannot be opened for reading does not
-block the flush. Exit legacy eviction requires the same lock, acquires it
-before verifying the disk, and holds it through temp creation, backup,
-promotion and the final directory sync, refusing without changing legacy
-state, backups or temp files on lock contention or error. Under the lock it
-syncs the actual on-disk `.fds` file contents (read+write, falling back to
-read-only, refusing if neither can be synced), fsyncs its parent directory
-when supported (refusing on failure), then reads the image and compares it
-against the session-start fingerprint (hashed from the canonical in-memory
-`disk_image()` after loading, so a headerless input `.fds` matches the
-header-bearing image written by the first flush). A non-canonical FDS input is
-reloaded from its canonical `disk_image()` before the fingerprint is taken, so
-the core's cartridge identity embedded in saved checkpoints matches a restart
-that loads the flushed canonical `.fds` file. Eviction refuses when the disk
-changed, is damaged/missing or cannot be synced/read, keeping the legacy slot
-alive
-because the new checkpoint would not load against the flushed disk. Older
+BIOS. `flush_persistent` writes the `.fds` image normally when it changed (a
+plain file write, best-effort on the shared disk). Exit legacy active-slot
+eviction is refused entirely for FDS sessions: the checkpoint's validity
+depends on the shared disk image, which another session can legitimately
+change after this session flushes or publishes, so no checkpoint that
+displaced a legacy live slot could be guaranteed independently loadable. The
+refusal leaves the legacy state, sidecars, backups and temp files untouched
+and reports that the legacy state was kept because the FDS checkpoint depends
+on the shared disk image. Normal same-format saves and empty-slot saves are
+unaffected. Older
 input movies that embed legacy NES
 start states are also not playable in the new build, and GGRS sessions need
 both peers on matching builds.
