@@ -894,15 +894,38 @@ enum BackupCopyError {
     Io(std::io::Error),
 }
 
+/// Syncs a backup source's contents so a hard-linked backup is durable before
+/// the live file is removed. Tries a read+write handle first and falls back to
+/// read-only (for read-only sources where the filesystem permits fsync on a
+/// read-only handle); if both fail, the caller refuses the backup.
+fn sync_backup_source_contents(source: &Path) -> std::io::Result<()> {
+    if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(source) {
+        if file.sync_all().is_ok() {
+            return Ok(());
+        }
+    }
+    let file = fs::File::open(source)?;
+    file.sync_all()
+}
+
 /// Creates a brand-new backup path, never overwriting anything.
 ///
 /// Prefers an exclusive hard link to `source`, which keeps the same inode,
 /// owner, group, mode and ACL/security descriptor with no exposure window.
-/// If hard links are unsupported or cross-device, falls back to copying into a
-/// new file created restrictively on Unix.
+/// The source file contents are synced through the shared inode before the
+/// backup is accepted, so the rollback copy is durable before the live file is
+/// removed. If the sync fails the new link is removed and the backup fails. If
+/// hard links are unsupported or cross-device, falls back to copying into a new
+/// file created restrictively on Unix.
 fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     match fs::hard_link(source, backup) {
-        Ok(()) => return Ok(()),
+        Ok(()) => {
+            if let Err(err) = sync_backup_source_contents(source) {
+                let _ = fs::remove_file(backup);
+                return Err(BackupCopyError::Io(err));
+            }
+            return Ok(());
+        }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(BackupCopyError::Collision)
         }
@@ -3186,11 +3209,14 @@ impl Player {
             self.message = format!("slot {} already holds the current state format", self.slot);
             return false;
         }
-        if self.fds_disk.is_some() {
-            let current = rom_fingerprint(&self.core.disk_image());
-            if self.fds_initial_disk_fingerprint != Some(current) {
+        if let Some(disk_path) = self.fds_disk.as_deref() {
+            let verified = match fs::read(disk_path) {
+                Ok(bytes) => self.fds_initial_disk_fingerprint == Some(rom_fingerprint(&bytes)),
+                Err(_) => false,
+            };
+            if !verified {
                 self.message = format!(
-                    "slot {} legacy state kept: FDS disk image changed since session start; the new checkpoint would not load against the flushed disk",
+                    "slot {} legacy state kept: FDS disk image changed or could not be verified since session start; the new checkpoint would not load against the flushed disk",
                     self.slot
                 );
                 return false;
@@ -4152,10 +4178,17 @@ mod tests {
         let (dir, mut player) = fds_debug_player("exit-evict-fds-changed");
         let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
         let store = player.slots();
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
         assert!(
             player.fds_initial_disk_fingerprint.is_some(),
             "FDS player must record the session-start disk fingerprint"
         );
+        player.flush_persistent().expect("flush FDS disk");
+        let disk = fs::read(&disk_path).expect("on-disk FDS disk");
+        let disk_fingerprint = rom_fingerprint(&disk);
 
         player.fds_initial_disk_fingerprint = Some(0);
         assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
@@ -4174,11 +4207,10 @@ mod tests {
             assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
         }
 
-        let current = rom_fingerprint(&player.core.disk_image());
-        player.fds_initial_disk_fingerprint = Some(current);
+        player.fds_initial_disk_fingerprint = Some(disk_fingerprint);
         assert!(
             player.save_exit_checkpoint_evicting_legacy_active_slot(),
-            "matching disk fingerprint must still evict: {}",
+            "matching on-disk disk fingerprint must still evict: {}",
             player.message
         );
         assert!(fs::read(store.state_path(0))
@@ -4188,6 +4220,68 @@ mod tests {
             fs::read(legacy_backup_path(&store.state_path(0), 0)).expect("state backup"),
             legacy
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_refuses_when_on_disk_fds_disk_is_damaged_or_missing() {
+        let (dir, mut player) = fds_debug_player("exit-evict-fds-damaged-disk");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        player.flush_persistent().expect("flush FDS disk");
+        let initial = rom_fingerprint(&player.core.disk_image());
+        player.fds_initial_disk_fingerprint = Some(initial);
+
+        // Simulate a partial/corrupt write to the on-disk image while the
+        // in-memory core image still matches the session-start fingerprint.
+        let mut damaged = fs::read(&disk_path).expect("read FDS disk");
+        damaged.truncate(damaged.len() / 2);
+        damaged[0] ^= 0xff;
+        fs::write(&disk_path, &damaged).expect("damage on-disk FDS disk");
+        assert_eq!(
+            initial,
+            rom_fingerprint(&player.core.disk_image()),
+            "core image is unchanged even though the on-disk image is damaged"
+        );
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player
+                .message
+                .contains("FDS disk image changed or could not be verified"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+        assert_eq!(
+            fs::read(&disk_path).expect("damaged disk untouched"),
+            damaged
+        );
+
+        // A missing on-disk image cannot be verified either, so it is refused.
+        fs::remove_file(&disk_path).expect("remove FDS disk");
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player
+                .message
+                .contains("FDS disk image changed or could not be verified"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert!(!disk_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4385,6 +4479,53 @@ mod tests {
             Err(BackupCopyError::Collision) => panic!("fresh backup path must not collide"),
         }
         assert!(!failed.exists(), "failed fallback must not leave a backup");
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_backup_syncs_read_only_source_and_refuses_unreadable_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unko-backup-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let read_only = dir.join("readonly.state");
+        fs::write(&read_only, b"read-only payload").expect("write readonly");
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o400)).expect("chmod readonly");
+        let read_only_backup = dir.join("readonly.state.legacy");
+        copy_new_backup(&read_only, &read_only_backup).expect("read-only source hard link");
+        assert_eq!(
+            fs::read(&read_only_backup).expect("readonly backup"),
+            b"read-only payload"
+        );
+        let mode = fs::metadata(&read_only_backup)
+            .expect("backup metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o400, "hard link preserves source mode");
+
+        let unreadable = dir.join("unreadable.state");
+        fs::write(&unreadable, b"unreadable").expect("write unreadable");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o200))
+            .expect("chmod unreadable");
+        if fs::File::open(&unreadable).is_err() {
+            let failed = dir.join("unreadable.state.legacy");
+            match copy_new_backup(&unreadable, &failed) {
+                Err(BackupCopyError::Io(_)) => {}
+                Ok(()) => panic!("unreadable source hard link must not skip content sync"),
+                Err(BackupCopyError::Collision) => panic!("fresh backup path must not collide"),
+            }
+            assert!(!failed.exists(), "failed hard link backup must be removed");
+            assert!(
+                unreadable.exists(),
+                "source must remain after failed backup"
+            );
+        }
+        let _ = fs::set_permissions(&read_only, fs::Permissions::from_mode(0o600));
         let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&dir);
     }

@@ -319,7 +319,10 @@ state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
 existing files, and fsyncs the backup files before any original is removed.
 Backups are made as exclusive hard links where the filesystem supports them,
 preserving the source file's inode, owner, group, mode and ACL/security
-descriptor with no exposure window; if a hard link is unavailable the fallback
+descriptor with no exposure window, and the source file contents are synced
+through the shared inode (read+write, falling back to read-only, refusing the
+backup and removing the new link if neither can be synced) before the link is
+accepted; if a hard link is unavailable the fallback
 copies into a new file that starts `0o600` on Unix and takes the source mode
 bits only when its group matches the source's group (a different group or
 inherited ACL stays owner-only, and ACLs are not copied); non-Unix platforms
@@ -355,8 +358,9 @@ exit fallback. For
 FDS games the slot checkpoint's fingerprint depends on the disk image, so
 preserve the accompanying FDS disk image as it was at session start (not a
 copy taken after shutdown) with the slot; rollback also requires the same FDS
-BIOS. Exit legacy eviction also refuses when the FDS disk image changed since
-session start, keeping the legacy slot alive because the new checkpoint would
-not load against the flushed disk. Older input movies that embed legacy NES
+BIOS. Exit legacy eviction verifies the actual on-disk `.fds` file at its save
+path against the session-start fingerprint and refuses when it changed, is
+damaged/missing or cannot be read, keeping the legacy slot alive because the
+new checkpoint would not load against the flushed disk. Older input movies that embed legacy NES
 start states are also not playable in the new build, and GGRS sessions need
 both peers on matching builds.
