@@ -3563,6 +3563,9 @@ impl Player {
 
         before_sidecar_cleanup(&state_path);
 
+        // Verify the captured sidecar identities before publishing: a changed
+        // sidecar aborts the takeover while the legacy state and sidecars are
+        // still intact.
         for (sidecar, identity) in &sidecars {
             if !identity.matches_path(sidecar) {
                 self.message = format!(
@@ -3575,39 +3578,53 @@ impl Player {
             }
         }
 
-        for (sidecar, _) in &sidecars {
-            match fs::remove_file(sidecar) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    let _ = fs::remove_file(&temp_path);
-                    self.message = format!(
-                        "legacy sidecar removal: {err}; backup preserved at {}",
-                        backups[0].display()
-                    );
-                    return false;
-                }
-            }
-        }
-
         before_publish(&state_path);
         match publish_exit_checkpoint(&temp_path, &state_path, &original_identity) {
             Ok(()) => {
+                // The new checkpoint is live. Keep it even if the directory
+                // sync or sidecar cleanup below fails, and report diagnostics
+                // with the preserved backup instead of claiming the state is
+                // unsaved.
+                let mut diagnostics: Vec<String> = Vec::new();
                 if let Err(err) = sync_parent_dir(&state_path) {
+                    diagnostics.push(format!("state publish directory sync: {err}"));
+                }
+                for (sidecar, identity) in &sidecars {
+                    if !identity.matches_path(sidecar) {
+                        diagnostics.push(format!(
+                            "legacy sidecar changed before cleanup: {}",
+                            sidecar.display()
+                        ));
+                        continue;
+                    }
+                    match fs::remove_file(sidecar) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => diagnostics.push(format!(
+                            "legacy sidecar removal: {err}; {}",
+                            sidecar.display()
+                        )),
+                    }
+                }
+                if !sidecars.is_empty() {
+                    if let Err(err) = sync_parent_dir(&state_path) {
+                        diagnostics.push(format!("sidecar cleanup directory sync: {err}"));
+                    }
+                }
+                if diagnostics.is_empty() {
                     self.message = format!(
-                        "state publish directory sync: {err}; checkpoint replaced, backup preserved at {}",
+                        "Saved exit state slot {}; legacy slot backed up to {}",
+                        self.slot,
                         backups[0].display()
                     );
-                    // The live checkpoint was published; report the directory
-                    // sync diagnostic without letting the caller claim the
-                    // state was not auto-saved.
-                    return true;
+                } else {
+                    self.message = format!(
+                        "Saved exit state slot {}; {}; backup preserved at {}",
+                        self.slot,
+                        diagnostics.join("; "),
+                        backups[0].display()
+                    );
                 }
-                self.message = format!(
-                    "Saved exit state slot {}; legacy slot backed up to {}",
-                    self.slot,
-                    backups[0].display()
-                );
                 true
             }
             Err(PublishExitError::Occupied) => {
@@ -5240,7 +5257,7 @@ mod tests {
             "message must report the sync error: {}",
             player.message
         );
-        assert!(player.message.contains("checkpoint replaced"));
+        assert!(player.message.contains("Saved exit state slot"));
         let backup = legacy_backup_path(&state_path, 0);
         assert!(
             player.message.contains(&backup.display().to_string()),
@@ -5787,6 +5804,12 @@ mod tests {
             fs::read(&state_path).expect("successor survives"),
             b"UNKOST25successor"
         );
+        // A failed publish must not strip the live slot's sidecars either.
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb stays live"),
+            thumb
+        );
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta stays live"), meta);
         let state_backup = legacy_backup_path(&state_path, 0);
         let temp = exit_temp_path(&state_path, 0);
         assert_eq!(
@@ -5807,6 +5830,108 @@ mod tests {
         assert!(player.message.contains("changed before publish"));
         assert!(player.message.contains(&state_backup.display().to_string()));
         assert!(player.message.contains(&temp.display().to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_process_stop_before_publish_leaves_sidecars_intact() {
+        let (dir, mut player) = debug_player("exit-evict-stop-before-publish");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        let hook = |_live: &Path| {
+            // Simulate the process stopping right before the publish step:
+            // the legacy state and both sidecars must still be live.
+            panic!("simulated process stop before publish");
+        };
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook)
+        }));
+        assert!(
+            stopped.is_err(),
+            "hook must stop the takeover before publish"
+        );
+        assert_eq!(fs::read(&state_path).expect("legacy state intact"), legacy);
+        assert_eq!(fs::read(&thumb_path).expect("thumb intact"), thumb);
+        assert_eq!(fs::read(&meta_path).expect("meta intact"), meta);
+        assert!(
+            exit_temp_path(&state_path, 0).exists(),
+            "staged checkpoint remains until publish"
+        );
+        assert!(
+            legacy_backup_path(&state_path, 0).exists(),
+            "backup group was created before the stop"
+        );
+        // The process-wide locks are released when the unwind drops them.
+        drop(RecoveryLock::acquire(&state_path).expect("slot lock must be released"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_post_publish_sidecar_change_keeps_checkpoint_saved() {
+        let (dir, mut player) = debug_player("exit-evict-sidecar-after-publish");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        let hook = {
+            let thumb_path = thumb_path.clone();
+            let meta_path = meta_path.clone();
+            move |_live: &Path| {
+                // Replace the sidecars after the pre-publish identity check so
+                // the post-publish cleanup must leave the successor files.
+                let successor_thumb = thumb_path.with_extension("successor-thumb");
+                let successor_meta = meta_path.with_extension("successor-meta");
+                fs::write(&successor_thumb, b"successor-thumb").expect("write successor thumb");
+                fs::write(&successor_meta, b"successor-meta").expect("write successor meta");
+                fs::rename(&successor_thumb, &thumb_path).expect("swap successor thumb");
+                fs::rename(&successor_meta, &meta_path).expect("swap successor meta");
+            }
+        };
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook),
+            "published checkpoint must stay saved: {}",
+            player.message
+        );
+        assert!(fs::read(&state_path)
+            .expect("published checkpoint")
+            .starts_with(b"UNKOST25"));
+        assert_eq!(
+            fs::read(&thumb_path).expect("successor thumb survives"),
+            b"successor-thumb"
+        );
+        assert_eq!(
+            fs::read(&meta_path).expect("successor meta survives"),
+            b"successor-meta"
+        );
+        let state_backup = legacy_backup_path(&state_path, 0);
+        assert_eq!(fs::read(&state_backup).expect("backup preserved"), legacy);
+        assert_eq!(
+            fs::read(legacy_backup_path(&thumb_path, 0)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&meta_path, 0)).expect("meta backup"),
+            meta
+        );
+        assert!(
+            player.message.contains("sidecar changed before cleanup"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains(&state_backup.display().to_string()),
+            "message must point to the backup: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("Saved exit state slot"),
+            "message must not claim the state is unsaved: {}",
+            player.message
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

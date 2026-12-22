@@ -777,14 +777,17 @@ pub trait Mapper: fmt::Debug + MapperState {
     fn prg_write(&mut self, address: u16, value: u8);
     /// Writes a PRG address and reports whether the board accepted the write.
     ///
-    /// The default only accepts writes when the board has writable storage at
-    /// `$6000-$7FFF` (non-empty [`Mapper::prg_ram`] or a present
-    /// [`Mapper::work_ram`]); when it does not, the write is reported rejected
-    /// without calling [`Mapper::prg_write`], so ROM- or register-only boards
-    /// have no side effects and no false acceptance. Boards that silently
+    /// The default only accepts a write inside the backed `$6000-$7FFF`
+    /// PRG-RAM window: the address must be in `$6000-$7FFF` and
+    /// [`Mapper::prg_ram`] must be non-empty. The table in [`Mapper::work_ram`]
+    /// describes the board capability, not whether this image populated the
+    /// buffer, so a board whose image declares no PRG-RAM reports rejection
+    /// without calling [`Mapper::prg_write`]; ROM- and register-only boards
+    /// likewise have no side effects and no false acceptance. Boards whose
+    /// RAM is not exposed through [`Mapper::prg_ram`] or that silently
     /// discard some writes override this for the debugger's acceptance result.
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
-        if self.prg_ram().is_empty() && self.work_ram() == WorkRam::None {
+        if !(0x6000..=0x7FFF).contains(&address) || self.prg_ram().is_empty() {
             return false;
         }
         self.prg_write(address, value);
@@ -25808,6 +25811,10 @@ impl Mapper for Nina {
     fn number(&self) -> u16 {
         34
     }
+
+    fn prg_ram(&self) -> &[u8] {
+        &self.prg_ram
+    }
 }
 
 /// NINA-03/NINA-06 (mapper 79) and the identical Sachen 3015 (mapper 146).
@@ -33375,6 +33382,21 @@ impl Mapper for Taito80 {
     fn number(&self) -> u16 {
         self.mapper
     }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Taito80 holds its 128-byte RAM at `$7F00-$7FFF` in a private field
+        // and gates it behind `ram_enabled`; its ordinary registers live in
+        // the same `$6000-$7FFF` window. Accept only writes the board acts on.
+        if (0x7F00..=0x7FFF).contains(&address) {
+            if !self.ram_enabled {
+                return false;
+            }
+        } else if Self::register(address).is_none() {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
 }
 
 /// Address-latch multicart (mapper 242): the write address itself selects the
@@ -39323,6 +39345,88 @@ pub(crate) mod tests {
         rom[8] = (submapper << 4) | ((mapper >> 8) & 0x0F) as u8;
         rom[10] = byte10;
         rom
+    }
+
+    #[test]
+    fn prg_ram_backed_mappers_expose_the_window_through_prg_ram() {
+        // Audit: every mapper the `work_ram_for` table says has PRG-RAM must
+        // expose a populated buffer through `Mapper::prg_ram`, because the
+        // default `prg_write_accepted` relies on that buffer being present.
+        // vs_system_wram_is_gated_by_out1_and_mirrored and the Taito80
+        // acceptance test cover the boards that hold the RAM outside
+        // `prg_ram()` and override acceptance explicitly.
+        let explicit_overrides: &[u16] = &[80, 99, 207];
+        let mut missing = Vec::new();
+        for number in 0..=0xFFFFu16 {
+            if work_ram_for(number) == WorkRam::None {
+                continue;
+            }
+            let rom = synth_banked(number, 256, 8);
+            match Cartridge::from_ines(&rom) {
+                Ok(cart) => {
+                    if cart.prg_ram().is_empty() && !explicit_overrides.contains(&number) {
+                        missing.push(number);
+                    }
+                }
+                Err(CartError::UnsupportedMapper(_)) => {}
+                Err(err) => panic!("mapper {number}: {err:?}"),
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "work_ram_for says PRG-RAM exists but prg_ram() is empty for mappers {missing:?}"
+        );
+    }
+
+    #[test]
+    fn taito80_prg_write_acceptance_tracks_ram_gate_and_registers() {
+        for mapper in [80u16, 207] {
+            let rom = synth_banked(mapper, 32, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            // Disabled RAM rejects writes in the `$7F00-$7FFF` window, and
+            // addresses outside both RAM and registers are rejected.
+            assert!(!cart.cpu_write_accepted(0x7F00, 0x5A), "mapper {mapper}");
+            assert!(!cart.cpu_write_accepted(0x6000, 0x5A), "mapper {mapper}");
+            // Register writes are accepted; `$7EF8 = 0xA3` enables the RAM.
+            assert!(cart.cpu_write_accepted(0x7EF8, 0xA3), "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0x7F00, 0x5A), "mapper {mapper}");
+            assert_eq!(cart.cpu_read(0x7F00), 0x5A, "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0x7F7F, 0xA5), "mapper {mapper}");
+            assert_eq!(cart.cpu_read(0x7F7F), 0xA5, "mapper {mapper}");
+            assert!(!cart.cpu_write_accepted(0x7000, 0x5A), "mapper {mapper}");
+        }
+    }
+
+    #[test]
+    fn vs_system_prg_write_acceptance_follows_out1() {
+        let rom = synth_banked(99, 32, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A), "OUT1 low hides RAM");
+        cart.write_4016(0x02);
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(!cart.cpu_write_accepted(0x8000, 0x12));
+    }
+
+    #[test]
+    fn nrom_prg_write_acceptance_requires_ram_window_and_backed_ram() {
+        let mut rom = nes2_image(0, 0, 0x07); // 8 KiB PRG-RAM
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x12));
+        assert!(cart.cpu_write_accepted(0x7FFF, 0x34));
+        assert_eq!(cart.cpu_read(0x6000), 0x12);
+        assert_eq!(cart.cpu_read(0x7FFF), 0x34);
+        // Writes outside the backed `$6000-$7FFF` window are rejected even
+        // though the board has PRG-RAM.
+        assert!(!cart.cpu_write_accepted(0x5FFF, 0x56));
+        assert!(!cart.cpu_write_accepted(0x8000, 0x56));
+        assert!(!cart.cpu_write_accepted(0xFFFF, 0x56));
+
+        // No declared PRG-RAM means the window is unbacked.
+        rom = nes2_image(0, 0, 0);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x12));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x34));
     }
 
     #[test]

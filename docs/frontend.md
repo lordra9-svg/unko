@@ -341,20 +341,28 @@ non-Unix platforms apply the source permissions after creation. File contents
 are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
-directory-entry durability after power loss. Before sidecar removal it
-re-verifies the captured sidecar identity; only matching sidecars are removed,
-and the live legacy state is replaced only after its captured identity is
-re-verified at publish. The directory is fsynced again after a successful
-rename on platforms that support directory fsync. On success it reports the
+directory-entry durability after power loss. Before publishing it
+re-verifies the captured sidecar identities; a changed sidecar aborts the
+takeover with the legacy state and sidecars still live. The new checkpoint is
+published first (after the legacy state's captured identity is re-verified at
+publish), and the directory is fsynced on platforms that support directory
+fsync; only after a successful publish are matching `.thumb`/`.meta` sidecars
+removed, and the directory is fsynced again after cleanup. A failed publish
+(occupied or I/O error) leaves the legacy state and all sidecars untouched, with
+the temp removed or its location preserved as before. On success it reports the
 backup location on stderr; other slots are
 untouched. If the active slot is unreadable, not writable, foreign or
-current-format, or lock, backup, backup sync, sidecar identity check, sidecar
-removal or publish fails, no existing file is overwritten: the prior legacy
-state stays live or its exclusive backup remains intact, and a concurrent
+current-format, or lock, backup, backup sync, sidecar identity check or publish
+fails, no existing file is overwritten: the prior legacy state stays live with
+its sidecars and its exclusive backup remains intact, and a concurrent
 successor on the active path is preserved with the temp/backup locations
-reported when applicable. A failed post-rename directory sync still reports
-the replaced checkpoint and preserved backup and counts as recovered so
-shutdown does not also report the state as not auto-saved. A failed replacement
+reported when applicable. If sidecar removal fails or a sidecar changed after a
+successful publish, the published checkpoint stays saved and the backup is
+preserved; the result reports the diagnostic with the backup location instead
+of claiming the state is unsaved. A failed post-publish directory sync likewise
+reports the diagnostic, keeps the replaced checkpoint and preserved backup, and
+counts as recovered so shutdown does not also report the state as not
+auto-saved. A failed replacement
 load leaves the running game intact. Rolling back an exit checkpoint created
 by this fallback requires moving the current
 `UNKOST25` slot file aside and restoring the `.state.legacy` (or

@@ -5553,6 +5553,39 @@ mod tests {
 
     #[cfg(feature = "debug")]
     #[test]
+    fn debug_poke_cpu_rejects_6000_on_nes2_mapper1_without_prg_ram() {
+        let mut rom = crate::cart::tests::synth_banked(1, 64, 0);
+        rom[7] |= 0x08; // NES 2.0 header
+        rom[10] = 0x00; // no PRG-RAM declared
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 1);
+        assert!(system.cart.prg_ram().is_empty());
+        assert_eq!(system.cart.work_ram(), WorkRam::None);
+        let before_6000 = system.debug_peek(DebugSpace::Cpu, 0x6000);
+        let before_7000 = system.debug_peek(DebugSpace::Cpu, 0x7000);
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A),
+            "mapper 1 with byte 10 = 0 must reject the debug write"
+        );
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x7FFF, 0xA5),
+            "mapper 1 with byte 10 = 0 must reject the rest of the window"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), before_6000);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), before_7000);
+
+        // The same image declaring 8 KiB PRG-RAM accepts the writes.
+        rom[10] = 0x07;
+        let mut system = System::from_ines(&rom).expect("load");
+        assert!(!system.cart.prg_ram().is_empty());
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x7FFF, 0xA5));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7FFF), 0xA5);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
     fn debug_poke_cpu_accepts_writable_ram_on_generic_mapper() {
         let mut rom = crate::cart::tests::synth_banked(0, 32, 8);
         rom[7] |= 0x08; // NES 2.0 header so byte 10 declares PRG-RAM
