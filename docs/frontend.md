@@ -349,9 +349,14 @@ directory is fsynced as well on platforms that support directory fsync
 directory-entry durability after power loss. Before publishing it
 re-verifies the captured sidecar identities; a changed sidecar aborts the
 takeover with the legacy state and sidecars still live. Once backups and these
-identity checks pass, it writes a synced pending-cleanup marker
+identity checks pass, it exclusively creates a synced pending-cleanup marker
 `.unko-slot-<hash>.cleanup` (bounded hash of the state basename) in the slot
-directory containing the new checkpoint magic. The new checkpoint is
+directory containing the new checkpoint magic. Marker creation uses
+create-exclusive semantics and never opens, follows or truncates an existing
+entry: if the marker path already exists, including a symlink or dangling
+symlink, the takeover aborts before publishing, leaves the legacy state,
+sidecars and backups intact, removes its staged temp file and reports that the
+pending cleanup marker already exists. The new checkpoint is
 published first (after the legacy state's captured identity is re-verified at
 publish), and the directory is fsynced on platforms that support directory
 fsync; only after a successful publish are matching `.thumb`/`.meta` sidecars
@@ -360,11 +365,17 @@ failed publish (occupied or I/O error) removes the marker and leaves the legacy
 state and all sidecars untouched, with the temp removed or its location
 preserved as before. If the process stops after publish before sidecar cleanup,
 the marker remains and the next `Player::start_with` reconciles it under the
-per-slot writer lock: when the live state begins with the recorded magic, it
-removes the legacy sidecars and marker; when the live state still has the old
-or legacy magic, it discards only the marker and keeps the legacy state and
-sidecars. While a marker matches the live state's magic, `SlotStore::info` and
-`read_meta` ignore the sidecars so the app does not present mixed metadata. On
+per-slot writer lock: when the readable live state header begins with the
+recorded magic, it removes the legacy sidecars and marker; when the readable
+header differs or the state is confirmed absent, it discards only the marker
+and keeps the legacy state and sidecars. An unreadable or truncated state
+header is an error: reconciliation keeps the marker and retries later. While a
+marker matches the live state's magic or the state header cannot be read,
+`SlotStore::info` and `read_meta` ignore the sidecars so the app does not
+present mixed metadata. `Player` save, named save, rename and shutdown
+reconcile a pending marker under the held writer lock before writing any state
+or sidecar; a reconciliation failure refuses the operation with the diagnostic
+instead of writing fresh files that the marker would later delete. On
 success it reports the backup location on stderr; other slots are
 untouched. If the active slot is unreadable, not writable, foreign or
 current-format, or lock, backup, backup sync, sidecar identity check or publish

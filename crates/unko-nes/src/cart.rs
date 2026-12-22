@@ -2900,6 +2900,21 @@ impl Mapper for Sunsoft4 {
         68
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The board powers on with WRAM disabled and drops `$6000-$7FFF`
+        // writes until `$F000` bit 4 opens it; register writes at `$8000+`
+        // remain accepted.
+        if (0x6000..=0x7FFF).contains(&address) {
+            if !self.wram_enable || self.prg_ram.is_empty() {
+                return false;
+            }
+        } else if address < 0x8000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn prg_ram(&self) -> &[u8] {
         &self.prg_ram
     }
@@ -25258,6 +25273,26 @@ impl Mapper for Mmc5 {
         5
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // PRG-RAM writes at `$6000-$7FFF` are stored only while the chip
+        // protection sequence has `$5102 = 0x02` and `$5103 = 0x01`;
+        // mapper registers and writable EXRAM live in `$5000-$5FFF`.
+        if (0x6000..=0x7FFF).contains(&address) {
+            if self.protect1 != 0x02 || self.protect2 != 0x01 || self.prg_ram.is_empty() {
+                return false;
+            }
+        } else if (0x5C00..=0x5FFF).contains(&address) {
+            if self.exram_mode == 3 {
+                return false;
+            }
+        } else if !(0x5000..=0x5BFF).contains(&address) {
+            // `$8000-$FFFF` PRG-ROM writes are ignored by this board.
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn prg_ram(&self) -> &[u8] {
         &self.prg_ram
     }
@@ -39514,6 +39549,57 @@ pub(crate) mod tests {
         assert!(cart.cpu_write_accepted(0xA001, 0x80));
         assert!(cart.cpu_write_accepted(0x6000, 0xA5));
         assert_eq!(cart.cpu_read(0x6000), 0xA5);
+    }
+
+    #[test]
+    fn sunsoft4_prg_write_acceptance_tracks_wram_gate() {
+        let rom = synth_banked(68, 128, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // The board powers on with WRAM disabled.
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x5A));
+        // Register writes at $8000+ are accepted; $F000 bit 4 enables WRAM.
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xF000, 0x10));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(cart.cpu_write_accepted(0x7FFF, 0xA5));
+        assert_eq!(cart.cpu_read(0x7FFF), 0xA5);
+        // Disabling the WRAM gate rejects further window writes; re-enabling
+        // shows the rejected write never reached the stored bytes.
+        assert!(cart.cpu_write_accepted(0xF000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x99));
+        assert!(cart.cpu_write_accepted(0xF000, 0x10));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert_eq!(cart.cpu_read(0x7FFF), 0xA5);
+    }
+
+    #[test]
+    fn mmc5_prg_write_acceptance_tracks_protect_sequence() {
+        let rom = synth_banked(5, 128, 64);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Power-on protection 0x01/0x02 rejects PRG-RAM writes.
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x5A));
+        // Mapper registers are accepted; $5102=2 and $5103=1 open the gate.
+        assert!(cart.cpu_write_accepted(0x5102, 0x02));
+        assert!(cart.cpu_write_accepted(0x5103, 0x01));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(cart.cpu_write_accepted(0x7FFF, 0xA5));
+        assert_eq!(cart.cpu_read(0x7FFF), 0xA5);
+        // Breaking either protection register closes the window again.
+        assert!(cart.cpu_write_accepted(0x5102, 0x01));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        assert!(cart.cpu_write_accepted(0x5102, 0x02));
+        assert!(cart.cpu_write_accepted(0x5103, 0x02));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        // PRG-ROM writes at $8000+ are ignored by the board.
+        assert!(!cart.cpu_write_accepted(0x8000, 0x00));
     }
 
     #[test]

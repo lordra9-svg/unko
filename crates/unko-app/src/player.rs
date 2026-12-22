@@ -3321,6 +3321,10 @@ impl Player {
         store: &SlotStore,
         _held: Option<&RecoveryLock>,
     ) -> bool {
+        if let Err(err) = store.reconcile_cleanup_marker(slot) {
+            self.message = format!("slot {slot} cleanup reconciliation: {err}");
+            return false;
+        }
         let mut state = Vec::new();
         match self.core.save_state(&mut state) {
             Ok(()) => {
@@ -3416,6 +3420,10 @@ impl Player {
             let occupied =
                 path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
             if occupied {
+                continue;
+            }
+            if let Err(err) = store.reconcile_cleanup_marker(slot) {
+                last_error = Some(format!("slot {slot} cleanup reconciliation: {err}"));
                 continue;
             }
             match create_new_slot_state(&path, &state) {
@@ -3754,6 +3762,10 @@ impl Player {
         if !store.state_path(slot).is_file() {
             return;
         }
+        if let Err(err) = store.reconcile_cleanup_marker(slot) {
+            self.message = format!("slot {slot} cleanup reconciliation: {err}");
+            return;
+        }
         let mut meta: SlotMeta = store.read_meta(slot);
         meta.name = sanitize_slot_name(name).unwrap_or_else(|| default_slot_name(slot));
         match store.write_meta(slot, &meta) {
@@ -3958,6 +3970,9 @@ impl Player {
         }
         let path = self.state_path(self.slot);
         let _lock = RecoveryLock::acquire_writer_wait(&path, SHUTDOWN_WRITER_LOCK_TIMEOUT)?;
+        if let Err(err) = self.slots().reconcile_cleanup_marker(self.slot) {
+            return Err(format!("slot {} cleanup reconciliation: {err}", self.slot));
+        }
         if slot_state_conflicts(&path, &state) {
             return Err(format!(
                 "slot {} holds an older-format state; state not auto-saved",
@@ -5808,6 +5823,193 @@ mod tests {
         assert!(store.thumb_path(1).exists());
         assert!(store.meta_path(1).exists());
         assert!(!store.has_cleanup_marker(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_reconciles_pending_cleanup_marker_before_sidecars() {
+        let (dir, mut player) = debug_player("save-reconcile-cleanup-marker");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        // Simulate an interrupted takeover: published state, cleanup marker
+        // and stale legacy sidecars.
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        fs::write(
+            store.meta_path(0),
+            b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n",
+        )
+        .expect("legacy meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+
+        assert!(
+            player.save_state(0),
+            "save must reconcile: {}",
+            player.message
+        );
+        assert!(!store.has_cleanup_marker(0), "marker must be gone");
+        assert!(store.thumb_path(0).exists(), "fresh thumb must remain");
+        assert_ne!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb",
+            "fresh thumb must replace legacy thumb"
+        );
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        assert!(store.info(0).has_thumb, "fresh thumbnail must be visible");
+
+        // A later startup reconciliation must not delete fresh sidecars.
+        reconcile_pending_slot_cleanups(&store);
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_slot_reconciles_pending_cleanup_marker_before_meta() {
+        let (dir, mut player) = debug_player("rename-reconcile-cleanup-marker");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        fs::write(
+            store.meta_path(0),
+            b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n",
+        )
+        .expect("legacy meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+
+        player.rename_slot(0, "Fresh");
+        assert!(!store.has_cleanup_marker(0), "marker must be gone");
+        assert_eq!(store.read_meta(0).name, "Fresh");
+        assert!(
+            !store.thumb_path(0).exists(),
+            "legacy thumbnail must be cleaned up"
+        );
+        assert_eq!(
+            player.message, "Renamed slot 0 to Fresh",
+            "rename must succeed after reconciliation"
+        );
+        reconcile_pending_slot_cleanups(&store);
+        assert_eq!(store.read_meta(0).name, "Fresh");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_rename_refuse_when_cleanup_reconciliation_fails() {
+        let (dir, mut player) = debug_player("reconcile-failure-refuses-save");
+        let store = player.slots();
+        fs::write(store.state_path(0), b"UNK").expect("truncated state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("legacy meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+
+        assert!(!player.save_state(0), "save must fail on reconcile error");
+        assert!(
+            player.message.contains("cleanup reconciliation"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("state"), b"UNK");
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+        assert!(store.has_cleanup_marker(0));
+
+        player.rename_slot(0, "Blocked");
+        assert!(
+            player.message.contains("cleanup reconciliation"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("state"), b"UNK");
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+        assert!(store.has_cleanup_marker(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_refuses_existing_cleanup_marker_without_truncation() {
+        let (dir, mut player) = debug_player("exit-evict-existing-marker");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let marker = store.cleanup_marker_path(0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = dir.join("marker-victim");
+            fs::write(&victim, b"victim bytes must survive").expect("victim");
+            symlink(&victim, &marker).expect("symlink marker");
+            assert!(
+                !player.save_exit_checkpoint_evicting_legacy_active_slot(),
+                "takeover must refuse a symlink marker"
+            );
+            assert_eq!(
+                fs::read(&victim).expect("victim"),
+                b"victim bytes must survive",
+                "symlink target must not be truncated"
+            );
+            assert!(
+                fs::symlink_metadata(&marker)
+                    .expect("marker")
+                    .file_type()
+                    .is_symlink(),
+                "marker symlink must remain untouched"
+            );
+            assert_eq!(fs::read(&state_path).expect("legacy state"), legacy);
+            assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+            assert_eq!(fs::read(store.meta_path(0)).expect("meta"), meta);
+            assert!(
+                player
+                    .message
+                    .contains("pending cleanup marker already exists"),
+                "message: {}",
+                player.message
+            );
+            assert!(
+                !exit_temp_path(&state_path, 0).exists(),
+                "staged temp must be removed on marker refusal"
+            );
+            fs::remove_file(&marker).expect("remove symlink");
+        }
+
+        fs::write(&marker, b"existing marker").expect("regular marker");
+        assert!(
+            !player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "takeover must refuse an existing regular marker"
+        );
+        assert_eq!(
+            fs::read(&marker).expect("marker"),
+            b"existing marker",
+            "existing marker must not be truncated or overwritten"
+        );
+        assert_eq!(fs::read(&state_path).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta"), meta);
+        assert!(
+            player
+                .message
+                .contains("pending cleanup marker already exists"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !exit_temp_path(&state_path, 0).exists(),
+            "staged temp must be removed on marker refusal"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

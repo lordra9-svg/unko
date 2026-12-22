@@ -202,25 +202,48 @@ impl SlotStore {
 
     /// Writes the pending-cleanup marker with the published checkpoint magic.
     ///
-    /// The file contents are synced before returning, so recovery can tell
-    /// whether the replacement publish happened by comparing the marker with
-    /// the live state header.
+    /// The marker is created exclusively: an existing entry (including a
+    /// symlink, even a dangling one) is never opened, followed, or truncated.
+    /// That keeps a marker directory entry controlled by another principal
+    /// from truncating a target file before publication. The file contents
+    /// are synced before returning, so recovery can tell whether the
+    /// replacement publish happened by comparing the marker with the live
+    /// state header.
     ///
     /// # Errors
     ///
-    /// Returns the filesystem error when the marker cannot be written or synced.
+    /// Returns `AlreadyExists` with a pending-cleanup diagnostic when the
+    /// marker path already exists, and any other filesystem error when the
+    /// marker cannot be written or synced. A marker created here is removed on
+    /// write or sync failure.
     pub fn write_cleanup_marker(&self, slot: u8, magic: &[u8]) -> io::Result<()> {
         let path = self.cleanup_marker_path(slot);
-        let mut file = fs::OpenOptions::new()
+        let mut file = match fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        file.write_all(magic)?;
-        file.sync_all()
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("pending cleanup marker already exists: {}", path.display()),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let result = file.write_all(magic).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = result {
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
+        Ok(())
     }
 
-    /// Whether a marker records a publish that matches the live state magic.
+    /// Whether a marker hides legacy sidecars: either it records a matching
+    /// published state or the state header cannot be read while a marker
+    /// exists, so mixed legacy metadata must not be presented.
     fn cleanup_pending_for_live_state(&self, slot: u8) -> bool {
         let Ok(expected) = fs::read(self.cleanup_marker_path(slot)) else {
             return false;
@@ -229,24 +252,31 @@ impl SlotStore {
             return false;
         }
         let mut live = [0u8; 8];
-        let Ok(mut file) = fs::File::open(self.state_path(slot)) else {
-            return false;
-        };
-        file.read_exact(&mut live).is_ok() && live[..] == expected[..]
+        match fs::File::open(self.state_path(slot)) {
+            Ok(mut file) => match file.read_exact(&mut live) {
+                Ok(()) => live[..] == expected[..],
+                Err(_) => true,
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
     }
 
     /// Reconciles a pending cleanup marker, returning whether one existed.
     ///
-    /// When the live state matches the magic recorded in the marker, the
-    /// replacement checkpoint was published and any legacy sidecars still
-    /// live are removed before the marker. Otherwise the process stopped
+    /// When the live state header matches the magic recorded in the marker,
+    /// the replacement checkpoint was published and any legacy sidecars still
+    /// live are removed before the marker. When the state header is readable
+    /// and differs, or the state is confirmed absent, the process stopped
     /// before publish, so the legacy state and its sidecars stay intact and
-    /// only the marker is discarded.
+    /// only the marker is discarded. An unreadable or short state header is
+    /// an error: the marker is kept until the state can be read again.
     ///
     /// # Errors
     ///
-    /// Returns any filesystem error other than "not found"; the marker is
-    /// left in place when sidecar removal fails so reconciliation can retry.
+    /// Returns any filesystem error other than "not found", including
+    /// unreadable or truncated state headers; the marker is left in place so
+    /// reconciliation can retry.
     pub fn reconcile_cleanup_marker(&self, slot: u8) -> io::Result<bool> {
         let marker = self.cleanup_marker_path(slot);
         let expected = match fs::read(&marker) {
@@ -254,12 +284,32 @@ impl SlotStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
-        let published = expected.len() == 8 && {
-            let mut live = [0u8; 8];
-            match fs::File::open(self.state_path(slot)) {
-                Ok(mut file) => file.read_exact(&mut live).is_ok() && live[..] == expected[..],
-                Err(_) => false,
+        if expected.len() != 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("pending cleanup marker is malformed: {}", marker.display()),
+            ));
+        }
+        let mut live = [0u8; 8];
+        let published = match fs::File::open(self.state_path(slot)) {
+            Ok(mut file) => {
+                file.read_exact(&mut live).map_err(|err| {
+                    if err.kind() == io::ErrorKind::UnexpectedEof {
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "state header unreadable for pending cleanup: {}",
+                                self.state_path(slot).display()
+                            ),
+                        )
+                    } else {
+                        err
+                    }
+                })?;
+                live[..] == expected[..]
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
         };
         if published {
             for sidecar in [self.thumb_path(slot), self.meta_path(slot)] {
@@ -693,6 +743,123 @@ mod tests {
         store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
         store.delete(0).expect("delete");
         assert!(!marker.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_creation_refuses_existing_regular_file_without_truncation() {
+        let (dir, store) = temp_store("marker-existing-file");
+        let marker = store.cleanup_marker_path(0);
+        fs::write(&marker, b"existing marker bytes").expect("marker");
+        let err = store
+            .write_cleanup_marker(0, b"UNKOST25")
+            .expect_err("existing marker must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            err.to_string()
+                .contains("pending cleanup marker already exists"),
+            "err: {err}"
+        );
+        assert_eq!(
+            fs::read(&marker).expect("marker"),
+            b"existing marker bytes",
+            "existing marker must not be truncated or overwritten"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_marker_creation_refuses_symlink_without_truncating_target() {
+        use std::os::unix::fs::symlink;
+        let (dir, store) = temp_store("marker-symlink");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"victim bytes that must survive").expect("victim");
+        let marker = store.cleanup_marker_path(0);
+        symlink(&victim, &marker).expect("symlink marker");
+        let err = store
+            .write_cleanup_marker(0, b"UNKOST25")
+            .expect_err("symlink marker must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&victim).expect("victim"),
+            b"victim bytes that must survive",
+            "symlink target must not be truncated"
+        );
+        assert!(
+            fs::symlink_metadata(&marker)
+                .expect("marker")
+                .file_type()
+                .is_symlink(),
+            "marker entry must remain the original symlink"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_unreadable_state_header_keeps_marker_and_hides_sidecars() {
+        let (dir, store) = temp_store("marker-short-state");
+        fs::write(store.state_path(0), b"UNK").expect("short state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+
+        // Pending cleanup with an unreadable state hides mixed sidecars.
+        let meta = store.read_meta(0);
+        assert_eq!(meta.name, "Slot 0");
+        assert_eq!(meta.frame, 0);
+        let info = store.info(0);
+        assert_eq!(info.name, "Slot 0");
+        assert!(!info.has_thumb, "legacy thumbnail must be hidden");
+
+        let err = store
+            .reconcile_cleanup_marker(0)
+            .expect_err("short state header must fail reconciliation");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(
+            store.has_cleanup_marker(0),
+            "marker must be kept while the state header is unreadable"
+        );
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+
+        // Once the state header is readable and published, reconciliation
+        // removes the legacy sidecars and the marker.
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(!store.has_cleanup_marker(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_absent_state_discards_marker_and_keeps_legacy_sidecars() {
+        let (dir, store) = temp_store("marker-absent-state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(!store.state_path(0).exists());
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
