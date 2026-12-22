@@ -281,13 +281,16 @@ files are preserved as conflicts; non-NES saves keep write-only behavior.
 On app exit, the app first attempts to save the active slot checkpoint
 without repeating an already-attempted persistent-data flush, and falls back
 to creating a checkpoint in the first empty slot only if that fails (a slot
-with orphaned sidecars is treated as occupied). Persistent-data flush failures
-are reported independently on stderr even when the active checkpoint is saved
-or recovered in another slot. If the active checkpoint fails and recovery also
-fails, stderr reports the original checkpoint error; when every slot is
-occupied and the fallback below does not apply, the fallback error message is
-reported on stderr during shutdown, with no separate notice that no empty
-slot was available. If all slots are occupied and the active slot holds a readable and
+with orphaned sidecars is treated as occupied). The legacy active-slot
+takeover below is attempted only when no empty slot exists; if an empty slot
+existed but its write failed, recovery reports that write error and leaves
+the legacy active slot untouched. Persistent-data flush failures are reported
+independently on stderr even when the active checkpoint is saved or recovered
+in another slot. If the active checkpoint fails and recovery also fails,
+stderr reports the original checkpoint error; when every slot is occupied and
+the fallback below does not apply, the fallback error message is reported on
+stderr during shutdown, with no separate notice that no empty slot was
+available. If all slots are occupied and the active slot holds a readable and
 writable legacy Unko state, the exit path takes a per-slot OS-owned advisory
 lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (a
 bounded hash of the state basename, so long ROM stems stay under the
@@ -358,9 +361,21 @@ exit fallback. For
 FDS games the slot checkpoint's fingerprint depends on the disk image, so
 preserve the accompanying FDS disk image as it was at session start (not a
 copy taken after shutdown) with the slot; rollback also requires the same FDS
-BIOS. Exit legacy eviction verifies the actual on-disk `.fds` file at its save
-path against the session-start fingerprint and refuses when it changed, is
-damaged/missing or cannot be read, keeping the legacy slot alive because the
-new checkpoint would not load against the flushed disk. Older input movies that embed legacy NES
+BIOS. FDS writes and legacy-eviction verification share a per-disk OS-owned
+advisory lock file named `.unko-<hash>.fds.lock` in the disk's directory (a
+bounded hash of the disk basename; the lock file may persist and the OS
+releases the lock on close). `flush_persistent` takes that lock and writes the
+`.fds` image durably (create+truncate, write, fsync file, fsync parent
+directory), reporting an error when the lock cannot be acquired or the write
+or sync fails. Exit legacy eviction acquires the same lock before verifying
+the disk and holds it through temp creation, backup, promotion and the final
+directory sync, refusing without changing legacy state, backups or temp files
+on lock contention or error. Under the lock it syncs the actual on-disk
+`.fds` file contents (read+write, falling back to read-only, refusing if
+neither can be synced), fsyncs its parent directory when supported, then reads
+the image and compares it against the session-start fingerprint; it refuses
+when the disk changed, is damaged/missing or cannot be synced/read, keeping
+the legacy slot alive because the new checkpoint would not load against the
+flushed disk. Older input movies that embed legacy NES
 start states are also not playable in the new build, and GGRS sessions need
 both peers on matching builds.

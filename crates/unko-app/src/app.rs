@@ -6784,7 +6784,9 @@ fn slot_action_clears_stop_failed(action: SlotAction) -> bool {
 }
 
 /// Recovers an exit checkpoint after the active-slot save failed: first try
-/// an empty slot, then the exit-only legacy-active-slot backup fallback.
+/// an empty slot, then the exit-only legacy-active-slot backup fallback only
+/// when every slot is occupied. An empty slot whose write failed must not
+/// take over the legacy active slot.
 /// Returns whether the checkpoint was persisted and any backup notice to log.
 fn recover_exit_checkpoint(
     player: &mut Player,
@@ -6793,8 +6795,19 @@ fn recover_exit_checkpoint(
     if checkpoint_error.is_none() {
         return (false, None);
     }
-    if player.save_state_new_slot() {
-        return (true, None);
+    match player.save_state_new_slot_outcome() {
+        player::NewSlotOutcome::Saved(_) => return (true, None),
+        player::NewSlotOutcome::NoEmptySlot => {}
+        player::NewSlotOutcome::WriteFailed => {
+            return (
+                false,
+                if player.message.is_empty() {
+                    None
+                } else {
+                    Some(player.message.clone())
+                },
+            );
+        }
     }
     if player.save_exit_checkpoint_evicting_legacy_active_slot() {
         return (true, Some(player.message.clone()));
@@ -7047,6 +7060,75 @@ mod tests {
             .map(|slot| std::fs::read(player.state_path(slot)).expect("other slot"))
             .collect();
         assert_eq!(others_before, others_after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_exit_checkpoint_leaves_legacy_slot_when_empty_slot_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = exit_test_player("recover-empty-write-failed");
+        let state0 = player.state_path(0);
+        let meta0 = state0.with_extension("meta");
+        let thumb0 = player.thumb_path(0);
+        let legacy = b"UNKOST24legacy payload".to_vec();
+        std::fs::write(&state0, &legacy).expect("legacy state");
+        std::fs::write(&thumb0, b"legacy thumb").expect("legacy thumb");
+        std::fs::write(&meta0, b"legacy meta").expect("legacy meta");
+        for slot in 2..crate::slots::SLOT_COUNT {
+            std::fs::write(player.state_path(slot), format!("occupied-{slot}")).expect("fill slot");
+        }
+        // Slot 1 is the only empty slot; make the save directory unwritable so
+        // its checkpoint create fails with an I/O error rather than Taken.
+        let original_mode = std::fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::set_permissions(&player.save_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if std::fs::File::create(&probe).is_ok() {
+            // Root or an equivalent capability can still create files.
+            let _ = std::fs::remove_file(&probe);
+            let _ = std::fs::set_permissions(
+                &player.save_dir,
+                std::fs::Permissions::from_mode(original_mode),
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let (recovered, notice) = recover_exit_checkpoint(
+            &mut player,
+            Some("slot 0 holds an older-format state; state not auto-saved"),
+        );
+        let _ = std::fs::set_permissions(
+            &player.save_dir,
+            std::fs::Permissions::from_mode(original_mode),
+        );
+
+        assert!(
+            !recovered,
+            "a failed empty-slot write must not take over the legacy active slot"
+        );
+        let notice = notice.expect("empty-slot write failure notice");
+        assert!(notice.contains("state write:"), "notice: {notice}");
+        assert_eq!(std::fs::read(&state0).expect("legacy state"), legacy);
+        assert_eq!(
+            std::fs::read(&thumb0).expect("legacy thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(std::fs::read(&meta0).expect("legacy meta"), b"legacy meta");
+        let mut backup_os = state0.clone().into_os_string();
+        backup_os.push(".legacy");
+        assert!(
+            !PathBuf::from(backup_os).exists(),
+            "no legacy backup may be created"
+        );
+        assert!(!player.state_path(1).exists(), "failed slot not created");
+        assert_eq!(player.slot, 0, "active slot selection unchanged");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

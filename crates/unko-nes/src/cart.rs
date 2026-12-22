@@ -30842,8 +30842,9 @@ pub struct Coolboy {
     irq_reload: bool,
     irq_enabled: bool,
     irq_pending: bool,
-    // Appended after the pre-$A001 fields so pre-$A001 mapper payloads remain
-    // a valid prefix of the layout.
+    // Appended after the pre-$A001 fields in the serialized layout; current
+    // UNKOST25 states always carry both bytes, and pre-$A001 states are
+    // rejected by the system magic/version check.
     ram_enabled: bool,
     ram_write_protect: bool,
 }
@@ -31278,33 +31279,9 @@ impl MapperState for Coolboy {
             .with_fixint_encoding()
             .allow_trailing_bytes()
             .with_limit(crate::system::MAX_STATE_BYTES as u64);
-        match options.deserialize::<Self>(data) {
-            Ok(state) => {
-                *self = state;
-                Ok(())
-            }
-            Err(current_err) => {
-                // Mapper payloads saved before $A001 gating are two bytes
-                // shorter; default the missing flags to enabled/unprotected.
-                // Old UNKOST24 save files are rejected by the system
-                // magic/version check, so this stays a mapper-level fallback.
-                if data.len() + 2 > crate::system::MAX_STATE_BYTES {
-                    return Err(current_err.to_string());
-                }
-                let legacy_options = bincode::DefaultOptions::new()
-                    .with_fixint_encoding()
-                    .reject_trailing_bytes()
-                    .with_limit(crate::system::MAX_STATE_BYTES as u64);
-                let mut legacy = Vec::with_capacity(data.len() + 2);
-                legacy.extend_from_slice(data);
-                legacy.extend_from_slice(&[1, 0]);
-                let state: Self = legacy_options
-                    .deserialize(&legacy)
-                    .map_err(|_| current_err.to_string())?;
-                *self = state;
-                Ok(())
-            }
-        }
+        let state: Self = options.deserialize(data).map_err(|err| err.to_string())?;
+        *self = state;
+        Ok(())
     }
 }
 
@@ -40329,32 +40306,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn coolboy_state_loads_pre_a001_layout_with_defaults() {
-        let mut rom = synth_banked(268, 512, 0);
-        rom[10] = 0x07; // 8 KiB PRG-RAM
-        let mut source = Cartridge::from_ines(&rom).expect("source");
-        source.cpu_write(0x6FF7, 0x12);
-        source.cpu_write(0x6000, 0x41);
-        assert_eq!(source.cpu_read(0x8000), 16);
-        let mut state = Vec::new();
-        source.save_state(&mut state).expect("save");
-
-        // States saved before $A001 gating are the same layout without the
-        // trailing ram_enabled/ram_write_protect bytes.
-        let length = u32::from_le_bytes(state[..4].try_into().expect("length")) as usize;
-        assert_eq!(length, state.len() - 4);
-        let mut legacy = state[..state.len() - 2].to_vec();
-        legacy[..4].copy_from_slice(&((length - 2) as u32).to_le_bytes());
-
-        let mut restored = Cartridge::from_ines(&rom).expect("restored");
-        restored.load_state(&legacy).expect("legacy state loads");
-        assert_eq!(restored.cpu_read(0x8000), 16);
-        assert_eq!(restored.cpu_read(0x6FF7), 0x12);
-        restored.cpu_write(0x6FF7, 0x34);
-        assert_eq!(restored.cpu_read(0x6FF7), 0x34);
-    }
-
-    #[test]
     fn coolboy_state_rejects_one_byte_short_payload_without_replacing_live_state() {
         let mut rom = synth_banked(268, 512, 0);
         rom[10] = 0x07; // 8 KiB PRG-RAM
@@ -40364,9 +40315,8 @@ pub(crate) mod tests {
         let mut state = Vec::new();
         source.save_state(&mut state).expect("save");
 
-        // Drop only ram_write_protect. The legacy retry appends [1, 0]; with
-        // trailing bytes allowed that appended 1 would be read as
-        // ram_write_protect and the trailing 0 ignored.
+        // Drop only ram_write_protect. The short payload must be rejected and
+        // leave the live mapper state untouched.
         let length = u32::from_le_bytes(state[..4].try_into().expect("length")) as usize;
         assert_eq!(length, state.len() - 4);
         let mut short = state[..state.len() - 1].to_vec();

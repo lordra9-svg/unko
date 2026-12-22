@@ -77,6 +77,18 @@ enum SlotWriteError {
     Io(std::io::Error),
 }
 
+/// Outcome of saving a checkpoint into the first free slot.
+///
+/// Distinguishes "every slot is occupied" from "an empty slot existed but its
+/// write failed" so exit recovery only attempts legacy active-slot takeover
+/// when no empty slot was available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewSlotOutcome {
+    Saved(u8),
+    NoEmptySlot,
+    WriteFailed,
+}
+
 /// Writes a state without blindly replacing a concurrently created or legacy
 /// slot. New files are created exclusively; existing files are validated and
 /// rewritten through the same opened handle.
@@ -214,15 +226,14 @@ fn exit_temp_path(path: &Path, index: usize) -> PathBuf {
     suffixed_path(path, "tmp", index)
 }
 
-/// Per-slot lock path for legacy exit-recovery work.
-///
-/// Derived from a bounded FNV-1a hash of the state file basename so long ROM
-/// stems cannot push the lock filename past the filesystem component limit.
-fn legacy_lock_path(state_path: &Path) -> PathBuf {
+/// FNV-1a hash of a path's file name, used for bounded lock filenames so
+/// long ROM stems cannot push a lock file past the filesystem component
+/// limit.
+fn path_name_hash(path: &Path) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = FNV_OFFSET;
-    if let Some(name) = state_path.file_name() {
+    if let Some(name) = path.file_name() {
         #[cfg(unix)]
         let bytes = {
             use std::os::unix::ffi::OsStrExt;
@@ -237,8 +248,29 @@ fn legacy_lock_path(state_path: &Path) -> PathBuf {
             hash = hash.wrapping_mul(FNV_PRIME);
         }
     }
+    hash
+}
+
+/// Per-slot lock path for legacy exit-recovery work.
+///
+/// Derived from a bounded FNV-1a hash of the state file basename so long ROM
+/// stems cannot push the lock filename past the filesystem component limit.
+fn legacy_lock_path(state_path: &Path) -> PathBuf {
+    let hash = path_name_hash(state_path);
     let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
     parent.join(format!(".unko-slot-{hash:016x}.legacy.lock"))
+}
+
+/// Per-FDS-disk advisory lock path.
+///
+/// Serializes FDS disk image writes and legacy-eviction verification across
+/// sessions. Derived from a bounded FNV-1a hash of the disk file basename so
+/// long ROM stems keep the lock filename under the filesystem limit; the lock
+/// file may persist, and the OS releases the lock when the handle closes.
+fn fds_disk_lock_path(disk_path: &Path) -> PathBuf {
+    let hash = path_name_hash(disk_path);
+    let parent = disk_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".unko-{hash:016x}.fds.lock"))
 }
 
 /// Captured identity of a readable regular file used to detect replacement,
@@ -488,6 +520,29 @@ impl WriterLockError {
 /// the writer lock before reporting contention.
 const SHUTDOWN_WRITER_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long FDS disk writes and legacy eviction wait for another session's
+/// brief FDS disk write to release the per-disk lock before refusing.
+const FDS_DISK_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Message wording for an advisory recovery lock file.
+#[derive(Clone, Copy)]
+struct LockNaming {
+    /// Start of the contention message, finished with ` (lock <path>)`.
+    contention: &'static str,
+    /// Prefix for other lock errors.
+    prefix: &'static str,
+}
+
+const SLOT_LOCK_NAMING: LockNaming = LockNaming {
+    contention: "slot legacy recovery already in progress",
+    prefix: "legacy recovery lock",
+};
+
+const FDS_DISK_LOCK_NAMING: LockNaming = LockNaming {
+    contention: "FDS disk image is in use by another session",
+    prefix: "FDS disk lock",
+};
+
 impl RecoveryLock {
     /// Acquires the per-slot writer lock for routine slot mutations.
     ///
@@ -497,7 +552,8 @@ impl RecoveryLock {
     /// such directories. A lock held by another owner, or a lock path that
     /// exists but cannot be opened or acquired, is an error.
     fn acquire_writer(state_path: &Path) -> Result<Option<Self>, String> {
-        Self::acquire_writer_once(state_path).map_err(|err| err.message)
+        Self::acquire_writer_once_at(&legacy_lock_path(state_path), SLOT_LOCK_NAMING)
+            .map_err(|err| err.message)
     }
 
     /// Like `acquire_writer`, but retries contention for up to `timeout`.
@@ -505,9 +561,17 @@ impl RecoveryLock {
     /// Only shutdown uses this so a short metadata-only rename from another
     /// instance can release the lock; exclusion is not weakened.
     fn acquire_writer_wait(state_path: &Path, timeout: Duration) -> Result<Option<Self>, String> {
+        Self::acquire_writer_wait_at(&legacy_lock_path(state_path), SLOT_LOCK_NAMING, timeout)
+    }
+
+    fn acquire_writer_wait_at(
+        lock_path: &Path,
+        naming: LockNaming,
+        timeout: Duration,
+    ) -> Result<Option<Self>, String> {
         let deadline = Instant::now() + timeout;
         loop {
-            match Self::acquire_writer_once(state_path) {
+            match Self::acquire_writer_once_at(lock_path, naming) {
                 Ok(lock) => return Ok(lock),
                 Err(err) if err.retryable && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -517,26 +581,72 @@ impl RecoveryLock {
         }
     }
 
-    fn inaccessible_lock_error(path: &Path, err: &std::io::Error) -> WriterLockError {
+    fn acquire(state_path: &Path) -> Result<Self, String> {
+        Self::acquire_at(&legacy_lock_path(state_path), SLOT_LOCK_NAMING)
+    }
+
+    fn acquire_at(lock_path: &Path, naming: LockNaming) -> Result<Self, String> {
+        Self::strict_lock_at(lock_path, naming).map_err(|err| err.message)
+    }
+
+    fn acquire_at_wait(
+        lock_path: &Path,
+        naming: LockNaming,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match Self::strict_lock_at(lock_path, naming) {
+                Ok(lock) => return Ok(lock),
+                Err(err) if err.retryable && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.message),
+            }
+        }
+    }
+
+    /// Acquires the per-FDS-disk lock, retrying brief contention.
+    fn acquire_fds_disk(disk_path: &Path) -> Result<Self, String> {
+        Self::acquire_at_wait(
+            &fds_disk_lock_path(disk_path),
+            FDS_DISK_LOCK_NAMING,
+            FDS_DISK_LOCK_TIMEOUT,
+        )
+    }
+
+    fn contention_error(path: &Path, naming: LockNaming) -> WriterLockError {
+        WriterLockError::contention(format!("{} (lock {})", naming.contention, path.display()))
+    }
+
+    fn inaccessible_lock_error(
+        path: &Path,
+        err: &std::io::Error,
+        naming: LockNaming,
+    ) -> WriterLockError {
         WriterLockError::other(format!(
-            "legacy recovery lock exists but is inaccessible (lock {}): {err}",
+            "{} exists but is inaccessible (lock {}): {err}",
+            naming.prefix,
             path.display()
         ))
     }
 
-    fn lock_path_exists(path: &Path) -> Result<bool, WriterLockError> {
+    fn lock_path_exists(path: &Path, naming: LockNaming) -> Result<bool, WriterLockError> {
         match fs::symlink_metadata(path) {
             Ok(_) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(WriterLockError::other(format!(
-                "legacy recovery lock check (lock {}): {err}",
+                "{} check (lock {}): {err}",
+                naming.prefix,
                 path.display()
             ))),
         }
     }
 
-    fn acquire_writer_once(state_path: &Path) -> Result<Option<Self>, WriterLockError> {
-        let path = legacy_lock_path(state_path);
+    fn acquire_writer_once_at(
+        path: &Path,
+        naming: LockNaming,
+    ) -> Result<Option<Self>, WriterLockError> {
         #[cfg(unix)]
         {
             let file = match fs::OpenOptions::new()
@@ -544,46 +654,40 @@ impl RecoveryLock {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&path)
+                .open(path)
             {
                 Ok(file) => file,
-                Err(_) if !Self::lock_path_exists(&path)? => return Ok(None),
+                Err(_) if !Self::lock_path_exists(path, naming)? => return Ok(None),
                 Err(rw_err) => {
                     // An existing lock file that cannot be opened read-write
                     // may still be lockable read-only (flock works on a
                     // read-only descriptor). Refuse when it is not a regular
                     // file or the read-only open/lock fails other than
                     // contention, since exclusion cannot be proven then.
-                    let file = match fs::OpenOptions::new().read(true).open(&path) {
+                    let file = match fs::OpenOptions::new().read(true).open(path) {
                         Ok(file) => file,
-                        Err(ro_err) => return Err(Self::inaccessible_lock_error(&path, &ro_err)),
+                        Err(ro_err) => {
+                            return Err(Self::inaccessible_lock_error(path, &ro_err, naming))
+                        }
                     };
                     if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
-                        return Err(Self::inaccessible_lock_error(&path, &rw_err));
+                        return Err(Self::inaccessible_lock_error(path, &rw_err, naming));
                     }
                     return match flock_exclusive_nb(&file) {
                         Ok(()) => Ok(Some(Self { _file: file })),
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            Err(WriterLockError::contention(format!(
-                                "slot legacy recovery already in progress (lock {})",
-                                path.display()
-                            )))
+                            Err(Self::contention_error(path, naming))
                         }
-                        Err(err) => Err(Self::inaccessible_lock_error(&path, &err)),
+                        Err(err) => Err(Self::inaccessible_lock_error(path, &err, naming)),
                     };
                 }
             };
             match flock_exclusive_nb(&file) {
                 Ok(()) => Ok(Some(Self { _file: file })),
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    Err(WriterLockError::contention(format!(
-                        "slot legacy recovery already in progress (lock {})",
-                        path.display()
-                    )))
+                    Err(Self::contention_error(path, naming))
                 }
-                Err(err) => Err(WriterLockError::other(format!(
-                    "legacy recovery lock: {err}"
-                ))),
+                Err(err) => Err(WriterLockError::other(format!("{}: {err}", naming.prefix))),
             }
         }
         #[cfg(windows)]
@@ -596,32 +700,28 @@ impl RecoveryLock {
                 .create(true)
                 .truncate(false)
                 .share_mode(0)
-                .open(&path)
+                .open(path)
             {
                 Ok(file) => file,
                 Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
-                    return Err(WriterLockError::contention(format!(
-                        "slot legacy recovery already in progress (lock {})",
-                        path.display()
-                    )));
+                    return Err(Self::contention_error(path, naming));
                 }
                 Err(_rw_err) => {
-                    if !Self::lock_path_exists(&path)? {
+                    if !Self::lock_path_exists(path, naming)? {
                         return Ok(None);
                     }
                     // Existing lock file that cannot be opened read-write:
                     // open it read-only without create/write and hold an
                     // exclusive share-mode handle. An active owner denies
                     // sharing and surfaces as a contention error.
-                    let file = match fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
+                    let file = match fs::OpenOptions::new().read(true).share_mode(0).open(path) {
                         Ok(file) => file,
                         Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
-                            return Err(WriterLockError::contention(format!(
-                                "slot legacy recovery already in progress (lock {})",
-                                path.display()
-                            )));
+                            return Err(Self::contention_error(path, naming));
                         }
-                        Err(ro_err) => return Err(Self::inaccessible_lock_error(&path, &ro_err)),
+                        Err(ro_err) => {
+                            return Err(Self::inaccessible_lock_error(path, &ro_err, naming))
+                        }
                     };
                     return Ok(Some(Self { _file: file }));
                 }
@@ -635,12 +735,12 @@ impl RecoveryLock {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&path)
+                .open(path)
             {
                 Ok(file) => file,
                 Err(err) => {
-                    if Self::lock_path_exists(&path)? {
-                        return Err(Self::inaccessible_lock_error(&path, &err));
+                    if Self::lock_path_exists(path, naming)? {
+                        return Err(Self::inaccessible_lock_error(path, &err, naming));
                     }
                     return Ok(None);
                 }
@@ -649,8 +749,7 @@ impl RecoveryLock {
         }
     }
 
-    fn acquire(state_path: &Path) -> Result<Self, String> {
-        let path = legacy_lock_path(state_path);
+    fn strict_lock_at(path: &Path, naming: LockNaming) -> Result<Self, WriterLockError> {
         #[cfg(unix)]
         {
             let file = match fs::OpenOptions::new()
@@ -658,49 +757,52 @@ impl RecoveryLock {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&path)
+                .open(path)
             {
                 Ok(file) => file,
                 Err(rw_err) => {
-                    let exists = match fs::symlink_metadata(&path) {
+                    let exists = match fs::symlink_metadata(path) {
                         Ok(_) => true,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                         Err(err) => {
-                            return Err(format!(
-                                "legacy recovery lock check (lock {}): {err}",
+                            return Err(WriterLockError::other(format!(
+                                "{} check (lock {}): {err}",
+                                naming.prefix,
                                 path.display()
-                            ))
+                            )))
                         }
                     };
                     if !exists {
-                        return Err(format!("legacy recovery lock: {rw_err}"));
+                        return Err(WriterLockError::other(format!(
+                            "{}: {rw_err}",
+                            naming.prefix
+                        )));
                     }
                     let file = fs::OpenOptions::new()
                         .read(true)
-                        .open(&path)
+                        .open(path)
                         .map_err(|err| {
-                            format!(
-                                "legacy recovery lock exists but is inaccessible (lock {}): {err}",
+                            WriterLockError::other(format!(
+                                "{} exists but is inaccessible (lock {}): {err}",
+                                naming.prefix,
                                 path.display()
-                            )
+                            ))
                         })?;
                     if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
-                        return Err(format!(
-                            "legacy recovery lock exists but is inaccessible (lock {}): {rw_err}",
+                        return Err(WriterLockError::other(format!(
+                            "{} exists but is inaccessible (lock {}): {rw_err}",
+                            naming.prefix,
                             path.display()
-                        ));
+                        )));
                     }
                     file
                 }
             };
             if let Err(err) = flock_exclusive_nb(&file) {
                 if err.kind() == std::io::ErrorKind::WouldBlock {
-                    return Err(format!(
-                        "slot legacy recovery already in progress (lock {})",
-                        path.display()
-                    ));
+                    return Err(Self::contention_error(path, naming));
                 }
-                return Err(format!("legacy recovery lock: {err}"));
+                return Err(WriterLockError::other(format!("{}: {err}", naming.prefix)));
             }
             Ok(Self { _file: file })
         }
@@ -714,42 +816,38 @@ impl RecoveryLock {
                 .create(true)
                 .truncate(false)
                 .share_mode(0)
-                .open(&path)
+                .open(path)
             {
                 Ok(file) => file,
                 Err(err) => {
                     if matches!(err.raw_os_error(), Some(32) | Some(33)) {
-                        return Err(format!(
-                            "slot legacy recovery already in progress (lock {})",
-                            path.display()
-                        ));
+                        return Err(Self::contention_error(path, naming));
                     }
-                    let exists = match fs::symlink_metadata(&path) {
+                    let exists = match fs::symlink_metadata(path) {
                         Ok(_) => true,
                         Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => false,
                         Err(meta_err) => {
-                            return Err(format!(
-                                "legacy recovery lock check (lock {}): {meta_err}",
+                            return Err(WriterLockError::other(format!(
+                                "{} check (lock {}): {meta_err}",
+                                naming.prefix,
                                 path.display()
-                            ))
+                            )))
                         }
                     };
                     if !exists {
-                        return Err(format!("legacy recovery lock: {err}"));
+                        return Err(WriterLockError::other(format!("{}: {err}", naming.prefix)));
                     }
-                    match fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
+                    match fs::OpenOptions::new().read(true).share_mode(0).open(path) {
                         Ok(file) => file,
                         Err(ro_err) if matches!(ro_err.raw_os_error(), Some(32) | Some(33)) => {
-                            return Err(format!(
-                                "slot legacy recovery already in progress (lock {})",
-                                path.display()
-                            ));
+                            return Err(Self::contention_error(path, naming));
                         }
                         Err(ro_err) => {
-                            return Err(format!(
-                            "legacy recovery lock exists but is inaccessible (lock {}): {ro_err}",
-                            path.display()
-                        ))
+                            return Err(WriterLockError::other(format!(
+                                "{} exists but is inaccessible (lock {}): {ro_err}",
+                                naming.prefix,
+                                path.display()
+                            )))
                         }
                     }
                 }
@@ -763,8 +861,8 @@ impl RecoveryLock {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&path)
-                .map_err(|err| format!("legacy recovery lock: {err}"))?;
+                .open(path)
+                .map_err(|err| WriterLockError::other(format!("{}: {err}", naming.prefix)))?;
             Ok(Self { _file: file })
         }
     }
@@ -906,6 +1004,36 @@ fn sync_backup_source_contents(source: &Path) -> std::io::Result<()> {
     }
     let file = fs::File::open(source)?;
     file.sync_all()
+}
+
+/// Durably syncs and reads the FDS disk image at its save path.
+///
+/// Mirrors [`sync_backup_source_contents`]: the contents are synced through a
+/// read+write handle, falling back to read-only, then read and followed by a
+/// parent-directory sync. Any failure means the on-disk image cannot be
+/// verified, so callers refuse rather than trust a cached in-memory image.
+fn sync_and_read_fds_disk(disk_path: &Path) -> std::io::Result<Vec<u8>> {
+    sync_backup_source_contents(disk_path)?;
+    let bytes = fs::read(disk_path)?;
+    sync_parent_dir(disk_path)?;
+    Ok(bytes)
+}
+
+/// Writes the FDS disk image while holding the per-disk advisory lock, then
+/// syncs the file and its parent directory so a later verification or power
+/// loss sees a durable image.
+fn write_fds_disk_locked(disk_path: &Path, image: &[u8]) -> Result<(), String> {
+    let _lock = RecoveryLock::acquire_fds_disk(disk_path)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(disk_path)
+        .map_err(|err| err.to_string())?;
+    file.write_all(image).map_err(|err| err.to_string())?;
+    file.sync_all().map_err(|err| err.to_string())?;
+    sync_parent_dir(disk_path).map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 /// Creates a brand-new backup path, never overwriting anything.
@@ -1098,7 +1226,7 @@ fn write_persistent_data(
     }
     if let Some((path, image)) = fds {
         if !image.is_empty() {
-            if let Err(err) = fs::write(path, image) {
+            if let Err(err) = write_fds_disk_locked(path, image) {
                 errors.push(format!("FDS disk write: {err}"));
             }
         }
@@ -3106,11 +3234,18 @@ impl Player {
 
     /// Saves the current state into the first free slot without overwriting
     /// any existing (same-format or legacy) slot file.
+    #[allow(dead_code)] // kept as the boolean API; recovery uses the outcome variant
     pub fn save_state_new_slot(&mut self) -> bool {
+        matches!(self.save_state_new_slot_outcome(), NewSlotOutcome::Saved(_))
+    }
+
+    /// Like [`Player::save_state_new_slot`], but reports whether there was no
+    /// empty slot at all or an empty slot existed whose write failed.
+    pub(crate) fn save_state_new_slot_outcome(&mut self) -> NewSlotOutcome {
         let mut state = Vec::new();
         if let Err(err) = self.core.save_state(&mut state) {
             self.message = err.to_string();
-            return false;
+            return NewSlotOutcome::WriteFailed;
         }
         let store = self.slots();
         let mut last_error = None;
@@ -3127,17 +3262,22 @@ impl Player {
                     // cannot inherit metadata describing our checkpoint.
                     self.slot = slot;
                     self.message = format!("Saved state slot {slot}");
-                    return true;
+                    return NewSlotOutcome::Saved(slot);
                 }
                 Err(CreateSlotError::Taken) => continue,
                 Err(CreateSlotError::Io(err)) => last_error = Some(err),
             }
         }
-        self.message = match last_error {
-            Some(err) => format!("state write: {err}"),
-            None => "No empty state slot; state not saved".into(),
-        };
-        false
+        match last_error {
+            Some(err) => {
+                self.message = format!("state write: {err}");
+                NewSlotOutcome::WriteFailed
+            }
+            None => {
+                self.message = "No empty state slot; state not saved".into();
+                NewSlotOutcome::NoEmptySlot
+            }
+        }
     }
 
     /// Saves the exit checkpoint into the active slot by creating exclusive
@@ -3209,8 +3349,23 @@ impl Player {
             self.message = format!("slot {} already holds the current state format", self.slot);
             return false;
         }
-        if let Some(disk_path) = self.fds_disk.as_deref() {
-            let verified = match fs::read(disk_path) {
+        // Hold the per-disk FDS lock from verification through temp creation,
+        // backup, promotion and the final directory sync so another session
+        // cannot write the disk between the check and publishing a checkpoint
+        // bound to it.
+        let fds_disk = self.fds_disk.clone();
+        let _fds_disk_lock = match fds_disk.as_deref() {
+            Some(disk_path) => match RecoveryLock::acquire_fds_disk(disk_path) {
+                Ok(lock) => Some(lock),
+                Err(err) => {
+                    self.message = format!("slot {} legacy state kept: {err}", self.slot);
+                    return false;
+                }
+            },
+            None => None,
+        };
+        if let Some(disk_path) = fds_disk.as_deref() {
+            let verified = match sync_and_read_fds_disk(disk_path) {
                 Ok(bytes) => self.fds_initial_disk_fingerprint == Some(rom_fingerprint(&bytes)),
                 Err(_) => false,
             };
@@ -4286,6 +4441,73 @@ mod tests {
     }
 
     #[test]
+    fn exit_checkpoint_refuses_when_fds_disk_lock_is_held() {
+        let (dir, mut player) = fds_debug_player("exit-evict-fds-locked");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        player.flush_persistent().expect("flush FDS disk");
+        let disk_before = fs::read(&disk_path).expect("on-disk FDS disk");
+        player.fds_initial_disk_fingerprint = Some(rom_fingerprint(&disk_before));
+        let held = RecoveryLock::acquire_fds_disk(&disk_path).expect("hold FDS lock");
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("FDS disk image is in use"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+        assert_eq!(
+            fs::read(&disk_path).expect("disk after refusal"),
+            disk_before
+        );
+        drop(held);
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "eviction must succeed after the lock is released: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_persistent_reports_error_when_fds_disk_lock_is_held() {
+        let (dir, mut player) = fds_debug_player("flush-fds-locked");
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        player.flush_persistent().expect("create FDS disk");
+        let disk_before = fs::read(&disk_path).expect("on-disk FDS disk");
+        let held = RecoveryLock::acquire_fds_disk(&disk_path).expect("hold FDS lock");
+        let err = player
+            .flush_persistent()
+            .expect_err("held FDS lock must fail the flush");
+        assert!(err.contains("FDS disk write"), "err: {err}");
+        assert!(err.contains("FDS disk image is in use"), "err: {err}");
+        assert_eq!(
+            fs::read(&disk_path).expect("disk unchanged after refused flush"),
+            disk_before
+        );
+        drop(held);
+        player
+            .flush_persistent()
+            .expect("flush must succeed after the lock is released");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn exit_checkpoint_backup_collision_uses_next_suffix() {
         let (dir, mut player) = debug_player("exit-evict-collision");
         let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
@@ -4912,6 +5134,84 @@ mod tests {
         assert!(lock_path.is_file(), "lock file created at bounded path");
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fds_disk_lock_path_is_bounded_for_long_disk_basenames() {
+        let dir = std::env::temp_dir().join(format!("unko-fds-lock-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let disk_path = dir.join(format!("{}.fds", "a".repeat(240)));
+        let lock_path = fds_disk_lock_path(&disk_path);
+        assert_eq!(lock_path.parent(), disk_path.parent());
+        let lock_name = lock_path
+            .file_name()
+            .expect("lock file name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            lock_name.len() < 40,
+            "FDS lock basename must stay bounded: {lock_name}"
+        );
+        assert!(lock_name.ends_with(".fds.lock"), "lock name: {lock_name}");
+        let other = dir.join(format!("{}.fds", "b".repeat(240)));
+        assert_ne!(
+            fds_disk_lock_path(&disk_path),
+            fds_disk_lock_path(&other),
+            "different disk basenames must hash differently"
+        );
+        fs::write(&disk_path, b"disk").expect("write disk");
+        let lock = RecoveryLock::acquire_fds_disk(&disk_path).expect("bounded FDS lock acquires");
+        assert!(lock_path.is_file(), "lock file created at bounded path");
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_state_new_slot_outcome_distinguishes_write_failure_from_full_slots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("save-new-slot-outcome");
+        assert!(player.save_state(0), "occupy slot 0");
+        for slot in 1..SLOT_COUNT {
+            fs::write(player.state_path(slot), b"occupied").expect("fill slot");
+        }
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::NoEmptySlot,
+            "all slots occupied must report NoEmptySlot"
+        );
+        fs::remove_file(player.state_path(1)).expect("free slot 1");
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            // Root or an equivalent capability can still create files.
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::WriteFailed,
+            "empty slot write failure must report WriteFailed"
+        );
+        assert!(
+            player.message.starts_with("state write:"),
+            "message: {}",
+            player.message
+        );
+        assert!(!player.state_path(1).exists());
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
