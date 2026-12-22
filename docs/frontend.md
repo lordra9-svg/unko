@@ -285,9 +285,9 @@ with orphaned sidecars is treated as occupied). Persistent-data flush failures
 are reported independently on stderr even when the active checkpoint is saved
 or recovered in another slot. If the active checkpoint fails and recovery also
 fails, stderr reports the original checkpoint error; when every slot is
-occupied and the fallback below does not apply, the fallback error is
-recorded internally with no separate visible notice that no empty slot was
-available. If all slots are occupied and the active slot holds a readable and
+occupied and the fallback below does not apply, the fallback error message is
+reported on stderr during shutdown, with no separate notice that no empty
+slot was available. If all slots are occupied and the active slot holds a readable and
 writable legacy Unko state, the exit path takes a per-slot OS-owned advisory
 lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (a
 bounded hash of the state basename, so long ROM stems stay under the
