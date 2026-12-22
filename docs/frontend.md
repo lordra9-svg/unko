@@ -357,15 +357,21 @@ owner-only (`0o600`) on Unix, then installed at the final marker path with a
 hard link and the temp removed; a hard link atomically refuses to overwrite any
 existing entry, so a marker path never exposes a zero-byte or partial marker
 and an existing file or symlink (including a dangling symlink) is never opened,
-followed or truncated. If the marker path already exists the takeover aborts
-before publishing, leaves the legacy state, sidecars and backups intact, removes
-its staged temp file and reports that the pending cleanup marker already exists.
-The parent directory is synced where supported after installing the marker.
+followed or truncated. On filesystems without hard links the install falls back
+to creating the final marker path directly with exclusive create (still
+refusing an existing file or symlink and never truncating or following); that
+fallback can expose a partial trusted marker on a mid-write crash, which the
+incomplete-marker reconciliation path handles. If the marker path already
+exists the takeover aborts before publishing, leaves the legacy state, sidecars
+and backups intact, removes its staged temp file and reports that the pending
+cleanup marker already exists. The parent directory is synced where supported
+after installing the marker.
 Marker provenance is authenticated before it is trusted: on Unix the marker
 must be a regular file (checked without following symlinks) owned by the current
 effective uid with no group or other permission bits; untrusted markers are
-ignored when deciding whether sidecars are hidden and are rejected by
-reconciliation without side effects (other platforms require a regular file;
+ignored when deciding whether sidecars are hidden and by reconciliation, which
+leaves them untouched and returns no pending cleanup so another principal's
+entry cannot block saving or renaming (other platforms require a regular file;
 owner and mode checks are Unix-only). The new checkpoint is
 published first (after the legacy state's captured identity is re-verified at
 publish), and the directory is fsynced on platforms that support directory
@@ -381,10 +387,13 @@ state and all sidecars untouched, with the temp removed or its location
 preserved as before. If the process stops after publish before sidecar cleanup,
 the marker remains and the next `Player::start_with` reconciles it under the
 per-slot writer lock: when the readable live state header begins with the
-recorded magic, it removes the legacy sidecars and marker; when the readable
-header differs or the state is confirmed absent, it discards only the marker
-and keeps the legacy state and sidecars. An unreadable or truncated state
-header is an error: reconciliation keeps the marker and retries later. A
+recorded magic, it removes the legacy sidecars, syncs the slot directory, then
+removes the marker and syncs the directory again; when the readable header
+differs or the state is confirmed absent, it discards only the marker and keeps
+the legacy state and sidecars. The marker is therefore durably retired before
+the caller can write fresh sidecars, so a power loss cannot restore the marker
+over later saves. An unreadable or truncated state header is an error:
+reconciliation keeps the marker and retries later. A
 malformed (not eight-byte) marker never deletes sidecars: with a readable state
 header the marker is discarded while sidecars stay, except that a current-format
 `UNKOST25` state requires a legacy backup sibling before the incomplete marker
@@ -448,7 +457,10 @@ read-only, refusing if neither can be synced), fsyncs its parent directory
 when supported (refusing on failure), then reads the image and compares it
 against the session-start fingerprint (hashed from the canonical in-memory
 `disk_image()` after loading, so a headerless input `.fds` matches the
-header-bearing image written by the first flush); it refuses when the disk
+header-bearing image written by the first flush). A non-canonical FDS input is
+reloaded from its canonical `disk_image()` before the fingerprint is taken, so
+the core's cartridge identity embedded in saved checkpoints matches a restart
+that loads the flushed canonical `.fds` file. Eviction refuses when the disk
 changed, is damaged/missing or cannot be synced/read, keeping the legacy slot
 alive
 because the new checkpoint would not load against the flushed disk. Older

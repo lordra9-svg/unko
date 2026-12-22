@@ -1885,8 +1885,17 @@ impl Player {
             };
             core.load_fds(&disk, &bios, &options)
                 .map_err(|err| err.to_string())?;
-            // Hash the canonical (header-normalized) in-memory disk image so a
-            // headerless input file and the flushed FDS image compare equal.
+            // Reload from the canonical (header-normalized) disk image when the
+            // input was headerless or otherwise non-canonical, so the core's
+            // cartridge identity (hashed from the loaded bytes and embedded in
+            // saved checkpoints) matches a restart that loads the flushed
+            // canonical FDS file. The start fingerprint likewise hashes the
+            // canonical image.
+            let canonical = core.disk_image();
+            if canonical != disk {
+                core.load_fds(&canonical, &bios, &options)
+                    .map_err(|err| err.to_string())?;
+            }
             let fingerprint = rom_fingerprint(&core.disk_image());
             (Some(disk_path), Some(fingerprint))
         } else {
@@ -4794,6 +4803,32 @@ mod tests {
             legacy
         );
         assert!(!store.has_cleanup_marker(0));
+
+        // Restarting from the flushed canonical FDS image must produce the
+        // same cartridge identity, so the recovered checkpoint loads.
+        let entry = crate::library::probe_path(&dir.join("game.fds"))
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: player.save_dir.clone(),
+            fds_bios: dir.join("disksys.rom"),
+            ..Settings::default()
+        };
+        let mut restarted = Player::start_with(&entry, &settings, GameProperties::default())
+            .expect("restart from canonical disk");
+        assert_eq!(
+            fs::read(&disk_path).expect("flushed disk"),
+            restarted.core.disk_image(),
+            "restart must load the canonical disk"
+        );
+        let recovered = fs::read(store.state_path(0)).expect("published checkpoint");
+        restarted
+            .core
+            .load_state(&recovered)
+            .expect("recovered checkpoint must load after canonical FDS reload");
+        assert!(restarted.load_state(0), "message: {}", restarted.message);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6041,6 +6076,51 @@ mod tests {
             b"name=Legacy\n"
         );
         assert!(store.has_cleanup_marker(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untrusted_cleanup_marker_does_not_block_save_and_rename() {
+        let (dir, mut player) = debug_player("untrusted-marker-save-rename");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb = fs::read(store.thumb_path(0)).expect("initial thumb");
+        let state = fs::read(store.state_path(0)).expect("initial state");
+
+        // A directory at the marker path is untrusted (not a regular owner-only
+        // file on Unix) and must not block saving or renaming.
+        let marker = store.cleanup_marker_path(0);
+        fs::create_dir(&marker).expect("untrusted marker dir");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        assert!(store.info(0).has_thumb, "sidecars stay visible");
+
+        assert!(
+            player.save_state(0),
+            "untrusted marker must not block save: {}",
+            player.message
+        );
+        assert!(store.state_path(0).exists());
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert_eq!(fs::read(store.state_path(0)).expect("state"), state);
+        assert!(
+            marker.is_dir(),
+            "untrusted marker entry must stay untouched"
+        );
+        assert!(store.info(0).has_thumb, "sidecars remain visible/retained");
+
+        player.rename_slot(0, "Fresh");
+        assert_eq!(player.message, "Renamed slot 0 to Fresh");
+        assert_eq!(store.read_meta(0).name, "Fresh");
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        assert!(
+            marker.is_dir(),
+            "untrusted marker entry must stay untouched"
+        );
+        assert!(store.info(0).has_thumb, "sidecars remain visible/retained");
         let _ = fs::remove_dir_all(&dir);
     }
 

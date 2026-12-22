@@ -2983,6 +2983,14 @@ impl Mapper for Waixing195 {
         self.inner.prg_write(address, value);
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x5000..=0x5FFF).contains(&address) {
+            self.prg_write(address, value);
+            return true;
+        }
+        self.inner.prg_write_accepted(address, value)
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.inner.chr_read(address)
     }
@@ -3099,6 +3107,10 @@ impl Mapper for Mmc3_197 {
 
     fn prg_write(&mut self, address: u16, value: u8) {
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        self.inner.prg_write_accepted(address, value)
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -3230,9 +3242,9 @@ impl Mapper for NtdTc112 {
     }
 
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
-        // `$6000-$7FFF` is a register window with no backed PRG-RAM; accept
-        // writes so debugger edits reach the banking latches.
-        if !(0x6000..=0x7FFF).contains(&address) {
+        // `$6000-$7FFF` is a register window with no backed PRG-RAM; only
+        // decoded indices 0..=4 are implemented, so reject 5..=7.
+        if !(0x6000..=0x7FFF).contains(&address) || address & 0x0007 > 4 {
             return false;
         }
         self.prg_write(address, value);
@@ -3984,6 +3996,20 @@ impl Mapper for Mmc2 {
             }
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Writes below $6000 are ignored; $6000-$7FFF writes the PRG-RAM only
+        // while non-empty and the PRG bank's bit 4 does not disable it.
+        // Register writes at $8000+ are accepted.
+        if address < 0x6000 {
+            return false;
+        }
+        if address < 0x8000 && (self.prg_ram.is_empty() || self.prg_bank & 0x10 != 0) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -5217,6 +5243,15 @@ impl Mapper for Bmc46 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The whole low window updates a latch, and $8000+ selects reg1.
+        if address < 0x4020 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         let bank =
@@ -5371,6 +5406,17 @@ impl Mapper for Mmc3_254 {
             _ => {}
         }
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            return self.inner.prg_write_accepted(address, value);
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -6063,6 +6109,17 @@ impl Mapper for Unl158B {
         self.inner.prg_write(address, value);
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address <= 0x5FFF {
+            if address & 0x07 != 0 {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        self.inner.prg_write_accepted(address, value)
+    }
+
     fn read_io(&mut self, address: u16) -> u8 {
         if (0x5000..=0x5FFF).contains(&address) {
             return 0xFF | LUT_258[usize::from(address & 0x07)];
@@ -6208,6 +6265,15 @@ impl Mapper for Mmc3_219 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $6000-$7FFF writes are dropped by this clone; $8000+ registers work.
+        if address < 0x8000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let slot = usize::from(address) / 0x400;
         let banks = (self.inner.chr.len() / 0x400).max(1);
@@ -6348,6 +6414,24 @@ impl Mapper for Mmc3_208 {
             return;
         }
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x4800..=0x4FFF).contains(&address)
+            || (0x5000..=0x5FFF).contains(&address)
+            || (0x6800..=0x6FFF).contains(&address)
+        {
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0x6000..=0x7FFF).contains(&address) {
+            return self.inner.prg_write_accepted(address, value);
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn read_io(&mut self, address: u16) -> u8 {
@@ -6969,6 +7053,21 @@ impl Mapper for Mmc3_262 {
         if (0x8000..=0x9FFF).contains(&address) {
             self.refresh_chr();
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address == 0x4100 {
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0x6000..=0x7FFF).contains(&address) {
+            return self.inner.prg_write_accepted(address, value);
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -7663,6 +7762,15 @@ impl Mapper for Vrc183 {
             0x8000..=0xFFFF => self.inner.prg_write(address, value),
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $6000-$7FFF selects the outer 8 KiB PRG window; $8000+ goes to VRC.
+        if address < 0x6000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -9110,6 +9218,25 @@ impl Mapper for Supervisor446 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            if self.locked() && (self.latch6000 || self.is_skrom()) {
+                return self.inner.prg_write_accepted(address, value);
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0x5000..=0x5006).contains(&address) && !self.locked() {
+            self.prg_write(address, value);
+            return true;
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
+    }
+
     fn low_window(&self) -> Option<(u16, u16)> {
         Some((0x5000, 0x5007))
     }
@@ -9239,6 +9366,10 @@ impl Mapper for ResetMc374 {
 
     fn prg_write(&mut self, address: u16, value: u8) {
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        self.inner.prg_write_accepted(address, value)
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -9751,6 +9882,22 @@ impl Mapper for Techline351 {
             0x8000..=0xFFFF => self.inner.prg_write(address, value),
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            // The low window is not backed; these writes are ignored.
+            return false;
+        }
+        if address == 0x4025 || (0x5000..=0x5002).contains(&address) {
+            self.prg_write(address, value);
+            return true;
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -10358,6 +10505,15 @@ impl Mapper for Xmas400 {
             self.inner = value;
             self.sync_chr();
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $7000-$7FFF outer PRG latches and $C000+ inner bank register.
+        if !((0x7000..=0x7FFF).contains(&address) || address >= 0xC000) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -11118,6 +11274,15 @@ impl Mapper for Gnrom493 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $6000-$7FFF outer latch and the $8000+ inner bank register.
+        if address < 0x6000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let page = (usize::from(self.outer) << 3) | usize::from((self.inner >> 4) & 0x07);
         self.chr_8k(page, address)
@@ -11450,6 +11615,20 @@ impl Mapper for DragonFighter292 {
             _ if address < 0x8000 => {}
             _ => self.inner.prg_write(address, value),
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x6FFF).contains(&address) && address & 0x01 == 0 {
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0x6000..=0x7FFF).contains(&address) {
+            return false;
+        }
+        if address >= 0x8000 {
+            return self.inner.prg_write_accepted(address, value);
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -12799,6 +12978,23 @@ impl Mapper for Mapper594 {
             0x8000..=0xFFFF => self.inner.prg_write(address, value),
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $5000-$5FFF feeds the ADPCM FIFO; $6000-$7FFF maps PRG ROM and
+        // ignores writes; $8000+ is the MMC3/own register window.
+        if (0x5000..=0x5FFF).contains(&address) {
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0x6000..=0x7FFF).contains(&address) {
+            return false;
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn read_io(&mut self, address: u16) -> u8 {
@@ -14341,6 +14537,17 @@ impl Mapper for NeSEvent2_555 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x5000..=0x7FFF).contains(&address) {
+            self.prg_write(address, value);
+            return true;
+        }
+        if address >= 0x8000 {
+            return self.inner.prg_write_accepted(address, value);
+        }
+        false
+    }
+
     fn low_window(&self) -> Option<(u16, u16)> {
         Some((0x5000, 0x5FFF))
     }
@@ -15153,6 +15360,14 @@ impl Mapper for Hsk007 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address == 0x5009 || address == 0x500B {
+            self.prg_write(address, value);
+            return true;
+        }
+        self.inner.prg_write_accepted(address, value)
+    }
+
     fn low_window(&self) -> Option<(u16, u16)> {
         Some((0x5000, 0x5FFF))
     }
@@ -15272,6 +15487,20 @@ impl Mapper for Mmc3_334 {
             0x6001 | 0x6002 => {}
             _ => self.inner.prg_write(address, value),
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address == 0x6000 {
+            if !self.inner.ram_enabled {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if address == 0x6001 || address == 0x6002 {
+            return false;
+        }
+        self.inner.prg_write_accepted(address, value)
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -16278,6 +16507,17 @@ impl Mapper for Mmc1_155 {
         self.inner.prg_bank &= !0x10;
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address < 0x8000 {
+            if self.inner.prg_ram.is_empty() {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        self.inner.prg_write_accepted(address, value)
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.inner.chr_read(address)
     }
@@ -16712,6 +16952,14 @@ impl Mapper for Mmc3_12 {
         self.inner.prg_write(address, value);
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address <= 0x5FFF {
+            self.prg_write(address, value);
+            return true;
+        }
+        self.inner.prg_write_accepted(address, value)
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let slot = usize::from(address) / 0x400;
         let bank = self.bank(slot);
@@ -16860,6 +17108,18 @@ impl Mapper for Sl1632 {
             self.mmc3.prg_write(address, value);
         } else {
             self.vrc.prg_write(address, value);
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address == 0xA131 {
+            self.prg_write(address, value);
+            return true;
+        }
+        if self.mmc3_mode() {
+            self.mmc3.prg_write_accepted(address, value)
+        } else {
+            self.vrc.prg_write_accepted(address, value)
         }
     }
 
@@ -17050,6 +17310,15 @@ impl Mapper for Bitcorp38 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Only the $7000-$7FFF banking latches are handled.
+        if !(0x7000..=0x7FFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         self.chr
@@ -17144,6 +17413,18 @@ impl Mapper for Caltron41 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $6000-$67FF selects outer/inner banks; $8000+ is live only when the
+        // inner register is enabled.
+        if (0x6000..=0x67FF).contains(&address)
+            || ((0x8000..=0xFFFF).contains(&address) && self.inner_enable)
+        {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         let bank = (usize::from(self.outer_chr) << 2 | usize::from(self.inner_chr)) % banks;
@@ -17224,6 +17505,28 @@ impl Mapper for Si512 {
         if (0x8000..=0x9FFF).contains(&address) {
             self.refresh_chr();
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address == 0x4100 {
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0x6000..=0x7FFF).contains(&address) {
+            if !self.inner.ram_enabled
+                || self.inner.ram_write_protect
+                || self.inner.prg_ram.is_empty()
+            {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -17357,6 +17660,17 @@ impl Mapper for Tec9719 {
             return;
         }
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            if !self.inner.ram_enabled {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        self.inner.prg_write_accepted(address, value)
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -18874,6 +19188,19 @@ impl Mapper for KaiserMisc {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            // Only board 312 decodes a low-window register.
+            if self.board != 312 {
+                return false;
+            }
+        } else if address < 0x8000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address & 0x1FFF))
@@ -19171,6 +19498,15 @@ impl Mapper for Bmc289 {
         self.update_state();
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $6000/$6001 outer latches and $8000+ inner bank register.
+        if address < 0x6000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address & 0x1FFF))
@@ -19326,6 +19662,26 @@ impl Mapper for Mmc3Outer {
             return;
         }
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address < 0x8000 {
+            let handled = match self.board {
+                134 => address == 0x6001,
+                205 => (0x6000..=0x7FFF).contains(&address),
+                238 => (0x4020..=0x7FFF).contains(&address),
+                47 => (0x6000..=0x7FFF).contains(&address),
+                52 => (0x6000..=0x7FFF).contains(&address) && self.outer & 0x80 == 0,
+                _ => false,
+            };
+            if handled {
+                self.prg_write(address, value);
+                return true;
+            }
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -20651,6 +21007,22 @@ impl Mapper for Yoko264 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $5000-$7FFF extension registers and the implemented $8000+ modes.
+        let handled = (0x5000..=0x7FFF).contains(&address)
+            || (address >= 0x8000
+                && matches!(
+                    address & 0x8C17,
+                    0x8000 | 0x8400 | 0x8800 | 0x8801 | 0x8C00
+                        ..=0x8C02 | 0x8C10 | 0x8C11 | 0x8C16 | 0x8C17
+                ));
+        if !handled {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x800).max(1);
         let slot = usize::from((address >> 11) & 0x03);
@@ -20765,6 +21137,15 @@ impl Mapper for Multicart332 {
                 };
             }
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Only $6000-$6FFF while the board is still unlocked.
+        if self.locked || !(0x6000..=0x6FFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -20981,6 +21362,10 @@ impl Mapper for Mmc3_313 {
 
     fn prg_write(&mut self, address: u16, value: u8) {
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        self.inner.prg_write_accepted(address, value)
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -21773,6 +22158,15 @@ impl Mapper for Sachen145 {
         if (0x4100..=0x7FFF).contains(&address) && address & 0x4100 == 0x4100 {
             self.chr_bank = (value >> 7) & 0x01;
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Decoded low register mirrors carry address bit 14 and bit 8.
+        if !((0x4100..=0x7FFF).contains(&address) && address & 0x4100 == 0x4100) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -22595,6 +22989,18 @@ impl Mapper for Mmc3_123 {
         self.inner.prg_write(address, value);
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address < 0x8000 {
+            if address & 0x0800 == 0 {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.inner.chr_read(address)
     }
@@ -22735,6 +23141,21 @@ impl Mapper for Mmc3_187 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address < 0x8000 {
+            if address != 0x5000 && address != 0x6000 {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if address == 0x8001 && self.ex[1] != 1 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let slot = usize::from(address) / 0x400;
         let mut bank = self.inner.chr_bank(slot);
@@ -22864,6 +23285,10 @@ impl Mapper for Mmc3_245 {
         self.inner.prg_write(address, value);
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        self.inner.prg_write_accepted(address, value)
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.inner.chr_read(address)
     }
@@ -22972,6 +23397,14 @@ impl Mapper for Mmc3_198 {
         self.inner.prg_write(address, value);
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address < 0x5000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.inner.chr_read(address)
     }
@@ -23062,6 +23495,24 @@ impl Mapper for Mmc3_263 {
             other => other,
         };
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            if !self.inner.ram_enabled
+                || self.inner.ram_write_protect
+                || self.inner.prg_ram.is_empty()
+            {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -23163,6 +23614,14 @@ impl Mapper for Mmc3_37 {
             return;
         }
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address < 0x6000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -23321,6 +23780,33 @@ impl Mapper for Ga23c {
             return;
         }
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            let outer_handled = match address & 0xF001 {
+                0x6000 => !self.locked,
+                0x6001 => true,
+                _ => false,
+            };
+            if outer_handled {
+                self.prg_write(address, value);
+                return true;
+            }
+            if !self.inner.ram_enabled
+                || self.inner.ram_write_protect
+                || self.inner.prg_ram.is_empty()
+            {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -23492,6 +23978,21 @@ impl Mapper for Mmc3_199 {
             }
         }
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x5000..=0x5FFF).contains(&address) {
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0x6000..=0x7FFF).contains(&address) {
+            return self.inner.prg_write_accepted(address, value);
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -24071,6 +24572,14 @@ impl Mapper for Mmc3_249 {
             return;
         }
         self.inner.prg_write(address, value);
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address == 0x5000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        self.inner.prg_write_accepted(address, value)
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -25322,6 +25831,9 @@ impl Mapper for Mmc5 {
             if self.exram_mode == 3 {
                 return false;
             }
+        } else if address == 0x5011 && self.audio.pcm_read_mode() {
+            // In PCM read mode $5011 writes are ignored by the audio unit.
+            return false;
         } else if !(0x5000..=0x5BFF).contains(&address) || !Self::register_writable(address) {
             // `$8000-$FFFF` PRG-ROM writes and unimplemented register
             // addresses are ignored by this board.
@@ -28455,6 +28967,15 @@ impl Mapper for J87 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Only the $6000-$7FFF CHR latch is implemented.
+        if !(0x6000..=0x7FFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         let offset = (usize::from(self.chr_bank) % banks) * 0x2000 + usize::from(address & 0x1FFF);
@@ -28555,6 +29076,18 @@ impl Mapper for JyClone {
             }
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        let handled = matches!(
+            address,
+            0x6000..=0x6003 | 0x7000..=0x7001 | 0x7006 | 0x7007 | 0x8000..=0x9FFF
+        );
+        if !handled {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -32355,6 +32888,16 @@ impl Mapper for Mmc3_115 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $4100-$7FFF is the address-decoded outer register block and $8000+
+        // holds the inner MMC3 registers.
+        if !((0x4100..=0x7FFF).contains(&address) || address >= 0x8000) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x400).max(1);
         let slot = usize::from(address) / 0x400;
@@ -32957,6 +33500,15 @@ impl Mapper for Gtrom {
         if (0x5000..=0x5FFF).contains(&address) || (0x7000..=0x7FFF).contains(&address) {
             self.bank = value;
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $5000-$5FFF bank latch and $7000-$7FFF outer latch.
+        if !((0x5000..=0x5FFF).contains(&address) || (0x7000..=0x7FFF).contains(&address)) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -33757,6 +34309,15 @@ impl Mapper for Sunsoft1 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Only the $6000-$7FFF bank latch is implemented.
+        if !(0x6000..=0x7FFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x1000).max(1);
         let bank = if address < 0x1000 {
@@ -34170,6 +34731,15 @@ impl Mapper for Hp898f {
             0x6000 => self.chr_bank = value & 0x0F,
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The board decodes A14-A13 (and A2) into $6004/$6000 registers.
+        if !matches!(address & 0x6004, 0x6000 | 0x6004) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -36623,6 +37193,15 @@ impl Mapper for Jf13 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $5000-$7FFF holds the speech/bank registers.
+        if !(0x5000..=0x7FFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         // CHR bank = bit 6 << 2 | bits 0-1 (8 KiB banks).
@@ -37174,6 +37753,21 @@ impl Mapper for NesEvent105 {
             }
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            if self.wram_disabled() {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -37862,6 +38456,15 @@ impl Mapper for Mmc3_114 {
             0xE001 => self.irq_enabled = true,
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $6000-$7FFF latches and $8000+ inner MMC3/remapped registers.
+        if address < 0x6000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -39657,6 +40260,366 @@ pub(crate) mod tests {
         assert!(cart.cpu_write_accepted(0x6FFB, 3));
         assert_eq!(cart.cpu_read(0x8000), 3);
         assert!(!cart.cpu_write_accepted(0x8000, 4));
+    }
+
+    #[test]
+    fn unbacked_register_window_boards_accept_only_handled_addresses() {
+        let cases: &[(u16, &[u16], &[u16])] = &[
+            (38, &[0x7000, 0x7FFF], &[0x6000, 0x6FFF, 0x8000]),
+            (41, &[0x6000, 0x67FF], &[0x6800, 0x7FFF]),
+            (46, &[0x6000, 0x7FFF], &[0x1000]),
+            (86, &[0x5000, 0x6000, 0x7FFF], &[0x8000]),
+            (87, &[0x6000, 0x7FFF], &[0x5000, 0x8000]),
+            (101, &[0x6000, 0x7FFF], &[0x5000, 0x8000]),
+            (
+                91,
+                &[
+                    0x6000, 0x6003, 0x7000, 0x7001, 0x7006, 0x7007, 0x8000, 0x9FFF,
+                ],
+                &[0x6004, 0x7002, 0x7FFF, 0xA000],
+            ),
+            (
+                111,
+                &[0x5000, 0x5FFF, 0x7000, 0x7FFF],
+                &[0x6000, 0x6FFF, 0x8000],
+            ),
+            (114, &[0x6000, 0x7FFF, 0x8000], &[0x5FFF, 0x4020]),
+            (115, &[0x4100, 0x6000, 0x7FFF, 0x8000], &[0x40FF, 0x1000]),
+            (145, &[0x6100, 0x7FFF], &[0x6000, 0x7000, 0x4000]),
+            (183, &[0x6000, 0x7FFF, 0x8000], &[0x5000, 0x4020]),
+            (184, &[0x6000, 0x7FFF], &[0x5000, 0x8000]),
+            (264, &[0x5000, 0x6000, 0x7FFF, 0x8000], &[0x4FFF]),
+            (289, &[0x6000, 0x7FFF, 0x8000], &[0x5000, 0x4020]),
+            (312, &[0x6000, 0x7FFF, 0x8000], &[0x5000]),
+            (319, &[0x6000, 0x7FFF, 0xE000], &[0x8000, 0x5000]),
+            (332, &[0x6000, 0x6FFF], &[0x5000, 0x7000, 0x7FFF]),
+            (400, &[0x7000, 0x7FFF, 0xC000], &[0x6000, 0x8000]),
+            (493, &[0x6000, 0x7FFF, 0x8000], &[0x5000, 0x4020]),
+        ];
+        for &(mapper, accepted, rejected) in cases {
+            let rom = synth_banked(mapper, 256, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.mapper(), mapper);
+            for &address in accepted {
+                assert!(
+                    cart.cpu_write_accepted(address, 0x5A),
+                    "mapper {mapper} must accept {address:#06x}"
+                );
+            }
+            for &address in rejected {
+                assert!(
+                    !cart.cpu_write_accepted(address, 0x5A),
+                    "mapper {mapper} must reject {address:#06x}"
+                );
+            }
+        }
+
+        // Mapper 38 truly updates its banking latch through the accepted write.
+        let rom = synth_banked(38, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert!(cart.cpu_write_accepted(0x7000, 0x01));
+        // The latch selects 32 KiB PRG bank 1 (8 KiB sub-bank 4).
+        assert_eq!(cart.cpu_read(0x8000), 4);
+
+        // Kaiser boards 305/306 do not decode the low window.
+        for mapper in [305u16, 306] {
+            let rom = synth_banked(mapper, 256, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert!(!cart.cpu_write_accepted(0x6000, 0x5A), "mapper {mapper}");
+            assert!(!cart.cpu_write_accepted(0x7FFF, 0x5A), "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0x8000, 0x5A), "mapper {mapper}");
+        }
+
+        // Caltron 41 ignores $8000+ until an address enables the inner register.
+        let rom = synth_banked(41, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x8000, 0x00));
+        assert!(cart.cpu_write_accepted(0x6004, 0x00));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+
+        // Multicart 332 accepts the low latch until a value locks the board.
+        let rom = synth_banked(332, 256, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x20));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+    }
+
+    #[test]
+    fn ntd_tc112_rejects_unimplemented_register_indices() {
+        let rom = synth_banked(193, 64, 16);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert!(cart.cpu_write_accepted(0x6003, 2));
+        assert_eq!(cart.cpu_read(0x8000), 2);
+        assert!(cart.cpu_write_accepted(0x6FFB, 3));
+        assert_eq!(cart.cpu_read(0x8000), 3);
+        // Implemented mirrors (indices 0..=4) are accepted.
+        for index in 0u16..=4 {
+            assert!(
+                cart.cpu_write_accepted(0x6000 + index, 0x00),
+                "index {index} must be accepted"
+            );
+            assert!(
+                cart.cpu_write_accepted(0x6800 + index, 0x00),
+                "mirrored index {index} must be accepted"
+            );
+        }
+        // Unimplemented indices 5..=7 are rejected.
+        for index in 5u16..=7 {
+            assert!(
+                !cart.cpu_write_accepted(0x6000 + index, 0x00),
+                "index {index} must be rejected"
+            );
+            assert!(
+                !cart.cpu_write_accepted(0x6800 + index, 0x00),
+                "mirrored index {index} must be rejected"
+            );
+        }
+        assert!(!cart.cpu_write_accepted(0x8000, 0x00));
+    }
+
+    #[test]
+    fn mmc5_prg_write_acceptance_rejects_5011_in_pcm_read_mode() {
+        let rom = synth_banked(5, 128, 64);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x5010, 0x00));
+        assert!(cart.cpu_write_accepted(0x5011, 0x7F));
+        assert!(cart.cpu_write_accepted(0x5010, 0x81));
+        assert!(cart.cpu_write_accepted(0x5010, 0x81));
+        assert!(
+            !cart.cpu_write_accepted(0x5011, 0x7F),
+            "PCM read mode ignores $5011 writes"
+        );
+        assert!(cart.cpu_write_accepted(0x5010, 0x80));
+        assert!(cart.cpu_write_accepted(0x5011, 0x40));
+    }
+
+    #[test]
+    fn mmc2_prg_write_acceptance_tracks_ram_gate_and_registers() {
+        for mapper in [9u16, 10] {
+            let rom = synth_banked(mapper, 64, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert!(cart.cpu_write_accepted(0x6000, 0x5A), "mapper {mapper}");
+            assert_eq!(cart.cpu_read(0x6000), 0x5A, "mapper {mapper}");
+            // $A000 bit 4 disables PRG-RAM writes; the register itself stays
+            // accepted.
+            assert!(cart.cpu_write_accepted(0xA000, 0x10), "mapper {mapper}");
+            assert!(
+                !cart.cpu_write_accepted(0x6000, 0x99),
+                "mapper {mapper} gated RAM must reject"
+            );
+            assert_eq!(cart.cpu_read(0x6000), 0x5A, "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0xF000, 0x00), "mapper {mapper}");
+            // Clearing bit 4 re-enables RAM writes.
+            assert!(cart.cpu_write_accepted(0xA000, 0x00), "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0x6000, 0x99), "mapper {mapper}");
+            assert_eq!(cart.cpu_read(0x6000), 0x99, "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0x7FFF, 0x5A), "mapper {mapper}");
+            assert_eq!(cart.cpu_read(0x7FFF), 0x5A, "mapper {mapper}");
+            assert!(!cart.cpu_write_accepted(0x5000, 0x5A), "mapper {mapper}");
+        }
+    }
+
+    #[test]
+    fn mmc3_wrappers_delegate_ram_gate_acceptance_to_inner_mapper() {
+        let cases: &[(u16, u16)] = &[
+            (195, 0x6000),
+            (197, 0x6000),
+            (245, 0x6000),
+            (313, 0x6000),
+            (254, 0x6000),
+            (258, 0x6000),
+            (199, 0x6000),
+            (208, 0x6000),
+            (249, 0x6000),
+            (262, 0x6000),
+            (12, 0x6000),
+            (263, 0x6000),
+            (334, 0x6003),
+            (394, 0x6000),
+        ];
+        for &(mapper, probe) in cases {
+            let rom = synth_banked(mapper, 256, 8);
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.mapper(), mapper);
+            assert!(
+                cart.cpu_write_accepted(probe, 0x11),
+                "mapper {mapper} initial RAM write"
+            );
+            assert!(
+                cart.cpu_write_accepted(0xA001, 0xC0),
+                "mapper {mapper} protect register"
+            );
+            assert!(
+                !cart.cpu_write_accepted(probe, 0x99),
+                "mapper {mapper} protected RAM must reject"
+            );
+            assert!(
+                cart.cpu_write_accepted(0xA001, 0x00),
+                "mapper {mapper} disable register"
+            );
+            assert!(
+                !cart.cpu_write_accepted(probe, 0x99),
+                "mapper {mapper} disabled RAM must reject"
+            );
+            assert!(
+                cart.cpu_write_accepted(0xA001, 0x80),
+                "mapper {mapper} enable register"
+            );
+            assert!(
+                cart.cpu_write_accepted(probe, 0x5A),
+                "mapper {mapper} enabled RAM must accept"
+            );
+        }
+
+        // Si512 re-enables RAM on $A001 but still honours write protection.
+        let rom = synth_banked(512, 256, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x4100, 0x00));
+        assert!(cart.cpu_write_accepted(0x6000, 0x11));
+        assert!(cart.cpu_write_accepted(0xA001, 0xC0));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert!(cart.cpu_write_accepted(0xA001, 0x00));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+
+        // ResetMc374 delegates its $6000-$7FFF gate to the inner MMC1.
+        let rom = synth_banked(374, 128, 0);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x11));
+        cart.cpu_write(0x8000, 0x80);
+        mmc1_serial(&mut cart, 0xA000, 0x10);
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        cart.cpu_write(0x8000, 0x80);
+        mmc1_serial(&mut cart, 0xA000, 0x00);
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+
+        // Tec9719's low window reaches its own registers only while the inner
+        // MMC3 RAM is enabled.
+        let mut cart = Cartridge::from_ines(&synth_banked(126, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x11));
+        assert!(cart.cpu_write_accepted(0xA001, 0x00));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert!(cart.cpu_write_accepted(0xA001, 0x80));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+
+        // Mapper 155 writes its inner MMC1 RAM directly and accepts register
+        // writes at $8000+.
+        let rom = synth_banked(155, 128, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 0x80));
+    }
+
+    #[test]
+    fn alias_wrappers_reject_or_delegate_their_low_window_writes() {
+        // Mmc3_219 drops $6000-$7FFF writes but accepts $8000+ registers.
+        let mut cart = Cartridge::from_ines(&synth_banked(219, 256, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+
+        // Techline351 ignores $6000-$7FFF; its own and inner registers work.
+        let mut cart = Cartridge::from_ines(&synth_banked(351, 256, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x4025, 0x08));
+        assert!(cart.cpu_write_accepted(0x5001, 0x00));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+
+        // DragonFighter292 only latches even $6000-$6FFF addresses.
+        let mut cart = Cartridge::from_ines(&synth_banked(292, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x6001, 0x01));
+        assert!(!cart.cpu_write_accepted(0x7000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+
+        // Mapper594's $6000-$7FFF window is PRG ROM, not writable RAM.
+        let mut cart = Cartridge::from_ines(&synth_banked(594, 256, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x5000, 0x00));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+
+        // NeSEvent2_555 has its own low RAM/registers and delegates $8000+.
+        let mut cart = Cartridge::from_ines(&synth_banked(555, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x5000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x5800, 0x00));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x4FFF, 0x5A));
+
+        // Mmc3_123 only handles low writes with A11 set.
+        let mut cart = Cartridge::from_ines(&synth_banked(123, 256, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x6800, 0x5A));
+        assert!(cart.cpu_write_accepted(0x7800, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+
+        // Mmc3_187 only latches $5000/$6000 below $8000, and $8001 only after
+        // the unlock sequence.
+        let mut cart = Cartridge::from_ines(&synth_banked(187, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x5000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x6001, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x8001, 0x00));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+        assert!(cart.cpu_write_accepted(0x8001, 0x00));
+
+        // Mmc3_198 maps the whole $5000-$7FFF window to its own low RAM.
+        let mut cart = Cartridge::from_ines(&synth_banked(198, 256, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x4FFF, 0x5A));
+        assert!(cart.cpu_write_accepted(0x5000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+
+        // Mmc3_37 latches the whole $6000-$7FFF window and delegates $8000+.
+        let mut cart = Cartridge::from_ines(&synth_banked(37, 256, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x5FFF, 0x5A));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x7FFF, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+
+        // Ga23c accepts its outer register overlay while inner RAM is gated,
+        // and honours the inner gate for $7000-$7FFF.
+        let mut cart = Cartridge::from_ines(&synth_banked(45, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(cart.cpu_write_accepted(0xA001, 0x00));
+        assert!(cart.cpu_write_accepted(0x6001, 0x00));
+        assert!(!cart.cpu_write_accepted(0x7000, 0x01));
+        assert!(cart.cpu_write_accepted(0xA001, 0x80));
+        assert!(cart.cpu_write_accepted(0x7000, 0x01));
+
+        // Mmc3Outer boards use board-specific low-window decodes.
+        let mut cart = Cartridge::from_ines(&synth_banked(134, 256, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x6001, 0x02));
+        let mut cart = Cartridge::from_ines(&synth_banked(205, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x02));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x02));
+        let mut cart = Cartridge::from_ines(&synth_banked(238, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x4020, 0x02));
+        assert!(cart.cpu_write_accepted(0x6000, 0x02));
+        let mut cart = Cartridge::from_ines(&synth_banked(47, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x02));
+        let mut cart = Cartridge::from_ines(&synth_banked(52, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x80));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x02));
+        let mut cart = Cartridge::from_ines(&synth_banked(516, 256, 8)).expect("cart");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x02));
+        assert!(cart.cpu_write_accepted(0x8000, 0x02));
+
+        // Sl1632 mirrors whichever inner mapper is selected.
+        let mut cart = Cartridge::from_ines(&synth_banked(14, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0xA131, 0x02));
+        assert!(cart.cpu_write_accepted(0xA001, 0x00));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+
+        // Supervisor446 accepts its unlocked low RAM and low registers.
+        let mut cart = Cartridge::from_ines(&synth_banked(446, 256, 8)).expect("cart");
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x5000, 0x00));
     }
 
     #[test]
