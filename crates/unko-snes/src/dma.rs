@@ -234,6 +234,8 @@ impl Dma {
     /// Read the next HDMA table entry when the current block has run out
     /// (ares `Channel::hdmaReload`).
     fn hdma_reload(&mut self, bus: &mut impl DmaBus, index: usize, channel: DmaChannel) -> u32 {
+        let later_active =
+            (index + 1..8).any(|j| self.hdma_enable & (1 << j) != 0 && !self.hdma[j].completed);
         let state = &mut self.hdma[index];
         if state.line_counter & 0x7F != 0 {
             return 0;
@@ -248,6 +250,16 @@ impl Dma {
         if channel.control & 0x40 != 0 {
             let low = bus.read_a((u32::from(channel.bank) << 16) | u32::from(state.address));
             state.address = state.address.wrapping_add(1);
+            // ares `Channel::hdmaReload`: after a completed block, if no later
+            // channel is still active (`hdmaFinished()`), the second indirect
+            // pointer byte is not read (saving one 8-clock read and leaving
+            // `indirectAddress` with the first byte in the high position).
+            if state.completed && !later_active {
+                state.indirect_address = u16::from(low) << 8;
+                reads += 1;
+                self.hdma_publish(index);
+                return reads;
+            }
             let high = bus.read_a((u32::from(channel.bank) << 16) | u32::from(state.address));
             state.address = state.address.wrapping_add(1);
             state.indirect_address = u16::from_le_bytes([low, high]);
@@ -310,7 +322,10 @@ impl Dma {
     /// while the block still has lines left); the B-bus write itself is free.
     /// The caller adds the DMA-counter alignment when the debt is paid.
     pub fn hdma_line(&mut self, bus: &mut impl DmaBus) -> u32 {
-        if self.hdma_enable == 0 {
+        if self.hdma_enable == 0
+            || (0..8)
+                .all(|index| self.hdma_enable & (1 << index) == 0 || self.hdma[index].completed)
+        {
             return 0;
         }
         let mut cost = 8u32;
@@ -608,6 +623,76 @@ mod tests {
         fn write_b(&mut self, address: u8, value: u8) {
             self.writes.push((address, value));
         }
+    }
+
+    struct CountBus {
+        ram: Vec<u8>,
+        reads: u32,
+    }
+
+    impl DmaBus for CountBus {
+        fn read_a(&mut self, address: u32) -> u8 {
+            self.reads += 1;
+            self.ram[(address & 0xFFFF) as usize]
+        }
+
+        fn write_a(&mut self, address: u32, value: u8) {
+            self.ram[(address & 0xFFFF) as usize] = value;
+        }
+
+        fn read_b(&mut self, _address: u8) -> u8 {
+            0
+        }
+
+        fn write_b(&mut self, _address: u8, _value: u8) {}
+    }
+
+    #[test]
+    fn hdma_line_is_free_when_all_enabled_channels_completed() {
+        let mut dma = Dma::new();
+        dma.write(0x4300, 0x00);
+        dma.write(0x4301, 0x00);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x10);
+        dma.set_hdma_enable(0x01);
+        let mut bus = CountBus {
+            ram: vec![0; 0x10000],
+            reads: 0,
+        };
+        bus.ram[0x1000] = 0x00; // zero-length block completes during setup
+        dma.hdma_setup(&mut bus);
+        assert_eq!(dma.hdma_line(&mut bus), 0);
+    }
+
+    #[test]
+    fn hdma_reload_skips_second_indirect_pointer_byte_after_completion() {
+        let mut dma = Dma::new();
+        dma.write(0x4300, 0x40); // indirect, one byte per line
+        dma.write(0x4301, 0x00);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x10);
+        dma.set_hdma_enable(0x01);
+        let mut bus = CountBus {
+            ram: vec![0; 0x10000],
+            reads: 0,
+        };
+        bus.ram[0x1000] = 0x01; // one-line block
+        bus.ram[0x1001] = 0x00;
+        bus.ram[0x1002] = 0x20; // indirect pointer $2000
+        bus.ram[0x1003] = 0x00; // next block count 0 -> completed
+        bus.ram[0x1004] = 0x34; // first byte of next pointer (second skipped)
+        bus.ram[0x1005] = 0x56;
+        dma.hdma_setup(&mut bus);
+        let reads_after_setup = bus.reads;
+        let cost = dma.hdma_line(&mut bus);
+        // One transfer read, one unconditional reload-count read, and only one
+        // indirect pointer byte because the channel completed and no later
+        // channel is active (ares hdmaFinished).
+        assert_eq!(bus.reads - reads_after_setup, 3);
+        assert_eq!(cost, 32);
+        assert_eq!(dma.hdma[0].indirect_address, 0x3400);
     }
 
     #[test]

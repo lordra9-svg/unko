@@ -185,7 +185,17 @@ impl Ppu {
         Self {
             vram: vec![0; 0x8000].into_boxed_slice(),
             cgram: [0; 256],
-            oam: [0; 0x220],
+            oam: {
+                // ares `OAM::Object` powers on with the biased Y byte at 0, so
+                // `OAM::read` returns `y - 1` = 0xFF until the game writes it.
+                let mut oam = [0u8; 0x220];
+                let mut n = 1;
+                while n < 0x200 {
+                    oam[n] = 0xFF;
+                    n += 4;
+                }
+                oam
+            },
             framebuffer: vec![0; MAX_FRAME_SIZE].into_boxed_slice(),
             index_buffer: Vec::new().into_boxed_slice(),
             record_indices: false,
@@ -1124,26 +1134,38 @@ impl Ppu {
         }
     }
 
-    /// The H value `$213C` reports (ares `PPUcounter::hdot`). A line is 1364
-    /// clocks, 1360 on the NTSC short line. Dots 323 and 327 are two clocks
-    /// longer, and removing those stretches keeps the reported value at
-    /// 0..339 on a 341-dot line: fullsnes' latch histogram records dot 340
-    /// never appearing (AccuracySNES B2.01).
-    fn latched_hcounter(&self) -> u16 {
-        let clocks = u32::from(self.dot) * 4;
+    /// The H value `$213C` reports (ares `PPUcounter::hdot`) from the actual
+    /// 2-clock line counter. A line is 1364 clocks, 1360 on the NTSC short
+    /// line. Dots 323 and 327 are two clocks longer, and removing those
+    /// stretches keeps the reported value at 0..339 on a 341-dot line:
+    /// fullsnes' latch histogram records dot 340 never appearing
+    /// (AccuracySNES B2.01).
+    fn latched_hcounter_from(&self, hcounter: u32) -> u16 {
         let adjusted = if self.line_dots == 340 {
-            clocks
+            hcounter
         } else {
-            clocks - u32::from(clocks > 1292) * 2 - u32::from(clocks > 1310) * 2
+            hcounter - u32::from(hcounter > 1292) * 2 - u32::from(hcounter > 1310) * 2
         };
         (adjusted >> 2) as u16
     }
 
-    /// Latch the H/V counters for `$213C`/`$213D` (ares `latchCounters`).
-    pub fn latch_counters(&mut self) {
-        self.latched_h = self.latched_hcounter();
-        self.latched_v = self.line;
+    /// Latch the H/V counters for `$213C`/`$213D` at the scheduler's actual
+    /// 2-clock line position (ares `latchCounters`: `io.hcounter = cpu.hdot()`,
+    /// `io.vcounter = cpu.vcounter()`). `dot` can be offset from the line
+    /// clock by two clocks because the PPU dot tick carries a phase across
+    /// bus accesses, so this must not derive H from `dot * 4`.
+    pub fn latch_counters_at(&mut self, hcounter: u32, line: u16) {
+        self.latched_h = self.latched_hcounter_from(hcounter);
+        self.latched_v = line;
         self.counters_latched = true;
+    }
+
+    /// Latch the H/V counters from the PPU's own dot/line position (used by
+    /// unit tests and reset paths); system callers use [`Self::latch_counters_at`].
+    pub fn latch_counters(&mut self) {
+        let hcounter = u32::from(self.dot) * 4;
+        let line = self.line;
+        self.latch_counters_at(hcounter, line);
     }
 
     fn vram_increment(&self) -> u16 {
@@ -1371,8 +1393,8 @@ impl Ppu {
         } else {
             sprite_size(base_size, size, true)
         } >> u16::from(obj_interlace);
-        // Range evaluation keys on OBJ.YLOC itself, not the drawn first line.
-        let first = usize::from(self.oam[base + 1]);
+        // ares keys on the stored (biased) OBJ.Y, i.e. the first drawn line.
+        let first = usize::from(self.oam[base + 1]) + 1;
         let row = self.line.wrapping_sub(first as u16) & 0xFF;
         if row < height {
             self.obj_scan_count = self.obj_scan_count.wrapping_add(1);
@@ -1404,8 +1426,8 @@ impl Ppu {
             let high_bit = (usize::from(sprite) & 3) * 2;
             let size = (high >> (high_bit + 1)) & 1;
             let height = sprite_height(size) >> u16::from(obj_interlace);
-            // The fetch phase keys on OBJ.YLOC itself.
-            let first = usize::from(self.oam[base + 1]);
+            // The fetch phase keys on the stored (biased) OBJ.Y.
+            let first = usize::from(self.oam[base + 1]) + 1;
             let row = self.line.wrapping_sub(first as u16) & 0xFF;
             if row >= height {
                 continue;
@@ -3024,9 +3046,14 @@ mod tests {
         ppu.write(0x212C, 0x10); // objects on the main screen
         ppu.write(0x2102, 0x00);
         ppu.write(0x2103, 0x00);
-        // Sprite 0: x=0, y=0, tile 0, no flips.
+        // Sprite 0: x=0, y=0, tile 0, no flips. Park the other 127 sprites
+        // off-screen because ares powers them on with biased Y = 0 (logical
+        // Y = 0xFF, visible on line 0).
         for _ in 0..4 {
             ppu.write(0x2104, 0x00);
+        }
+        for n in 1..128 {
+            ppu.oam[n * 4 + 1] = 0xEF;
         }
         // High table: size bit set -> 16x16.
         ppu.write(0x2103, 0x01);
@@ -3297,7 +3324,8 @@ mod tests {
         // bytes address the same high-table byte, and the low table is
         // untouched.
         assert_eq!(ppu.oam[0x200], 0x44);
-        assert_eq!(ppu.oam[..8], [0, 0, 0, 0, 0, 0, 0, 0]);
+        // Power-on Y bytes read as 0xFF (ares biased OAM storage y=0 -> y-1).
+        assert_eq!(ppu.oam[..8], [0, 0xFF, 0, 0, 0, 0xFF, 0, 0]);
         assert_eq!(ppu.read(0x2138, 0), 0x00);
         // Force blank addresses OAM normally again.
         ppu.write(0x2100, 0x80);
@@ -3417,21 +3445,18 @@ mod tests {
             }
             ppu.write(0x2104, value);
         }
-        // Range evaluation keys on OAM Y itself, so these sprites (Y = 99) are
-        // in range on line 99; the per-sprite scan needs the display on and
-        // advances two dots per sprite (AccuracySNES C7.05). Drawing is on
-        // line Y + 1, so the fetch-phase tile budget is checked by rendering
-        // line 100.
+        // ares stores Y biased (`data + 1`), so these sprites (Y = 99) are in
+        // range on line 100 where they draw; the per-sprite scan needs the
+        // display on and advances two dots per sprite (AccuracySNES C7.05).
         ppu.write(0x2100, 0x0F); // display on
-        ppu.line = 99;
+        ppu.line = 100;
         ppu.dot = 0;
         for _ in 0..70 {
             ppu.tick();
         }
         // The fetch phase runs as the line closes, so Time Over is set at the
-        // end of the line the sprites are evaluated on, one line before they
-        // paint (AccuracySNES C7.06).
-        while ppu.line == 99 {
+        // end of the line the sprites are evaluated on (AccuracySNES C7.06).
+        while ppu.line == 100 {
             ppu.tick();
         }
         ppu.render_line(100, 0);
@@ -3439,6 +3464,43 @@ mod tests {
         assert_ne!(stat & 0x40, 0, "rangeOver should be latched");
         // 32 stored 16x16 sprites are 64 tiles, well over the 34-tile limit.
         assert_ne!(stat & 0x80, 0, "timeOver should be latched");
+    }
+
+    #[test]
+    fn oam_power_on_y_reads_as_0xff_and_round_trips() {
+        let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x80); // force blank for OAM access
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        // ares OAM::read returns objects[n].y - 1; power-on y is 0, so byte 1
+        // of sprite 0 reads 0xFF until written.
+        assert_eq!(ppu.read(0x2138, 0), 0x00);
+        assert_eq!(ppu.read(0x2138, 0), 0xFF);
+        // Writing Y stores it so the read returns the written value.
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        ppu.write(0x2104, 0x12);
+        ppu.write(0x2104, 0x34);
+        assert_eq!(ppu.oam[1], 0x34);
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        assert_eq!(ppu.read(0x2138, 0), 0x12);
+        assert_eq!(ppu.read(0x2138, 0), 0x34);
+    }
+
+    #[test]
+    fn ophct_uses_the_actual_2_clock_line_counter() {
+        let mut ppu = Ppu::new();
+        ppu.line = 260;
+        // The scheduler can put the line clock two clocks ahead of dot * 4.
+        // At hcounter 1298 ares hdot() reports 324, while dot * 4 = 1296
+        // would report 323.
+        ppu.dot = 324;
+        ppu.latch_counters_at(1298, 260);
+        assert_eq!(ppu.latched_h, 324);
+        assert_eq!(ppu.latched_v, 260);
+        assert_eq!(ppu.read(0x213C, 0), 0x44);
+        assert_eq!(ppu.read(0x213C, 0) & 0x01, 0x01);
     }
 
     #[test]

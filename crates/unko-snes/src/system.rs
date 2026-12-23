@@ -1319,6 +1319,8 @@ impl Snes {
                 snes_refresh: self.refresh_active,
                 apu: &mut self.apu,
                 ppu: &mut self.ppu,
+                ppu_hcounter: &self.ppu_hcounter,
+                ppu_hcounter_line: &self.ppu_hcounter_line,
                 dma: &mut self.dma,
                 io: &mut self.io,
                 nmi_enable: &mut self.nmi_enable,
@@ -2520,6 +2522,8 @@ impl Snes {
                         snes_refresh: self.refresh_active,
                         apu: &mut self.apu,
                         ppu: &mut self.ppu,
+                        ppu_hcounter: &self.ppu_hcounter,
+                        ppu_hcounter_line: &self.ppu_hcounter_line,
                         dma: &mut self.dma,
                         io: &mut self.io,
                         nmi_enable: &mut self.nmi_enable,
@@ -3087,7 +3091,8 @@ impl Snes {
             .io
             .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter);
         if scope_hit {
-            self.ppu.latch_counters();
+            self.ppu
+                .latch_counters_at(self.ppu_hcounter, self.ppu_hcounter_line);
         }
         // ares `nmiPoll` also clears the visible `$4210` latch at the first
         // poll after vblank ends; that happens in the per-tick poll branch.
@@ -3203,6 +3208,8 @@ impl Snes {
             snes_refresh: self.refresh_active,
             apu: &mut self.apu,
             ppu: &mut self.ppu,
+            ppu_hcounter: &self.ppu_hcounter,
+            ppu_hcounter_line: &self.ppu_hcounter_line,
             dma: &mut self.dma,
             io: &mut self.io,
             nmi_enable: &mut self.nmi_enable,
@@ -3666,6 +3673,8 @@ struct SnesBus<'a> {
     sufami_turbo: &'a mut Option<SufamiTurbo>,
     snes_mar: &'a mut u32,
     clock: u64,
+    ppu_hcounter: &'a u32,
+    ppu_hcounter_line: &'a u16,
     snes_refresh: bool,
     dma: &'a mut Dma,
     io: &'a mut CpuIo,
@@ -4057,7 +4066,8 @@ impl CpuBus for SnesBus<'_> {
                 }
                 if (0x2100..=0x213F).contains(&offset) {
                     if offset == 0x2137 && self.io.pio() & 0x80 != 0 {
-                        self.ppu.latch_counters();
+                        self.ppu
+                            .latch_counters_at(*self.ppu_hcounter, *self.ppu_hcounter_line);
                     }
                     return self.ppu.read(offset as u16, mdr);
                 }
@@ -4429,7 +4439,8 @@ impl CpuBus for SnesBus<'_> {
                     // ppu.latchCounters()`), which is how games sample the beam
                     // position: Star Fox polls $213D after toggling this bit.
                     if self.io.pio() & 0x80 != 0 && value & 0x80 == 0 {
-                        self.ppu.latch_counters();
+                        self.ppu
+                            .latch_counters_at(*self.ppu_hcounter, *self.ppu_hcounter_line);
                     }
                     self.io.write(0x4201, value);
                 } else if (0x4202..=0x4206).contains(&offset) || (0x4207..=0x420A).contains(&offset)
@@ -4889,6 +4900,8 @@ mod tests {
             snes_refresh: system.refresh_active,
             apu: &mut system.apu,
             ppu: &mut system.ppu,
+            ppu_hcounter: &system.ppu_hcounter,
+            ppu_hcounter_line: &system.ppu_hcounter_line,
             dma: &mut system.dma,
             io: &mut system.io,
             nmi_enable: &mut system.nmi_enable,
@@ -5155,6 +5168,8 @@ mod tests {
             snes_refresh: system.refresh_active,
             apu: &mut system.apu,
             ppu: &mut system.ppu,
+            ppu_hcounter: &system.ppu_hcounter,
+            ppu_hcounter_line: &system.ppu_hcounter_line,
             dma: &mut system.dma,
             io: &mut system.io,
             nmi_enable: &mut system.nmi_enable,
@@ -5201,6 +5216,8 @@ mod tests {
             snes_refresh: system.refresh_active,
             apu: &mut system.apu,
             ppu: &mut system.ppu,
+            ppu_hcounter: &system.ppu_hcounter,
+            ppu_hcounter_line: &system.ppu_hcounter_line,
             dma: &mut system.dma,
             io: &mut system.io,
             nmi_enable: &mut system.nmi_enable,
@@ -5745,6 +5762,8 @@ mod tests {
                 st018: &mut system.st018,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 gsu: &mut system.gsu,
                 dsp1: &mut system.dsp1,
                 cx4: &mut system.cx4,
@@ -5954,6 +5973,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6046,6 +6067,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6089,6 +6112,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6132,6 +6157,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6195,6 +6222,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6264,6 +6293,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6346,6 +6377,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6392,6 +6425,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6709,6 +6744,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6753,6 +6790,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
