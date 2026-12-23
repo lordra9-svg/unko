@@ -397,7 +397,12 @@ and the non-folded caller basename hash when it is missing. Reconciliation
 acts on a marker only when the live state's canonical basename matches the
 recorded identity, and when the state is absent it retires the marker only
 when the caller's raw basename matches, so a differently-cased missing alias
-sharing the folded marker path cannot retire another slot's marker. The
+sharing the folded marker path cannot retire another slot's marker. When a
+publish rename changes the stored canonical basename casing on a
+case-insensitive filesystem, the marker is retargeted to its post-publish path
+with the state identity recomputed from the published state while preserving
+the recorded magic, published-state fingerprint and sidecar fingerprints; an
+unreadable or malformed marker keeps the previous move/error behavior. The
 bounded marker and
 temp names (and the writer-lock name) derive from the canonicalized state
 file name when the state exists
@@ -446,26 +451,35 @@ then the marker removed and the directory synced again. On platforms without
 directory fsync (Windows), the sidecars and marker are kept and the result
 reports that sidecar cleanup is deferred. A sidecar removal
 failure or a sidecar-cleanup directory sync failure keeps the marker for the
-next-start reconciliation. If removing the marker itself fails, the published
-checkpoint stays saved, the already-synced sidecar removals remain, the
-diagnostic is recorded and the marker stays for a later retry. If the final
-directory sync after removing the marker fails, the checkpoint stays saved and
-the prior sidecar removals were already synced; the diagnostic is recorded and
-the marker is already gone (unlike the marker-sync failure during
-reconciliation, which leaves a retirement tombstone to retry). A
+next-start reconciliation. If marker retirement fails, the published checkpoint stays saved, the
+already-synced sidecar removals remain, the diagnostic is recorded and the
+cleanup record stays for a later retry: a failure before the marker is
+unlinked leaves the marker (and removes any staged tombstone), while a failure
+after it leaves (or restores) a trusted `.retiring` tombstone that blocks
+fresh sidecar writes until reconciliation clears it. If the final directory
+sync after removing the tombstone fails, the checkpoint stays saved and the
+prior sidecar removals were already synced; the diagnostic is recorded and the
+tombstone is restored or kept so the next reconciliation retries its removal.
+A
 failed publish (occupied or I/O error) removes the marker and leaves the legacy
 state and all sidecars untouched, with the temp removed or its location
 preserved as before. If the process stops after publish before sidecar cleanup,
 the marker remains and the next `Player::start_with` reconciles it under the
-per-slot writer lock: when the readable live state header begins with the
-recorded magic, it removes only those legacy sidecars whose current content
-still matches their marker-recorded fingerprint and length, syncs the slot
-directory, then retires the marker through a sibling `.retiring` tombstone
-(no-overwrite install, unlink marker, sync directory, remove tombstone, sync
-directory again); a sidecar that differs (a successor saved new metadata or a
-thumbnail) or that was absent at marker creation is left untouched. When the
-readable header differs or the state is confirmed absent, it discards only the
-marker (through the same tombstone retirement) and keeps the legacy state and
+per-slot writer lock: when the live state's canonical basename matches the
+recorded identity, the readable state header begins with the recorded magic,
+and the full state length and FNV-1a fingerprint match the marker-recorded
+published-state generation, it removes only those legacy sidecars whose
+current content still matches their marker-recorded fingerprint and length,
+syncs the slot directory, then retires the marker through a sibling
+`.retiring` tombstone (no-overwrite install, unlink marker, sync directory,
+remove tombstone, sync directory again); a sidecar that differs (a successor
+saved new metadata or a thumbnail) or that was absent at marker creation is
+left untouched. A matching magic with a different state generation means a
+successor saved over the published checkpoint, so its sidecars are left
+untouched and only the trusted marker is retired. When the readable header
+differs (the pre-publish legacy state is still live) or the state is confirmed
+absent with a matching raw basename identity, it discards only the marker
+(through the same tombstone retirement) and keeps the legacy state and
 sidecars. When reconciliation finds a trusted `.retiring` tombstone it syncs
 the directory to make the prior retirement durable, removes the tombstone and
 syncs again; if either sync fails the tombstone is kept (or restored) and
@@ -488,10 +502,13 @@ history. If a directory sync during tombstone retirement fails, reconciliation
 leaves or restores the tombstone and returns an error, so a later
 reconciliation retries retirement and the next save/rename is refused rather
 than allowing fresh sidecars to be written under a restored marker. While a
-trusted well-formed marker matches the live state's magic or the state header
-cannot be read, `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy
-sidecar only while the current file still matches the marker-recorded legacy
-fingerprint and length; a successor-authored sidecar that differs is shown.
+trusted well-formed marker matches the live state's canonical basename
+identity, magic, and full published-state length and FNV-1a fingerprint (or
+while the state header or body cannot be read under that identity),
+`SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy sidecar only
+while the current file still matches the marker-recorded legacy fingerprint and
+length; a successor-authored sidecar that differs, or a changed state
+generation or identity, is shown instead.
 `Player` save, named save, rename and shutdown
 reconcile a pending marker under the held writer lock before writing any state
 or sidecar; a reconciliation failure refuses the operation with the diagnostic

@@ -20,8 +20,8 @@ use crate::library::GameEntry;
 use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
-    default_slot_name, now_unix, path_name_hash, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore,
-    SLOT_COUNT,
+    default_slot_name, now_unix, path_name_hash, read_regular_file,
+    retarget_cleanup_marker_payload, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore, SLOT_COUNT,
 };
 use unko_netplay::{
     DesyncInfo, DesyncMonitor, GgrsNetplay, HolePunchTransport, InputFrame, PredictionMode,
@@ -1479,14 +1479,102 @@ fn publish_exit_checkpoint(
     fs::rename(temp, state_path).map_err(PublishExitError::Io)
 }
 
+/// Installs a retargeted cleanup marker payload at `new_path` without
+/// overwriting an existing entry, staging it in an exclusive owner-only temp
+/// file and installing it with a hard link (rename fallback when linking is
+/// unavailable).
+fn install_retargeted_cleanup_marker(new_path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    let parent = new_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = new_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cleanup-marker".to_string());
+    let mut staged: Option<(PathBuf, fs::File)> = None;
+    for attempt in 0..64u32 {
+        let candidate = parent.join(format!(".{file_name}.retarget.{attempt}.tmp"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                staged = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some((temp_path, mut file)) = staged else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "could not stage cleanup marker retarget temp for {}",
+                new_path.display()
+            ),
+        ));
+    };
+    let written = file.write_all(payload).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    match fs::hard_link(&temp_path, new_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&temp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&temp_path);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "cleanup marker destination already exists: {}",
+                    new_path.display()
+                ),
+            ))
+        }
+        Err(_) => {
+            if fs::symlink_metadata(new_path).is_ok() {
+                let _ = fs::remove_file(&temp_path);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "cleanup marker destination already exists: {}",
+                        new_path.display()
+                    ),
+                ));
+            }
+            let renamed = fs::rename(&temp_path, new_path);
+            if renamed.is_err() {
+                let _ = fs::remove_file(&temp_path);
+            }
+            renamed
+        }
+    }
+}
+
 /// Atomically moves a cleanup marker to its post-publish canonical path
 /// without overwriting an entry already at the destination.
 ///
+/// A complete marker payload is re-encoded with the state identity hash
+/// recomputed from `state_path` so the marker still matches the post-publish
+/// stored basename (a publish rename can change casing on a case-insensitive
+/// filesystem); magic, published-state and sidecar fingerprints are preserved.
+/// An unreadable or malformed payload keeps the previous byte-for-byte move.
 /// Returns `Ok(true)` when the marker was moved, `Ok(false)` when the paths
 /// are already equal or the old marker is absent, and an error when the move
 /// cannot be completed safely. Callers sync the parent directory after a
 /// successful move where supported.
-fn retarget_cleanup_marker(old_path: &Path, new_path: &Path) -> std::io::Result<bool> {
+fn retarget_cleanup_marker(
+    old_path: &Path,
+    new_path: &Path,
+    state_path: &Path,
+) -> std::io::Result<bool> {
     if old_path == new_path {
         return Ok(false);
     }
@@ -1503,6 +1591,20 @@ fn retarget_cleanup_marker(old_path: &Path, new_path: &Path) -> std::io::Result<
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err),
+    }
+    let encoded = read_regular_file(old_path)
+        .ok()
+        .flatten()
+        .and_then(|bytes| retarget_cleanup_marker_payload(&bytes, state_path));
+    if let Some(payload) = encoded {
+        install_retargeted_cleanup_marker(new_path, &payload)?;
+        if let Err(err) = fs::remove_file(old_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                let _ = fs::remove_file(new_path);
+                return Err(err);
+            }
+        }
+        return Ok(true);
     }
     match fs::hard_link(old_path, new_path) {
         Ok(()) => {
@@ -3916,7 +4018,11 @@ impl Player {
                 let post_publish_marker_path = store.cleanup_marker_path(self.slot);
                 let mut marker_diagnostic: Option<String> = None;
                 if post_publish_marker_path != marker_path {
-                    match retarget_cleanup_marker(&marker_path, &post_publish_marker_path) {
+                    match retarget_cleanup_marker(
+                        &marker_path,
+                        &post_publish_marker_path,
+                        &state_path,
+                    ) {
                         Ok(true) => {
                             marker_path = post_publish_marker_path;
                             if let Err(err) = sync_parent_dir(&state_path) {
@@ -4085,8 +4191,11 @@ impl Player {
                 return;
             }
         };
-        match store.delete(slot) {
-            Ok(()) => self.message = format!("Deleted state slot {slot}"),
+        match store.delete_with_diagnostic(slot) {
+            Ok(None) => self.message = format!("Deleted state slot {slot}"),
+            Ok(Some(diagnostic)) => {
+                self.message = format!("Deleted state slot {slot}; {diagnostic}")
+            }
             Err(err) => self.message = format!("slot delete: {err}"),
         }
     }
@@ -6181,23 +6290,96 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let old_path = dir.join(".unko-slot-old.cleanup");
         let new_path = dir.join(".unko-slot-new.cleanup");
+        let state_path = dir.join("game.core.slot0.state");
         fs::write(&old_path, b"marker bytes").expect("old marker");
 
         // Same path and an absent source are no-ops.
-        assert!(!retarget_cleanup_marker(&old_path, &old_path).expect("same path"));
-        assert!(!retarget_cleanup_marker(&new_path, &old_path).expect("missing old"));
-        // Moving to a differently-spelled canonical path keeps the bytes.
-        assert!(retarget_cleanup_marker(&old_path, &new_path).expect("retarget"));
+        assert!(!retarget_cleanup_marker(&old_path, &old_path, &state_path).expect("same path"));
+        assert!(!retarget_cleanup_marker(&new_path, &old_path, &state_path).expect("missing old"));
+        // A malformed marker keeps the previous byte-for-byte move.
+        assert!(retarget_cleanup_marker(&old_path, &new_path, &state_path).expect("retarget"));
         assert!(!old_path.exists());
         assert_eq!(fs::read(&new_path).expect("new marker"), b"marker bytes");
         // A destination already occupied is refused without overwriting or
         // removing the source.
         fs::write(&old_path, b"next marker").expect("old marker 2");
-        let err = retarget_cleanup_marker(&old_path, &new_path)
+        let err = retarget_cleanup_marker(&old_path, &new_path, &state_path)
             .expect_err("existing destination must not be overwritten");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&new_path).expect("dest"), b"marker bytes");
         assert_eq!(fs::read(&old_path).expect("source"), b"next marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retarget_cleanup_marker_recomputes_state_identity_for_published_state() {
+        use crate::slots::path_name_hash;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-retarget-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let old_path = dir.join(".unko-slot-old.cleanup");
+        let new_path = dir.join(".unko-slot-new.cleanup");
+        let state_path = dir.join("game.core.slot0.state");
+        fs::write(&state_path, b"UNKOST25 published").expect("state");
+
+        // Craft a complete marker payload recording the pre-publish identity
+        // with one thumb and one meta fingerprint present.
+        let old_identity: u64 = 0x1122_3344_5566_7788;
+        let published_len: u64 = 18;
+        let published_hash: u64 = 0x0102_0304_0506_0708;
+        let thumb_len: u64 = 4;
+        let thumb_hash: u64 = 0x1111_2222_3333_4444;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"UNKOST25");
+        payload.push(0x03); // thumb + meta present
+        payload.extend_from_slice(&old_identity.to_le_bytes());
+        payload.extend_from_slice(&published_len.to_le_bytes());
+        payload.extend_from_slice(&published_hash.to_le_bytes());
+        payload.extend_from_slice(&thumb_len.to_le_bytes());
+        payload.extend_from_slice(&thumb_hash.to_le_bytes());
+        payload.extend_from_slice(&0u64.to_le_bytes());
+        payload.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(payload.len(), 65);
+        fs::write(&old_path, &payload).expect("old marker");
+
+        assert!(retarget_cleanup_marker(&old_path, &new_path, &state_path).expect("retarget"));
+        assert!(!old_path.exists());
+        let moved = fs::read(&new_path).expect("new marker");
+        assert_eq!(moved.len(), 65);
+        assert_eq!(&moved[..8], b"UNKOST25");
+        assert_eq!(moved[8], 0x03, "sidecar presence flags preserved");
+        let identity = u64::from_le_bytes(moved[9..17].try_into().expect("identity bytes"));
+        assert_eq!(
+            identity,
+            path_name_hash(&state_path),
+            "identity recomputed from the post-publish state path"
+        );
+        assert_ne!(identity, old_identity);
+        assert_eq!(
+            u64::from_le_bytes(moved[17..25].try_into().expect("published len")),
+            published_len
+        );
+        assert_eq!(
+            u64::from_le_bytes(moved[25..33].try_into().expect("published hash")),
+            published_hash
+        );
+        assert_eq!(
+            u64::from_le_bytes(moved[33..41].try_into().expect("thumb len")),
+            thumb_len
+        );
+        assert_eq!(
+            u64::from_le_bytes(moved[41..49].try_into().expect("thumb hash")),
+            thumb_hash
+        );
+        // Existing destination is still refused without touching source.
+        fs::write(&old_path, &payload).expect("old marker 2");
+        let err = retarget_cleanup_marker(&old_path, &new_path, &state_path)
+            .expect_err("existing payload destination must not be overwritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&new_path).expect("dest"), moved);
+        assert_eq!(fs::read(&old_path).expect("source"), payload);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

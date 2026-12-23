@@ -535,6 +535,28 @@ fn parse_cleanup_marker(bytes: &[u8]) -> Option<CleanupMarker> {
     })
 }
 
+/// Re-encodes a cleanup marker payload after a publish rename moved the state
+/// to a new stored basename casing.
+///
+/// Preserves the recorded magic, published-state fingerprint and sidecar
+/// fingerprints while recomputing the raw/canonical state identity hash from
+/// `state_path`. Returns `None` when the payload is not a complete marker, so
+/// callers can preserve their existing behavior for malformed markers.
+pub(crate) fn retarget_cleanup_marker_payload(
+    payload: &[u8],
+    state_path: &Path,
+) -> Option<Vec<u8>> {
+    let parsed = parse_cleanup_marker(payload)?;
+    let state_identity = marker_state_identity_hash(state_path);
+    Some(encode_cleanup_marker(
+        &parsed.magic,
+        state_identity,
+        parsed.published_state,
+        parsed.thumb,
+        parsed.meta,
+    ))
+}
+
 /// Bounded retirement tombstone path beside an explicit cleanup marker path.
 ///
 /// Derived from the marker path itself so retiring a marker resolved before a
@@ -1389,7 +1411,10 @@ impl SlotStore {
         F: Fn(&Path) -> io::Result<()>,
     {
         sync(tombstone)?;
-        let bytes = fs::read(tombstone).unwrap_or_default();
+        let bytes = read_regular_file(tombstone)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let removed = match fs::remove_file(tombstone) {
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::NotFound => false,
@@ -1461,7 +1486,10 @@ impl SlotStore {
                 }
             }
             sync(marker)?;
-            let bytes = fs::read(&tombstone).unwrap_or_default();
+            let bytes = read_regular_file(&tombstone)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             let removed = match fs::remove_file(&tombstone) {
                 Ok(()) => true,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => false,
@@ -1666,16 +1694,33 @@ impl SlotStore {
     /// cleanup. A slot with no owned cleanup record does not sync the parent
     /// directory.
     ///
+    /// Once the state and both sidecars are unlinked the deletion itself
+    /// succeeded; a later directory-sync or cleanup-retirement failure leaves
+    /// the trusted marker/tombstone for reconciliation or a retry and returns
+    /// `Ok` (the diagnostic is available through
+    /// `delete_with_diagnostic`). A state or sidecar unlink failure still
+    /// returns that error with the cleanup record intact.
+    ///
     /// # Errors
     ///
-    /// Returns any filesystem error other than "not found".
+    /// Returns any filesystem error other than "not found" from the state or
+    /// sidecar unlinks, or from resolving owned cleanup entries.
     pub fn delete(&self, slot: u8) -> io::Result<()> {
+        self.delete_with_sync(slot, sync_parent_dir).map(|_| ())
+    }
+
+    /// Deletes a slot and returns a diagnostic when the live data was removed
+    /// but its cleanup record could not yet be retired durably.
+    pub(crate) fn delete_with_diagnostic(&self, slot: u8) -> io::Result<Option<String>> {
         self.delete_with_sync(slot, sync_parent_dir)
     }
 
     /// Delete implementation with an injectable directory sync so tests can
     /// exercise durability failures without changing on-disk ownership.
-    fn delete_with_sync<F>(&self, slot: u8, sync: F) -> io::Result<()>
+    ///
+    /// Returns a pending-cleanup diagnostic when the state and sidecars were
+    /// removed but cleanup-record retirement did not finish.
+    fn delete_with_sync<F>(&self, slot: u8, sync: F) -> io::Result<Option<String>>
     where
         F: Fn(&Path) -> io::Result<()>,
     {
@@ -1728,19 +1773,46 @@ impl SlotStore {
         }
 
         let has_cleanup_record = !owned_markers.is_empty() || !owned_tombstones.is_empty();
+        let mut pending_cleanup: Option<String> = None;
         if has_cleanup_record {
             // Make the state and sidecar removals durable before retiring the
             // cleanup record, so power loss cannot restore a state or legacy
-            // sidecar after its marker is gone.
-            sync(&state)?;
-            for marker in &owned_markers {
-                self.retire_cleanup_marker(slot, marker, &sync)?;
-            }
-            for tombstone in &owned_tombstones {
-                self.clear_retirement_tombstone(slot, tombstone, &sync)?;
+            // sidecar after its marker is gone. If this sync fails we must not
+            // retire the marker: keep the cleanup record for reconciliation or
+            // a retry and report the pending retirement rather than treating
+            // the already-completed data deletion as failed.
+            match sync(&state) {
+                Ok(()) => {
+                    for marker in &owned_markers {
+                        if let Err(err) = self.retire_cleanup_marker(slot, marker, &sync) {
+                            if pending_cleanup.is_none() {
+                                pending_cleanup = Some(format!(
+                                    "slot {slot} data deleted; cleanup marker retirement pending ({}): {err}",
+                                    marker.display()
+                                ));
+                            }
+                        }
+                    }
+                    for tombstone in &owned_tombstones {
+                        if let Err(err) = self.clear_retirement_tombstone(slot, tombstone, &sync) {
+                            if pending_cleanup.is_none() {
+                                pending_cleanup = Some(format!(
+                                    "slot {slot} data deleted; cleanup tombstone retirement pending ({}): {err}",
+                                    tombstone.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    pending_cleanup = Some(format!(
+                        "slot {slot} data deleted; pending cleanup retirement (directory sync {}): {err}",
+                        state.display()
+                    ));
+                }
             }
         }
-        Ok(())
+        Ok(pending_cleanup)
     }
 
     /// Deletes thumbnail and metadata sidecars whose state file is missing.
@@ -1990,10 +2062,17 @@ mod tests {
         let marker = store.cleanup_marker_path(0);
 
         // Fail the durable sync that must follow state/sidecar removal. The
-        // cleanup marker must stay so a crash cannot leave sidecars without it.
-        store
+        // live data is already gone, so deletion succeeds with a pending
+        // cleanup diagnostic and the marker stays so a crash cannot leave
+        // sidecars without it.
+        let diagnostic = store
             .delete_with_sync(0, |_| Err(io::Error::other("delete dir sync failed")))
-            .expect_err("failed delete sync must be reported");
+            .expect("data deletion must not be reported as failed")
+            .expect("pending cleanup diagnostic");
+        assert!(
+            diagnostic.contains("pending cleanup retirement"),
+            "diagnostic: {diagnostic}"
+        );
         assert!(!store.state_path(0).exists());
         assert!(!store.thumb_path(0).exists());
         assert!(!store.meta_path(0).exists());
@@ -2007,6 +2086,59 @@ mod tests {
         // protocol and leaves no tombstone behind.
         store.delete(0).expect("retry delete");
         assert!(!marker.exists());
+        assert!(!store.has_retirement_tombstone(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_final_tombstone_sync_failure_leaves_tombstone_for_reconcile() {
+        let dir = std::env::temp_dir().join(format!(
+            "unko-slots-tombstone-durable-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let store = SlotStore::new(&dir, "game.nes", "nes_accuracy_core");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        // Let the post-unlink data sync and marker retirement sync succeed,
+        // then fail the sync after the tombstone is removed. The restored
+        // trusted tombstone must remain and block later writes until cleared.
+        let calls = std::cell::Cell::new(0u32);
+        let diagnostic = store
+            .delete_with_sync(0, |_| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    Err(io::Error::other("tombstone dir sync failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect("data deletion must not be reported as failed")
+            .expect("pending cleanup diagnostic");
+        assert!(
+            diagnostic.contains("cleanup marker retirement pending"),
+            "diagnostic: {diagnostic}"
+        );
+        assert!(!store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(!marker.exists());
+        assert!(
+            store.has_retirement_tombstone(0),
+            "tombstone must remain after the failed final sync"
+        );
+
+        // Reconciliation clears the durable retirement tombstone.
+        store
+            .reconcile_cleanup_marker(0)
+            .expect("reconcile clears tombstone");
         assert!(!store.has_retirement_tombstone(0));
         let _ = fs::remove_dir_all(dir);
     }
@@ -3550,6 +3682,60 @@ mod tests {
         assert!(
             tombstone.exists() && store.has_retirement_tombstone(0),
             "tombstone must be restored when the post-removal sync fails"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tombstone_restore_read_does_not_follow_replaced_symlink() {
+        let (dir, store) = temp_store("tombstone-read-symlink");
+        let tombstone = store.cleanup_retirement_tombstone_path(0);
+        store
+            .restore_cleanup_marker(0, &tombstone, b"trusted tombstone bytes")
+            .expect("tombstone");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"victim bytes").expect("victim");
+
+        // Replace the tombstone with a symlink after the initial sync (the
+        // TOCTOU window) and fail the post-removal sync so the restore path
+        // reads the bytes. The read must not follow the symlink into victim.
+        let calls = std::cell::Cell::new(0u32);
+        let err = store
+            .clear_retirement_tombstone(0, &tombstone, &|_| {
+                let call = calls.get() + 1;
+                calls.set(call);
+                if call == 1 {
+                    fs::remove_file(&tombstone).expect("remove tombstone");
+                    std::os::unix::fs::symlink(&victim, &tombstone).expect("symlink tombstone");
+                }
+                if call == 2 {
+                    Err(io::Error::other("post-removal sync failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("post-removal sync failure");
+        assert!(
+            err.to_string().contains("post-removal sync failed"),
+            "err: {err}"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("victim"),
+            b"victim bytes",
+            "victim contents must be untouched"
+        );
+        assert!(
+            fs::symlink_metadata(&tombstone)
+                .expect("restored tombstone")
+                .file_type()
+                .is_file(),
+            "restored tombstone must be a regular file"
+        );
+        assert_ne!(
+            fs::read(&tombstone).expect("restored tombstone bytes"),
+            b"victim bytes",
+            "symlink target bytes must not be copied into the tombstone"
         );
         let _ = fs::remove_dir_all(dir);
     }

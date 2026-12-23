@@ -3707,6 +3707,19 @@ impl Mapper for Whirlwind40 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The routing-only `header_ram` presence must not make `$6000-$7FFF`
+        // (PRG-ROM bank 6) look writable. The decoded register ranges accept;
+        // `$C000-$DFFF` and lower writes are ignored.
+        match address & 0xE000 {
+            0x8000 | 0xA000 | 0xE000 => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address & 0x1FFF))
@@ -13501,6 +13514,26 @@ impl Mapper for Mapper169 {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // `$6000-$7FFF` is readable PRG-RAM but prg_write has no arm for it, so
+        // it must reject. Keyboard/latch registers and the upper window only
+        // accept while the decode actually consumes the write.
+        match address {
+            0x4202 | 0x4302 | 0x5004 | 0x4203 | 0x4303 | 0x5005 | 0x4800 | 0x5500 | 0x5501 => {
+                self.prg_write(address, value);
+                true
+            }
+            0x8000..=0xFFFF => {
+                if self.reg5501 & 0x80 == 0 && self.reg5500 & 0x04 == 0 {
+                    return false;
+                }
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -31156,6 +31189,23 @@ impl Mapper for BxRomWram {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The BxROM bank latch accepts writes at `$4800-$5FFF` and
+        // `$8000-$FFFF`; the `$6000-$7FFF` RAM window accepts only when the
+        // image populated PRG-RAM. Other addresses are ignored.
+        match address {
+            0x4800..=0x5FFF | 0x8000..=0xFFFF => {
+                self.prg_write(address, value);
+                true
+            }
+            0x6000..=0x7FFF if !self.prg_ram.is_empty() => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address) & 0x1FFF)
@@ -33619,6 +33669,23 @@ impl Mapper for Namco210 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Upper CHR bank registers live at `$8000-$BFFF` and PRG bank
+        // registers at `$E000-$F7FF`; `$C000-$DFFF` and `$F800-$FFFF` are
+        // ignored, and the RAM window accepts only when PRG-RAM is populated.
+        match address {
+            0x8000..=0xBFFF | 0xE000..=0xF7FF => {
+                self.prg_write(address, value);
+                true
+            }
+            0x6000..=0x7FFF if !self.prg_ram.is_empty() => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = self.chr_bank_count();
         let slot = usize::from(address / 0x400) & 0x07;
@@ -34110,6 +34177,19 @@ impl Mapper for Cony83 {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // `$6000-$7FFF` can read PRG-ROM or WRAM but prg_write never handles
+        // it, and the scratch registers live only at `$5100-$5103`; the
+        // `$8000-$FFFF` decode matches every address.
+        match address {
+            0x5100..=0x5103 | 0x8000..=0xFFFF => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -36282,6 +36362,16 @@ impl Mapper for Fds {
             0x6000..=0xDFFF => self.ram[usize::from(address - 0x6000)] = value,
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The FDS 2C33 exposes 32 KiB of PRG-RAM across `$6000-$DFFF`; the
+        // `$E000-$FFFF` window is BIOS ROM and lower writes are not this RAM.
+        if !(0x6000..=0xDFFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -50610,6 +50700,89 @@ pub(crate) mod tests {
         assert!(!cart.cpu_write_accepted(0x6000, 0x00));
         assert!(!cart.cpu_write_accepted(0x7FFF, 0x00));
         assert!(cart.cpu_write_accepted(0x41FF, 0x01));
+    }
+
+    #[test]
+    fn mapper_acceptance_overrides_bxrom_namco_fds_and_routing_boards() {
+        // BxRomWram (241): bank latch at $4800-$5FFF and $8000-$FFFF, RAM at
+        // $6000-$7FFF; earlier/lower addresses are ignored.
+        let mut cart = Cartridge::from_ines(&synth_banked(241, 128, 8)).expect("cart 241");
+        assert!(!cart.cpu_write_accepted(0x4020, 0x01));
+        assert!(!cart.cpu_write_accepted(0x47FF, 0x01));
+        assert!(cart.cpu_write_accepted(0x4800, 0x01));
+        assert!(cart.cpu_write_accepted(0x5FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(cart.cpu_write_accepted(0x7FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xFFFF, 0x01));
+
+        // Namco 210: upper CHR registers at $8000-$BFFF, PRG registers at
+        // $E000-$F7FF; $C000-$DFFF and $F800-$FFFF are ignored.
+        let mut cart = Cartridge::from_ines(&synth_banked(210, 128, 8)).expect("cart 210");
+        assert!(!cart.cpu_write_accepted(0x4020, 0x01));
+        assert!(!cart.cpu_write_accepted(0x5FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xBFFF, 0x01));
+        assert!(!cart.cpu_write_accepted(0xC000, 0x01));
+        assert!(!cart.cpu_write_accepted(0xDFFF, 0x01));
+        assert!(cart.cpu_write_accepted(0xE000, 0x01));
+        assert!(cart.cpu_write_accepted(0xF7FF, 0x01));
+        assert!(!cart.cpu_write_accepted(0xF800, 0x01));
+        assert!(!cart.cpu_write_accepted(0xFFFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x6000, 0x01));
+
+        // FDS (2C33): the 32 KiB PRG-RAM window spans $6000-$DFFF; the BIOS
+        // at $E000-$FFFF and lower registers stay rejected here.
+        let mut cart =
+            Cartridge::from_fds(&vec![0u8; 65_500], &vec![0xEA; 0x2000]).expect("fds cart");
+        assert!(!cart.cpu_write_accepted(0x4020, 0x01));
+        assert!(cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(cart.cpu_write_accepted(0x7FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xDFFF, 0x01));
+        assert!(!cart.cpu_write_accepted(0xE000, 0x01));
+        assert!(!cart.cpu_write_accepted(0xFFFF, 0x01));
+
+        // Whirlwind 40: $6000-$7FFF is PRG-ROM bank 6 routing and must not be
+        // reported writable despite the non-empty routing buffer.
+        let mut cart = Cartridge::from_ines(&synth_banked(40, 128, 8)).expect("cart 40");
+        assert!(!cart.prg_ram().is_empty());
+        assert!(!cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xA000, 0x04));
+        assert!(!cart.cpu_write_accepted(0xC000, 0x01));
+        assert!(cart.cpu_write_accepted(0xE000, 0x02));
+
+        // Mapper 169: $6000-$7FFF reads RAM but prg_write has no arm, and the
+        // upper window only consumes writes in MMC3 or RAM mode.
+        let mut cart = Cartridge::from_ines(&synth_banked(169, 128, 8)).expect("cart 169");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x01));
+        assert!(!cart.cpu_write_accepted(0x4200, 0x01));
+        assert!(cart.cpu_write_accepted(0x4202, 0x01));
+        assert!(cart.cpu_write_accepted(0x5005, 0x01));
+        assert!(cart.cpu_write_accepted(0x4800, 0x01));
+        assert!(cart.cpu_write_accepted(0x5500, 0x00));
+        assert!(!cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0x5500, 0x04));
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xFFFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x5501, 0x80));
+        assert!(cart.cpu_write_accepted(0x8000, 0x02));
+
+        // Cony 83: $6000-$7FFF is never written by prg_write; scratch lives at
+        // $5100-$5103 and the full $8000-$FFFF decode accepts.
+        let mut cart = Cartridge::from_ines(&synth_banked(83, 128, 8)).expect("cart 83");
+        assert!(!cart.cpu_write_accepted(0x4020, 0x01));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x5100, 0x01));
+        assert!(cart.cpu_write_accepted(0x5103, 0x01));
+        assert!(!cart.cpu_write_accepted(0x5104, 0x01));
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xFFFF, 0x01));
     }
 }
 
