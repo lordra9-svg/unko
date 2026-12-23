@@ -6212,6 +6212,33 @@ pub struct Mmc3_219 {
 }
 
 impl Mmc3_219 {
+    /// Whether `$8001` has an implemented CHR or latch handler for the
+    /// selector last written to `$8000`.
+    fn chr_register_implemented(index: u8) -> bool {
+        matches!(
+            index,
+            0x08 | 0x09
+                | 0x0A
+                | 0x0B
+                | 0x0C
+                | 0x0D
+                | 0x0E
+                | 0x0F
+                | 0x10
+                | 0x11
+                | 0x12
+                | 0x14
+                | 0x15
+                | 0x16
+                | 0x18
+                | 0x19
+                | 0x1A
+                | 0x1C
+                | 0x1D
+                | 0x1E
+        )
+    }
+
     fn new(prg: Vec<u8>, chr: Vec<u8>, header: Header) -> Self {
         let banks = (prg.len() / 0x2000).max(1);
         let mut prg_slots = [0u8; 4];
@@ -6292,12 +6319,26 @@ impl Mapper for Mmc3_219 {
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
         // $6000-$7FFF writes are dropped by this clone; $8000-$FFFF accepts
         // only the implemented $A000+ registers and the $8000/$8001/$8002
-        // extension pair (checked with prg_write's decode mask).
+        // extension pair (checked with prg_write's decode mask). $8001 is
+        // accepted only when the selected PRG slot handler or an implemented
+        // CHR/latch selector handles the write.
         if address < 0x8000 {
             return false;
         }
-        if address < 0xA000 && !matches!(address & 0xE003, 0x8000..=0x8002) {
-            return false;
+        if address < 0xA000 {
+            return match address & 0xE003 {
+                0x8000 | 0x8002 => {
+                    self.prg_write(address, value);
+                    true
+                }
+                0x8001 => {
+                    let accepted = (0x23..=0x26).contains(&self.ex[0])
+                        || Self::chr_register_implemented(self.ex[1]);
+                    self.prg_write(address, value);
+                    accepted
+                }
+                _ => false,
+            };
         }
         self.prg_write(address, value);
         true
@@ -6845,6 +6886,9 @@ impl Mapper for Mapper106 {
 
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
         if !(0x6000..=0xFFFF).contains(&address) {
+            return false;
+        }
+        if address >= 0x8000 && address & 0x0F == 0x0C {
             return false;
         }
         self.prg_write(address, value);
@@ -45784,6 +45828,10 @@ pub(crate) mod tests {
         assert_eq!(cart.cpu_read(0x6000), 0x24);
         assert!(cart.cpu_write_accepted(0x8008, 1));
         assert_eq!(cart.cpu_read(0x8000), 1);
+        assert!(!cart.cpu_write_accepted(0x800C, 0x24));
+        assert!(cart.cpu_write_accepted(0x800D, 0x00));
+        assert!(cart.cpu_write_accepted(0x800E, 0x00));
+        assert!(cart.cpu_write_accepted(0x800F, 0x01));
         assert!(!cart.cpu_write_accepted(0x5FFF, 0x5A));
         assert!(!cart.cpu_write_accepted(0x4020, 0x5A));
     }
@@ -45964,10 +46012,10 @@ pub(crate) mod tests {
         cart.cpu_write(0x8001, 0x0C);
         assert_eq!(cart.cpu_read(0xE000), 12);
         // $8000 sets the CHR latch selector; $8001 writes the 1 KiB slot.
-        cart.cpu_write(0x8000, 0x08);
-        cart.cpu_write(0x8001, 0x03);
-        cart.cpu_write(0x8000, 0x09);
-        cart.cpu_write(0x8001, 0x04);
+        assert!(cart.cpu_write_accepted(0x8000, 0x08));
+        assert!(cart.cpu_write_accepted(0x8001, 0x03));
+        assert!(cart.cpu_write_accepted(0x8000, 0x09));
+        assert!(cart.cpu_write_accepted(0x8001, 0x04));
         assert_eq!(cart.ppu_read(0x0000), 0xB2);
         // $A000 and above remain standard MMC3.
         cart.cpu_write(0xA000, 1);
@@ -50167,12 +50215,22 @@ pub(crate) mod tests {
         assert!(cart.cpu_write_accepted(0xA000, 1));
         assert!(cart.cpu_write_accepted(0xF000, 1));
 
-        // MMC3 clone 219 ignores $8003.
+        // MMC3 clone 219 ignores $8003, and rejects $8001 when neither a
+        // selected PRG slot handler nor an implemented CHR selector applies.
         let mut cart = Cartridge::from_ines(&synth_banked(219, 256, 8)).expect("cart 219");
         assert!(!cart.cpu_write_accepted(0x8003, 0));
         assert!(cart.cpu_write_accepted(0x8000, 0));
-        assert!(cart.cpu_write_accepted(0x8001, 0));
+        assert!(
+            !cart.cpu_write_accepted(0x8001, 0),
+            "discarded $8000=0 selection has no $8001 handler"
+        );
         assert!(cart.cpu_write_accepted(0x8002, 0));
+        assert!(
+            !cart.cpu_write_accepted(0x8001, 0),
+            "$8002=0 selects no PRG slot handler"
+        );
+        assert!(cart.cpu_write_accepted(0x8000, 0x08));
+        assert!(cart.cpu_write_accepted(0x8001, 0x03));
         assert!(cart.cpu_write_accepted(0xA000, 0));
 
         // Kaiser board 306 accepts only its two address-decoded registers.

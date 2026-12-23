@@ -280,11 +280,13 @@ permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
 On app exit, the app first attempts to save the active slot checkpoint
 without repeating an already-attempted persistent-data flush, and falls back
-to creating a checkpoint in the first empty slot only if that fails (a slot
-with orphaned sidecars is treated as occupied). The legacy active-slot
-takeover below is attempted only when no empty slot exists; if an empty slot
-existed but its write failed, recovery reports that write error and leaves
-the legacy active slot untouched. For FDS games, exit recovery does not save
+to trying empty slots in order only if that fails (a slot with orphaned
+sidecars is treated as occupied). If a candidate empty slot fails, recovery
+tries later empty candidates; it reports success if any candidate succeeds
+and reports failure only when none succeeds. The legacy active-slot
+takeover below is attempted only when no empty slot accepted the checkpoint;
+if empty slots existed but every candidate failed, recovery reports the write
+error and leaves the legacy active slot untouched. For FDS games, exit recovery does not save
 progress when no empty slot exists: exit legacy active-slot eviction is
 refused (see below), so the active legacy slot stays untouched. Before mutating anything the takeover
 re-acquires the per-slot writer locks for all slots in fixed slot order and
@@ -300,12 +302,13 @@ the fallback below does not apply, the fallback error message is reported on
 stderr during shutdown, with no separate notice that no empty slot was
 available. If all slots are occupied and the active slot holds a readable and
 writable legacy Unko state, the exit path takes a per-slot OS-owned advisory
-lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (the
-same bounded identity hash as the cleanup marker: canonical stored state
-basename when the state exists, ASCII-case-folded basename when it is missing,
-so long ROM stems stay under the filesystem filename limit; the lock file
-name may persist, but process exit releases the lock so a stale file is
-harmless), and normal slot
+lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (a
+lock-only bounded identity hash: the ASCII-case-folded raw state basename
+always, independent of whether the state exists, so a mixed-case slot keeps
+the same lock path before and after creation/deletion; case-distinct slots on
+a case-sensitive filesystem share one lock safely, and long ROM stems stay
+under the filesystem filename limit; the lock file name may persist, but
+process exit releases the lock so a stale file is harmless), and normal slot
 saves/renames/deletes/clears/prunes take the same lock when it can be created
 so recovery cannot overwrite a concurrent successor. Empty-slot exit recovery
 holds the candidate slot's writer lock while creating its checkpoint. Lock
@@ -449,7 +452,7 @@ diagnostic is recorded and the marker stays for a later retry. If the final
 directory sync after removing the marker fails, the checkpoint stays saved and
 the prior sidecar removals were already synced; the diagnostic is recorded and
 the marker is already gone (unlike the marker-sync failure during
-reconciliation, which reconstructs the marker to retry retirement). A
+reconciliation, which leaves a retirement tombstone to retry). A
 failed publish (occupied or I/O error) removes the marker and leaves the legacy
 state and all sidecars untouched, with the temp removed or its location
 preserved as before. If the process stops after publish before sidecar cleanup,
@@ -457,27 +460,36 @@ the marker remains and the next `Player::start_with` reconciles it under the
 per-slot writer lock: when the readable live state header begins with the
 recorded magic, it removes only those legacy sidecars whose current content
 still matches their marker-recorded fingerprint and length, syncs the slot
-directory, then removes the marker and syncs the directory again; a sidecar
-that differs (a successor saved new metadata or a thumbnail) or that was absent
-at marker creation is left untouched. When the readable header differs or the
-state is confirmed absent, it discards only the marker and keeps the legacy
-state and sidecars. The marker is therefore durably retired before the caller
-can write fresh sidecars, so a power loss cannot restore the marker over later
-saves. An unreadable or truncated state header is an error: reconciliation
-keeps the marker and retries later. A malformed marker (older eight-byte
-markers, short markers or any other incomplete content) never deletes
-sidecars: with a readable state header the marker is discarded while sidecars
-stay, except that a current-format `UNKOST25` state requires a legacy backup
-sibling before the incomplete marker is discarded; an unreadable state header
-keeps the marker. When reconciliation finds no marker at all it returns without opening or
-syncing the slot directory, so ordinary saves and renames work in
-write+execute-only directories with no pending cleanup history. If the final
-directory sync after removing a marker fails, reconciliation recreates the
-marker from its recorded bytes and returns an error, so a later reconciliation
-retries retirement and the next save/rename is refused rather than allowing
-fresh sidecars to be written under a restored marker. While a trusted
-well-formed marker matches the live state's magic or the state header cannot
-be read, `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy
+directory, then retires the marker through a sibling `.retiring` tombstone
+(no-overwrite install, unlink marker, sync directory, remove tombstone, sync
+directory again); a sidecar that differs (a successor saved new metadata or a
+thumbnail) or that was absent at marker creation is left untouched. When the
+readable header differs or the state is confirmed absent, it discards only the
+marker (through the same tombstone retirement) and keeps the legacy state and
+sidecars. When reconciliation finds a trusted `.retiring` tombstone it syncs
+the directory to make the prior retirement durable, removes the tombstone and
+syncs again; if either sync fails the tombstone is kept (or restored) and
+reconciliation returns an error so no save proceeds until retirement is
+durable. The marker is therefore retired before the caller can write fresh
+sidecars, so a power loss cannot restore the marker over later saves; on Unix
+the parent-directory syncs make retirement durable. On Windows directory sync
+is a no-op, so durable retirement cannot be confirmed before later saves and
+the same no-op sync applies to tombstone cleanup. An unreadable or truncated
+state header is an error: reconciliation keeps the marker and retries later. A
+malformed marker (older eight-byte markers, short markers or any other
+incomplete content) never deletes sidecars: with a readable state header the
+marker is discarded while sidecars stay (through the tombstone retirement),
+except that a current-format `UNKOST25` state requires a legacy backup sibling
+before the incomplete marker is discarded; an unreadable state header keeps
+the marker. When reconciliation finds neither a marker nor a tombstone it
+returns without opening or syncing the slot directory, so ordinary saves and
+renames work in write+execute-only directories with no pending cleanup
+history. If a directory sync during tombstone retirement fails, reconciliation
+leaves or restores the tombstone and returns an error, so a later
+reconciliation retries retirement and the next save/rename is refused rather
+than allowing fresh sidecars to be written under a restored marker. While a
+trusted well-formed marker matches the live state's magic or the state header
+cannot be read, `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy
 sidecar only while the current file still matches the marker-recorded legacy
 fingerprint and length; a successor-authored sidecar that differs is shown.
 `Player` save, named save, rename and shutdown
@@ -505,16 +517,23 @@ by this fallback requires moving the current
 sidecars to their original names; for very long state basenames, backup and
 temp names use a bounded hashed `.unko-<hash>.legacy`/`.unko-<hash>.tmp`
 form in the same directory while keeping the `.legacy`/`.tmp` markers.
-Each hashed backup's hash is computed from that source file's own basename
-including the `.legacy` or `.legacy.N` suffix (for example the state backup
-hash covers the state basename plus the suffix, while the thumbnail and
-metadata backups hash their own basenames plus the same suffix), so the
-state, thumbnail and metadata backup hashes differ. To find and roll back a
-matching group, choose one suffix attempt (`.legacy` or `.legacy.N`) and
-locate all three backups for that same suffix group by computing each source
-basename's hash with that suffix or by matching the `.unko-<hash>.legacy[.N]`
-entries in the directory; the success message reports only the state backup
-path, so derive or list the sidecar backups for that suffix group yourself.
+The hash is 64-bit FNV-1a (offset basis `0xcbf29ce484222325`, prime
+`0x100000001b3`, each byte XOR then multiplied modulo 2^64) over the full
+candidate basename including the suffix, encoded as exactly 16 lowercase hex
+digits: `.unko-<16-hex>` followed by `.legacy` or `.legacy.N` for backups
+(and `.tmp`/`.tmp.N` for temp files). Bytes are the raw filesystem basename
+bytes on Unix and the lossy UTF-8 basename on non-Unix platforms. Each hashed
+backup hashes its own source file's basename plus the suffix: for example the
+state backup candidate basename is `<state basename>.legacy[.N]`, while the
+thumbnail and metadata backups hash `<thumb basename>.legacy[.N]` and
+`<meta basename>.legacy[.N]`, so the three hashes differ even though the
+suffix group matches. To find and roll back a matching group, take the
+`.legacy` or `.legacy.N` suffix from the reported state backup path (or
+choose a suffix attempt) and locate the thumbnail and metadata backups by
+computing that FNV-1a hash of each sidecar's candidate basename with the same
+suffix, or by listing `.unko-<hash>.legacy[.N]` entries and matching the
+computed hashes; the success message reports only the state backup path, so
+derive the sidecar backups this way.
 Rolling back to a copied legacy slot
 otherwise requires moving the current `UNKOST25` slot file aside (preserve
 it) before placing that legacy slot back at the live

@@ -6185,6 +6185,9 @@ A follow-up restricts debugger write acceptance for Coolboy's `$6000-$7FFF`
 path to writes the board actually accepts (`prg_write_accepted`): PRG-RAM
 writes report false while disabled or write-protected by `$A001`, outer bank
 writes report false under `$xxx3` lockout, and CPU-bus writes are unchanged.
+`debug_poke` reports a rejected write only when neither the outer register
+nor overlay RAM accepts the write; overlay RAM may still accept even when the
+outer register is locked.
 On ordinary app exit with a legacy-format active slot and no empty slot, the
 app now backs up the legacy state plus `.thumb`/`.meta` sidecars to
 `.legacy[.N]` (create-new, never overwriting existing backups) before

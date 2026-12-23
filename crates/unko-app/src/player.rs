@@ -20,8 +20,8 @@ use crate::library::GameEntry;
 use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
-    default_slot_name, marker_path_hash, now_unix, sanitize_slot_name, SlotInfo, SlotMeta,
-    SlotStore, SLOT_COUNT,
+    default_slot_name, now_unix, path_name_hash, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore,
+    SLOT_COUNT,
 };
 use unko_netplay::{
     DesyncInfo, DesyncMonitor, GgrsNetplay, HolePunchTransport, InputFrame, PredictionMode,
@@ -229,14 +229,16 @@ fn exit_temp_path(path: &Path, index: usize) -> PathBuf {
 
 /// Per-slot lock path for legacy exit-recovery work.
 ///
-/// Uses the same bounded identity hash as the cleanup marker and temp seeds:
-/// an existing state file canonicalizes to its stored name (so case aliases on
-/// a case-insensitive filesystem share one lock while distinct case-separated
-/// state files on a case-sensitive filesystem keep distinct locks), and a
-/// missing state falls back to the folded basename hash. Long ROM stems stay
-/// under the filesystem component limit.
+/// Uses a lock-only identity independent of whether the state file exists:
+/// the ASCII-case-folded raw state basename always. A mixed-case slot
+/// therefore keeps the same lock path before and after its state is created
+/// or deleted, so another process cannot derive a different lock for the same
+/// slot. Case-distinct slots on a case-sensitive filesystem share a lock
+/// (over-serialising them, which is safe), and case aliases on a
+/// case-insensitive filesystem share the lock too. Long ROM stems stay under
+/// the filesystem component limit.
 fn legacy_lock_path(state_path: &Path) -> PathBuf {
-    let hash = marker_path_hash(state_path);
+    let hash = path_name_hash(state_path);
     let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
     parent.join(format!(".unko-slot-{hash:016x}.legacy.lock"))
 }
@@ -246,7 +248,7 @@ fn legacy_lock_path(state_path: &Path) -> PathBuf {
 /// presented as metadata for the replacement checkpoint.
 fn reconcile_pending_slot_cleanups(store: &SlotStore) {
     for slot in 0..SLOT_COUNT {
-        if !store.has_cleanup_marker(slot) {
+        if !store.has_cleanup_marker(slot) && !store.has_retirement_tombstone(slot) {
             continue;
         }
         let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
@@ -4752,17 +4754,49 @@ mod tests {
         assert_eq!(fs::read(&state_backup).expect("state backup"), legacy);
         assert_eq!(fs::read(&thumb_backup).expect("thumb backup"), thumb);
         assert_eq!(fs::read(&meta_backup).expect("meta backup"), meta);
-        assert!(!store.thumb_path(0).exists());
-        assert!(!store.meta_path(0).exists());
-        assert!(
-            !store.has_cleanup_marker(0),
-            "successful takeover must clear its cleanup marker"
-        );
         assert!(
             player.message.contains(&state_backup.display().to_string()),
             "message must point to the rollback backup: {}",
             player.message
         );
+        assert!(
+            player.message.contains("Saved exit state slot"),
+            "message: {}",
+            player.message
+        );
+        if sync_parent_dir_supported() {
+            assert!(!store.thumb_path(0).exists());
+            assert!(!store.meta_path(0).exists());
+            assert!(
+                !store.has_cleanup_marker(0),
+                "successful takeover must clear its cleanup marker"
+            );
+            assert!(
+                player.message.contains("legacy slot backed up to"),
+                "supported platforms must report normal cleanup: {}",
+                player.message
+            );
+        } else {
+            assert_eq!(
+                fs::read(store.thumb_path(0)).expect("thumb retained"),
+                thumb,
+                "sidecars must be retained when directory sync is unsupported"
+            );
+            assert_eq!(
+                fs::read(store.meta_path(0)).expect("meta retained"),
+                meta,
+                "sidecars must be retained when directory sync is unsupported"
+            );
+            assert!(
+                store.has_cleanup_marker(0),
+                "cleanup marker must be kept so readers hide the legacy sidecars"
+            );
+            assert!(
+                player.message.contains("sidecar cleanup deferred"),
+                "message must report deferred cleanup: {}",
+                player.message
+            );
+        }
         let other_slots_after: Vec<Vec<u8>> = (1..SLOT_COUNT)
             .map(|slot| fs::read(store.state_path(slot)).expect("other slot"))
             .collect();
@@ -5790,45 +5824,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn legacy_lock_path_matches_marker_identity_for_case_and_missing_state() {
-        use std::os::unix::fs::symlink;
-
+    fn legacy_lock_path_is_stable_across_state_creation_and_case() {
         let dir = std::env::temp_dir().join(format!("unko-lock-identity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let upper = SlotStore::new(&dir, "Game.nes", "Core");
         let lower = SlotStore::new(&dir, "game.nes", "core");
 
-        // Missing state: both spellings fall back to the folded basename hash
-        // so they share one lock and match the marker path identity.
+        // Missing state: both case aliases share one folded lock path.
         assert_eq!(
             legacy_lock_path(&upper.state_path(0)),
             legacy_lock_path(&lower.state_path(0)),
-            "missing case aliases must share the folded fallback lock"
+            "missing case aliases must share one lock"
         );
-        let seed_of = |path: PathBuf| -> String {
-            let name = path
-                .file_name()
-                .expect("file name")
-                .to_string_lossy()
-                .into_owned();
-            let rest = name
-                .strip_prefix(".unko-slot-")
-                .expect("prefixed hidden file name");
-            rest.split_once('.').expect("suffix").0.to_string()
-        };
+        let lock_before_create = legacy_lock_path(&upper.state_path(0));
+
+        // Creating a mixed-case state file must not change the lock identity.
+        fs::write(upper.state_path(0), b"UNKOST25 upper").expect("upper state");
         assert_eq!(
-            seed_of(legacy_lock_path(&upper.state_path(0))),
-            seed_of(upper.cleanup_marker_path(0)),
-            "missing aliases must share the marker identity hash with the lock"
+            legacy_lock_path(&upper.state_path(0)),
+            lock_before_create,
+            "lock path must stay identical before and after state creation"
+        );
+        assert_eq!(
+            legacy_lock_path(&upper.state_path(0)),
+            legacy_lock_path(&lower.state_path(0)),
+            "case-distinct existing files may share one lock"
         );
 
-        // Distinct case-separated state files on a case-sensitive filesystem
-        // keep distinct canonical identities and distinct locks.
-        fs::write(upper.state_path(0), b"UNKOST25 upper").expect("upper state");
-        fs::write(lower.state_path(0), b"UNKOST25 lower").expect("lower state");
+        // Sharing a lock never weakens exclusion: a lock held through one
+        // spelling blocks the other spelling too.
+        let held = RecoveryLock::acquire(&upper.state_path(0)).expect("hold upper lock");
+        let err = RecoveryLock::acquire_writer(&lower.state_path(0))
+            .expect_err("case alias must not bypass a held lock");
+        assert!(err.contains("recovery already in progress"), "err: {err}");
+        drop(held);
+
+        // Distinct lowercase state names keep distinct locks.
+        let other = SlotStore::new(&dir, "other.nes", "core");
+        assert_ne!(
+            legacy_lock_path(&upper.state_path(0)),
+            legacy_lock_path(&other.state_path(0)),
+            "distinct lowercase state names must keep distinct locks"
+        );
+
+        // Marker identity remains canonical-when-exists and separate from the
+        // lock identity; on a case-sensitive filesystem these differ.
         let same_file = match (
             fs::canonicalize(upper.state_path(0)),
             fs::canonicalize(lower.state_path(0)),
@@ -5836,29 +5878,13 @@ mod tests {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         };
-        if same_file {
-            assert_eq!(
-                legacy_lock_path(&upper.state_path(0)),
-                legacy_lock_path(&lower.state_path(0)),
-                "case-insensitive aliases of one state must share a lock"
-            );
-        } else {
+        if !same_file {
             assert_ne!(
-                legacy_lock_path(&upper.state_path(0)),
-                legacy_lock_path(&lower.state_path(0)),
-                "distinct case-separated state files must keep distinct locks"
+                upper.cleanup_marker_path(0),
+                lower.cleanup_marker_path(0),
+                "marker identity must still distinguish case-separated existing states"
             );
         }
-
-        // An alias path that resolves to the same canonical file (via symlink)
-        // shares the lock even when its own basename differs.
-        let alias = dir.join("alias.slot0.state");
-        symlink(lower.state_path(0), &alias).expect("symlink alias");
-        assert_eq!(
-            legacy_lock_path(&alias),
-            legacy_lock_path(&lower.state_path(0)),
-            "paths resolving to the same canonical file must share a lock"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6671,10 +6697,6 @@ mod tests {
             fs::read(&meta_path).expect("successor meta survives"),
             b"successor-meta"
         );
-        assert!(
-            !store.has_cleanup_marker(0),
-            "changed sidecars are successors, not pending legacy cleanup"
-        );
         let state_backup = legacy_backup_path(&state_path, 0);
         assert_eq!(fs::read(&state_backup).expect("backup preserved"), legacy);
         assert_eq!(
@@ -6685,11 +6707,27 @@ mod tests {
             fs::read(legacy_backup_path(&meta_path, 0)).expect("meta backup"),
             meta
         );
-        assert!(
-            player.message.contains("sidecar changed before cleanup"),
-            "message: {}",
-            player.message
-        );
+        if sync_parent_dir_supported() {
+            assert!(
+                !store.has_cleanup_marker(0),
+                "changed sidecars are successors, not pending legacy cleanup"
+            );
+            assert!(
+                player.message.contains("sidecar changed before cleanup"),
+                "message: {}",
+                player.message
+            );
+        } else {
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync must keep the marker for later cleanup"
+            );
+            assert!(
+                player.message.contains("sidecar cleanup deferred"),
+                "message must report deferred cleanup: {}",
+                player.message
+            );
+        }
         assert!(
             player.message.contains(&state_backup.display().to_string()),
             "message must point to the backup: {}",
