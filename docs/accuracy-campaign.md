@@ -813,6 +813,18 @@ The SNES oracle is the calibrated ares capture pipeline in
 > (4,260 scored; 99.1%), 4,223 both exact (98.2%), 42 video rows below 100 (40
 > unique contents), 39 audio rows below 100 (38 unique contents), 18 unscored,
 > 0 errors**. The 4,250 exact-audio target is met at 12 rows above target.
+>
+> **2026-12-23 (LoROM/ExLoROM SRAM bank bit mapping full rescan9).** After the
+> LoROM/ExLoROM SRAM bank bit mapping fix (`647eeff8`), the full corrected
+> rescan9 was merged into the ledger. The only changed scored row is
+> Thoroughbred Breeder III (Japan) video 99.608 -> 100.0, serial-verified.
+> Picross NP Vol. 6 and Super Turrican 2 Beta2 capture failures were
+> serial-reverified 100/100, 4 stale pass-B method rows were skipped and the
+> 11 enhancement-chip rows were kept; audio was unchanged. Current counts are
+> **4,299 scored, 4,258 exact video (99.0%), 4,262 audio exact over all rows
+> (4,260 scored; 99.1%), 4,224 both exact (98.3%), 41 video rows below 100 (39
+> unique contents), 39 audio rows below 100 (38 unique contents), 18 unscored,
+> 0 errors**. The 4,250 exact-audio target remains met at 12 rows above target.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

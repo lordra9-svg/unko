@@ -121,11 +121,11 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
 while ares matched Unko. Full SNES stage (ares; 4,642
-archives, one ledger row per unique content; latest full rescan8 on 2026-12-23
-after the PLD lastCycle + V=0 IRQ hcounter6 fix `a61e685e`): **4,299 scored, no
-harness errors**, **99.0%** exact video on the row own metric (4,257), **99.1%**
-raw-audio exact over scored rows (4,260; 4,262 over all rows), **98.2%** both
-exact (4,223), **42** rows below 100 (40 unique contents), **39** audio rows
+archives, one ledger row per unique content; latest full rescan9 on 2026-12-23
+after the LoROM/ExLoROM SRAM bank bit mapping fix `647eeff8`): **4,299 scored, no
+harness errors**, **99.0%** exact video on the row own metric (4,258), **99.1%**
+raw-audio exact over scored rows (4,260; 4,262 over all rows), **98.3%** both
+exact (4,224), **41** rows below 100 (39 unique contents), **39** audio rows
 below 100 (38 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
@@ -145,7 +145,13 @@ re-measured all 206 rows with numeric audio below 100 at their stored frame
 rules and recovered 92 rows to 100.000 audio (4,095 -> 4,187 exact audio over
 all rows); the subsequent 2026-12-21 to 2026-12-23 full rescans raised exact audio to
 4,262, meeting the 4,250 exact-audio target by 12 rows, with the remaining 39
-audio rows characterised in `docs/plans/snes-zero-triage.md`.
+audio rows characterised in `docs/plans/snes-zero-triage.md`. The
+2026-12-23 rescan9 after the LoROM/ExLoROM SRAM bank bit mapping fix
+(`647eeff8`) gained Thoroughbred Breeder III (Japan) video 99.608 -> 100.0
+(serial-verified), bringing exact video to 4,258 and both exact to 4,224; it
+also serial-reverified the Picross NP Vol. 6 and Super Turrican 2 Beta2
+capture failures at 100/100, skipped 4 stale pass-B method rows and kept the 11
+enhancement-chip rows.
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
