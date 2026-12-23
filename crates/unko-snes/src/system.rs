@@ -2864,7 +2864,13 @@ impl Snes {
                 } else if self.nmi_flag && self.nmi_hold == 0 {
                     self.nmi_flag = false;
                 }
-                let delayed_line = if hc_now >= 10 {
+                let delayed_line = if line_now == 0 && hc_now == 6 {
+                    // ares `irqPoll`: on the first scanline of a field V is
+                    // cleared at hclock 2 instead of advancing at hclock 6, so
+                    // the V-counter read by the IRQ unit is 0 at hclock 6 (one
+                    // poll earlier than the hcounter-10 delay would give).
+                    0
+                } else if hc_now >= 10 {
                     line_now
                 } else if line_now == 0 {
                     261
@@ -6282,6 +6288,33 @@ mod tests {
         }
         assert!(system.cpu.flags.irq_disable, "V-IRQ was not serviced");
         assert!(system.ppu.line() >= 20);
+    }
+
+    #[test]
+    fn v_irq_at_line_zero_asserts_at_hcounter_6() {
+        // ares `irqPoll`: on the first scanline of a field, V is cleared at
+        // hclock 2 rather than advancing at hclock 6, so a V=0 IRQ matches
+        // the hcounter-6 poll, one poll before the normal hcounter-10 delay.
+        let mut system = Snes::new(cartridge(&[0xEA; 64]));
+        system.reset();
+        system.ppu_hcounter = 0;
+        system.ppu_hcounter_line = 0;
+        system.irq_line = false;
+        system.io.write(0x4200, 0);
+        system.io.write(0x4209, 0);
+        system.io.write(0x420A, 0);
+        system.io.write(0x4200, 0x20);
+        let mut seen = None;
+        for _ in 0..250_000 {
+            system.advance_peripherals(2);
+            if system.irq_line {
+                seen = Some((system.ppu.line(), system.ppu_hcounter));
+                break;
+            }
+        }
+        let (line, hcounter) = seen.expect("V-IRQ at line 0 never asserted");
+        assert_eq!(line, 0);
+        assert_eq!(hcounter, 6);
     }
 
     #[test]

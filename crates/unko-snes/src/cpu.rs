@@ -612,6 +612,10 @@ impl Cpu {
         self.idle(bus);
         let low_address = self.s.wrapping_add(1);
         let low = self.read(bus, low_address as u32);
+        // ares `instructionPullD`: `L D.h = pullN()` tests lastCycle before
+        // the final stack read, so an NMI edge raised by the preceding DMA
+        // or during the first pull is latched by this instruction.
+        self.last_cycle(bus);
         let high = self.read(bus, low_address.wrapping_add(1) as u32);
         self.s = self.s.wrapping_add(2);
         if self.emulation {
@@ -2615,6 +2619,29 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn pld_tests_nmi_transition_before_the_final_pull() {
+        // ares `instructionPullD`: `D.l = pullN(); L D.h = pullN();`. An NMI
+        // transition present at the final-pull lastCycle is latched by the PLD
+        // itself, so the NMI dispatches at the very next instruction boundary.
+        let mut cpu = wai_cpu();
+        let mut bus = NmiOnWriteBus::new(&[0x2B, 0xEA]);
+        bus.data[0x0200] = 0x12;
+        bus.data[0x0201] = 0x34;
+        bus.data[0xFFEA] = 0x00;
+        bus.data[0xFFEB] = 0x90;
+        bus.transition = true;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8001, "PLD executes before the NMI");
+        assert_eq!(cpu.d, 0x3412);
+        assert!(
+            cpu.nmi_pending,
+            "PLD's lastCycle must consume the pending NMI transition"
+        );
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000, "the NMI dispatches before fetching NOP");
+    }
+
     struct IrqTransitionBus {
         data: Vec<u8>,
         transition: bool,
