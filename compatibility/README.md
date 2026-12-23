@@ -97,11 +97,13 @@ re-measure, the 2026-12-21 WAI-cadence + DSP echo `_readonly` full
 re-measure, the 2026-12-21 controller shared-shift full re-measure, the
 2026-12-22 0x69 deferred direct-direct compare I/O full rescan4, the
 2026-12-22 remaining inline SPC700 I/O deference (`7155eb95`) full rescan5, the
-2026-12-22 CPU lastCycle before final write fix (`966f995a`) full rescan6, and the
-2026-12-23 CPU lastCycle IRQ/NMI poll phase fix (`87716678`, from `5f842513`) full rescan7:
-current ledger 4,299 scored, **4,257 exact video**, **4,259 audio exact over
-scored rows (4,261 over all rows)**, **4,222 both exact**, **42 video rows
-below 100 (40 unique contents)**, **40 audio rows below 100 (39 unique
+2026-12-22 CPU lastCycle before final write fix (`966f995a`) full rescan6,
+the 2026-12-23 CPU lastCycle IRQ/NMI poll phase fix (`87716678`, from
+`5f842513`) full rescan7, and the 2026-12-23 PLD lastCycle + V=0 IRQ
+hcounter6 fix (`a61e685e`) full rescan8:
+current ledger 4,299 scored, **4,257 exact video**, **4,260 audio exact over
+scored rows (4,262 over all rows)**, **4,223 both exact**, **42 video rows
+below 100 (40 unique contents)**, **39 audio rows below 100 (38 unique
 contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -187,9 +189,9 @@ rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
 Current ledger state: 4,317 rows, 4,299 scored, **4,257 exact video (99.0%)**,
-**4,261 audio exact over all rows (4,259 scored; 99.1%)**, **4,222 both exact
-(98.2%)**, **42 video rows below 100 (40 unique contents)**, **40 audio rows
-below 100 (39 unique contents)**, 18 unscored, 0 errors and 0
+**4,262 audio exact over all rows (4,260 scored; 99.1%)**, **4,223 both exact
+(98.2%)**, **42 video rows below 100 (40 unique contents)**, **39 audio rows
+below 100 (38 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -267,7 +269,14 @@ Four stale pass-B method rows were skipped, 11 enhancement-chip rows were
 kept, and serial rechecks confirmed the Mega-lo-Mania loss, Nigel Europe,
 Pagemaster, and the Krusty/World Class Rugby/Nosferatu/SPBII/Star Glider
 video changes at their correct frames/rules. The 4,250 exact-audio target is
-now met, with 4,261 exact audio rows (11 rows above target). The complete triage of the original 69
+now met, with 4,261 exact audio rows (11 rows above target). The 2026-12-23
+full rescan8 after the PLD lastCycle + V=0 IRQ hcounter6 fix (`a61e685e`)
+re-measured all 4,317 rows: the only changed row is Mega-lo-Mania (Europe)
+(En,Fr,De) audio 99.8421 -> 100.0, serial-verified at 400/first-both-rendered
+(4,262 exact audio over all rows, 4,260 scored; 4,223 both exact); video was
+unchanged at 4,257, 4 stale pass-B method rows were skipped and the 11
+enhancement-chip rows were kept. The 4,250 exact-audio target is met at 12
+rows above target. The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the

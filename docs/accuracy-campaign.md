@@ -802,6 +802,17 @@ The SNES oracle is the calibrated ares capture pipeline in
 > unique contents), 40 audio rows below 100 (39 unique contents), 18 unscored,
 > 0 errors**. The 4,250 exact-audio target is now met, with 4,261 exact audio
 > rows (11 rows above target).
+>
+> **2026-12-23 (PLD lastCycle + V=0 IRQ hcounter6 full rescan8).** After the
+> PLD lastCycle + V=0 IRQ hcounter6 fix (`a61e685e`), the full corrected
+> rescan8 was merged into the ledger. The only changed row is Mega-lo-Mania
+> (Europe) (En,Fr,De) audio 99.8421 -> 100.0, serial-verified at
+> 400/first-both-rendered; video was unchanged, 4 stale pass-B method rows were
+> skipped and the 11 enhancement-chip rows were kept. Current counts are
+> **4,299 scored, 4,257 exact video (99.0%), 4,262 audio exact over all rows
+> (4,260 scored; 99.1%), 4,223 both exact (98.2%), 42 video rows below 100 (40
+> unique contents), 39 audio rows below 100 (38 unique contents), 18 unscored,
+> 0 errors**. The 4,250 exact-audio target is met at 12 rows above target.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

@@ -760,6 +760,18 @@ Rugby/Nosferatu/SPBII/Star Glider video changes at their correct frames/rules.
 **The 4,250 exact-audio target is now met, with 4,261 exact audio rows (11 rows
 above target).**
 
+**2026-12-23 (PLD lastCycle + V=0 IRQ hcounter6 full rescan8).** After the PLD
+lastCycle + V=0 IRQ hcounter6 fix (`a61e685e`), the full corrected rescan8 was
+merged into the ledger: 4,317 rows, 4,299 scored, **4,257 exact video
+(99.0%)**, **4,262 exact audio over all rows (4,260 scored; 99.1%)**,
+**4,223 both exact (98.2%)**, **42 video rows below 100 (40 unique
+contents)**, **39 audio rows below 100 (38 unique contents)**, 18 unscored,
+0 errors. The only changed row is Mega-lo-Mania (Europe) (En,Fr,De) audio
+99.8421 -> 100.0, serial-verified at 400/first-both-rendered. Video was
+unchanged; 4 stale pass-B method rows were skipped and the 11 enhancement-chip
+rows were kept. **The 4,250 exact-audio target is met at 12 rows above
+target.**
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:
