@@ -9430,10 +9430,13 @@ impl Mapper for Supervisor446 {
                 }
                 return accepted;
             }
-            self.prg_write(address, value);
-            return true;
+            // Delegate the locked non-SKROM board's acceptance to its inner
+            // mapper so ignored windows (such as VRC6 `$8001`) report false
+            // while its decoded register windows still apply their effects.
+            self.inner.prg_write_accepted(address, value)
+        } else {
+            false
         }
-        false
     }
 
     fn low_window(&self) -> Option<(u16, u16)> {
@@ -37323,6 +37326,18 @@ impl Vrc6 {
         self.prg_outer = outer;
         self.prg_mask = mask;
     }
+
+    /// Maps a register write address through the VRC6b A0/A1 swap (mapper 26
+    /// only); PRG RAM at `$6000-$7FFF` bypasses this decode.
+    fn decoded_register_address(&self, address: u16) -> u16 {
+        // Mapper 26 (VRC6b) swaps A0/A1 on writes to the mapper registers in
+        // $8000-$FFFF; PRG RAM at $6000-$7FFF is not part of that decode.
+        if self.mapper == 26 {
+            (address & !0x03) | ((address & 0x01) << 1) | ((address & 0x02) >> 1)
+        } else {
+            address
+        }
+    }
 }
 
 impl Mapper for Vrc6 {
@@ -37367,13 +37382,7 @@ impl Mapper for Vrc6 {
             wram_write(&mut self.prg_ram, usize::from(address - 0x6000), value);
             return;
         }
-        // Mapper 26 (VRC6b) swaps A0/A1 on writes to the mapper registers in
-        // $8000-$FFFF; PRG RAM at $6000-$7FFF is not part of that decode.
-        let address = if self.mapper == 26 {
-            (address & !0x03) | ((address & 0x01) << 1) | ((address & 0x02) >> 1)
-        } else {
-            address
-        };
+        let address = self.decoded_register_address(address);
         match address & 0xF003 {
             0x8000 => self.prg16 = value & 0x0F,
             0xB003 => {
@@ -37406,6 +37415,39 @@ impl Mapper for Vrc6 {
             0xF002 => self.irq_pending = false,
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            if self.prg_ram.is_empty() {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if address < 0x8000 {
+            return false;
+        }
+        let decoded = self.decoded_register_address(address) & 0xF003;
+        let accepted = matches!(
+            decoded,
+            0x8000
+                | 0xB003
+                | 0xC000
+                | 0xD000..=0xD003
+                | 0xE000..=0xE003
+                | 0x9000..=0x9002
+                | 0xA000..=0xA002
+                | 0xB000..=0xB002
+                | 0x9003
+                | 0xF000
+                | 0xF001
+                | 0xF002
+        );
+        if accepted {
+            self.prg_write(address, value);
+        }
+        accepted
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -43221,6 +43263,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn vrc6_write_acceptance_decodes_only_register_windows() {
+        let rom = synth_banked(24, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // $8000 selects the 16 KiB PRG bank; $8001 is not a VRC6 register.
+        assert!(!cart.cpu_write_accepted(0x8001, 0x5A));
+        assert!(!cart.cpu_write_accepted(0xA003, 0x5A));
+        assert!(!cart.cpu_write_accepted(0xF003, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 2));
+        assert_eq!(cart.cpu_read(0x8000), 4);
+        assert!(cart.cpu_write_accepted(0xB003, 0x24));
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+        assert!(cart.cpu_write_accepted(0xC000, 5));
+        assert_eq!(cart.cpu_read(0xC000), 5);
+        assert!(cart.cpu_write_accepted(0xD003, 3));
+        assert_eq!(cart.ppu_read(0x0C00), 0x83);
+        assert!(cart.cpu_write_accepted(0xE000, 4));
+        assert_eq!(cart.ppu_read(0x1000), 0x84);
+        assert!(cart.cpu_write_accepted(0xF000, 0xFE));
+        assert!(cart.cpu_write_accepted(0xF001, 0x06));
+        assert!(cart.cpu_write_accepted(0xF002, 0x00));
+        // PRG RAM writes decode without the register address swap.
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+    }
+
+    #[test]
     fn vrc6b_prg_ram_writes_are_not_address_swapped() {
         let rom = synth_banked(26, 128, 32);
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
@@ -45421,6 +45489,24 @@ pub(crate) mod tests {
         mmc1_serial(&mut cart8, 0xA000, 0x06);
         assert_eq!(cart8.ppu_read(0x0000), 0xAA);
         assert_eq!(cart8.ppu_read(0x1000), 0xBB);
+    }
+
+    #[test]
+    fn supervisor_446_locked_vrc6_acceptance_decodes_vrc6_registers() {
+        let rom = synth_banked(446, 512, 256);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // Fuse 9 locks submapper 0 to the mapper-24 VRC6 inner board.
+        assert!(cart.cpu_write_accepted(0x5000, 0x89));
+        // $8001 is ignored by Vrc6::prg_write, so the supervisor must reject it.
+        assert!(!cart.cpu_write_accepted(0x8001, 0x5A));
+        assert!(!cart.cpu_write_accepted(0xA003, 0x5A));
+        // Decoded VRC6 register windows are accepted and still take effect.
+        assert!(cart.cpu_write_accepted(0x8000, 0));
+        assert!(cart.cpu_write_accepted(0xD000, 3));
+        assert_eq!(cart.ppu_read(0x0000), 0x83);
+        assert!(cart.cpu_write_accepted(0xB003, 0x24));
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+        assert!(cart.cpu_write_accepted(0x9000, 0x0F));
     }
 
     #[test]

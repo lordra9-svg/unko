@@ -282,8 +282,10 @@ On app exit, the app first attempts to save the active slot checkpoint
 without repeating an already-attempted persistent-data flush, and falls back
 to trying empty slots in order only if that fails (a slot with orphaned
 sidecars is treated as occupied). If a candidate empty slot fails, recovery
-tries later empty candidates; it reports success if any candidate succeeds
-and reports failure only when none succeeds. The legacy active-slot
+tries later empty candidates; a successful empty-slot recovery is silent (it
+does not report success or the recovered slot number, and suppresses the
+original active-slot checkpoint error on stderr), while recovery reports
+failure only when none succeeds. The legacy active-slot
 takeover below is attempted only when no empty slot accepted the checkpoint;
 if empty slots existed but every candidate failed, recovery reports the write
 error and leaves the legacy active slot untouched. For FDS games, exit recovery does not save

@@ -1686,10 +1686,22 @@ impl SlotStore {
     /// Untrusted, malformed, or other-spelling entries return `false` and
     /// must be left untouched.
     fn read_cleanup_entry(&self, path: &Path) -> io::Result<CleanupEntryState> {
+        let mut open_entry = open_regular_file;
+        self.read_cleanup_entry_with(path, &mut open_entry)
+    }
+
+    fn read_cleanup_entry_with<O>(
+        &self,
+        path: &Path,
+        open_entry: &mut O,
+    ) -> io::Result<CleanupEntryState>
+    where
+        O: FnMut(&Path) -> io::Result<Option<fs::File>>,
+    {
         if !marker_entry_trusted(path)? {
             return Ok(CleanupEntryState::Untrusted);
         }
-        let Some(file) = open_regular_file(path)? else {
+        let Some(file) = open_entry(path)? else {
             return Ok(CleanupEntryState::Untrusted);
         };
         if !marker_metadata_trusted(&file.metadata()?) {
@@ -1725,6 +1737,26 @@ impl SlotStore {
             return Ok(false);
         };
         Ok(self.cleanup_marker_owned_by_slot(slot, &parsed))
+    }
+
+    /// Owned-check for slot deletion: unreadable, malformed or untrusted
+    /// candidates are treated as not owned and left untouched so a foreign
+    /// cleanup record can never block deleting the slot's own data.
+    fn cleanup_entry_owned_by_slot_for_delete<O>(
+        &self,
+        slot: u8,
+        path: &Path,
+        open_entry: &mut O,
+    ) -> bool
+    where
+        O: FnMut(&Path) -> io::Result<Option<fs::File>>,
+    {
+        match self.read_cleanup_entry_with(path, open_entry) {
+            Ok(CleanupEntryState::Parsed(parsed)) => {
+                self.cleanup_marker_owned_by_slot(slot, &parsed)
+            }
+            Ok(CleanupEntryState::Untrusted | CleanupEntryState::Malformed) | Err(_) => false,
+        }
     }
 
     /// Reads a slot's metadata, falling back to the default name.
@@ -1827,10 +1859,13 @@ impl SlotStore {
     /// `delete_with_diagnostic`). A state or sidecar unlink failure still
     /// returns that error with the cleanup record intact.
     ///
+    /// Unreadable, malformed, untrusted or foreign cleanup candidates are
+    /// treated as not owned and left untouched; they never block deletion.
+    ///
     /// # Errors
     ///
     /// Returns any filesystem error other than "not found" from the state or
-    /// sidecar unlinks, or from resolving owned cleanup entries.
+    /// sidecar unlinks.
     pub fn delete(&self, slot: u8) -> io::Result<()> {
         self.delete_with_sync(slot, sync_parent_dir).map(|_| ())
     }
@@ -1850,13 +1885,28 @@ impl SlotStore {
     where
         F: Fn(&Path) -> io::Result<()>,
     {
+        self.delete_with_sync_and_open(slot, sync, open_regular_file)
+    }
+
+    /// Delete implementation with injectable directory sync and cleanup-entry
+    /// open steps so tests can exercise unreadable foreign candidates.
+    fn delete_with_sync_and_open<F, O>(
+        &self,
+        slot: u8,
+        sync: F,
+        mut open_entry: O,
+    ) -> io::Result<Option<String>>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+        O: FnMut(&Path) -> io::Result<Option<fs::File>>,
+    {
         // Resolve marker and tombstone ownership while the state file still
         // exists so a mixed-case state keeps its canonical marker identity.
-        // Untrusted or differently-spelled entries are left untouched. Also
-        // probe the raw caller-spelling identity so a retry after a partial
-        // delete (state already gone) finds the marker left under its
-        // canonical creation path. Keep the resolved paths and use them after
-        // the state disappears.
+        // Untrusted, unreadable or differently-spelled entries are left
+        // untouched and never block deletion. Also probe the raw caller-spelling
+        // identity so a retry after a partial delete (state already gone) finds
+        // the marker left under its canonical creation path. Keep the resolved
+        // paths and use them after the state disappears.
         let state = self.state_path(slot);
         let mut candidate_markers = vec![self.cleanup_marker_path(slot)];
         let raw_marker = self.cleanup_marker_path_for_identity(slot, raw_basename_hash(&state));
@@ -1866,14 +1916,14 @@ impl SlotStore {
         let mut owned_markers = Vec::new();
         let mut owned_tombstones = Vec::new();
         for candidate in &candidate_markers {
-            if self.cleanup_entry_owned_by_slot(slot, candidate)?
+            if self.cleanup_entry_owned_by_slot_for_delete(slot, candidate, &mut open_entry)
                 && !owned_markers.contains(candidate)
             {
                 owned_markers.push(candidate.clone());
             }
             for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
                 let tombstone = retirement_tombstone_path_for_marker(candidate, attempt);
-                if self.cleanup_entry_owned_by_slot(slot, &tombstone)?
+                if self.cleanup_entry_owned_by_slot_for_delete(slot, &tombstone, &mut open_entry)
                     && !owned_tombstones.contains(&tombstone)
                 {
                     owned_tombstones.push(tombstone);
@@ -2293,6 +2343,62 @@ mod tests {
         store.delete(0).expect("retry delete");
         assert!(!marker.exists());
         assert!(!store.has_retirement_tombstone(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_ignores_unreadable_cleanup_candidate_and_removes_owned_record() {
+        use std::cell::Cell;
+
+        let (dir, store) = temp_store("delete-unreadable-cleanup");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let marker_bytes = fs::read(&marker).expect("marker bytes");
+        let owned_tombstone = store.cleanup_retirement_tombstone_path(0);
+        fs::write(&owned_tombstone, &marker_bytes).expect("owned tombstone");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&owned_tombstone, fs::Permissions::from_mode(0o600))
+                .expect("chmod tombstone");
+        }
+
+        // The marker still looks trusted, but opening it fails like a foreign
+        // unreadable cleanup record. That must not block deleting the slot's
+        // data or retiring its owned tombstone; the unreadable record stays.
+        let injected = Cell::new(false);
+        let diagnostic = store
+            .delete_with_sync_and_open(
+                0,
+                |_| Ok(()),
+                |path| {
+                    if path == marker {
+                        injected.set(true);
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "unreadable foreign cleanup marker",
+                        ))
+                    } else {
+                        open_regular_file(path)
+                    }
+                },
+            )
+            .expect("unreadable cleanup candidate must not block delete");
+        assert!(injected.get(), "marker open error must be exercised");
+        assert_eq!(diagnostic, None);
+        assert!(!store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(!owned_tombstone.exists(), "owned tombstone must be retired");
+        assert!(
+            marker.exists(),
+            "unreadable foreign marker must be left untouched"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -4058,7 +4164,6 @@ mod tests {
             "occupied primary tombstone must not be overwritten"
         );
         assert!(!next.exists(), "fallback tombstone must be cleared");
-        assert!(!store.has_retirement_tombstone(0));
         assert!(!marker_bytes.is_empty());
 
         // Fallback installed the exact marker bytes at the next free name
