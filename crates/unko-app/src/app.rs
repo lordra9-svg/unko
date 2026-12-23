@@ -7023,12 +7023,21 @@ mod tests {
         (dir, player)
     }
 
+    fn legacy_state_with_matching_fingerprint(player: &mut Player) -> Vec<u8> {
+        assert!(player.save_state(0), "seed current state for fingerprint");
+        let current = std::fs::read(player.state_path(0)).expect("seed state");
+        let mut legacy = current[..16].to_vec();
+        legacy[..8].copy_from_slice(b"UNKOST24");
+        legacy.extend_from_slice(b"legacy payload");
+        legacy
+    }
+
     #[test]
     fn recover_exit_checkpoint_backs_up_legacy_active_slot_when_all_slots_occupied() {
         let (dir, mut player) = exit_test_player("recover-legacy");
+        let legacy = legacy_state_with_matching_fingerprint(&mut player);
         let state0 = player.state_path(0);
         let meta0 = state0.with_extension("meta");
-        let legacy = b"UNKOST24legacy payload".to_vec();
         std::fs::write(&state0, &legacy).expect("legacy state");
         std::fs::write(player.thumb_path(0), b"legacy thumb").expect("legacy thumb");
         std::fs::write(&meta0, b"legacy meta").expect("legacy meta");
@@ -7072,7 +7081,7 @@ mod tests {
         let state0 = player.state_path(0);
         let meta0 = state0.with_extension("meta");
         let thumb0 = player.thumb_path(0);
-        let legacy = b"UNKOST24legacy payload".to_vec();
+        let legacy = legacy_state_with_matching_fingerprint(&mut player);
         std::fs::write(&state0, &legacy).expect("legacy state");
         std::fs::write(&thumb0, b"legacy thumb").expect("legacy thumb");
         std::fs::write(&meta0, b"legacy meta").expect("legacy meta");

@@ -8748,6 +8748,12 @@ impl Mapper for Inner446 {
             Self::Board(b) => b.prg_write(address, value),
         }
     }
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        match self {
+            Self::Skrom(m) => m.prg_write_accepted(address, value),
+            Self::Board(b) => b.prg_write_accepted(address, value),
+        }
+    }
     fn chr_read(&self, address: u16) -> u8 {
         match self {
             Self::Skrom(m) => m.chr_read(address),
@@ -9270,6 +9276,13 @@ impl Mapper for Supervisor446 {
         if address >= 0x8000 {
             if !self.locked() {
                 return false;
+            }
+            if self.is_skrom() {
+                let accepted = self.inner.prg_write_accepted(address, value);
+                if accepted {
+                    self.sync_chr();
+                }
+                return accepted;
             }
             self.prg_write(address, value);
             return true;
@@ -10973,6 +10986,18 @@ impl Mapper for KidIcarus539 {
             } else {
                 Mirroring::Vertical
             };
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if Self::ram_offset(address).is_some()
+            || (0xA000..=0xAFFF).contains(&address)
+            || address == 0xFFFF
+        {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -22416,6 +22441,16 @@ impl Mapper for UxRom {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        let ram = (0x6000..=0x7FFF).contains(&address) && !self.prg_ram.is_empty();
+        if ram || address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
+        }
+    }
+
     fn prg_ram(&self) -> &[u8] {
         &self.prg_ram
     }
@@ -22514,6 +22549,16 @@ impl Mapper for CnRom {
                 .copied()
                 .unwrap_or(0xFF);
             self.bank = usize::from(value & visible) % self.chr_banks();
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        let ram = (0x6000..=0x7FFF).contains(&address) && !self.prg_ram.is_empty();
+        if ram || address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -28548,6 +28593,29 @@ impl Mapper for Namco163 {
                 self.write_protect = value;
             }
             _ => {}
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&address) {
+            if self.prg_ram.is_empty() || !self.ram_write_enabled(address) {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        let decoded = matches!(
+            address,
+            0x4800..=0x4FFF
+                | 0x5000..=0x57FF
+                | 0x5800..=0x5FFF
+                | 0x8000..=0xFFFF
+        );
+        if decoded {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -50230,6 +50298,119 @@ pub(crate) mod tests {
         // Fuse bit 7 locks to the selected inner ASIC and enables upper writes.
         assert!(cart.cpu_write_accepted(0x5000, 0x81));
         assert!(cart.cpu_write_accepted(0x8000, 0x00));
+    }
+
+    #[test]
+    fn supervisor446_skrom_acceptance_uses_inner_mmc1_timing() {
+        let mut cart = Cartridge::from_ines(&synth_banked(446, 256, 8)).expect("cart 446");
+        // Lock to the MMC1 (SKROM) inner board.
+        assert!(cart.cpu_write_accepted(0x5000, 0x81));
+        cart.set_cpu_cycle(100);
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        // MMC1 discards a serial write on the cycle immediately after another.
+        cart.set_cpu_cycle(101);
+        assert!(!cart.cpu_write_accepted(0x8000, 0x00));
+        // The discarded write still records its cycle, so only a later
+        // non-consecutive cycle is accepted again. Bit 7 resets even
+        // consecutively.
+        cart.set_cpu_cycle(103);
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        cart.set_cpu_cycle(104);
+        assert!(cart.cpu_write_accepted(0x8000, 0x80));
+    }
+
+    #[test]
+    fn uxrom_cnrom_accept_upper_writes_and_preserve_ram_window() {
+        // UxRom (mapper 2) without PRG-RAM: upper writes accepted, RAM rejected.
+        let mut cart = Cartridge::from_ines(&synth_banked(2, 32, 8)).expect("cart 2");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5FFF, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 1));
+        assert_eq!(cart.cpu_read(0x8000), 2);
+        assert!(cart.cpu_write_accepted(0xFFFF, 0));
+        assert_eq!(cart.cpu_read(0x8000), 0);
+
+        // UxRom with NES 2.0-declared PRG-RAM: RAM window accepted.
+        let mut rom = synth_banked(2, 32, 8);
+        rom[7] |= 0x08;
+        rom[10] = 0x07;
+        let mut cart = Cartridge::from_ines(&rom).expect("cart 2 ram");
+        assert!(!cart.prg_ram().is_empty());
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+
+        // CnRom (mapper 3) upper CHR bank write accepted (write at 0x8001
+        // where the PRG bus byte is 0xFF so the bus conflict is transparent).
+        let mut cart = Cartridge::from_ines(&synth_banked_ff(3, 32, 16)).expect("cart 3");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.ppu_read(0), 0x80);
+        assert!(cart.cpu_write_accepted(0x8001, 1));
+        assert_eq!(cart.ppu_read(0), 0x88);
+
+        // CnRom with declared PRG-RAM accepts the RAM window.
+        let mut rom = synth_banked_ff(3, 32, 16);
+        rom[7] |= 0x08;
+        rom[8] = 0;
+        rom[9] = 0;
+        rom[10] = 0x07;
+        rom[11] = 0;
+        let mut cart = Cartridge::from_ines(&rom).expect("cart 3 ram");
+        assert!(cart.cpu_write_accepted(0x6000, 0x66));
+        assert_eq!(cart.cpu_read(0x6000), 0x66);
+    }
+
+    #[test]
+    fn namco163_acceptance_gates_ram_and_accepts_register_decodes() {
+        let mut cart = Cartridge::from_ines(&synth_banked(19, 128, 32)).expect("cart 19");
+        // Power-on write_protect = 0x40 enables RAM.
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A);
+        // 0xF800=0xFF closes the RAM window.
+        assert!(cart.cpu_write_accepted(0xF800, 0xFF));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x99));
+        assert_eq!(cart.cpu_read(0x6000), 0x5A, "closed gate rejects RAM write");
+        // 0xF800=0x40 reopens the gate.
+        assert!(cart.cpu_write_accepted(0xF800, 0x40));
+        assert!(cart.cpu_write_accepted(0x6001, 0x77));
+        assert_eq!(cart.cpu_read(0x6001), 0x77);
+        // Chip RAM, IRQ, and bank registers outside the RAM window decode.
+        assert!(cart.cpu_write_accepted(0x4800, 0x12));
+        assert_eq!(cart.cpu_read(0x4800), 0x12);
+        assert!(cart.cpu_write_accepted(0x5000, 0x34));
+        assert!(cart.cpu_write_accepted(0x5800, 0x80));
+        assert!(cart.cpu_write_accepted(0xE000, 2));
+        assert_eq!(cart.cpu_read(0x8000), 2);
+        assert!(cart.cpu_write_accepted(0x8000, 5));
+        assert_eq!(cart.ppu_read(0), 0x85);
+        // Unimplemented low addresses are rejected.
+        assert!(!cart.cpu_write_accepted(0x4020, 0x01));
+        assert!(!cart.cpu_write_accepted(0x4700, 0x01));
+    }
+
+    #[test]
+    fn kid_icarus_539_acceptance_matches_ram_and_register_windows() {
+        let mut cart = Cartridge::from_ines(&synth_banked(539, 128, 0)).expect("cart 539");
+        // 0x6000-0x60FF RAM is accepted; 0x6100 is ROM and rejects.
+        assert!(cart.cpu_write_accepted(0x6000, 0x42));
+        assert_eq!(cart.cpu_read(0x6000), 0x42);
+        assert!(!cart.cpu_write_accepted(0x6100, 0x42));
+        // Supported RAM windows outside 0x6000-0x7FFF are accepted.
+        assert!(cart.cpu_write_accepted(0x8200, 0x11));
+        assert_eq!(cart.cpu_read(0x8200), 0x11);
+        assert!(cart.cpu_write_accepted(0xC000, 0x22));
+        assert_eq!(cart.cpu_read(0xC000), 0x22);
+        assert!(cart.cpu_write_accepted(0xDF00, 0x33));
+        assert_eq!(cart.cpu_read(0xDF00), 0x33);
+        // 0xA000-0xAFFF bank select and 0xFFFF mirroring are decoded.
+        assert!(cart.cpu_write_accepted(0xA005, 5));
+        assert_eq!(cart.cpu_read(0xA000), 5);
+        assert!(cart.cpu_write_accepted(0xFFFF, 8));
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+        // Unmatched writes are rejected.
+        assert!(!cart.cpu_write_accepted(0x6101, 0x00));
+        assert!(!cart.cpu_write_accepted(0x8300, 0x00));
+        assert!(!cart.cpu_write_accepted(0xB000, 0x00));
+        assert!(!cart.cpu_write_accepted(0xFFFE, 0x00));
     }
 }
 

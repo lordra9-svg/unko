@@ -425,12 +425,16 @@ fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
 enum LegacyStateReadError {
     NotWritable,
     Unreadable,
+    /// The file starts with a Unko magic but is shorter than the 16-byte
+    /// magic plus cartridge fingerprint header.
+    Incomplete,
 }
 
-/// Reads the 8-byte magic and captured identity of a legacy Unko state file
-/// with both read and write access (replacing an existing NES state requires
-/// opening it read+write, matching the slot writer).
-fn read_unko_state(path: &Path) -> Result<([u8; 8], EntryIdentity), LegacyStateReadError> {
+/// Reads the 16-byte magic and cartridge fingerprint header and captured
+/// identity of a legacy Unko state file with both read and write access
+/// (replacing an existing NES state requires opening it read+write, matching
+/// the slot writer).
+fn read_unko_state(path: &Path) -> Result<([u8; 16], EntryIdentity), LegacyStateReadError> {
     let mut file = match fs::OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(_) => {
@@ -446,11 +450,18 @@ fn read_unko_state(path: &Path) -> Result<([u8; 8], EntryIdentity), LegacyStateR
     if !metadata.is_file() {
         return Err(LegacyStateReadError::Unreadable);
     }
-    let mut header = [0u8; 8];
-    file.read_exact(&mut header)
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header[..8])
         .map_err(|_| LegacyStateReadError::Unreadable)?;
-    if unko_magic(&header).is_none() {
+    if unko_magic(&header[..8]).is_none() {
         return Err(LegacyStateReadError::Unreadable);
+    }
+    match file.read_exact(&mut header[8..]) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(LegacyStateReadError::Incomplete);
+        }
+        Err(_) => return Err(LegacyStateReadError::Unreadable),
     }
     #[cfg(unix)]
     {
@@ -3694,9 +3705,26 @@ impl Player {
                 self.message = format!("slot {} does not hold a readable legacy state", self.slot);
                 return false;
             }
+            Err(LegacyStateReadError::Incomplete) => {
+                self.message = format!(
+                    "slot {} legacy state kept: existing state belongs to a different cartridge",
+                    self.slot
+                );
+                return false;
+            }
         };
-        if &header[..] == new_magic {
+        if &header[..8] == new_magic {
             self.message = format!("slot {} already holds the current state format", self.slot);
+            return false;
+        }
+        // UNKOST24/25 checkpoints embed the cartridge fingerprint at bytes
+        // 8..16. Refuse to displace a legacy checkpoint for another cartridge
+        // before creating temp files or backups.
+        if state.len() < 16 || header[8..16] != state[8..16] {
+            self.message = format!(
+                "slot {} legacy state kept: existing state belongs to a different cartridge",
+                self.slot
+            );
             return false;
         }
         let temp_path = match create_exit_temp_state(&state_path, &state, &original_identity) {
@@ -4420,10 +4448,19 @@ mod tests {
         state
     }
 
+    fn legacy_state_matching(player: &mut Player) -> Vec<u8> {
+        let mut current = Vec::new();
+        player.core.save_state(&mut current).expect("save state");
+        let mut state = current[..16].to_vec();
+        state[..8].copy_from_slice(b"UNKOST24");
+        state.extend_from_slice(b"legacy payload");
+        state
+    }
+
     fn fill_slots_with_legacy_active(player: &mut Player) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         player.slot = 0;
         let store = player.slots();
-        let legacy = legacy_state();
+        let legacy = legacy_state_matching(player);
         let thumb = b"legacy thumbnail".to_vec();
         let meta = b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n".to_vec();
         fs::write(store.state_path(0), &legacy).expect("legacy state");
@@ -4692,6 +4729,66 @@ mod tests {
             .map(|slot| fs::read(store.state_path(slot)).expect("other slot"))
             .collect();
         assert_eq!(other_slots_before, other_slots_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_refuses_legacy_state_from_different_cartridge() {
+        let (dir, mut player) = debug_player("exit-evict-wrong-cart");
+        let (_legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let mut foreign = legacy_state_matching(&mut player);
+        for byte in &mut foreign[8..16] {
+            *byte ^= 0xFF;
+        }
+        fs::write(store.state_path(0), &foreign).expect("foreign legacy state");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains(
+                "slot 0 legacy state kept: existing state belongs to a different cartridge"
+            ),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("legacy state"),
+            foreign
+        );
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+
+        // A readable magic but short header (missing fingerprint) is refused too.
+        let short = b"UNKOST24".to_vec();
+        fs::write(store.state_path(0), &short).expect("short legacy state");
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains(
+                "slot 0 legacy state kept: existing state belongs to a different cartridge"
+            ),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("short legacy state"),
+            short
+        );
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

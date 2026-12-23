@@ -457,45 +457,76 @@ fn sidecar_matches_marker(path: &Path, expected: Option<SidecarFingerprint>) -> 
     Ok(sidecar_fingerprint(path)? == Some(expected))
 }
 
+/// Raw byte view matching the backup naming rules on the current platform.
+fn file_name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Whether a trailing `.legacy` or `.legacy.<digits>` suffix is present
+/// after a plain backup basename prefix.
+fn is_plain_backup_suffix(suffix: &[u8]) -> bool {
+    if suffix == b".legacy" {
+        return true;
+    }
+    let Some(digits) = suffix.strip_prefix(b".legacy.") else {
+        return false;
+    };
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
 /// Whether a legacy backup sibling exists for `state_path`.
 ///
-/// Checks the plain `<state>.legacy[.N]` names and the bounded
-/// `.unko-<hash>.legacy[.N]` names used when the plain basename would exceed
-/// the filesystem component limit.
+/// Scans the parent directory for the plain `<state>.legacy[.N]` names and
+/// the bounded `.unko-<hash>.legacy[.N]` names used when the plain basename
+/// would exceed the filesystem component limit. Any digit suffix is accepted
+/// for the plain names; a hashed name must carry the FNV-1a hash of the
+/// corresponding long `<state>.legacy[.N]` basename.
 fn has_legacy_backup(state_path: &Path) -> bool {
     let Some(name) = state_path.file_name() else {
         return false;
     };
     let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
-    for index in 0..=64usize {
-        let suffix = if index == 0 {
-            ".legacy".to_string()
-        } else {
-            format!(".legacy.{index}")
-        };
-        let mut candidate = name.to_os_string();
-        candidate.push(&suffix);
-        let candidate_path = PathBuf::from(&candidate);
-        if parent.join(&candidate_path).is_file() {
-            return true;
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    let name_bytes = file_name_bytes(name);
+    for entry in entries.flatten() {
+        if !entry.path().is_file() {
+            continue;
         }
-        let candidate_name = candidate_path
-            .file_name()
-            .unwrap_or(candidate_path.as_os_str());
-        #[cfg(unix)]
-        let bytes = {
-            use std::os::unix::ffi::OsStrExt;
-            candidate_name.as_bytes()
-        };
-        #[cfg(not(unix))]
-        let lossy = candidate_name.to_string_lossy();
-        #[cfg(not(unix))]
-        let bytes = lossy.as_bytes();
-        if bytes.len() > 255 {
-            let hash = fnv1a_hash(bytes);
-            if parent.join(format!(".unko-{hash:016x}{suffix}")).is_file() {
+        let entry_bytes = file_name_bytes(&entry.file_name());
+        if let Some(suffix) = entry_bytes.strip_prefix(name_bytes.as_slice()) {
+            if is_plain_backup_suffix(suffix) {
                 return true;
             }
+        }
+        let Some(rest) = entry_bytes.strip_prefix(b".unko-") else {
+            continue;
+        };
+        if rest.len() < 16 {
+            continue;
+        }
+        let (hash_bytes, suffix) = rest.split_at(16);
+        if !is_plain_backup_suffix(suffix) {
+            continue;
+        }
+        let mut candidate = Vec::with_capacity(name_bytes.len() + suffix.len());
+        candidate.extend_from_slice(&name_bytes);
+        candidate.extend_from_slice(suffix);
+        if candidate.len() <= 255 {
+            continue;
+        }
+        let hash = fnv1a_hash(&candidate);
+        if hash_bytes == format!("{hash:016x}").as_bytes() {
+            return true;
         }
     }
     false
@@ -1008,6 +1039,11 @@ impl SlotStore {
             None => false,
         };
         if published {
+            // Sync the publish rename before unlinking legacy sidecars. If the
+            // rename itself is not durable, a crash must not persist sidecar
+            // removals without it; keep the marker on failure so a later
+            // reconciliation retries.
+            sync(&marker)?;
             for (sidecar, recorded) in [
                 (self.thumb_path(slot), parsed.thumb),
                 (self.meta_path(slot), parsed.meta),
@@ -1259,12 +1295,16 @@ impl SlotStore {
     ///
     /// Returns any filesystem error other than "not found".
     pub fn delete(&self, slot: u8) -> io::Result<()> {
-        for path in [
-            self.state_path(slot),
-            self.thumb_path(slot),
-            self.meta_path(slot),
-            self.cleanup_marker_path(slot),
-        ] {
+        // Resolve the marker path while the state file still exists so a
+        // mixed-case state keeps its canonical marker identity. Remove the
+        // marker first: a partial delete that later fails on a sidecar must
+        // not leave a stale marker whose path would change once the state is
+        // gone.
+        let marker = self.cleanup_marker_path(slot);
+        let state = self.state_path(slot);
+        let thumb = self.thumb_path(slot);
+        let meta = self.meta_path(slot);
+        for path in [marker, state, thumb, meta] {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -1440,6 +1480,99 @@ mod tests {
         assert!(!store.meta_path(1).exists());
         // A second delete is a no-op.
         store.delete(1).expect("repeat delete");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_removes_mixed_case_marker_before_partial_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-delete-mixed-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let store = SlotStore::new(&dir, "Game.nes", "Core");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        assert!(marker.exists(), "canonical mixed-case marker exists");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        fs::create_dir(store.thumb_path(0)).expect("blocking thumb dir");
+
+        store
+            .delete(0)
+            .expect_err("thumb directory must fail the first delete");
+        assert!(
+            !marker.exists(),
+            "canonical marker must be removed before the state disappears"
+        );
+        assert!(!store.state_path(0).exists());
+        let fallback_marker = store.cleanup_marker_path(0);
+        assert!(
+            !fallback_marker.exists(),
+            "no stale marker may remain at the folded fallback path"
+        );
+
+        fs::remove_dir(store.thumb_path(0)).expect("remove blocking dir");
+        store.delete(0).expect("retry delete");
+        assert!(!marker.exists());
+        assert!(!fallback_marker.exists());
+        assert!(!store.meta_path(0).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn has_legacy_backup_scans_digit_suffixes_and_hashed_long_names() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-legacy-backup-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let store = SlotStore::new(&dir, "Game.nes", "Core");
+        let state = store.state_path(0);
+        assert!(!has_legacy_backup(&state));
+
+        let mut backup = state.clone().into_os_string();
+        backup.push(".legacy.65");
+        let backup_path = PathBuf::from(backup);
+        fs::write(&backup_path, b"backup").expect("write backup");
+        assert!(
+            has_legacy_backup(&state),
+            ".legacy.65 must be recognized beyond the old 64 suffix scan"
+        );
+        fs::remove_file(&backup_path).expect("remove backup");
+
+        let mut non_digit = state.clone().into_os_string();
+        non_digit.push(".legacy.6x");
+        let non_digit_path = PathBuf::from(non_digit);
+        fs::write(&non_digit_path, b"backup").expect("write non-digit");
+        assert!(!has_legacy_backup(&state));
+        fs::remove_file(&non_digit_path).expect("remove non-digit");
+
+        // Long state basename: the hashed .unko-<hash>.legacy.65 name must
+        // carry the FNV-1a of the full long plain candidate basename.
+        let long_stem = "a".repeat(250);
+        let long_store = SlotStore::new(&dir, &long_stem, "nes");
+        let long_state = long_store.state_path(0);
+        let mut long_candidate = long_state.clone().into_os_string();
+        long_candidate.push(".legacy.65");
+        let candidate_path = PathBuf::from(&long_candidate);
+        let candidate_name = candidate_path.file_name().expect("candidate name");
+        assert!(file_name_bytes(candidate_name).len() > 255);
+        let hash = fnv1a_hash(&file_name_bytes(candidate_name));
+        let hashed = dir.join(format!(".unko-{hash:016x}.legacy.65"));
+        fs::write(&hashed, b"backup").expect("write hashed backup");
+        assert!(
+            has_legacy_backup(&long_state),
+            "hashed long-name backup must be recognized"
+        );
+        fs::remove_file(&hashed).expect("remove hashed backup");
+
+        let wrong_hash = dir.join(format!(".unko-{:016x}.legacy.65", hash ^ 1));
+        fs::write(&wrong_hash, b"backup").expect("write wrong hash");
+        assert!(
+            !has_legacy_backup(&long_state),
+            "hash mismatch must not count as a legacy backup"
+        );
+        fs::remove_file(&wrong_hash).expect("remove wrong hash");
+
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2452,14 +2585,18 @@ mod tests {
             .reconcile_cleanup_marker_with_sync(0, |_path| {
                 let call = calls.get() + 1;
                 calls.set(call);
-                if call == 2 {
+                if call == 3 {
                     Err(io::Error::other("final sync failed"))
                 } else {
                     Ok(())
                 }
             })
             .expect_err("failed final marker sync must be reported");
-        assert_eq!(calls.get(), 2, "sidecar sync then failing marker sync");
+        assert_eq!(
+            calls.get(),
+            3,
+            "pre-sidecar sync, sidecar sync, then failing marker sync"
+        );
         assert!(err.to_string().contains("final sync failed"), "err: {err}");
         assert!(
             store.has_cleanup_marker(0),
@@ -2479,6 +2616,52 @@ mod tests {
         assert!(store.reconcile_cleanup_marker(0).expect("retry"));
         assert!(!store.has_cleanup_marker(0));
         assert!(!marker.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_pre_sidecar_sync_failure_keeps_sidecars_and_marker() {
+        let (dir, store) = temp_store("marker-pre-sidecar-sync-fail");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let marker_bytes = fs::read(&marker).expect("marker bytes");
+
+        let calls = std::cell::Cell::new(0u32);
+        let err = store
+            .reconcile_cleanup_marker_with_sync(0, |_path| {
+                let call = calls.get() + 1;
+                calls.set(call);
+                Err(io::Error::other("pre-sidecar sync failed"))
+            })
+            .expect_err("failed pre-sidecar sync must be reported");
+        assert_eq!(calls.get(), 1, "only the pre-sidecar sync runs");
+        assert!(
+            err.to_string().contains("pre-sidecar sync failed"),
+            "err: {err}"
+        );
+        assert!(
+            store.has_cleanup_marker(0),
+            "marker must stay when the publish sync fails"
+        );
+        assert_eq!(fs::read(&marker).expect("marker bytes"), marker_bytes);
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb",
+            "sidecars must not be removed before the publish sync"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+
+        // A later healthy reconciliation retires the marker and sidecars.
+        assert!(store.reconcile_cleanup_marker(0).expect("retry"));
+        assert!(!store.has_cleanup_marker(0));
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
         let _ = fs::remove_dir_all(dir);
     }
 
