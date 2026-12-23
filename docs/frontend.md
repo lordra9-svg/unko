@@ -506,9 +506,13 @@ syncs again; if either sync fails the tombstone is kept (or restored) and
 reconciliation returns an error so no save proceeds until retirement is
 durable. The marker is therefore retired before the caller can write fresh
 sidecars, so a power loss cannot restore the marker over later saves; on Unix
-the parent-directory syncs make retirement durable. On Windows directory sync
-is a no-op, so durable retirement cannot be confirmed before later saves and
-the same no-op sync applies to tombstone cleanup. An unreadable or truncated
+the parent-directory syncs make retirement durable. On platforms without
+directory sync (Windows), reconciliation does not remove sidecars, clear
+tombstones or retire the marker at all: it leaves the cleanup records and
+legacy sidecars untouched, continues hiding matching legacy sidecars through
+the trusted marker, and reports no reconciliation so ordinary saves and renames
+proceed without deleting anything (deferred cleanup requires a platform or
+filesystem with directory sync, or a manual slot delete). An unreadable or truncated
 state header is an error: reconciliation keeps the marker and retries later. A
 malformed marker (older eight-byte markers, short markers or any other
 incomplete content) never deletes sidecars: with a readable legacy or absent
@@ -585,7 +589,11 @@ Rolling back to a copied legacy slot
 otherwise requires moving the current `UNKOST25` slot file aside (preserve
 it) before placing that legacy slot back at the live
 `<rom>.<core>.slotN.state` path; there is no automatic backup outside the
-exit fallback. For
+exit fallback. When hard links are unavailable and a fallback backup was made
+as an owner-only copy, moving that backup back to the live name does not restore
+collaborator group or other access; the backup owner (or another authorized
+operator) must restore the effective group/mode/ACL permissions and verify a
+compatible build can load the restored slot. For
 FDS games the slot checkpoint's fingerprint depends on the shared disk image,
 so preserve the accompanying FDS disk image as it was at session start (not a
 copy taken after shutdown) with the slot; rollback also requires the same FDS

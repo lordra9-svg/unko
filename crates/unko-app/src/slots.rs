@@ -209,6 +209,13 @@ const fn cleanup_marker_ownership_verifiable() -> bool {
     cfg!(unix)
 }
 
+/// Whether this platform can make directory-entry changes durable with a
+/// directory sync. `sync_parent_dir` is a no-op elsewhere (notably Windows),
+/// so reconciliation must not remove sidecars or retire cleanup records there.
+const fn directory_sync_supported() -> bool {
+    cfg!(unix)
+}
+
 /// Reconciliation metadata check that ignores an unreadable entry on
 /// platforms where ownership cannot be verified from metadata.
 fn marker_entry_trusted_for_reconcile_platform(
@@ -1182,7 +1189,10 @@ impl SlotStore {
     /// write fresh sidecars. A missing marker and tombstone returns `Ok(false)`
     /// without opening or syncing the parent directory, so ordinary saves and
     /// renames still work in write+execute-only directories with no pending
-    /// cleanup history.
+    /// cleanup history. On platforms without directory sync (Windows),
+    /// reconciliation leaves the marker, tombstones and legacy sidecars
+    /// untouched and returns `Ok(false)` so saves and renames proceed without
+    /// deletion; the retained marker keeps hiding matching legacy sidecars.
     ///
     /// A malformed marker (older eight-byte or otherwise incomplete markers)
     /// is never allowed to delete sidecars. If the live state header is
@@ -1201,11 +1211,18 @@ impl SlotStore {
     /// retiring the marker; the marker is left in place or recreated so
     /// reconciliation can retry.
     pub fn reconcile_cleanup_marker(&self, slot: u8) -> io::Result<bool> {
-        self.reconcile_cleanup_marker_with_sync(slot, sync_parent_dir)
+        self.reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+            slot,
+            sync_parent_dir,
+            open_regular_file,
+            cleanup_marker_ownership_verifiable(),
+            directory_sync_supported(),
+        )
     }
 
     /// Reconciliation implementation with an injectable parent-directory sync
     /// step so tests can exercise a failed final marker-removal sync.
+    #[cfg(test)]
     fn reconcile_cleanup_marker_with_sync<F>(&self, slot: u8, sync: F) -> io::Result<bool>
     where
         F: Fn(&Path) -> io::Result<()>,
@@ -1216,6 +1233,7 @@ impl SlotStore {
     /// Reconciliation implementation with injectable parent-directory sync and
     /// marker open steps so tests can exercise sync failures and an unreadable
     /// marker without changing the marker's on-disk ownership.
+    #[cfg(test)]
     fn reconcile_cleanup_marker_with_sync_and_open<F, O>(
         &self,
         slot: u8,
@@ -1231,6 +1249,9 @@ impl SlotStore {
             sync,
             open_marker,
             cleanup_marker_ownership_verifiable(),
+            // The injectable sync closure models a platform whose directory
+            // sync actually flushes the parent entry.
+            true,
         )
     }
 
@@ -1243,11 +1264,21 @@ impl SlotStore {
         sync: F,
         mut open_marker: O,
         ownership_verifiable: bool,
+        dir_sync_supported: bool,
     ) -> io::Result<bool>
     where
         F: Fn(&Path) -> io::Result<()>,
         O: FnMut(&Path) -> io::Result<Option<fs::File>>,
     {
+        if !dir_sync_supported {
+            // Directory entries cannot be made durable here, so removing
+            // sidecars or retiring the marker could be undone by power loss
+            // while the replacement checkpoint stays published. Leave the
+            // marker, tombstones and sidecars untouched (the marker keeps
+            // hiding matching legacy sidecars) and report no reconciliation so
+            // ordinary saves and renames still proceed.
+            return Ok(false);
+        }
         let primary_marker = self.cleanup_marker_path(slot);
         let candidates = self.cleanup_marker_candidates(slot);
         // A trusted tombstone proves a previous retirement of one of this
@@ -2570,7 +2601,7 @@ mod tests {
         let diagnostic = store
             .delete_with_sync(0, |_| {
                 calls.set(calls.get() + 1);
-                if calls.get() == 2 {
+                if calls.get() == 3 {
                     Err(io::Error::other("tombstone dir sync failed"))
                 } else {
                     Ok(())
@@ -2578,6 +2609,11 @@ mod tests {
             })
             .expect("data deletion must not be reported as failed")
             .expect("pending cleanup diagnostic");
+        assert_eq!(
+            calls.get(),
+            3,
+            "data sync, marker retirement sync, then failing post-tombstone sync"
+        );
         assert!(
             diagnostic.contains("cleanup marker retirement pending"),
             "diagnostic: {diagnostic}"
@@ -3292,6 +3328,7 @@ mod tests {
                     ))
                 },
                 false,
+                true,
             )
             .expect("unverifiable unreadable marker must not error");
         assert!(!outcome);
@@ -4124,6 +4161,90 @@ mod tests {
             primary.is_dir(),
             "untrusted primary tombstone must remain untouched"
         );
+        assert!(!store.has_retirement_tombstone(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_defers_sidecar_and_marker_cleanup_without_directory_sync() {
+        use std::cell::Cell;
+
+        let (dir, store) = temp_store("reconcile-no-dir-sync");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let marker_bytes = fs::read(&marker).expect("marker bytes");
+
+        let calls = Cell::new(0u32);
+        let outcome = store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                0,
+                |_path| {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                false,
+            )
+            .expect("unsupported directory sync must not error");
+        assert!(
+            !outcome,
+            "unsupported directory sync must report no reconciliation"
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "unsupported directory sync must not touch the directory"
+        );
+        assert!(marker.exists(), "marker must be retained");
+        assert_eq!(fs::read(&marker).expect("marker bytes"), marker_bytes);
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb",
+            "legacy thumbnail must be retained"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n",
+            "legacy metadata must be retained"
+        );
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(
+            store.pending_cleanup_hides_thumb(0),
+            "retained marker must keep hiding the legacy thumbnail"
+        );
+        assert!(
+            store.pending_cleanup_hides_meta(0),
+            "retained marker must keep hiding the legacy metadata"
+        );
+
+        // The supported (Unix) path still removes sidecars and retires the
+        // marker durably through the tombstone sequence.
+        let calls = Cell::new(0u32);
+        assert!(store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                0,
+                |_path| {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                true,
+            )
+            .expect("supported directory sync must reconcile"));
+        assert!(
+            calls.get() >= 2,
+            "durable retirement must sync the directory"
+        );
+        assert!(!marker.exists(), "marker must be retired");
+        assert!(!store.thumb_path(0).exists(), "legacy thumbnail removed");
+        assert!(!store.meta_path(0).exists(), "legacy metadata removed");
         assert!(!store.has_retirement_tombstone(0));
         let _ = fs::remove_dir_all(dir);
     }

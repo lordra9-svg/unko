@@ -4251,6 +4251,17 @@ impl Mapper for Sunsoft3r {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The register is decoded in the $8000-$FFFF PRG window; the board
+        // has no PRG-RAM so unbacked lower writes are rejected.
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         if !self.chr_enabled {
             return 0;
@@ -4409,6 +4420,17 @@ impl Mapper for Nichibutsu180 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The bank register is decoded in the $8000-$FFFF PRG window; the
+        // board has no PRG-RAM so unbacked lower writes are rejected.
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address) & 0x1FFF)
@@ -4493,6 +4515,17 @@ impl Mapper for Action52 {
         if address >= 0x8000 {
             self.addr = address;
             self.data = value;
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The address/data latch is decoded in the $8000-$FFFF PRG window;
+        // the board has no PRG-RAM so unbacked lower writes are rejected.
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -36427,9 +36460,20 @@ impl Mapper for Fds {
     }
 
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
-        // The FDS 2C33 exposes 32 KiB of PRG-RAM across `$6000-$DFFF`; the
-        // `$E000-$FFFF` window is BIOS ROM and lower writes are not this RAM.
-        if !(0x6000..=0xDFFF).contains(&address) {
+        // Mirror the register gates in `prg_write`: the timer/control
+        // registers at `$4020-$4026` (the `$4022`/`$4024`/`$4025`/`$4026`
+        // bank only runs while the disk is enabled), the wavetable audio
+        // window at `$4040-$408A` (with `$4080`/`$4085`/`$4088` gated by the
+        // sound-enable bit), and the 32 KiB PRG-RAM at `$6000-$DFFF`. The BIOS
+        // at `$E000-$FFFF` and ignored addresses stay rejected.
+        let accepted = match address {
+            0x4020 | 0x4021 | 0x4023 => true,
+            0x4022 | 0x4024..=0x4026 => self.disk_enabled,
+            0x4040..=0x408A => self.sound_enabled || !matches!(address, 0x4080 | 0x4085 | 0x4088),
+            0x6000..=0xDFFF => true,
+            _ => false,
+        };
+        if !accepted {
             return false;
         }
         self.prg_write(address, value);
@@ -50880,6 +50924,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn action52_sunsoft3r_nichibutsu180_acceptance_match_register_windows() {
+        // Action 52 (228): the address/data latch decodes $8000-$FFFF; the
+        // board has no PRG-RAM so lower writes are rejected.
+        let mut cart = Cartridge::from_ines(&synth_banked(228, 256, 8)).expect("cart 228");
+        assert_eq!(cart.mapper(), 228);
+        assert!(!cart.cpu_write_accepted(0x4020, 0x00));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x20));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x20));
+        assert_eq!(cart.mirroring(), Mirroring::Vertical);
+        assert!(cart.cpu_write_accepted(0xA000, 0x00));
+        assert_eq!(
+            cart.mirroring(),
+            Mirroring::Horizontal,
+            "accepted write must latch address bit 13 for mirroring"
+        );
+        assert!(cart.cpu_write_accepted(0xC000, 0x03));
+        assert_eq!(cart.mirroring(), Mirroring::Vertical);
+
+        // Sunsoft FME-7/R (93): register writes share $8000-$FFFF (with a bus
+        // conflict); unbacked lower writes reject.
+        let mut cart = Cartridge::from_ines(&synth_banked_ff(93, 128, 8)).expect("cart 93");
+        assert_eq!(cart.mapper(), 93);
+        assert!(!cart.cpu_write_accepted(0x4020, 0x10));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x10));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x10));
+        assert_eq!(cart.cpu_read(0x8000), 0, "rejected writes must not bank");
+        assert!(cart.cpu_write_accepted(0x8001, 0x10));
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            2,
+            "value bits 4-6 select 16 KiB PRG bank 1"
+        );
+
+        // Nichibutsu inverted UxROM (180): bank register at $8000-$FFFF; lower
+        // writes reject without banking.
+        let mut cart = Cartridge::from_ines(&synth_banked_ff(180, 128, 8)).expect("cart 180");
+        assert_eq!(cart.mapper(), 180);
+        assert!(!cart.cpu_write_accepted(0x4020, 0x03));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x03));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x03));
+        assert_eq!(cart.cpu_read(0xC000), 0, "rejected writes must not bank");
+        assert!(cart.cpu_write_accepted(0x8001, 0x03));
+        assert_eq!(
+            cart.cpu_read(0xC000),
+            6,
+            "value bits 0-2 select 16 KiB PRG bank 3"
+        );
+    }
+
+    #[test]
+    fn fds_acceptance_matches_control_timer_and_audio_gates() {
+        let mut cart =
+            Cartridge::from_fds(&vec![0u8; 65_500], &vec![0xEA; 0x2000]).expect("fds cart");
+        assert_eq!(cart.mapper(), 20);
+        // Timer reload and $4023 always decode; disk-gated registers reject
+        // until $4023 enables the disk.
+        assert!(cart.cpu_write_accepted(0x4020, 0x34));
+        assert!(cart.cpu_write_accepted(0x4021, 0x12));
+        assert!(!cart.cpu_write_accepted(0x4022, 0x03));
+        assert!(!cart.cpu_write_accepted(0x4024, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x4025, 0x02));
+        assert!(!cart.cpu_write_accepted(0x4026, 0x05));
+        assert!(cart.cpu_write_accepted(0x4023, 0x01));
+        assert!(cart.cpu_write_accepted(0x4022, 0x03));
+        assert!(cart.cpu_write_accepted(0x4024, 0x5A));
+        assert!(cart.cpu_write_accepted(0x4025, 0x02));
+        assert!(cart.cpu_write_accepted(0x4026, 0x05));
+        // Audio writes decode across $4040-$408A, but the sound-gated
+        // registers reject while sound is reset; $4089 is ungated.
+        assert!(cart.cpu_write_accepted(0x4040, 0x01));
+        assert!(cart.cpu_write_accepted(0x4089, 0x80));
+        assert!(cart.cpu_write_accepted(0x408A, 0xE8));
+        assert!(!cart.cpu_write_accepted(0x4080, 0x00));
+        assert!(!cart.cpu_write_accepted(0x4085, 0x00));
+        assert!(!cart.cpu_write_accepted(0x4088, 0x00));
+        assert!(cart.cpu_write_accepted(0x4023, 0x03));
+        assert!(cart.cpu_write_accepted(0x4080, 0x00));
+        assert!(cart.cpu_write_accepted(0x4085, 0x00));
+        assert!(cart.cpu_write_accepted(0x4088, 0x00));
+        // Ignored read-only, unmapped and BIOS addresses reject.
+        for address in [
+            0x4027u16, 0x4030, 0x403F, 0x408B, 0x4090, 0x4097, 0xE000, 0xFFFF,
+        ] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x00),
+                "FDS must reject ${address:04X}"
+            );
+        }
+    }
+
+    #[test]
     fn mapper_acceptance_overrides_bxrom_namco_fds_and_routing_boards() {
         // BxRomWram (241): bank latch at $4800-$5FFF and $8000-$FFFF, RAM at
         // $6000-$7FFF; earlier/lower addresses are ignored.
@@ -50908,11 +51043,12 @@ pub(crate) mod tests {
         assert!(!cart.cpu_write_accepted(0xFFFF, 0x01));
         assert!(cart.cpu_write_accepted(0x6000, 0x01));
 
-        // FDS (2C33): the 32 KiB PRG-RAM window spans $6000-$DFFF; the BIOS
-        // at $E000-$FFFF and lower registers stay rejected here.
+        // FDS (2C33): the 32 KiB PRG-RAM window spans $6000-$DFFF plus the
+        // implemented control/timer registers; the BIOS at $E000-$FFFF and
+        // ignored addresses stay rejected here.
         let mut cart =
             Cartridge::from_fds(&vec![0u8; 65_500], &vec![0xEA; 0x2000]).expect("fds cart");
-        assert!(!cart.cpu_write_accepted(0x4020, 0x01));
+        assert!(cart.cpu_write_accepted(0x4020, 0x01));
         assert!(cart.cpu_write_accepted(0x6000, 0x01));
         assert!(cart.cpu_write_accepted(0x7FFF, 0x01));
         assert!(cart.cpu_write_accepted(0x8000, 0x01));
