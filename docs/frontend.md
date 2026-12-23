@@ -311,8 +311,10 @@ under the filesystem filename limit; the lock file name may persist, but
 process exit releases the lock so a stale file is harmless), and normal slot
 saves/renames/deletes/clears/prunes take the same lock when it can be created
 so recovery cannot overwrite a concurrent successor. Empty-slot exit recovery
-holds the candidate slot's writer lock while creating its checkpoint. Lock
-contention or lock errors fail the candidate slot so it does not report
+holds the candidate slot's writer lock while creating its checkpoint and
+retries short lock contention for a bounded period so a metadata-only
+operation such as pruning can release the lock. Persistent contention or lock
+errors fail the candidate slot so it does not report
 `Saved`; however, in the documented unlocked fallback when an absent lock
 path cannot be created because the directory or filesystem restricts it, the
 checkpoint may still be created and the result reported as `Saved` without a
@@ -330,7 +332,8 @@ directory or filesystem restricts it, while legacy recovery still refuses
 rather than run without the lock. During app exit shutdown retries short
 writer-lock contention for a few seconds so a metadata-only rename can finish
 and the matching-format checkpoint is written normally, while other slot
-operations remain non-blocking. Operational requirement for legacy takeover in
+operations remain non-blocking apart from the bounded empty-slot candidate
+retry above. Operational requirement for legacy takeover in
 a shared save directory: stop any older or mixed-version Unko writer before
 allowing takeover. Current builds take per-slot OS-owned writer locks, but
 older builds take no writer locks and may still hold an open handle to the
@@ -404,7 +407,7 @@ with the state identity recomputed from the published state while preserving
 the recorded magic, published-state fingerprint and sidecar fingerprints; an
 unreadable or malformed marker keeps the previous move/error behavior. The
 bounded marker and
-temp names (and the writer-lock name) derive from the canonicalized state
+temp names derive from the canonicalized state
 file name when the state exists
 (so two state files differing only by case keep distinct markers on a
 case-sensitive filesystem while case-insensitive aliases resolve to the same

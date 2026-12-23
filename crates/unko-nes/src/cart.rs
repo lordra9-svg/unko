@@ -3395,6 +3395,18 @@ impl Mapper for Sachen136 {
             .unwrap_or(0)
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The board has no PRG-RAM; $4100-$5FFF (mask $E100) is the register
+        // file and $8000-$FFFF latches the register to the output/bank lines.
+        // Unbacked $6000-$7FFF writes are rejected.
+        if address & 0xE100 == 0x4100 || address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
+        }
+    }
+
     fn prg_write(&mut self, address: u16, value: u8) {
         if address & 0xE100 == 0x4100 {
             match address & 0x0003 {
@@ -4294,6 +4306,17 @@ impl Mapper for MagicDragon107 {
         if address >= 0x8000 {
             self.prg_bank = value >> 1;
             self.chr_bank = value;
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The board has no PRG-RAM; $8000-$FFFF is the PRG/CHR bank latch
+        // window and unbacked $6000-$7FFF writes are rejected.
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -40819,6 +40842,38 @@ pub(crate) mod tests {
         assert!(cart.cpu_write_accepted(0xA001, 0x80));
         assert!(cart.cpu_write_accepted(0x6000, 0xA5));
         assert_eq!(cart.cpu_read(0x6000), 0xA5);
+    }
+
+    #[test]
+    fn magic_dragon_107_prg_write_acceptance_covers_upper_latch_and_unbacked_ram() {
+        let rom = synth_banked(107, 64, 16);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 107);
+        assert!(cart.prg_ram().is_empty());
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0xA5));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x8000, 0x02));
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            4,
+            "PRG bank latch must select the second 32 KiB bank"
+        );
+    }
+
+    #[test]
+    fn sachen136_prg_write_acceptance_covers_register_and_output_latch() {
+        let rom = synth_banked(136, 64, 16);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 136);
+        assert!(cart.prg_ram().is_empty());
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x7000, 0xA5));
+        assert!(!cart.cpu_write_accepted(0x4200, 0x5A));
+        assert!(cart.cpu_write_accepted(0x4102, 0x3F));
+        assert!(cart.cpu_write_accepted(0x4100, 0x00));
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+        assert_eq!(cart.cpu_read(0x4100), 0x3F);
     }
 
     #[test]

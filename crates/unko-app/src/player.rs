@@ -560,6 +560,10 @@ impl WriterLockError {
 /// the writer lock before reporting contention.
 const SHUTDOWN_WRITER_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Bounded wait for an empty-slot candidate's writer lock to be released by a
+/// short metadata-only operation (for example prune) before failing the slot.
+const NEW_SLOT_WRITER_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Message wording for an advisory recovery lock file.
 #[derive(Clone, Copy)]
 struct LockNaming {
@@ -3720,9 +3724,12 @@ impl Player {
             // Hold the candidate slot's writer lock while creating the file so
             // a concurrent clear/delete cannot remove it between create and
             // reporting the slot as saved. An uncreatable lock path still
-            // permits the save (Ok(None)); contention or an inaccessible lock
+            // permits the save (Ok(None)). Contention is retried for a bounded
+            // period so a short metadata-only operation such as prune can
+            // release the lock; persistent contention or an inaccessible lock
             // fails this slot and lets the loop try another empty candidate.
-            let _lock = match RecoveryLock::acquire_writer(&path) {
+            let _lock = match RecoveryLock::acquire_writer_wait(&path, NEW_SLOT_WRITER_LOCK_TIMEOUT)
+            {
                 Ok(lock) => lock,
                 Err(err) => {
                     last_error = Some(err);
@@ -6252,6 +6259,30 @@ mod tests {
             NewSlotOutcome::Saved(0),
             "save must succeed after the writer lock is released"
         );
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_new_slot_retries_contention_until_short_lock_releases() {
+        let (dir, mut player) = debug_player("save-new-slot-lock-release");
+        let store = player.slots();
+        for slot in 1..SLOT_COUNT {
+            fs::write(store.state_path(slot), b"occupied").expect("fill slot");
+        }
+        let held = RecoveryLock::acquire(&store.state_path(0)).expect("hold only free slot");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::Saved(0),
+            "a shortly released writer lock must allow the save to complete"
+        );
+        release.join().expect("release thread");
         assert!(fs::read(store.state_path(0))
             .expect("saved state")
             .starts_with(b"UNKOST25"));

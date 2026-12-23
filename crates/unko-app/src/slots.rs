@@ -259,6 +259,16 @@ struct CleanupMarker {
     meta: Option<SidecarFingerprint>,
 }
 
+/// Result of inspecting a cleanup marker or tombstone entry.
+enum CleanupEntryState {
+    /// Missing or not a trusted owner-only regular file.
+    Untrusted,
+    /// Trusted regular file whose contents are not a complete marker.
+    Malformed,
+    /// Trusted regular file with a parsed marker.
+    Parsed(CleanupMarker),
+}
+
 /// Flags opening a sidecar or marker read-only without blocking on a
 /// non-regular entry and without following a final symlink.
 #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
@@ -778,6 +788,29 @@ impl SlotStore {
         parent.join(format!(".unko-slot-{identity:016x}.cleanup"))
     }
 
+    /// Candidate cleanup marker paths for a slot, covering the current path,
+    /// the raw caller-spelling basename, the folded fallback and the canonical
+    /// existing-state basename. Reconciliation uses these so a marker left
+    /// under its canonical creation path is still found after the state
+    /// disappears, while ownership checks keep case-distinct slots apart.
+    fn cleanup_marker_candidates(&self, slot: u8) -> Vec<PathBuf> {
+        let state = self.state_path(slot);
+        let mut candidates = vec![self.cleanup_marker_path(slot)];
+        for identity in [raw_basename_hash(&state), path_name_hash(&state)] {
+            let path = self.cleanup_marker_path_for_identity(slot, identity);
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+        if let Some(identity) = canonical_state_identity_hash(&state) {
+            let path = self.cleanup_marker_path_for_identity(slot, identity);
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+        candidates
+    }
+
     /// Bounded retirement tombstone path beside the cleanup marker.
     ///
     /// Reconciliation renames a trusted marker here before unlinking it so an
@@ -1134,6 +1167,13 @@ impl SlotStore {
     /// unreadable or short state header is an error: the marker is kept until
     /// the state can be read again.
     ///
+    /// Candidate identity lookup covers the canonical existing state basename,
+    /// the raw caller-spelling basename and the folded fallback, so a marker
+    /// left under its canonical creation path is still found after the state
+    /// disappears. Alternate candidate paths act only on trusted records whose
+    /// recorded identity is owned by this slot; other-spelling entries and
+    /// tombstones are left untouched.
+    ///
     /// Durable retirement ordering: after sidecar removal the parent directory
     /// is synced before the marker is retired. Retirement stages the marker as
     /// a sibling `.retiring` tombstone without overwriting an existing entry,
@@ -1180,41 +1220,87 @@ impl SlotStore {
         &self,
         slot: u8,
         sync: F,
-        open_marker: O,
+        mut open_marker: O,
     ) -> io::Result<bool>
     where
         F: Fn(&Path) -> io::Result<()>,
-        O: FnOnce(&Path) -> io::Result<Option<fs::File>>,
+        O: FnMut(&Path) -> io::Result<Option<fs::File>>,
     {
-        let marker = self.cleanup_marker_path(slot);
-        // A trusted tombstone proves a previous retirement of this marker was
-        // not yet confirmed durable. Sync it, remove it and sync again before
-        // any save can proceed; a failure keeps the tombstone and blocks the
-        // save. Untrusted tombstone entries are ignored and left untouched,
-        // and a trusted tombstone at any bounded alternate name is cleared.
-        for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
-            let tombstone = self.cleanup_retirement_tombstone_path_attempt(slot, attempt);
-            if marker_entry_trusted(&tombstone)? {
-                self.clear_retirement_tombstone(slot, &tombstone, &sync)?;
+        let primary_marker = self.cleanup_marker_path(slot);
+        let candidates = self.cleanup_marker_candidates(slot);
+        // A trusted tombstone proves a previous retirement of one of this
+        // slot's markers was not yet confirmed durable. Sync it, remove it and
+        // sync again before any save can proceed; a failure keeps the tombstone
+        // and blocks the save. Untrusted or other-spelling tombstone entries
+        // are ignored and left untouched, and a trusted owned tombstone at any
+        // bounded alternate name or candidate identity is cleared. A trusted
+        // but unparseable tombstone at the slot's primary marker path keeps
+        // the legacy clearing behavior.
+        for candidate in &candidates {
+            for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
+                let tombstone = retirement_tombstone_path_for_marker(candidate, attempt);
+                if !marker_entry_trusted(&tombstone)? {
+                    continue;
+                }
+                let owned = self.cleanup_entry_owned_by_slot(slot, &tombstone)?;
+                let legacy_primary_malformed = *candidate == primary_marker
+                    && matches!(
+                        self.read_cleanup_entry(&tombstone)?,
+                        CleanupEntryState::Malformed
+                    );
+                if owned || legacy_primary_malformed {
+                    self.clear_retirement_tombstone(slot, &tombstone, &sync)?;
+                }
             }
         }
+        let mut reconciled = false;
+        for marker in candidates {
+            if marker != primary_marker {
+                // Alternate candidate identities only act on a trusted marker
+                // owned by this slot; other-spelling or malformed entries stay
+                // untouched.
+                match self.read_cleanup_entry(&marker)? {
+                    CleanupEntryState::Parsed(parsed)
+                        if self.cleanup_marker_owned_by_slot(slot, &parsed) => {}
+                    _ => continue,
+                }
+            }
+            if self.reconcile_cleanup_marker_at(slot, &marker, &sync, &mut open_marker)? {
+                reconciled = true;
+            }
+        }
+        Ok(reconciled)
+    }
+
+    /// Reconciles one explicit cleanup marker path for `slot`.
+    fn reconcile_cleanup_marker_at<F, O>(
+        &self,
+        slot: u8,
+        marker: &Path,
+        sync: &F,
+        open_marker: &mut O,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+        O: FnMut(&Path) -> io::Result<Option<fs::File>>,
+    {
         // Decide authority from metadata before opening or reading any
         // contents: a foreign owner-only marker must not surface a read
         // error and block save/rename.
-        if !marker_entry_trusted(&marker)? {
-            return self.discard_untrusted_marker_over_legacy_state(slot, &marker, &sync);
+        if !marker_entry_trusted(marker)? {
+            return self.discard_untrusted_marker_over_legacy_state(slot, marker, sync);
         }
-        let mut file = match open_marker(&marker) {
+        let mut file = match open_marker(marker) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(false),
             Err(err) => {
                 if err.kind() == io::ErrorKind::PermissionDenied
-                    && !marker_entry_trusted(&marker).unwrap_or(false)
+                    && !marker_entry_trusted(marker).unwrap_or(false)
                 {
                     // The entry changed or became untrusted between the
                     // metadata check and the open; ignore it unless it is a
                     // stale takeover marker over a legacy state.
-                    return self.discard_untrusted_marker_over_legacy_state(slot, &marker, &sync);
+                    return self.discard_untrusted_marker_over_legacy_state(slot, marker, sync);
                 }
                 return Err(err);
             }
@@ -1223,12 +1309,12 @@ impl SlotStore {
             // Untrusted entries (another principal's symlink, directory,
             // foreign-owned or permissive file) are not ours to obey; only a
             // stale marker over a legible pre-publish state is retired.
-            return self.discard_untrusted_marker_over_legacy_state(slot, &marker, &sync);
+            return self.discard_untrusted_marker_over_legacy_state(slot, marker, sync);
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let Some(parsed) = parse_cleanup_marker(&bytes) else {
-            return self.reconcile_incomplete_marker(slot, &marker, &sync);
+            return self.reconcile_incomplete_marker(slot, marker, sync);
         };
         let state_path = self.state_path(slot);
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
@@ -1295,7 +1381,7 @@ impl SlotStore {
             // rename itself is not durable, a crash must not persist sidecar
             // removals without it; keep the marker on failure so a later
             // reconciliation retries.
-            sync(&marker)?;
+            sync(marker)?;
             for (sidecar, recorded) in [
                 (self.thumb_path(slot), parsed.thumb),
                 (self.meta_path(slot), parsed.meta),
@@ -1314,11 +1400,11 @@ impl SlotStore {
             // Make the sidecar removals durable before retiring the marker.
             // If this fails the marker stays so a later reconciliation retries
             // and no fresh save writes sidecars a restored marker could delete.
-            sync(&marker)?;
+            sync(marker)?;
         }
         // Retire the marker durably through its tombstone before callers
         // proceed to fresh saves.
-        self.retire_cleanup_marker(slot, &marker, &sync)?;
+        self.retire_cleanup_marker(slot, marker, sync)?;
         Ok(true)
     }
 
@@ -1571,34 +1657,46 @@ impl SlotStore {
     /// the state is missing it must equal the caller's raw basename hash.
     /// Untrusted, malformed, or other-spelling entries return `false` and
     /// must be left untouched.
-    fn cleanup_entry_owned_by_slot(&self, slot: u8, path: &Path) -> io::Result<bool> {
+    fn read_cleanup_entry(&self, path: &Path) -> io::Result<CleanupEntryState> {
         if !marker_entry_trusted(path)? {
-            return Ok(false);
+            return Ok(CleanupEntryState::Untrusted);
         }
         let Some(file) = open_regular_file(path)? else {
-            return Ok(false);
+            return Ok(CleanupEntryState::Untrusted);
         };
         if !marker_metadata_trusted(&file.metadata()?) {
-            return Ok(false);
+            return Ok(CleanupEntryState::Untrusted);
         }
         let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
         let mut bytes = Vec::new();
         limited.read_to_end(&mut bytes)?;
-        let Some(parsed) = parse_cleanup_marker(&bytes) else {
-            return Ok(false);
-        };
+        Ok(match parse_cleanup_marker(&bytes) {
+            Some(parsed) => CleanupEntryState::Parsed(parsed),
+            None => CleanupEntryState::Malformed,
+        })
+    }
+
+    /// Whether a parsed cleanup record's recorded identity belongs to `slot`
+    /// for its current state spelling.
+    fn cleanup_marker_owned_by_slot(&self, slot: u8, parsed: &CleanupMarker) -> bool {
         let state_path = self.state_path(slot);
         let state_regular = matches!(
             fs::symlink_metadata(&state_path),
             Ok(metadata) if metadata.file_type().is_file()
         );
-        let owned = if state_regular {
+        if state_regular {
             canonical_state_identity_hash(&state_path)
                 .is_some_and(|identity| identity == parsed.state_identity)
         } else {
             raw_basename_hash(&state_path) == parsed.state_identity
+        }
+    }
+
+    fn cleanup_entry_owned_by_slot(&self, slot: u8, path: &Path) -> io::Result<bool> {
+        let CleanupEntryState::Parsed(parsed) = self.read_cleanup_entry(path)? else {
+            return Ok(false);
         };
-        Ok(owned)
+        Ok(self.cleanup_marker_owned_by_slot(slot, &parsed))
     }
 
     /// Reads a slot's metadata, falling back to the default name.
@@ -2017,6 +2115,86 @@ mod tests {
         assert!(!fallback_marker.exists());
         assert!(!store.meta_path(0).exists());
         assert!(!store.has_retirement_tombstone(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_finds_mixed_case_marker_after_state_disappears() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-reconcile-mixed-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let store = SlotStore::new(&dir, "Game.nes", "Core");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        assert!(
+            marker.exists(),
+            "mixed-case marker exists under its raw hash"
+        );
+
+        fs::remove_file(store.state_path(0)).expect("state disappears");
+        let calls = std::cell::Cell::new(0u32);
+        assert!(
+            store
+                .reconcile_cleanup_marker_with_sync(0, |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                })
+                .expect("reconcile must find the raw-basename marker"),
+            "mixed-case marker must still be retired after the state disappears"
+        );
+        assert!(!marker.exists(), "marker must be retired");
+        assert!(
+            calls.get() >= 2,
+            "durable marker retirement must sync the directory, got {}",
+            calls.get()
+        );
+        assert!(store.thumb_path(0).exists(), "pre-publish sidecars stay");
+        assert!(store.meta_path(0).exists(), "pre-publish sidecars stay");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_missing_case_alias_does_not_consume_other_marker_or_tombstone() {
+        let dir = std::env::temp_dir().join(format!("unko-reconcile-alias-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let lower = SlotStore::new(&dir, "game.nes", "core");
+        let upper = SlotStore::new(&dir, "Game.nes", "Core");
+        fs::write(lower.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(lower.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(lower.meta_path(0), b"name=Legacy\n").expect("meta");
+        lower
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = lower.cleanup_marker_path(0);
+        let tombstone = lower.cleanup_retirement_tombstone_path(0);
+        lower
+            .restore_cleanup_marker(0, &tombstone, &fs::read(&marker).expect("marker bytes"))
+            .expect("trusted tombstone");
+
+        if fs::symlink_metadata(upper.state_path(0)).is_err() {
+            let calls = std::cell::Cell::new(0u32);
+            assert!(
+                !upper
+                    .reconcile_cleanup_marker_with_sync(0, |_| {
+                        calls.set(calls.get() + 1);
+                        Ok(())
+                    })
+                    .expect("missing alias reconcile"),
+                "a differently-cased missing alias must not consume another slot's records"
+            );
+            assert_eq!(calls.get(), 0, "unowned alias must not sync the directory");
+            assert!(marker.exists(), "other slot's marker must stay");
+            assert!(tombstone.exists(), "other slot's tombstone must stay");
+            assert!(lower.thumb_path(0).exists());
+            assert!(lower.meta_path(0).exists());
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
