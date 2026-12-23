@@ -806,8 +806,12 @@ fn raw_map(mapping: Mapping, address: u32) -> Option<RawTarget> {
             let bank7 = usize::from(bank & 0x7F);
             if offset >= 0x8000 {
                 Some(RawTarget::Rom((bank7 << 15) | (offset & 0x7FFF)))
-            } else if (0x70..=0x7D).contains(&bank7) {
-                Some(RawTarget::Sram(offset))
+            } else if (0x70..=0x7F).contains(&bank7) {
+                // ares LOROM-RAM maps save RAM at 70-7d,f0-ff:0000-7fff
+                // mask=0x8000: the bank's low bit supplies address bit 15, so
+                // a 64 KiB SRAM is contiguous across banks $70/$71 instead of
+                // aliasing both on the same 32 KiB window.
+                Some(RawTarget::Sram(((bank7 - 0x70) << 15) | offset))
             } else if (0x40..=0x7D).contains(&bank7) {
                 Some(RawTarget::Rom((bank7 << 15) | offset))
             } else {
@@ -837,8 +841,8 @@ fn raw_map(mapping: Mapping, address: u32) -> Option<RawTarget> {
             let upper = if bank & 0x80 != 0 { 0x40_0000 } else { 0 };
             if offset >= 0x8000 {
                 Some(RawTarget::Rom(upper | (bank7 << 15) | (offset & 0x7FFF)))
-            } else if (0x70..=0x7D).contains(&bank7) {
-                Some(RawTarget::Sram(offset))
+            } else if (0x70..=0x7F).contains(&bank7) {
+                Some(RawTarget::Sram(((bank7 - 0x70) << 15) | offset))
             } else if (0x40..=0x7D).contains(&bank7) {
                 Some(RawTarget::Rom(upper | (bank7 << 15) | offset))
             } else {
@@ -1077,6 +1081,28 @@ mod tests {
         assert_eq!(cartridge.read(0x70_0000), Some(0x5A));
         assert_eq!(cartridge.read(0x70_6000), Some(0x5A));
         assert_eq!(cartridge.read(0xF0_0000), Some(0x5A));
+    }
+
+    #[test]
+    fn maps_lorom_sram_banks_across_64k_sram() {
+        // ares LOROM-RAM wires bank bit 0 to SRAM address bit 15, so banks
+        // $70/$71 occupy distinct 32 KiB halves of a 64 KiB save RAM. The
+        // fixed-bank fold used to alias both halves onto offset 0x1fff, which
+        // made Thoroughbred Breeder III's 512Kbit SRAM probe fail and print
+        // "NEED 512RAM!" on screen.
+        let rom = build_rom(Mapping::LoRom, 0x4_0000, "LOROM 64K SRAM", 6, 0x20);
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid LoROM");
+        assert_eq!(cartridge.sram().len(), 0x1_0000);
+        assert!(cartridge.write(0x70_1FFF, 0x42));
+        assert!(cartridge.write(0x71_1FFF, 0x65));
+        assert_eq!(cartridge.read(0x70_1FFF), Some(0x42));
+        assert_eq!(cartridge.read(0x71_1FFF), Some(0x65));
+        // $F0-$FF mirror the same SRAM banks; $72/$73 alias $70/$71 in a 64 KiB
+        // image because only bank bit 0 reaches A15.
+        assert_eq!(cartridge.read(0xF0_1FFF), Some(0x42));
+        assert_eq!(cartridge.read(0xF1_1FFF), Some(0x65));
+        assert_eq!(cartridge.read(0x72_1FFF), Some(0x42));
+        assert_eq!(cartridge.read(0xFE_1FFF), Some(0x42));
     }
 
     #[test]
