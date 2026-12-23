@@ -197,6 +197,31 @@ fn marker_entry_trusted(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Whether cleanup-marker ownership and mode can be verified from metadata.
+///
+/// On Unix the marker must be an owner-only regular file owned by the current
+/// effective uid, so a read failure for a metadata-trusted marker is a
+/// genuine error. On other platforms metadata can only confirm a regular
+/// file; an unreadable entry may belong to another principal and must be
+/// treated as untrusted/not-owned rather than blocking save, rename or
+/// shutdown.
+const fn cleanup_marker_ownership_verifiable() -> bool {
+    cfg!(unix)
+}
+
+/// Reconciliation metadata check that ignores an unreadable entry on
+/// platforms where ownership cannot be verified from metadata.
+fn marker_entry_trusted_for_reconcile_platform(
+    path: &Path,
+    ownership_verifiable: bool,
+) -> io::Result<bool> {
+    match marker_entry_trusted(path) {
+        Ok(trusted) => Ok(trusted),
+        Err(_) if !ownership_verifiable => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Syncs the directory containing `path` where the platform supports it.
 fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -1195,7 +1220,29 @@ impl SlotStore {
         &self,
         slot: u8,
         sync: F,
+        open_marker: O,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+        O: FnMut(&Path) -> io::Result<Option<fs::File>>,
+    {
+        self.reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+            slot,
+            sync,
+            open_marker,
+            cleanup_marker_ownership_verifiable(),
+        )
+    }
+
+    /// Reconciliation implementation with injectable marker ownership
+    /// classification so tests can exercise platforms where metadata cannot
+    /// verify ownership (for example Windows) on any host.
+    fn reconcile_cleanup_marker_with_sync_and_open_and_ownership<F, O>(
+        &self,
+        slot: u8,
+        sync: F,
         mut open_marker: O,
+        ownership_verifiable: bool,
     ) -> io::Result<bool>
     where
         F: Fn(&Path) -> io::Result<()>,
@@ -1214,13 +1261,20 @@ impl SlotStore {
         for candidate in &candidates {
             for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
                 let tombstone = retirement_tombstone_path_for_marker(candidate, attempt);
-                if !marker_entry_trusted(&tombstone)? {
+                if !marker_entry_trusted_for_reconcile_platform(&tombstone, ownership_verifiable)? {
                     continue;
                 }
-                let owned = self.cleanup_entry_owned_by_slot(slot, &tombstone)?;
+                let owned = self.cleanup_entry_owned_by_slot_for_reconcile_platform(
+                    slot,
+                    &tombstone,
+                    ownership_verifiable,
+                )?;
                 let legacy_primary_malformed = *candidate == primary_marker
                     && matches!(
-                        self.read_cleanup_entry(&tombstone)?,
+                        self.read_cleanup_entry_for_reconcile_platform(
+                            &tombstone,
+                            ownership_verifiable
+                        )?,
                         CleanupEntryState::Malformed
                     );
                 if owned || legacy_primary_malformed {
@@ -1234,13 +1288,21 @@ impl SlotStore {
                 // Alternate candidate identities only act on a trusted marker
                 // owned by this slot; other-spelling or malformed entries stay
                 // untouched.
-                match self.read_cleanup_entry(&marker)? {
+                match self
+                    .read_cleanup_entry_for_reconcile_platform(&marker, ownership_verifiable)?
+                {
                     CleanupEntryState::Parsed(parsed)
                         if self.cleanup_marker_owned_by_slot(slot, &parsed) => {}
                     _ => continue,
                 }
             }
-            if self.reconcile_cleanup_marker_at(slot, &marker, &sync, &mut open_marker)? {
+            if self.reconcile_cleanup_marker_at(
+                slot,
+                &marker,
+                &sync,
+                &mut open_marker,
+                ownership_verifiable,
+            )? {
                 reconciled = true;
             }
         }
@@ -1254,6 +1316,7 @@ impl SlotStore {
         marker: &Path,
         sync: &F,
         open_marker: &mut O,
+        ownership_verifiable: bool,
     ) -> io::Result<bool>
     where
         F: Fn(&Path) -> io::Result<()>,
@@ -1261,14 +1324,27 @@ impl SlotStore {
     {
         // Decide authority from metadata before opening or reading any
         // contents: a foreign owner-only marker must not surface a read
-        // error and block save/rename.
-        if !marker_entry_trusted(marker)? {
-            return self.discard_untrusted_marker_over_legacy_state(slot, marker, sync);
+        // error and block save/rename. Where ownership cannot be verified
+        // (non-Unix), an unreadable or indeterminate entry is ignored and left
+        // untouched rather than treated as an error.
+        match marker_entry_trusted(marker) {
+            Ok(true) => {}
+            Ok(false) => {
+                return self.discard_untrusted_marker_over_legacy_state(slot, marker, sync);
+            }
+            Err(_) if !ownership_verifiable => return Ok(false),
+            Err(err) => return Err(err),
         }
         let file = match open_marker(marker) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(false),
             Err(err) => {
+                if !ownership_verifiable {
+                    // The regular entry may belong to another principal and
+                    // is unreadable; ignore it without deleting or hiding the
+                    // marker so save, rename and shutdown still proceed.
+                    return Ok(false);
+                }
                 if err.kind() == io::ErrorKind::PermissionDenied
                     && !marker_entry_trusted(marker).unwrap_or(false)
                 {
@@ -1280,7 +1356,12 @@ impl SlotStore {
                 return Err(err);
             }
         };
-        if !marker_metadata_trusted(&file.metadata()?) {
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) if !ownership_verifiable => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if !marker_metadata_trusted(&metadata) {
             // Untrusted entries (another principal's symlink, directory,
             // foreign-owned or permissive file) are not ours to obey; only a
             // stale marker over a legible pre-publish state is retired.
@@ -1288,7 +1369,12 @@ impl SlotStore {
         }
         let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
         let mut bytes = Vec::new();
-        limited.read_to_end(&mut bytes)?;
+        if let Err(err) = limited.read_to_end(&mut bytes) {
+            if !ownership_verifiable {
+                return Ok(false);
+            }
+            return Err(err);
+        }
         let Some(parsed) = parse_cleanup_marker(&bytes) else {
             return self.reconcile_incomplete_marker(slot, marker, sync);
         };
@@ -1739,6 +1825,36 @@ impl SlotStore {
         Ok(self.cleanup_marker_owned_by_slot(slot, &parsed))
     }
 
+    /// Reconciliation classification that treats an unreadable entry as
+    /// untrusted/not-owned when marker ownership cannot be verified from
+    /// metadata, while preserving genuine read errors for owned Unix markers.
+    fn read_cleanup_entry_for_reconcile_platform(
+        &self,
+        path: &Path,
+        ownership_verifiable: bool,
+    ) -> io::Result<CleanupEntryState> {
+        let mut open_entry = open_regular_file;
+        match self.read_cleanup_entry_with(path, &mut open_entry) {
+            Ok(state) => Ok(state),
+            Err(_) if !ownership_verifiable => Ok(CleanupEntryState::Untrusted),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn cleanup_entry_owned_by_slot_for_reconcile_platform(
+        &self,
+        slot: u8,
+        path: &Path,
+        ownership_verifiable: bool,
+    ) -> io::Result<bool> {
+        let CleanupEntryState::Parsed(parsed) =
+            self.read_cleanup_entry_for_reconcile_platform(path, ownership_verifiable)?
+        else {
+            return Ok(false);
+        };
+        Ok(self.cleanup_marker_owned_by_slot(slot, &parsed))
+    }
+
     /// Owned-check for slot deletion: unreadable, malformed or untrusted
     /// candidates are treated as not owned and left untouched so a foreign
     /// cleanup record can never block deleting the slot's own data.
@@ -2032,14 +2148,42 @@ impl SlotStore {
 
     /// Deletes every frontend slot.
     ///
+    /// Pending-cleanup diagnostics from deleted slots are discarded; callers
+    /// that need them use `clear_with_diagnostics`.
+    ///
     /// # Errors
     ///
     /// Returns the first filesystem error.
+    #[allow(dead_code)]
     pub fn clear(&self) -> io::Result<()> {
         for slot in 0..SLOT_COUNT {
             self.delete(slot)?;
         }
         Ok(())
+    }
+
+    /// Deletes every frontend slot and returns the first pending-cleanup
+    /// diagnostic when a slot's live data was removed but its cleanup record
+    /// could not yet be retired durably.
+    pub(crate) fn clear_with_diagnostics(&self) -> io::Result<Option<String>> {
+        self.clear_with_sync(sync_parent_dir)
+    }
+
+    /// Clear implementation with an injectable directory sync so tests can
+    /// exercise durability failures without changing on-disk ownership.
+    fn clear_with_sync<F>(&self, sync: F) -> io::Result<Option<String>>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+    {
+        let mut diagnostic = None;
+        for slot in 0..SLOT_COUNT {
+            if let Some(found) = self.delete_with_sync(slot, &sync)? {
+                if diagnostic.is_none() {
+                    diagnostic = Some(found);
+                }
+            }
+        }
+        Ok(diagnostic)
     }
 }
 
@@ -2511,6 +2655,35 @@ mod tests {
             assert!(!store.state_path(slot).exists());
             assert!(!store.thumb_path(slot).exists());
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clear_reports_pending_cleanup_diagnostic_after_removing_slots() {
+        let (dir, store) = temp_store("clear-diagnostic");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        let diagnostic = store
+            .clear_with_sync(|_| Err(io::Error::other("clear dir sync failed")))
+            .expect("data deletion must still succeed")
+            .expect("pending cleanup diagnostic");
+        assert!(
+            diagnostic.contains("pending cleanup retirement"),
+            "diagnostic: {diagnostic}"
+        );
+        assert!(!store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(
+            marker.exists(),
+            "marker must stay until retirement is durable"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3089,6 +3262,53 @@ mod tests {
         assert!(fs::read(&marker).expect("marker").starts_with(b"UNKOST25"));
         assert!(store.thumb_path(0).exists());
         assert!(store.meta_path(0).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_unreadable_unverifiable_candidate_is_ignored() {
+        let (dir, store) = temp_store("marker-unreadable-unverifiable");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let marker_bytes = fs::read(&marker).expect("marker bytes");
+
+        // Simulate a platform where metadata cannot verify ownership (such as
+        // Windows): an unreadable regular marker is foreign/indeterminate, so
+        // reconciliation ignores it and leaves it and the sidecars untouched
+        // instead of blocking save, rename or shutdown.
+        let outcome = store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                0,
+                |_| Ok(()),
+                |_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "unreadable foreign cleanup marker",
+                    ))
+                },
+                false,
+            )
+            .expect("unverifiable unreadable marker must not error");
+        assert!(!outcome);
+        assert!(marker.exists());
+        assert_eq!(fs::read(&marker).expect("marker bytes"), marker_bytes);
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST25 checkpoint"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

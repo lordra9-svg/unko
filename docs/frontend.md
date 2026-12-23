@@ -472,8 +472,13 @@ tombstone is restored or kept so the next reconciliation retries its removal.
 A
 failed publish (occupied or I/O error) removes the marker and leaves the legacy
 state and all sidecars untouched, with the temp removed or its location
-preserved as before. If the process stops after publish before sidecar cleanup,
-the marker remains and the next `Player::start_with` reconciles it under the
+preserved as before. If marker retirement also fails after that failed
+publish, the app reports the cleanup error without guaranteeing removal: the
+marker (before it is unlinked) or a trusted `.retiring` retirement tombstone
+(after it is unlinked or restored) can remain, and a later save must reconcile
+the retained cleanup record before writing fresh state or sidecars. If the
+process stops after publish before sidecar cleanup, the marker remains and
+the next `Player::start_with` reconciles it under the
 per-slot writer lock: when the live state's canonical basename matches the
 recorded identity, the readable state header begins with the recorded magic,
 and the full state length and FNV-1a fingerprint match the marker-recorded

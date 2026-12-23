@@ -4221,8 +4221,11 @@ impl Player {
                 }
             }
         }
-        match store.clear() {
-            Ok(()) => self.message = "Deleted all save-state slots".into(),
+        match store.clear_with_diagnostics() {
+            Ok(None) => self.message = "Deleted all save-state slots".into(),
+            Ok(Some(diagnostic)) => {
+                self.message = format!("Deleted all save-state slots; {diagnostic}")
+            }
             Err(err) => self.message = format!("slot clear: {err}"),
         }
     }
@@ -6922,6 +6925,43 @@ mod tests {
         assert!(fs::read(store.state_path(0))
             .expect("resaved")
             .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_slots_reports_pending_cleanup_when_marker_retirement_fails() {
+        let (dir, mut player) = debug_player("clear-slots-pending-cleanup");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let base_name = marker.file_name().expect("marker file name");
+        for attempt in 0..64u32 {
+            let mut name = base_name.to_os_string();
+            if attempt == 0 {
+                name.push(".retiring");
+            } else {
+                name.push(format!(".retiring.{attempt}"));
+            }
+            fs::create_dir(marker.with_file_name(name)).expect("occupy tombstone name");
+        }
+
+        player.clear_slots();
+        assert!(
+            player.message.contains("Deleted all save-state slots"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("cleanup marker retirement pending"),
+            "message must report pending cleanup: {}",
+            player.message
+        );
+        assert!(!store.state_path(0).exists());
+        assert!(marker.exists(), "unretired marker stays for reconciliation");
         let _ = fs::remove_dir_all(&dir);
     }
 

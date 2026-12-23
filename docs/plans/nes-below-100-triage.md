@@ -6184,8 +6184,12 @@ and round-trip preservation of both `$A001` bits.
 A follow-up restricts debugger write acceptance for Coolboy's `$6000-$7FFF`
 path to writes the board actually accepts (`prg_write_accepted`): PRG-RAM
 writes report false while disabled or write-protected by `$A001`, outer bank
-writes report false under `$xxx3` lockout except `$6002`, which the mapper
-exempts and still accepts, and CPU-bus writes are unchanged.
+writes report false under `$xxx3` lockout except outer-register index 2
+(`address & 7 == 2`, including mirrors across the selected 4 KiB outer
+window), which the mapper exempts and still accepts; mapper 268 submapper 2
+selects the `$7000-$7FFF` window, so `$7002` is still accepted after
+`$7003=0x80` even while `$A001` write-protects PRG-RAM. CPU-bus writes are
+unchanged.
 `debug_poke` reports a rejected write only when neither the outer register
 nor overlay RAM accepts the write; overlay RAM may still accept even when the
 outer register is locked.
