@@ -11931,6 +11931,16 @@ impl Mapper for Dance2000 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        match address {
+            0x5000 | 0x5200 => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn read_io(&mut self, address: u16) -> u8 {
         if (0x5000..=0x5FFF).contains(&address) {
             if self.prg_reg & 0x40 != 0 {
@@ -14355,6 +14365,15 @@ impl Mapper for SuborSango559 {
             0xC000..=0xDFFF => self.prg_8k(usize::from(self.cpu_c), address),
             0xE000..=0xFFFF => self.prg_8k(0x1F, address),
             _ => 0,
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if (0x8000..=0xFFFF).contains(&address) {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -22247,6 +22266,15 @@ impl Mapper for FdsConv120 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address == 0x41FF {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address) & 0x1FFF)
@@ -22727,6 +22755,15 @@ impl Mapper for AxRom {
             } else {
                 Mirroring::SingleLower
             };
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -50539,6 +50576,40 @@ pub(crate) mod tests {
         // A matching address at the other edge of the window is accepted.
         assert!(cart.cpu_write_accepted(0x5D00, 0x00));
         assert_eq!(cart.cpu_read(0x8000), 0);
+    }
+
+    #[test]
+    fn mapper_acceptance_overrides_decode_implemented_windows() {
+        // AxRom (7): bank/mirroring write over the whole upper window; lower
+        // windows are unbacked.
+        let mut cart = Cartridge::from_ines(&synth_banked(7, 128, 8)).expect("cart 7");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x01));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x01));
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xFFFF, 0x00));
+
+        // Dance 2000 (518): only $5000/$5200 registers accept; the allocated
+        // RAM window is not handled by prg_write.
+        let mut cart = Cartridge::from_ines(&synth_banked(518, 128, 8)).expect("cart 518");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x5001, 0x00));
+        assert!(cart.cpu_write_accepted(0x5000, 0x01));
+        assert!(cart.cpu_write_accepted(0x5200, 0x01));
+
+        // Subor Sango II (559): exposes PRG-RAM but prg_write only handles the
+        // upper register windows.
+        let mut cart = Cartridge::from_ines(&synth_banked(559, 128, 8)).expect("cart 559");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x00));
+        assert!(cart.cpu_write_accepted(0x8000, 0x01));
+        assert!(cart.cpu_write_accepted(0xFFFF, 0x00));
+
+        // FDS conversion (120): the lower window is PRG-ROM routing, not
+        // writable RAM; only the $41FF register accepts.
+        let mut cart = Cartridge::from_ines(&synth_banked(120, 128, 8)).expect("cart 120");
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x00));
+        assert!(cart.cpu_write_accepted(0x41FF, 0x01));
     }
 }
 

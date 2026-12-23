@@ -259,12 +259,11 @@ fn reconcile_pending_slot_cleanups(store: &SlotStore) {
     }
 }
 
-/// Removes a pending cleanup marker after a failed publish, returning a
-/// diagnostic suffix when the marker could not be removed.
-fn remove_cleanup_marker_best_effort(marker_path: &Path) -> String {
-    match fs::remove_file(marker_path) {
+/// Retires a pending cleanup marker through the durable tombstone protocol
+/// after a failed publish, returning a diagnostic suffix on failure.
+fn remove_cleanup_marker_best_effort(store: &SlotStore, slot: u8, marker_path: &Path) -> String {
+    match store.retire_cleanup_marker_durable(slot, marker_path) {
         Ok(()) => String::new(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => format!("; cleanup marker removal: {err}"),
     }
 }
@@ -3888,7 +3887,7 @@ impl Player {
         // start matches this magic against the live state and removes the
         // legacy sidecars.
         let mut marker_path = store.cleanup_marker_path(self.slot);
-        if let Err(err) = store.write_cleanup_marker(self.slot, new_magic) {
+        if let Err(err) = store.write_cleanup_marker(self.slot, new_magic, &state) {
             let _ = fs::remove_file(&temp_path);
             self.message = format!(
                 "legacy cleanup marker: {err}; backup preserved at {}",
@@ -3897,7 +3896,7 @@ impl Player {
             return false;
         }
         if let Err(err) = sync_parent_dir(&state_path) {
-            let _ = fs::remove_file(&marker_path);
+            let _ = store.retire_cleanup_marker_durable(self.slot, &marker_path);
             let _ = fs::remove_file(&temp_path);
             self.message = format!(
                 "legacy cleanup marker sync: {err}; backup preserved at {}",
@@ -3989,21 +3988,19 @@ impl Player {
                         }
                     }
                     if !sidecar_cleanup_failed {
-                        let marker_changed = match fs::remove_file(&marker_path) {
-                            Ok(()) => true,
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                            Err(err) => {
-                                diagnostics.push(format!(
-                                    "legacy cleanup marker removal: {err}; {}",
-                                    marker_path.display()
-                                ));
-                                false
-                            }
-                        };
-                        if marker_changed {
-                            if let Err(err) = sync_parent_dir(&state_path) {
-                                diagnostics.push(format!("cleanup marker directory sync: {err}"));
-                            }
+                        // Retire the marker through the durable tombstone
+                        // protocol so a failed directory sync leaves a
+                        // tombstone that blocks fresh sidecar writes until
+                        // the retirement is durable. Publication has already
+                        // succeeded, so keep the success result and report a
+                        // retirement failure as a diagnostic.
+                        if let Err(err) =
+                            store.retire_cleanup_marker_durable(self.slot, &marker_path)
+                        {
+                            diagnostics.push(format!(
+                                "legacy cleanup marker removal: {err}; {}",
+                                marker_path.display()
+                            ));
                         }
                     }
                 }
@@ -4024,7 +4021,8 @@ impl Player {
                 true
             }
             Err(PublishExitError::Occupied) => {
-                let marker_error = remove_cleanup_marker_best_effort(&marker_path);
+                let marker_error =
+                    remove_cleanup_marker_best_effort(&store, self.slot, &marker_path);
                 self.message = format!(
                     "slot {} changed before publish; kept current file, legacy backup {}, new checkpoint {}{}",
                     self.slot,
@@ -4036,7 +4034,8 @@ impl Player {
             }
             Err(PublishExitError::Io(err)) => {
                 let _ = fs::remove_file(&temp_path);
-                let marker_error = remove_cleanup_marker_best_effort(&marker_path);
+                let marker_error =
+                    remove_cleanup_marker_best_effort(&store, self.slot, &marker_path);
                 self.message = format!(
                     "state publish: {err}; legacy state untouched, backup preserved at {}{}",
                     backups[0].display(),
@@ -4854,6 +4853,10 @@ mod tests {
             assert!(
                 !store.has_cleanup_marker(0),
                 "successful takeover must clear its cleanup marker"
+            );
+            assert!(
+                !store.has_retirement_tombstone(0),
+                "successful marker retirement must leave no tombstone"
             );
             assert!(
                 player.message.contains("legacy slot backed up to"),
@@ -6152,7 +6155,13 @@ mod tests {
         let store = player.slots();
         assert!(player.save_state(0), "initial save");
         fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
-        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        store
+            .write_cleanup_marker(
+                0,
+                b"UNKOST25",
+                &fs::read(store.state_path(0)).expect("saved state"),
+            )
+            .expect("marker");
         assert!(
             player.thumbnail(0).is_none(),
             "pending cleanup must hide the legacy thumbnail"
@@ -6201,7 +6210,9 @@ mod tests {
         fs::write(store.state_path(0), b"UNKOST25 published").expect("state");
         fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
         fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
-        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 published")
+            .expect("marker");
         reconcile_pending_slot_cleanups(&store);
         assert!(store.state_path(0).exists());
         assert!(!store.thumb_path(0).exists());
@@ -6212,7 +6223,9 @@ mod tests {
         fs::write(store.state_path(1), b"UNKOST24 legacy").expect("legacy state");
         fs::write(store.thumb_path(1), b"legacy thumb").expect("thumb");
         fs::write(store.meta_path(1), b"name=Legacy\n").expect("meta");
-        store.write_cleanup_marker(1, b"UNKOST25").expect("marker");
+        store
+            .write_cleanup_marker(1, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
         reconcile_pending_slot_cleanups(&store);
         assert!(store.state_path(1).exists());
         assert!(store.thumb_path(1).exists());
@@ -6234,7 +6247,13 @@ mod tests {
             b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n",
         )
         .expect("legacy meta");
-        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        store
+            .write_cleanup_marker(
+                0,
+                b"UNKOST25",
+                &fs::read(store.state_path(0)).expect("saved state"),
+            )
+            .expect("marker");
         assert_eq!(store.read_meta(0).name, "Slot 0");
 
         assert!(
@@ -6271,7 +6290,13 @@ mod tests {
             b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n",
         )
         .expect("legacy meta");
-        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        store
+            .write_cleanup_marker(
+                0,
+                b"UNKOST25",
+                &fs::read(store.state_path(0)).expect("saved state"),
+            )
+            .expect("marker");
 
         player.rename_slot(0, "Fresh");
         assert!(!store.has_cleanup_marker(0), "marker must be gone");
@@ -6296,7 +6321,9 @@ mod tests {
         fs::write(store.state_path(0), b"UNK").expect("truncated state");
         fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
         fs::write(store.meta_path(0), b"name=Legacy\n").expect("legacy meta");
-        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
 
         assert!(!player.save_state(0), "save must fail on reconcile error");
         assert!(
@@ -6392,7 +6419,9 @@ mod tests {
 
         // An owner-only marker whose owner read/write bits are missing is
         // untrusted from metadata alone, so it must not block save/rename.
-        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &state)
+            .expect("marker");
         let marker = store.cleanup_marker_path(0);
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).expect("chmod 000");
         assert!(!store.has_cleanup_marker(0));
@@ -6518,7 +6547,9 @@ mod tests {
         fs::write(store.state_path(0), b"UNKOST25 published").expect("state");
         fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
         fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
-        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 published")
+            .expect("marker");
         let restarted =
             Player::start_with(&entry, &settings, GameProperties::default()).expect("restart");
         let store = restarted.slots();
