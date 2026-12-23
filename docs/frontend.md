@@ -375,10 +375,15 @@ directory-entry durability after power loss. Before publishing it
 re-verifies the captured sidecar identities; a changed sidecar aborts the
 takeover with the legacy state and sidecars still live. Once backups and these
 identity checks pass, it stages a pending-cleanup marker
-`.unko-slot-<hash>.cleanup` (bounded hash of the state basename) in the slot
-directory containing the new checkpoint magic together with a recorded
+`.unko-slot-<hash>.cleanup` in the slot directory containing the new
+checkpoint magic together with a recorded
 fingerprint (length and FNV-1a hash) and presence flag for each legacy
-`.thumb`/`.meta` sidecar as it exists before publish. The marker contents are written
+`.thumb`/`.meta` sidecar as it exists before publish. The bounded marker and
+temp names derive from the canonicalized state file name when the state exists
+(so two state files differing only by case keep distinct markers on a
+case-sensitive filesystem while case-insensitive aliases resolve to the same
+stored name and share one marker), falling back to the ASCII-case-folded
+basename hash when the state cannot be canonicalized. The marker contents are written
 and synced in an exclusive temporary file in the same directory, created
 owner-only (`0o600`) on Unix, then installed at the final marker path with a
 hard link and the temp removed; a hard link atomically refuses to overwrite any
@@ -402,7 +407,12 @@ read error cannot block save/rename; untrusted markers are ignored when
 deciding whether sidecars are hidden and by reconciliation, which leaves them
 untouched and returns no pending cleanup so another principal's entry cannot
 block saving or renaming (other platforms require a regular file; owner and
-mode checks are Unix-only). The new checkpoint is
+mode checks are Unix-only). As the one exception, an untrusted marker entry
+left by an interrupted pre-publish takeover over a readable legacy state (a
+state header that is not the current `UNKOST25` format) is removed without
+following symlinks and its directory synced; sidecars are never touched. An
+untrusted marker over a current-format, absent or unreadable state is still
+left in place. The new checkpoint is
 published first (after the legacy state's captured identity is re-verified at
 publish), and the directory is fsynced on platforms that support directory
 fsync. If that publish directory sync fails, the sidecars and marker are kept

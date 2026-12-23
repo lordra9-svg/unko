@@ -63,32 +63,70 @@ impl SlotMeta {
     }
 }
 
+/// Bounded FNV-1a hash of a byte slice, optionally folding ASCII case.
+fn path_name_hash_bytes(bytes: &[u8], fold_ascii_case: bool) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for &byte in bytes {
+        let byte = if fold_ascii_case {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        };
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 /// Bounded FNV-1a hash of a path's basename, used for hidden sibling files.
 ///
 /// ASCII letters are folded to lowercase so a game stem or core id that
 /// differs only by ASCII case derives the same marker and temp paths on a
 /// case-insensitive filesystem.
 fn path_name_hash(path: &Path) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = FNV_OFFSET;
-    if let Some(name) = path.file_name() {
-        #[cfg(unix)]
-        let bytes = {
-            use std::os::unix::ffi::OsStrExt;
-            name.as_bytes()
-        };
-        #[cfg(not(unix))]
-        let bytes = name.to_string_lossy();
-        #[cfg(not(unix))]
-        let bytes = bytes.as_bytes();
-        for byte in bytes {
-            let folded = byte.to_ascii_lowercase();
-            hash ^= u64::from(folded);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-    hash
+    let Some(name) = path.file_name() else {
+        return path_name_hash_bytes(&[], true);
+    };
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes()
+    };
+    #[cfg(not(unix))]
+    let lossy = name.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+    path_name_hash_bytes(bytes, true)
+}
+
+/// Bounded identity hash for a slot's cleanup marker and temp files.
+///
+/// When the state file exists, canonicalize it and hash the stored canonical
+/// file name without folding case. On a case-sensitive filesystem two state
+/// files whose names differ only by case keep distinct marker identities; on a
+/// case-insensitive filesystem both aliases canonicalize to the same stored
+/// name and still share one marker. If the state path cannot be canonicalized
+/// (the state file is missing or unreadable), fall back to the folded basename
+/// hash.
+fn marker_path_hash(state_path: &Path) -> u64 {
+    let Ok(canonical) = fs::canonicalize(state_path) else {
+        return path_name_hash(state_path);
+    };
+    let Some(name) = canonical.file_name() else {
+        return path_name_hash(state_path);
+    };
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes()
+    };
+    #[cfg(not(unix))]
+    let lossy = name.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+    path_name_hash_bytes(bytes, false)
 }
 
 /// Magic prefix of the current-format Unko save state.
@@ -566,7 +604,7 @@ impl SlotStore {
     #[must_use]
     pub fn cleanup_marker_path(&self, slot: u8) -> PathBuf {
         let state = self.state_path(slot);
-        let hash = path_name_hash(&state);
+        let hash = marker_path_hash(&state);
         let parent = state.parent().unwrap_or_else(|| Path::new("."));
         parent.join(format!(".unko-slot-{hash:016x}.cleanup"))
     }
@@ -583,7 +621,7 @@ impl SlotStore {
     /// Temporary path used to stage a cleanup marker before installing it.
     fn cleanup_marker_temp_path(&self, slot: u8, attempt: u32) -> PathBuf {
         let state = self.state_path(slot);
-        let hash = path_name_hash(&state);
+        let hash = marker_path_hash(&state);
         let parent = state.parent().unwrap_or_else(|| Path::new("."));
         parent.join(format!(".unko-slot-{hash:016x}.cleanup.tmp{attempt}"))
     }
@@ -845,9 +883,14 @@ impl SlotStore {
     /// Marker authority is decided from metadata before marker contents are
     /// opened. Only a trusted marker (regular file, and on Unix owned by the
     /// current effective uid with owner read/write bits and no group/other
-    /// bits) is acted on; an untrusted entry belongs to another principal and
-    /// is left untouched, returning `Ok(false)` so it cannot block saving or
-    /// renaming.
+    /// bits) is obeyed; an untrusted entry belongs to another principal and is
+    /// left untouched, returning `Ok(false)` so it cannot block saving or
+    /// renaming. Exception: when an untrusted marker entry sits over a
+    /// readable legacy state whose header is not the current `UNKOST25`
+    /// format, an interrupted pre-publish takeover left it behind, so only
+    /// the marker entry is removed (never following symlinks, never touching
+    /// sidecars) and `Ok(true)` is returned. An untrusted marker over a
+    /// current-format, absent or unreadable state is still left in place.
     /// When the live state header matches the magic recorded in the marker,
     /// the replacement checkpoint was published and each legacy sidecar whose
     /// current content still matches its marker-recorded fingerprint and
@@ -915,7 +958,7 @@ impl SlotStore {
         // contents: a foreign owner-only marker must not surface a read
         // error and block save/rename.
         if !marker_entry_trusted(&marker)? {
-            return Ok(false);
+            return self.discard_untrusted_marker_over_legacy_state(slot, &marker, &sync);
         }
         let mut file = match open_marker(&marker) {
             Ok(Some(file)) => file,
@@ -925,16 +968,18 @@ impl SlotStore {
                     && !marker_entry_trusted(&marker).unwrap_or(false)
                 {
                     // The entry changed or became untrusted between the
-                    // metadata check and the open; ignore it.
-                    return Ok(false);
+                    // metadata check and the open; ignore it unless it is a
+                    // stale takeover marker over a legacy state.
+                    return self.discard_untrusted_marker_over_legacy_state(slot, &marker, &sync);
                 }
                 return Err(err);
             }
         };
         if !marker_metadata_trusted(&file.metadata()?) {
             // Untrusted entries (another principal's symlink, directory,
-            // foreign-owned or permissive file) are not ours to remove or obey.
-            return Ok(false);
+            // foreign-owned or permissive file) are not ours to obey; only a
+            // stale marker over a legible pre-publish state is retired.
+            return self.discard_untrusted_marker_over_legacy_state(slot, &marker, &sync);
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -996,6 +1041,64 @@ impl SlotStore {
             return Err(err);
         }
         Ok(true)
+    }
+
+    /// Retires an untrusted marker entry when the live state is a readable
+    /// legacy (pre-publish) checkpoint.
+    ///
+    /// An interrupted takeover before publication can leave a full save
+    /// directory where the successor can acquire writer locks and rename
+    /// metadata but cannot complete exit recovery: the successor ignores the
+    /// previous owner's marker, ordinary saves refuse legacy state, and a new
+    /// takeover refuses to install a marker over the existing entry. When the
+    /// live state file is readable and its header is not the current published
+    /// format, publication definitely did not happen for a current-format
+    /// checkpoint, so removing only the untrusted marker entry (never sidecars,
+    /// and never following a symlink) unblocks the successor.
+    ///
+    /// An untrusted entry over an absent, unreadable or current-format state
+    /// is left untouched and reported as not pending. A non-regular directory
+    /// entry is also left untouched.
+    fn discard_untrusted_marker_over_legacy_state<F>(
+        &self,
+        slot: u8,
+        marker: &Path,
+        sync: &F,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+    {
+        let state_path = self.state_path(slot);
+        let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
+        match open_state_regular_file(&state_path) {
+            Ok(Some(mut file)) => {
+                if file.read_exact(&mut live).is_err() {
+                    return Ok(false);
+                }
+            }
+            Ok(None) | Err(_) => return Ok(false),
+        }
+        if &live[..] == CURRENT_STATE_MAGIC {
+            return Ok(false);
+        }
+        let metadata = match fs::symlink_metadata(marker) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if metadata.file_type().is_dir() {
+            return Ok(false);
+        }
+        let removed = match fs::remove_file(marker) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if removed {
+            sync(marker)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Restores a marker unlinked before a failed final directory sync and
@@ -1469,6 +1572,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("temp dir");
         let stem = "a".repeat(220);
         let store = SlotStore::new(&dir, &stem, "nes_accuracy_core");
+        fs::write(store.state_path(0), b"state").expect("state");
         let marker = store.cleanup_marker_path(0);
         assert_eq!(marker.parent(), Some(dir.as_path()));
         let name = marker
@@ -1483,8 +1587,8 @@ mod tests {
             store.cleanup_marker_path(1),
             "slots must have distinct marker paths"
         );
-        fs::write(store.state_path(0), b"state").expect("state");
         store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        assert!(marker.exists());
         store.delete(0).expect("delete");
         assert!(!marker.exists());
         let _ = fs::remove_dir_all(dir);
@@ -2006,6 +2110,153 @@ mod tests {
             upper.cleanup_marker_path(1),
             "slots must stay distinct"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_path_uses_canonical_state_identity() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-marker-canonical-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let upper = SlotStore::new(&dir, "Game.nes", "Core");
+        let lower = SlotStore::new(&dir, "game.nes", "core");
+        // Without existing state files the folded fallback still shares.
+        assert_eq!(
+            upper.cleanup_marker_path(0),
+            lower.cleanup_marker_path(0),
+            "missing state falls back to the folded basename hash"
+        );
+        fs::write(upper.state_path(0), b"UNKOST25 checkpoint").expect("upper state");
+        fs::write(lower.state_path(0), b"UNKOST25 checkpoint").expect("lower state");
+        let same_file = match (
+            fs::canonicalize(upper.state_path(0)),
+            fs::canonicalize(lower.state_path(0)),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        let upper_marker = upper.cleanup_marker_path(0);
+        let lower_marker = lower.cleanup_marker_path(0);
+        if same_file {
+            assert_eq!(
+                upper_marker, lower_marker,
+                "case-insensitive aliases of one state file must share a marker"
+            );
+            assert_eq!(
+                upper.cleanup_marker_temp_path(0, 1),
+                lower.cleanup_marker_temp_path(0, 1),
+                "case-insensitive aliases must share a marker temp path"
+            );
+        } else {
+            assert_ne!(
+                upper_marker, lower_marker,
+                "distinct case-sensitive state files must not share a marker"
+            );
+            assert_ne!(
+                upper.cleanup_marker_temp_path(0, 1),
+                lower.cleanup_marker_temp_path(0, 1),
+                "distinct case-sensitive state files must not share a marker temp"
+            );
+            upper
+                .write_cleanup_marker(0, b"UNKOST25")
+                .expect("upper marker");
+            assert!(upper.has_cleanup_marker(0));
+            assert!(
+                !lower.has_cleanup_marker(0),
+                "the upper marker must not be seen by the lower-case slot"
+            );
+            lower
+                .write_cleanup_marker(0, b"UNKOST25")
+                .expect("lower marker");
+            assert!(lower.has_cleanup_marker(0));
+            assert!(upper_marker.exists() && lower_marker.exists());
+            lower.delete(0).expect("delete lower");
+            assert!(
+                upper_marker.exists(),
+                "deleting one case-distinct slot must not remove the other marker"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_marker_untrusted_over_legacy_state_is_retired_without_sidecars() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let (dir, store) = temp_store("marker-untrusted-legacy");
+        fs::write(store.state_path(0), b"UNKOST24 legacy").expect("legacy state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(!store.has_cleanup_marker(0));
+
+        assert!(store
+            .reconcile_cleanup_marker(0)
+            .expect("untrusted marker over legacy state must be retired"));
+        assert!(!marker.exists(), "stale permissive marker must be removed");
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST24 legacy"
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+        assert!(!store.reconcile_cleanup_marker(0).expect("repeat"));
+
+        // A symlink marker over a legacy state is unlinked itself without
+        // following or truncating its target.
+        fs::write(store.state_path(1), b"UNKOST24 legacy").expect("legacy state 1");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"victim bytes that must survive").expect("victim");
+        let marker1 = store.cleanup_marker_path(1);
+        symlink(&victim, &marker1).expect("symlink marker");
+        assert!(store
+            .reconcile_cleanup_marker(1)
+            .expect("untrusted symlink marker over legacy state must be retired"));
+        assert!(
+            fs::symlink_metadata(&marker1).is_err(),
+            "symlink marker entry must be removed"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("victim"),
+            b"victim bytes that must survive",
+            "symlink target must not be touched"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_marker_untrusted_over_current_state_is_left_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("marker-untrusted-current");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(!store.has_cleanup_marker(0));
+        assert!(
+            !store
+                .reconcile_cleanup_marker(0)
+                .expect("untrusted marker over current state stays ignored"),
+            "untrusted marker over current-format state is not pending"
+        );
+        assert!(
+            marker.exists(),
+            "untrusted marker over current-format state must be left in place"
+        );
+        assert!(store.thumb_path(0).exists());
         let _ = fs::remove_dir_all(dir);
     }
 

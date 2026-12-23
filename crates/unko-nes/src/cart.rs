@@ -16153,7 +16153,7 @@ impl Mapper for Ks202 {
                 self.prg_write(address, value);
                 true
             }
-            0x8000..=0xFFFF => {
+            0x8000..=0xF3FF | 0xF800..=0xFFFF => {
                 self.prg_write(address, value);
                 true
             }
@@ -30646,9 +30646,12 @@ impl Mapper for BandaiFcg {
             return false;
         }
         if self.number == 157 {
-            if address >= 0x8000 && (address & 0x0F) <= 0x0D {
-                self.prg_write(address, value);
-                return true;
+            if address >= 0x8000 {
+                let index = address & 0x0F;
+                if index <= 0x03 || (0x08..=0x0D).contains(&index) {
+                    self.prg_write(address, value);
+                    return true;
+                }
             }
             return false;
         }
@@ -39629,6 +39632,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn datach_prg_write_acceptance_skips_ignored_indices_and_keeps_mirrors() {
+        let rom = synth_banked(157, 256, 8);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        for address in [0x8000u16, 0x8003, 0x8008, 0x800D, 0x9000, 0x9008, 0xF00D] {
+            assert!(
+                cart.cpu_write_accepted(address, 0x5A),
+                "Datach must accept decoded index for ${address:04X}"
+            );
+        }
+        for address in [
+            0x8004u16, 0x8007, 0x800E, 0x800F, 0x9004, 0x9007, 0x900E, 0x900F,
+        ] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x5A),
+                "Datach must reject ignored index for ${address:04X}"
+            );
+        }
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+    }
+
+    #[test]
     fn datach_cartridge_exposes_the_scanner_register() {
         let rom = synth_banked(157, 256, 8);
         let mut cart = Cartridge::from_ines(&rom).expect("cart");
@@ -40910,6 +40934,14 @@ pub(crate) mod tests {
         assert!(cart.cpu_write_accepted(0xF000, 0x04));
         assert!(!cart.cpu_write_accepted(0x6000, 0x99));
         assert!(cart.cpu_write_accepted(0xF000, 0x00));
+        // $F400-$F7FF is not decoded by KS202 and must not be accepted.
+        assert!(!cart.cpu_write_accepted(0xF400, 0x01));
+        assert!(!cart.cpu_write_accepted(0xF7FF, 0x01));
+        assert!(cart.cpu_write_accepted(0xF3FF, 0x01));
+        assert!(cart.cpu_write_accepted(0xF800, 0x01));
+        assert!(cart.cpu_write_accepted(0xFBFF, 0x01));
+        assert!(cart.cpu_write_accepted(0xFC00, 0x01));
+        assert!(cart.cpu_write_accepted(0xFFFF, 0x01));
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
         assert!(cart.cpu_write_accepted(0x6000, 0x99));
         assert_eq!(cart.cpu_read(0x6000), 0x99);
