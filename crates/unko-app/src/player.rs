@@ -20,7 +20,8 @@ use crate::library::GameEntry;
 use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
-    default_slot_name, now_unix, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore, SLOT_COUNT,
+    default_slot_name, marker_path_hash, now_unix, sanitize_slot_name, SlotInfo, SlotMeta,
+    SlotStore, SLOT_COUNT,
 };
 use unko_netplay::{
     DesyncInfo, DesyncMonitor, GgrsNetplay, HolePunchTransport, InputFrame, PredictionMode,
@@ -226,37 +227,16 @@ fn exit_temp_path(path: &Path, index: usize) -> PathBuf {
     suffixed_path(path, "tmp", index)
 }
 
-/// FNV-1a hash of a path's file name, used for bounded lock filenames so
-/// long ROM stems cannot push a lock file past the filesystem component
-/// limit.
-fn path_name_hash(path: &Path) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = FNV_OFFSET;
-    if let Some(name) = path.file_name() {
-        #[cfg(unix)]
-        let bytes = {
-            use std::os::unix::ffi::OsStrExt;
-            name.as_bytes()
-        };
-        #[cfg(not(unix))]
-        let bytes = name.to_string_lossy();
-        #[cfg(not(unix))]
-        let bytes = bytes.as_bytes();
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-    hash
-}
-
 /// Per-slot lock path for legacy exit-recovery work.
 ///
-/// Derived from a bounded FNV-1a hash of the state file basename so long ROM
-/// stems cannot push the lock filename past the filesystem component limit.
+/// Uses the same bounded identity hash as the cleanup marker and temp seeds:
+/// an existing state file canonicalizes to its stored name (so case aliases on
+/// a case-insensitive filesystem share one lock while distinct case-separated
+/// state files on a case-sensitive filesystem keep distinct locks), and a
+/// missing state falls back to the folded basename hash. Long ROM stems stay
+/// under the filesystem component limit.
 fn legacy_lock_path(state_path: &Path) -> PathBuf {
-    let hash = path_name_hash(state_path);
+    let hash = marker_path_hash(state_path);
     let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
     parent.join(format!(".unko-slot-{hash:016x}.legacy.lock"))
 }
@@ -511,6 +491,11 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
         let _ = path;
     }
     Ok(())
+}
+
+/// Whether this platform can sync a directory entry after a rename.
+fn sync_parent_dir_supported() -> bool {
+    cfg!(unix)
 }
 
 /// Per-slot advisory lock held for legacy exit recovery and slot mutations.
@@ -3651,6 +3636,21 @@ impl Player {
         before_publish: &dyn Fn(&Path),
         backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
     ) -> bool {
+        self.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
+            before_sidecar_cleanup,
+            before_publish,
+            backup_fn,
+            sync_parent_dir_supported(),
+        )
+    }
+
+    fn save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
+        &mut self,
+        before_sidecar_cleanup: &dyn Fn(&Path),
+        before_publish: &dyn Fn(&Path),
+        backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
+        dir_sync_supported: bool,
+    ) -> bool {
         if self.fds_disk.is_some() {
             self.message = format!(
                 "slot {} legacy state kept: FDS checkpoint validity depends on the shared disk image, which another session can change",
@@ -3695,6 +3695,33 @@ impl Player {
             }
         }
         let state_path = store.state_path(self.slot);
+        // Refuse a symlink or non-regular active state before creating any
+        // temp/backup files: a symlink's marker identity would be its target
+        // basename, while publication replaces the link itself with a regular
+        // file at the slot path, stranding legacy sidecars under a marker that
+        // can no longer be found.
+        match fs::symlink_metadata(&state_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                self.message = format!(
+                    "slot {} legacy state kept: existing state is a symlink",
+                    self.slot
+                );
+                return false;
+            }
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                self.message = format!(
+                    "slot {} legacy state kept: existing state is not a regular file",
+                    self.slot
+                );
+                return false;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                self.message = format!("slot {} legacy state check: {err}", self.slot);
+                return false;
+            }
+        }
         let (header, original_identity) = match read_unko_state(&state_path) {
             Ok(read) => read,
             Err(LegacyStateReadError::NotWritable) => {
@@ -3835,51 +3862,62 @@ impl Player {
                     return true;
                 }
                 let mut diagnostics: Vec<String> = Vec::new();
-                let mut sidecar_cleanup_failed = false;
-                let mut directory_changed = false;
-                for (sidecar, identity) in &sidecars {
-                    if !identity.matches_path(sidecar) {
-                        diagnostics.push(format!(
-                            "legacy sidecar changed before cleanup: {}",
-                            sidecar.display()
-                        ));
-                        continue;
-                    }
-                    match fs::remove_file(sidecar) {
-                        Ok(()) => directory_changed = true,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => {
-                            sidecar_cleanup_failed = true;
+                if !dir_sync_supported {
+                    // Without directory fsync the post-rename gate cannot
+                    // confirm durability of sidecar/marker removals, so keep
+                    // both: the marker continues to hide the matching legacy
+                    // sidecars and a later start can reconcile them.
+                    diagnostics.push(
+                        "legacy sidecar cleanup deferred: directory sync unsupported on this platform"
+                            .to_string(),
+                    );
+                } else {
+                    let mut sidecar_cleanup_failed = false;
+                    let mut directory_changed = false;
+                    for (sidecar, identity) in &sidecars {
+                        if !identity.matches_path(sidecar) {
                             diagnostics.push(format!(
-                                "legacy sidecar removal: {err}; {}",
+                                "legacy sidecar changed before cleanup: {}",
                                 sidecar.display()
                             ));
+                            continue;
+                        }
+                        match fs::remove_file(sidecar) {
+                            Ok(()) => directory_changed = true,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                sidecar_cleanup_failed = true;
+                                diagnostics.push(format!(
+                                    "legacy sidecar removal: {err}; {}",
+                                    sidecar.display()
+                                ));
+                            }
                         }
                     }
-                }
-                if directory_changed {
-                    if let Err(err) = sync_parent_dir(&state_path) {
-                        diagnostics.push(format!("sidecar cleanup directory sync: {err}"));
-                        // Keep the marker so a later reconciliation can retry
-                        // if the sidecar removals were not durable.
-                        sidecar_cleanup_failed = true;
-                    }
-                }
-                if !sidecar_cleanup_failed {
-                    let marker_changed = match fs::remove_file(&marker_path) {
-                        Ok(()) => true,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(err) => {
-                            diagnostics.push(format!(
-                                "legacy cleanup marker removal: {err}; {}",
-                                marker_path.display()
-                            ));
-                            false
-                        }
-                    };
-                    if marker_changed {
+                    if directory_changed {
                         if let Err(err) = sync_parent_dir(&state_path) {
-                            diagnostics.push(format!("cleanup marker directory sync: {err}"));
+                            diagnostics.push(format!("sidecar cleanup directory sync: {err}"));
+                            // Keep the marker so a later reconciliation can
+                            // retry if the sidecar removals were not durable.
+                            sidecar_cleanup_failed = true;
+                        }
+                    }
+                    if !sidecar_cleanup_failed {
+                        let marker_changed = match fs::remove_file(&marker_path) {
+                            Ok(()) => true,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(err) => {
+                                diagnostics.push(format!(
+                                    "legacy cleanup marker removal: {err}; {}",
+                                    marker_path.display()
+                                ));
+                                false
+                            }
+                        };
+                        if marker_changed {
+                            if let Err(err) = sync_parent_dir(&state_path) {
+                                diagnostics.push(format!("cleanup marker directory sync: {err}"));
+                            }
                         }
                     }
                 }
@@ -5749,6 +5787,166 @@ mod tests {
             .expect("lock is held");
         assert!(lock_path.is_file(), "lock file created at bounded path");
         drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_lock_path_matches_marker_identity_for_case_and_missing_state() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("unko-lock-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let upper = SlotStore::new(&dir, "Game.nes", "Core");
+        let lower = SlotStore::new(&dir, "game.nes", "core");
+
+        // Missing state: both spellings fall back to the folded basename hash
+        // so they share one lock and match the marker path identity.
+        assert_eq!(
+            legacy_lock_path(&upper.state_path(0)),
+            legacy_lock_path(&lower.state_path(0)),
+            "missing case aliases must share the folded fallback lock"
+        );
+        let seed_of = |path: PathBuf| -> String {
+            let name = path
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned();
+            let rest = name
+                .strip_prefix(".unko-slot-")
+                .expect("prefixed hidden file name");
+            rest.split_once('.').expect("suffix").0.to_string()
+        };
+        assert_eq!(
+            seed_of(legacy_lock_path(&upper.state_path(0))),
+            seed_of(upper.cleanup_marker_path(0)),
+            "missing aliases must share the marker identity hash with the lock"
+        );
+
+        // Distinct case-separated state files on a case-sensitive filesystem
+        // keep distinct canonical identities and distinct locks.
+        fs::write(upper.state_path(0), b"UNKOST25 upper").expect("upper state");
+        fs::write(lower.state_path(0), b"UNKOST25 lower").expect("lower state");
+        let same_file = match (
+            fs::canonicalize(upper.state_path(0)),
+            fs::canonicalize(lower.state_path(0)),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same_file {
+            assert_eq!(
+                legacy_lock_path(&upper.state_path(0)),
+                legacy_lock_path(&lower.state_path(0)),
+                "case-insensitive aliases of one state must share a lock"
+            );
+        } else {
+            assert_ne!(
+                legacy_lock_path(&upper.state_path(0)),
+                legacy_lock_path(&lower.state_path(0)),
+                "distinct case-separated state files must keep distinct locks"
+            );
+        }
+
+        // An alias path that resolves to the same canonical file (via symlink)
+        // shares the lock even when its own basename differs.
+        let alias = dir.join("alias.slot0.state");
+        symlink(lower.state_path(0), &alias).expect("symlink alias");
+        assert_eq!(
+            legacy_lock_path(&alias),
+            legacy_lock_path(&lower.state_path(0)),
+            "paths resolving to the same canonical file must share a lock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_refuses_symlink_legacy_active_state() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, mut player) = debug_player("exit-evict-symlink");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let target = dir.join("legacy-target.dat");
+        fs::write(&target, &legacy).expect("symlink target");
+        fs::remove_file(&state_path).expect("remove regular state");
+        symlink(&target, &state_path).expect("symlink active state");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("symlink"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            fs::symlink_metadata(&state_path)
+                .expect("state entry")
+                .file_type()
+                .is_symlink(),
+            "symlink must be left in place"
+        );
+        assert_eq!(fs::read(&target).expect("target"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
+        for attempt in 0..4 {
+            assert!(!legacy_backup_path(&state_path, attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&state_path, attempt).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_defers_sidecar_cleanup_when_dir_sync_unsupported() {
+        let (dir, mut player) = debug_player("exit-evict-no-dirsync");
+        let (_legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+
+        assert!(player
+            .save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
+                &|_| {},
+                &|_| {},
+                &copy_new_backup,
+                false,
+            ));
+        assert!(
+            fs::read(store.state_path(0))
+                .expect("state")
+                .starts_with(b"UNKOST25"),
+            "new checkpoint must be published"
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            thumb,
+            "sidecars must be retained when directory sync is unsupported"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            meta,
+            "sidecars must be retained when directory sync is unsupported"
+        );
+        assert!(
+            store.has_cleanup_marker(0),
+            "cleanup marker must be kept so readers hide the legacy sidecars"
+        );
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+        assert!(
+            player.message.contains("Saved exit state slot"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("sidecar cleanup deferred"),
+            "message must report deferred cleanup: {}",
+            player.message
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

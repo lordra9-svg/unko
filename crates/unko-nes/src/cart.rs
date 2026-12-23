@@ -6843,6 +6843,14 @@ impl Mapper for Mapper106 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if !(0x6000..=0xFFFF).contains(&address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let slot = usize::from(address) / 0x400;
         let banks = (self.chr.len() / 0x400).max(1);
@@ -45770,6 +45778,14 @@ pub(crate) mod tests {
             cart.clock_cpu();
         }
         assert!(cart.irq_line());
+        // Debugger acceptance: PRG-RAM and bank/IRQ registers in $6000-$FFFF
+        // are accepted; addresses below $6000 are rejected.
+        assert!(cart.cpu_write_accepted(0x6000, 0x24));
+        assert_eq!(cart.cpu_read(0x6000), 0x24);
+        assert!(cart.cpu_write_accepted(0x8008, 1));
+        assert_eq!(cart.cpu_read(0x8000), 1);
+        assert!(!cart.cpu_write_accepted(0x5FFF, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x4020, 0x5A));
     }
 
     #[test]

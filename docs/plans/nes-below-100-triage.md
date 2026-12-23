@@ -6189,7 +6189,10 @@ On ordinary app exit with a legacy-format active slot and no empty slot, the
 app now backs up the legacy state plus `.thumb`/`.meta` sidecars to
 `.legacy[.N]` (create-new, never overwriting existing backups) before
 publishing the new `UNKOST25` checkpoint; explicit Stop still retains the
-running game on first refusal.
+running game on first refusal. This exit recovery applies only to eligible
+non-FDS sessions: for FDS sessions, exit legacy active-slot eviction is
+refused even when no empty slot exists, so FDS progress is not saved by exit
+recovery.
 
 ### Shuihu Xin Zhuan 2-pixel residual: frame timing, not scroll/priority (2026-12-18)
 

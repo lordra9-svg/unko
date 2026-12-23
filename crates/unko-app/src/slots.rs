@@ -80,6 +80,20 @@ fn path_name_hash_bytes(bytes: &[u8], fold_ascii_case: bool) -> u64 {
     hash
 }
 
+/// Bounded FNV-1a hash of a file name, optionally folding ASCII case.
+fn name_hash_bytes(name: &std::ffi::OsStr, fold_ascii_case: bool) -> u64 {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes()
+    };
+    #[cfg(not(unix))]
+    let lossy = name.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+    path_name_hash_bytes(bytes, fold_ascii_case)
+}
+
 /// Bounded FNV-1a hash of a path's basename, used for hidden sibling files.
 ///
 /// ASCII letters are folded to lowercase so a game stem or core id that
@@ -89,19 +103,27 @@ fn path_name_hash(path: &Path) -> u64 {
     let Some(name) = path.file_name() else {
         return path_name_hash_bytes(&[], true);
     };
-    #[cfg(unix)]
-    let bytes = {
-        use std::os::unix::ffi::OsStrExt;
-        name.as_bytes()
-    };
-    #[cfg(not(unix))]
-    let lossy = name.to_string_lossy();
-    #[cfg(not(unix))]
-    let bytes = lossy.as_bytes();
-    path_name_hash_bytes(bytes, true)
+    name_hash_bytes(name, true)
 }
 
-/// Bounded identity hash for a slot's cleanup marker and temp files.
+/// Hash of the raw (non-folded) basename of `path`.
+fn raw_basename_hash(path: &Path) -> u64 {
+    let Some(name) = path.file_name() else {
+        return path_name_hash_bytes(&[], false);
+    };
+    name_hash_bytes(name, false)
+}
+
+/// Hash of the canonical stored basename of `state_path` without folding case,
+/// or `None` when the path cannot be canonicalized.
+fn canonical_state_identity_hash(state_path: &Path) -> Option<u64> {
+    let canonical = fs::canonicalize(state_path).ok()?;
+    let name = canonical.file_name()?;
+    Some(name_hash_bytes(name, false))
+}
+
+/// Bounded identity hash for a slot's cleanup marker, temp files and writer
+/// lock.
 ///
 /// When the state file exists, canonicalize it and hash the stored canonical
 /// file name without folding case. On a case-sensitive filesystem two state
@@ -110,23 +132,18 @@ fn path_name_hash(path: &Path) -> u64 {
 /// name and still share one marker. If the state path cannot be canonicalized
 /// (the state file is missing or unreadable), fall back to the folded basename
 /// hash.
-fn marker_path_hash(state_path: &Path) -> u64 {
-    let Ok(canonical) = fs::canonicalize(state_path) else {
-        return path_name_hash(state_path);
-    };
-    let Some(name) = canonical.file_name() else {
-        return path_name_hash(state_path);
-    };
-    #[cfg(unix)]
-    let bytes = {
-        use std::os::unix::ffi::OsStrExt;
-        name.as_bytes()
-    };
-    #[cfg(not(unix))]
-    let lossy = name.to_string_lossy();
-    #[cfg(not(unix))]
-    let bytes = lossy.as_bytes();
-    path_name_hash_bytes(bytes, false)
+pub(crate) fn marker_path_hash(state_path: &Path) -> u64 {
+    canonical_state_identity_hash(state_path).unwrap_or_else(|| path_name_hash(state_path))
+}
+
+/// Raw, non-folded state basename identity recorded in a cleanup marker.
+///
+/// When the state file exists this is the canonical stored basename hash so a
+/// reconcile that sees the file can compare the same identity; when the state
+/// is missing it is the caller's raw basename hash so a differently-cased
+/// missing alias cannot retire a marker created for another spelling.
+fn marker_state_identity_hash(state_path: &Path) -> u64 {
+    canonical_state_identity_hash(state_path).unwrap_or_else(|| raw_basename_hash(state_path))
 }
 
 /// Magic prefix of the current-format Unko save state.
@@ -211,8 +228,9 @@ fn fnv1a_hash(bytes: &[u8]) -> u64 {
 
 /// Length of the checkpoint magic stored at the start of a cleanup marker.
 const CLEANUP_MARKER_MAGIC_LEN: usize = 8;
-/// Flags plus two (length, FNV-1a fingerprint) records for the sidecars.
-const CLEANUP_MARKER_META_LEN: usize = 1 + 4 * 8;
+/// Flags, raw state basename identity, and two (length, FNV-1a fingerprint)
+/// records for the sidecars.
+const CLEANUP_MARKER_META_LEN: usize = 1 + 5 * 8;
 /// Total length of a complete cleanup marker.
 const CLEANUP_MARKER_LEN: usize = CLEANUP_MARKER_MAGIC_LEN + CLEANUP_MARKER_META_LEN;
 
@@ -227,6 +245,7 @@ struct SidecarFingerprint {
 #[derive(Debug)]
 struct CleanupMarker {
     magic: [u8; CLEANUP_MARKER_MAGIC_LEN],
+    state_identity: u64,
     thumb: Option<SidecarFingerprint>,
     meta: Option<SidecarFingerprint>,
 }
@@ -401,6 +420,7 @@ fn sidecar_fingerprint(path: &Path) -> io::Result<Option<SidecarFingerprint>> {
 
 fn encode_cleanup_marker(
     magic: &[u8],
+    state_identity: u64,
     thumb: Option<SidecarFingerprint>,
     meta: Option<SidecarFingerprint>,
 ) -> Vec<u8> {
@@ -414,6 +434,7 @@ fn encode_cleanup_marker(
         flags |= 0x02;
     }
     out.push(flags);
+    out.extend_from_slice(&state_identity.to_le_bytes());
     for fp in [thumb, meta] {
         let fp = fp.unwrap_or(SidecarFingerprint { len: 0, hash: 0 });
         out.extend_from_slice(&fp.len.to_le_bytes());
@@ -432,6 +453,11 @@ fn parse_cleanup_marker(bytes: &[u8]) -> Option<CleanupMarker> {
     if flags & !0x03 != 0 {
         return None;
     }
+    let state_identity = u64::from_le_bytes(
+        bytes[CLEANUP_MARKER_MAGIC_LEN + 1..CLEANUP_MARKER_MAGIC_LEN + 9]
+            .try_into()
+            .ok()?,
+    );
     let decode = |offset: usize, present: bool| -> Option<Option<SidecarFingerprint>> {
         let len = u64::from_le_bytes(bytes[offset..offset + 8].try_into().ok()?);
         let hash = u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().ok()?);
@@ -443,9 +469,14 @@ fn parse_cleanup_marker(bytes: &[u8]) -> Option<CleanupMarker> {
             None
         }
     };
-    let thumb = decode(CLEANUP_MARKER_MAGIC_LEN + 1, flags & 0x01 != 0)?;
-    let meta = decode(CLEANUP_MARKER_MAGIC_LEN + 1 + 16, flags & 0x02 != 0)?;
-    Some(CleanupMarker { magic, thumb, meta })
+    let thumb = decode(CLEANUP_MARKER_MAGIC_LEN + 9, flags & 0x01 != 0)?;
+    let meta = decode(CLEANUP_MARKER_MAGIC_LEN + 9 + 16, flags & 0x02 != 0)?;
+    Some(CleanupMarker {
+        magic,
+        state_identity,
+        thumb,
+        meta,
+    })
 }
 
 /// Whether the current sidecar still matches the identity a marker recorded
@@ -703,7 +734,8 @@ impl SlotStore {
         let path = self.cleanup_marker_path(slot);
         let thumb = sidecar_fingerprint(&self.thumb_path(slot))?;
         let meta = sidecar_fingerprint(&self.meta_path(slot))?;
-        let payload = encode_cleanup_marker(magic, thumb, meta);
+        let state_identity = marker_state_identity_hash(&self.state_path(slot));
+        let payload = encode_cleanup_marker(magic, state_identity, thumb, meta);
         self.install_cleanup_marker_payload(slot, &path, &payload, hard_link)?;
         let trusted = match marker_entry_trusted(&path) {
             Ok(trusted) => trusted,
@@ -863,8 +895,14 @@ impl SlotStore {
         let Some(marker) = self.trusted_cleanup_marker(slot) else {
             return false;
         };
+        let state_path = self.state_path(slot);
+        if let Some(identity) = canonical_state_identity_hash(&state_path) {
+            if identity != marker.state_identity {
+                return false;
+            }
+        }
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
-        match open_state_regular_file(&self.state_path(slot)) {
+        match open_state_regular_file(&state_path) {
             Ok(Some(mut file)) => match file.read_exact(&mut live) {
                 Ok(()) => live[..] == marker.magic[..],
                 Err(_) => true,
@@ -1021,6 +1059,16 @@ impl SlotStore {
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
         let published = match open_state_regular_file(&state_path)? {
             Some(mut file) => {
+                // A marker is only obeyed for the state identity it recorded.
+                // On a case-sensitive filesystem the canonical basename must
+                // match before sidecars are removed or the marker retired; a
+                // mismatch leaves the marker and sidecars untouched.
+                let Some(identity) = canonical_state_identity_hash(&state_path) else {
+                    return Ok(false);
+                };
+                if identity != parsed.state_identity {
+                    return Ok(false);
+                }
                 file.read_exact(&mut live).map_err(|err| {
                     if err.kind() == io::ErrorKind::UnexpectedEof {
                         io::Error::new(
@@ -1036,7 +1084,16 @@ impl SlotStore {
                 })?;
                 live[..] == parsed.magic[..]
             }
-            None => false,
+            None => {
+                // A missing state retires the marker only when the caller's
+                // raw spelling matches the identity recorded at creation, so
+                // a differently-cased missing alias sharing the folded marker
+                // path cannot consume another slot's marker.
+                if raw_basename_hash(&state_path) != parsed.state_identity {
+                    return Ok(false);
+                }
+                false
+            }
         };
         if published {
             // Sync the publish rename before unlinking legacy sidecars. If the
@@ -2309,6 +2366,65 @@ mod tests {
                 upper_marker.exists(),
                 "deleting one case-distinct slot must not remove the other marker"
             );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_missing_case_alias_does_not_retire_other_marker() {
+        let dir = std::env::temp_dir().join(format!("unko-marker-alias-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let lower = SlotStore::new(&dir, "game.nes", "core");
+        let upper = SlotStore::new(&dir, "Game.nes", "Core");
+        fs::write(lower.state_path(0), b"UNKOST25 checkpoint").expect("lower state");
+        fs::write(lower.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(lower.meta_path(0), b"name=Legacy\n").expect("meta");
+        lower.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = lower.cleanup_marker_path(0);
+
+        // On a case-insensitive filesystem the upper spelling resolves to the
+        // existing lower state; the alias scenario needs a missing file.
+        if fs::symlink_metadata(upper.state_path(0)).is_err() {
+            assert_eq!(
+                upper.cleanup_marker_path(0),
+                marker,
+                "missing case-distinct alias collides at the folded marker path"
+            );
+            assert!(
+                !upper
+                    .reconcile_cleanup_marker(0)
+                    .expect("missing alias must not error"),
+                "a differently-cased missing alias must not consume the marker"
+            );
+            assert!(marker.exists(), "marker must stay after alias reconcile");
+            assert!(lower.has_cleanup_marker(0));
+            assert!(lower.thumb_path(0).exists());
+            assert!(lower.meta_path(0).exists());
+
+            // Same-spelling absent state still retires its marker.
+            fs::remove_file(lower.state_path(0)).expect("remove lower state");
+            assert!(
+                lower
+                    .reconcile_cleanup_marker(0)
+                    .expect("same-spelling absent state retires"),
+                "same-spelling absent state must retire the marker"
+            );
+            assert!(!marker.exists());
+
+            // A marker created for a missing spelling is retired by the same
+            // spelling.
+            upper
+                .write_cleanup_marker(0, b"UNKOST25")
+                .expect("missing marker");
+            let upper_marker = upper.cleanup_marker_path(0);
+            assert!(
+                upper
+                    .reconcile_cleanup_marker(0)
+                    .expect("same missing spelling retires"),
+                "same-spelling missing state must retire its marker"
+            );
+            assert!(!upper_marker.exists());
         }
         let _ = fs::remove_dir_all(dir);
     }

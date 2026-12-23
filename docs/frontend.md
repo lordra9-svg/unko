@@ -284,7 +284,9 @@ to creating a checkpoint in the first empty slot only if that fails (a slot
 with orphaned sidecars is treated as occupied). The legacy active-slot
 takeover below is attempted only when no empty slot exists; if an empty slot
 existed but its write failed, recovery reports that write error and leaves
-the legacy active slot untouched. Before mutating anything the takeover
+the legacy active slot untouched. For FDS games, exit recovery does not save
+progress when no empty slot exists: exit legacy active-slot eviction is
+refused (see below), so the active legacy slot stays untouched. Before mutating anything the takeover
 re-acquires the per-slot writer locks for all slots in fixed slot order and
 re-checks under those locks that every slot is still occupied (state or
 sidecar), holding them through temp creation, backup, publish and the final
@@ -298,16 +300,20 @@ the fallback below does not apply, the fallback error message is reported on
 stderr during shutdown, with no separate notice that no empty slot was
 available. If all slots are occupied and the active slot holds a readable and
 writable legacy Unko state, the exit path takes a per-slot OS-owned advisory
-lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (a
-bounded hash of the state basename, so long ROM stems stay under the
-filesystem filename limit; the lock file name may persist, but process exit
-releases the lock so a stale file is harmless), and normal slot
+lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (the
+same bounded identity hash as the cleanup marker: canonical stored state
+basename when the state exists, ASCII-case-folded basename when it is missing,
+so long ROM stems stay under the filesystem filename limit; the lock file
+name may persist, but process exit releases the lock so a stale file is
+harmless), and normal slot
 saves/renames/deletes/clears/prunes take the same lock when it can be created
 so recovery cannot overwrite a concurrent successor. Empty-slot exit recovery
-holds the candidate slot's writer lock while creating its checkpoint (falling
-back to an unlocked create only when the lock path cannot be created, and
-treating lock contention or errors as a failed slot so it never reports
-`Saved` without the lock). Pruning takes the
+holds the candidate slot's writer lock while creating its checkpoint. Lock
+contention or lock errors fail the candidate slot so it does not report
+`Saved`; however, in the documented unlocked fallback when an absent lock
+path cannot be created because the directory or filesystem restricts it, the
+checkpoint may still be created and the result reported as `Saved` without a
+lock. Pruning takes the
 per-slot writer locks for every slot in fixed slot order and holds them across
 orphan removal; on contention or any lock error it reports the message and
 prunes nothing. If the lock path exists but
@@ -371,15 +377,27 @@ creation. File contents
 are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
-directory-entry durability after power loss. Before publishing it
+directory-entry durability after power loss. On platforms without directory
+fsync (Windows), after publication the takeover does not remove the legacy
+sidecars or the cleanup marker; the marker stays so readers keep hiding the
+matching legacy sidecars, and the result reports that sidecar cleanup is
+deferred. Before publishing it
 re-verifies the captured sidecar identities; a changed sidecar aborts the
 takeover with the legacy state and sidecars still live. Once backups and these
 identity checks pass, it stages a pending-cleanup marker
 `.unko-slot-<hash>.cleanup` in the slot directory containing the new
-checkpoint magic together with a recorded
+checkpoint magic together with a recorded raw state basename identity, plus a
 fingerprint (length and FNV-1a hash) and presence flag for each legacy
-`.thumb`/`.meta` sidecar as it exists before publish. The bounded marker and
-temp names derive from the canonicalized state file name when the state exists
+`.thumb`/`.meta` sidecar as it exists before publish. The state identity is
+the canonical stored basename hash without case folding when the state exists,
+and the non-folded caller basename hash when it is missing. Reconciliation
+acts on a marker only when the live state's canonical basename matches the
+recorded identity, and when the state is absent it retires the marker only
+when the caller's raw basename matches, so a differently-cased missing alias
+sharing the folded marker path cannot retire another slot's marker. The
+bounded marker and
+temp names (and the writer-lock name) derive from the canonicalized state
+file name when the state exists
 (so two state files differing only by case keep distinct markers on a
 case-sensitive filesystem while case-insensitive aliases resolve to the same
 stored name and share one marker), falling back to the ASCII-case-folded
@@ -419,8 +437,11 @@ fsync. If that publish directory sync fails, the sidecars and marker are kept
 so power loss cannot restore the legacy state without its sidecars, and the
 result reports the publish sync diagnostic with the preserved backup while
 counting the live checkpoint as saved. Only after the publish sync succeeds
-are matching `.thumb`/`.meta` sidecars removed, the directory fsynced again,
-then the marker removed and the directory synced again. A sidecar removal
+and where directory fsync is supported are matching `.thumb`/`.meta`
+sidecars removed, the directory fsynced again,
+then the marker removed and the directory synced again. On platforms without
+directory fsync (Windows), the sidecars and marker are kept and the result
+reports that sidecar cleanup is deferred. A sidecar removal
 failure or a sidecar-cleanup directory sync failure keeps the marker for the
 next-start reconciliation. If removing the marker itself fails, the published
 checkpoint stays saved, the already-synced sidecar removals remain, the
@@ -484,6 +505,16 @@ by this fallback requires moving the current
 sidecars to their original names; for very long state basenames, backup and
 temp names use a bounded hashed `.unko-<hash>.legacy`/`.unko-<hash>.tmp`
 form in the same directory while keeping the `.legacy`/`.tmp` markers.
+Each hashed backup's hash is computed from that source file's own basename
+including the `.legacy` or `.legacy.N` suffix (for example the state backup
+hash covers the state basename plus the suffix, while the thumbnail and
+metadata backups hash their own basenames plus the same suffix), so the
+state, thumbnail and metadata backup hashes differ. To find and roll back a
+matching group, choose one suffix attempt (`.legacy` or `.legacy.N`) and
+locate all three backups for that same suffix group by computing each source
+basename's hash with that suffix or by matching the `.unko-<hash>.legacy[.N]`
+entries in the directory; the success message reports only the state backup
+path, so derive or list the sidecar backups for that suffix group yourself.
 Rolling back to a copied legacy slot
 otherwise requires moving the current `UNKOST25` slot file aside (preserve
 it) before placing that legacy slot back at the live
