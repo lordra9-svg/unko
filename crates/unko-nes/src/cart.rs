@@ -3520,6 +3520,17 @@ impl Mapper for Sachen133 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The board has no PRG-RAM; only the $4100-$5FFF expansion window
+        // with address bit 8 set is a register write.
+        if (0x4100..=0x5FFF).contains(&address) && address & 0x0100 != 0 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         let bank = usize::from(self.chr_bank) % banks;
@@ -4107,6 +4118,17 @@ impl Mapper for Bandai70 {
             // [PPPP CCCC]: bits 4-7 PRG, bits 0-3 CHR.
             self.prg_bank = (value >> 4) & 0x0F;
             self.chr_bank = value & 0x0F;
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The board has no PRG-RAM; $8000-$FFFF is the register window and
+        // unbacked $6000-$7FFF RAM writes are rejected.
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -50485,6 +50507,38 @@ pub(crate) mod tests {
         assert!(!cart.cpu_write_accepted(0x8300, 0x00));
         assert!(!cart.cpu_write_accepted(0xB000, 0x00));
         assert!(!cart.cpu_write_accepted(0xFFFE, 0x00));
+    }
+
+    #[test]
+    fn bandai70_acceptance_allows_register_window_and_rejects_unbacked_ram() {
+        let mut cart = Cartridge::from_ines(&synth_banked(70, 64, 16)).expect("cart 70");
+        // 64 KiB PRG = four 16 KiB banks; bank 3 is fixed at $C000.
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert_eq!(cart.cpu_read(0xC000), 6);
+        assert!(cart.cpu_write_accepted(0x8000, 0x21));
+        assert_eq!(cart.cpu_read(0x8000), 4, "bits 4-7 select PRG bank 2");
+        // The board has no PRG-RAM: $6000-$7FFF is rejected and does not bank.
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x00));
+        assert_eq!(cart.cpu_read(0x8000), 4);
+    }
+
+    #[test]
+    fn sachen133_acceptance_decodes_bit8_window_and_rejects_unbacked_ram() {
+        let mut cart = Cartridge::from_ines(&synth_banked(133, 64, 16)).expect("cart 133");
+        // 64 KiB PRG = two 32 KiB banks.
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert!(cart.cpu_write_accepted(0x4100, 0x05));
+        assert_eq!(cart.cpu_read(0x8000), 4, "value bit 2 selects PRG bank 1");
+        // Outside the window, bit 8 clear, and unbacked $6000-$7FFF reject.
+        assert!(!cart.cpu_write_accepted(0x4000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x4200, 0x00));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x00));
+        assert_eq!(cart.cpu_read(0x8000), 4);
+        // A matching address at the other edge of the window is accepted.
+        assert!(cart.cpu_write_accepted(0x5D00, 0x00));
+        assert_eq!(cart.cpu_read(0x8000), 0);
     }
 }
 

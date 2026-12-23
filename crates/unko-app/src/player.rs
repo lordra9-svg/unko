@@ -1480,6 +1480,65 @@ fn publish_exit_checkpoint(
     fs::rename(temp, state_path).map_err(PublishExitError::Io)
 }
 
+/// Atomically moves a cleanup marker to its post-publish canonical path
+/// without overwriting an entry already at the destination.
+///
+/// Returns `Ok(true)` when the marker was moved, `Ok(false)` when the paths
+/// are already equal or the old marker is absent, and an error when the move
+/// cannot be completed safely. Callers sync the parent directory after a
+/// successful move where supported.
+fn retarget_cleanup_marker(old_path: &Path, new_path: &Path) -> std::io::Result<bool> {
+    if old_path == new_path {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(old_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cleanup marker is not a regular file: {}",
+                    old_path.display()
+                ),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    match fs::hard_link(old_path, new_path) {
+        Ok(()) => {
+            if let Err(err) = fs::remove_file(old_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    let _ = fs::remove_file(new_path);
+                    return Err(err);
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "cleanup marker destination already exists: {}",
+                    new_path.display()
+                ),
+            ));
+        }
+        Err(_) => {
+            if fs::symlink_metadata(new_path).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "cleanup marker destination already exists: {}",
+                        new_path.display()
+                    ),
+                ));
+            }
+            fs::rename(old_path, new_path)?;
+        }
+    }
+    Ok(true)
+}
+
 fn remove_created_files(paths: &[PathBuf]) {
     for path in paths {
         let _ = fs::remove_file(path);
@@ -3828,7 +3887,7 @@ impl Player {
         // process stops after the publish and before sidecar cleanup, the next
         // start matches this magic against the live state and removes the
         // legacy sidecars.
-        let marker_path = store.cleanup_marker_path(self.slot);
+        let mut marker_path = store.cleanup_marker_path(self.slot);
         if let Err(err) = store.write_cleanup_marker(self.slot, new_magic) {
             let _ = fs::remove_file(&temp_path);
             self.message = format!(
@@ -3850,6 +3909,28 @@ impl Player {
         before_publish(&state_path);
         match publish_exit_checkpoint(&temp_path, &state_path, &original_identity) {
             Ok(()) => {
+                // On a case-insensitive filesystem (notably Windows) the
+                // publish rename can change the stored canonical casing of the
+                // live slot basename. Recompute the marker path and move the
+                // marker to its post-publish name without overwriting anything
+                // so lookup and later reconciliation still find it.
+                let post_publish_marker_path = store.cleanup_marker_path(self.slot);
+                let mut marker_diagnostic: Option<String> = None;
+                if post_publish_marker_path != marker_path {
+                    match retarget_cleanup_marker(&marker_path, &post_publish_marker_path) {
+                        Ok(true) => {
+                            marker_path = post_publish_marker_path;
+                            if let Err(err) = sync_parent_dir(&state_path) {
+                                marker_diagnostic =
+                                    Some(format!("cleanup marker retarget directory sync: {err}"));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            marker_diagnostic = Some(format!("cleanup marker retarget: {err}"));
+                        }
+                    }
+                }
                 // The new checkpoint is live, but sidecars and marker must
                 // remain until the publish rename is durable. If the publish
                 // directory sync fails, keep both so power loss cannot restore
@@ -3864,6 +3945,9 @@ impl Player {
                     return true;
                 }
                 let mut diagnostics: Vec<String> = Vec::new();
+                if let Some(diagnostic) = marker_diagnostic {
+                    diagnostics.push(diagnostic);
+                }
                 if !dir_sync_supported {
                     // Without directory fsync the post-rename gate cannot
                     // confirm durability of sidecar/marker removals, so keep
@@ -6079,6 +6163,33 @@ mod tests {
             "ordinary thumbnail must stay visible"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retarget_cleanup_marker_moves_old_path_without_overwrite() {
+        let dir = std::env::temp_dir().join(format!("unko-retarget-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let old_path = dir.join(".unko-slot-old.cleanup");
+        let new_path = dir.join(".unko-slot-new.cleanup");
+        fs::write(&old_path, b"marker bytes").expect("old marker");
+
+        // Same path and an absent source are no-ops.
+        assert!(!retarget_cleanup_marker(&old_path, &old_path).expect("same path"));
+        assert!(!retarget_cleanup_marker(&new_path, &old_path).expect("missing old"));
+        // Moving to a differently-spelled canonical path keeps the bytes.
+        assert!(retarget_cleanup_marker(&old_path, &new_path).expect("retarget"));
+        assert!(!old_path.exists());
+        assert_eq!(fs::read(&new_path).expect("new marker"), b"marker bytes");
+        // A destination already occupied is refused without overwriting or
+        // removing the source.
+        fs::write(&old_path, b"next marker").expect("old marker 2");
+        let err = retarget_cleanup_marker(&old_path, &new_path)
+            .expect_err("existing destination must not be overwritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&new_path).expect("dest"), b"marker bytes");
+        assert_eq!(fs::read(&old_path).expect("source"), b"next marker");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
