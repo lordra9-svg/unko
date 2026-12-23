@@ -121,12 +121,13 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
 while ares matched Unko. Full SNES stage (ares; 4,642
-archives, one ledger row per unique content; latest full rescan9 on 2026-12-23
-after the LoROM/ExLoROM SRAM bank bit mapping fix `647eeff8`): **4,299 scored, no
-harness errors**, **99.0%** exact video on the row own metric (4,258), **99.1%**
-raw-audio exact over scored rows (4,260; 4,262 over all rows), **98.3%** both
-exact (4,224), **41** rows below 100 (39 unique contents), **39** audio rows
-below 100 (38 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
+archives, one ledger row per unique content; latest full rescan10 on 2026-12-23
+after the OAM biased-Y + `$213C` actual 2-clock latch + HDMA timing fix
+`380157eb`): **4,299 scored, no
+harness errors**, **99.1%** exact video on the row own metric (4,261), **99.3%**
+raw-audio exact over scored rows (4,267; 4,269 over all rows), **98.5%** both
+exact (4,234), **38** rows below 100 (37 unique contents), **32** audio rows
+below 100 (31 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
 plus 3 real game rows with no score (Aladdin 2000 ares capture failed, Natsume
@@ -144,14 +145,21 @@ instead of the -max_offset boundary) and its skipped final probe window,
 re-measured all 206 rows with numeric audio below 100 at their stored frame
 rules and recovered 92 rows to 100.000 audio (4,095 -> 4,187 exact audio over
 all rows); the subsequent 2026-12-21 to 2026-12-23 full rescans raised exact audio to
-4,262, meeting the 4,250 exact-audio target by 12 rows, with the remaining 39
+4,269, meeting the 4,250 exact-audio target by 19 rows, with the remaining 32
 audio rows characterised in `docs/plans/snes-zero-triage.md`. The
 2026-12-23 rescan9 after the LoROM/ExLoROM SRAM bank bit mapping fix
 (`647eeff8`) gained Thoroughbred Breeder III (Japan) video 99.608 -> 100.0
-(serial-verified), bringing exact video to 4,258 and both exact to 4,224; it
-also serial-reverified the Picross NP Vol. 6 and Super Turrican 2 Beta2
-capture failures at 100/100, skipped 4 stale pass-B method rows and kept the 11
-enhancement-chip rows.
+(serial-verified), bringing exact video to 4,258 and both exact to 4,224. The
+2026-12-23 rescan10 after the OAM biased-Y + `$213C` actual 2-clock latch +
+HDMA timing fix (`380157eb`) gained 7 audio rows and 3 video rows (Star Glider
+(Japan) (Demo) and (Demo) (1992-09-23) 99.972 -> 100 and Shodan Morita Shougi
+(Japan) 91.445 -> 100, serial-verified), bringing exact video to 4,261, exact
+audio to 4,269 over all rows (4,267 scored) and both exact to 4,234;
+Daibakushou Jinsei Gekijou - Dokidoki Seishun Hen (Japan), Hercules (USA)
+(Pirate) and Pipe Dream (Japan) moved slightly lower while staying non-exact,
+4 stale pass-B method rows were skipped, the 11 enhancement-chip rows were
+kept, and Aladdin 2000's capture failure left its already-unscored row
+unscored.
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the

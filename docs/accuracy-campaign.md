@@ -825,6 +825,24 @@ The SNES oracle is the calibrated ares capture pipeline in
 > (4,260 scored; 99.1%), 4,224 both exact (98.3%), 41 video rows below 100 (39
 > unique contents), 39 audio rows below 100 (38 unique contents), 18 unscored,
 > 0 errors**. The 4,250 exact-audio target remains met at 12 rows above target.
+>
+> **2026-12-23 (OAM biased-Y + $213C actual 2-clock latch + HDMA timing full
+> rescan10).** After the OAM biased-Y + `$213C` actual 2-clock latch + HDMA
+> timing fix (`380157eb`), the full corrected rescan10 was merged into the
+> ledger. Audio gained 100 on 7 rows (Ashita no Joe (Japan), Nigel Mansell F-1
+> Challenge (Japan), Nigel Mansell's World Championship Racing (Europe),
+> (Europe) (Rev 1), (Germany) (En), (USA) and Troddlers (USA)). Video gained
+> 100 on 3 rows (Star Glider (Japan) (Demo) and (Demo) (1992-09-23) 99.972 ->
+> 100, Shodan Morita Shougi (Japan) 91.445 -> 100; serial-verified). Non-exact
+> changes were Daibakushou Jinsei Gekijou - Dokidoki Seishun Hen (Japan)
+> 95.7377 -> 95.7126, Hercules (USA) (Pirate) 71.7026 -> 71.601 and Pipe Dream
+> (Japan) 71.0171 -> 68.3673. Four stale pass-B method rows were skipped and
+> the 11 enhancement-chip rows were kept; Aladdin 2000 capture failed but the
+> row was already unscored. Current counts are **4,299 scored, 4,261 exact
+> video (99.1%), 4,269 audio exact over all rows (4,267 scored; 99.3%), 4,234
+> both exact (98.5%), 38 video rows below 100 (37 unique contents), 32 audio
+> rows below 100 (31 unique contents), 18 unscored, 0 errors**. The 4,250
+> exact-audio target is met at 19 rows above target.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing
