@@ -75,6 +75,14 @@ pub trait CpuBus {
     fn take_nmi_transition(&mut self) -> bool {
         false
     }
+
+    /// ares `lastCycle()`: test the IRQ transition (`irqTest()`) at the same
+    /// last-cycle point. `idleIRQ()` consults `interruptPending()` right after
+    /// this test, so an IRQ that became visible during the instruction turns
+    /// its idle cycle into a bus read.
+    fn take_irq_transition(&mut self) -> bool {
+        false
+    }
 }
 
 /// Processor status flags.
@@ -285,6 +293,9 @@ impl Cpu {
 
         if self.irq_line && !self.flags.irq_disable {
             self.irq_services += 1;
+            // ares clears `irqPending` when dispatching the interrupt; a held
+            // line only asserts again after a later `lastCycle` transition.
+            self.irq_line = false;
             let vector = if self.emulation { 0xFFFE } else { 0xFFEE };
             self.service_interrupt(bus, vector, false);
             return (self.cycles - start) as u32;
@@ -390,15 +401,23 @@ impl Cpu {
         bus.idle();
     }
 
-    /// ares `WDC65816::lastCycle()`: test a pending NMI transition at the
-    /// instruction's last-cycle point. Read, write and modify instructions test
-    /// before their final bus access (ares places `L` before the last read or
-    /// write), so an edge raised during that final write waits for the next
-    /// instruction.
-    fn last_cycle(&mut self, bus: &mut impl CpuBus) {
+    /// ares `WDC65816::lastCycle()`: test a pending NMI transition (and the IRQ
+    /// transition, ares `irqTest()`) at the instruction's last-cycle point.
+    /// Read, write and modify instructions test before their final bus access
+    /// (ares places `L` before the last read or write), so an edge raised
+    /// during that final write waits for the next instruction.
+    ///
+    /// Returns whether an IRQ transition was observed, even when masked, so
+    /// `WAI` can wake on a masked IRQ the way ares `irqTest()` clears `r.wai`.
+    fn last_cycle(&mut self, bus: &mut impl CpuBus) -> bool {
         if bus.take_nmi_transition() {
             self.nmi_pending = true;
         }
+        let irq_transition = bus.take_irq_transition();
+        if irq_transition && !self.flags.irq_disable {
+            self.irq_line = true;
+        }
+        irq_transition
     }
 
     /// One iteration of ares `WDC65816::instructionWait`.
@@ -408,8 +427,8 @@ impl Cpu {
     /// `idle()`. WAI wakes on either interrupt line even when IRQ is masked;
     /// the masked IRQ is not serviced, but execution resumes.
     fn wai_cycle(&mut self, bus: &mut impl CpuBus) {
-        self.last_cycle(bus);
-        let woke = self.nmi_pending || self.irq_line;
+        let irq_transition = self.last_cycle(bus);
+        let woke = self.nmi_pending || self.irq_line || irq_transition;
         self.idle(bus);
         if woke {
             self.wai = false;
@@ -2595,5 +2614,62 @@ mod tests {
                 "the next instruction's lastCycle consumes the transition"
             );
         }
+    }
+    struct IrqTransitionBus {
+        data: Vec<u8>,
+        transition: bool,
+    }
+
+    impl IrqTransitionBus {
+        fn new(code: &[u8]) -> Self {
+            let mut data = vec![0; 0x1_0000];
+            data[0x8000..0x8000 + code.len()].copy_from_slice(code);
+            data[0xFFEE] = 0x00;
+            data[0xFFEF] = 0x90;
+            Self {
+                data,
+                transition: true,
+            }
+        }
+    }
+
+    impl CpuBus for IrqTransitionBus {
+        fn read(&mut self, address: u32, _mdr: u8) -> u8 {
+            self.data[(address & 0xFFFF) as usize]
+        }
+
+        fn write(&mut self, address: u32, value: u8) {
+            self.data[(address & 0xFFFF) as usize] = value;
+        }
+
+        fn access_cycles(&mut self, _address: u32) -> u32 {
+            8
+        }
+
+        fn take_irq_transition(&mut self) -> bool {
+            self.transition
+        }
+    }
+
+    #[test]
+    fn irq_transition_visible_at_last_cycle_selects_the_idle_irq_bus_read() {
+        // DEX is an implied/idleIRQ instruction. ares `irqTest()` runs at
+        // `lastCycle()` right before `idleIRQ()`, so an IRQ transition that is
+        // already visible turns the final idle cycle (6 clocks) into a bus
+        // read from PC (8 clocks), and the interrupt is dispatched at the next
+        // instruction boundary.
+        let mut cpu = wai_cpu();
+        cpu.flags.irq_disable = false;
+        cpu.x = 1;
+        let mut bus = IrqTransitionBus::new(&[0xCA, 0xEA]);
+        let start = cpu.cycles;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cycles - start, 16);
+        assert_eq!(cpu.pc, 0x8001);
+        assert_eq!(cpu.x, 0);
+        assert!(cpu.irq_line, "the IRQ transition must latch pending");
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000);
+        assert_eq!(cpu.irq_services, 1);
     }
 }

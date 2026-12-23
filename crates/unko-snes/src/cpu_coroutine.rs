@@ -50,6 +50,8 @@ pub enum BusRequest {
     },
     /// ares `lastCycle()`: take a pending NMI transition if unlocked.
     TakeNmiTransition,
+    /// ares `lastCycle()`: test the IRQ transition (`irqTest()`).
+    TakeIrqTransition,
 }
 
 /// The driver's answer to a [`BusRequest`].
@@ -213,6 +215,13 @@ impl CpuBus for CoroBus<'_> {
     fn take_nmi_transition(&mut self) -> bool {
         matches!(
             self.request(BusRequest::TakeNmiTransition),
+            BusResponse::Byte(value) if value != 0
+        )
+    }
+
+    fn take_irq_transition(&mut self) -> bool {
+        matches!(
+            self.request(BusRequest::TakeIrqTransition),
             BusResponse::Byte(value) if value != 0
         )
     }

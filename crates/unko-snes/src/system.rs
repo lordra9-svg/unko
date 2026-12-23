@@ -325,9 +325,6 @@ pub struct Snes {
     ppu_credit: i64,
     nmi_enable: bool,
     nmi_flag: bool,
-    /// ares `status.nmiLine` follows the vblank edges: it is also cleared when
-    /// vblank ends, not only by a `$4210` read. Transient, not serialized.
-    was_vblank: bool,
     /// ares `status.irqLock`: a `$4200` write suppresses the interrupt test
     /// for the rest of that instruction, so the NMI lands one instruction
     /// later.
@@ -717,7 +714,6 @@ impl Snes {
             ppu_credit: 0,
             nmi_enable: false,
             nmi_flag: false,
-            was_vblank: false,
             nmi_lock: false,
             fast_rom: false,
             wram_port: 0,
@@ -1275,7 +1271,6 @@ impl Snes {
         self.ppu_credit = 0;
         self.nmi_enable = false;
         self.nmi_flag = false;
-        self.was_vblank = false;
         self.nmi_lock = false;
         self.fast_rom = false;
         self.wram_port = 0;
@@ -2612,12 +2607,12 @@ impl Snes {
         let gsu_irq = self.gsu.as_ref().is_some_and(|gsu| gsu.irq_line);
         let cx4_irq = self.cx4.as_ref().is_some_and(|cx4| cx4.irq_line());
         let sa1_irq = self.sa1.as_ref().is_some_and(|sa1| sa1.cpu_irq_line());
-        // ares `CPU::lastCycle()` tests IRQ/NMI **one cycle before** the
-        // instruction ends (the two-stage pipeline). An IRQ that rises in the
-        // final cycle is therefore latched one instruction later. Compare
-        // against the assertion instant instead of feeding the live level.
-        let irq = self.irq_line && self.irq_assert_clock <= self.clock.saturating_sub(6);
-        self.cpu.set_irq(irq || gsu_irq || cx4_irq || sa1_irq);
+        // The main IRQ is latched on the CPU's `lastCycle` (ares `irqTest()`),
+        // not at instruction boundaries: a line that became visible during an
+        // instruction without a matching lastCycle must wait for a later one.
+        // Keep the latched request and OR in the coprocessor IRQ lines.
+        let coprocessor_irq = gsu_irq || cx4_irq || sa1_irq;
+        self.cpu.set_irq(self.cpu.irq_line || coprocessor_irq);
     }
 
     /// Perform one bus request yielded by the resumable S-CPU.
@@ -2647,6 +2642,9 @@ impl Snes {
             BusRequest::Advance { clocks } => BusResponse::Clocks(CpuBus::advance(self, clocks)),
             BusRequest::TakeNmiTransition => {
                 BusResponse::Byte(u8::from(CpuBus::take_nmi_transition(self)))
+            }
+            BusRequest::TakeIrqTransition => {
+                BusResponse::Byte(u8::from(CpuBus::take_irq_transition(self)))
             }
         }
     }
@@ -2844,17 +2842,43 @@ impl Snes {
                     self.nmi_count += 1;
                 }
             }
+            let (hc_now, line_now) = if wrapped && processed >= line_len - hc_before {
+                (hc_before + processed - line_len, self.ppu_hcounter_line)
+            } else {
+                (hc_before + processed, counter_line_before)
+            };
+            // ares `CPU::step`: after the 2-clock tick, `irqPoll()` runs
+            // whenever `hcounter() & 2` (every fourth master clock).
+            if hc_now & 2 != 0 {
+                // ares `CPU::nmiPoll`: the vblank comparison uses
+                // `vcounter(2) >= vdisp`. At every `hcounter & 2` poll tick
+                // hcounter is at least 2, so `vcounter(2)` is the current
+                // line. The visible `$4210` latch (`nmiLine`) and its
+                // four-clock hold begin here, two clocks into the line.
+                let vblank_now = line_now >= self.ppu.vdisp();
+                if vblank_now {
+                    if self.nmi_hold > 0 && !self.nmi_flag && tick_clock >= self.nmi_line_clock + 2
+                    {
+                        self.nmi_flag = true;
+                    }
+                } else if self.nmi_flag && self.nmi_hold == 0 {
+                    self.nmi_flag = false;
+                }
+                let delayed_line = if hc_now >= 10 {
+                    line_now
+                } else if line_now == 0 {
+                    261
+                } else {
+                    line_now - 1
+                };
+                self.update_irq_line(delayed_line, hc_now, tick_clock);
+            }
             let counter_now = counter_before + u64::from(processed);
             if counter_now & 127 == 0 {
                 // ares `CPU::step`: `joypadEdge()` runs on every counter.cpu
                 // multiple of 128, after the 2-clock tick, and starts a new
                 // sequence only at vcounter == vdisp, counter.cpu multiple of
                 // 256, and hcounter 130..384.
-                let (hc_now, line_now) = if wrapped && processed >= line_len - hc_before {
-                    (hc_before + processed - line_len, self.ppu_hcounter_line)
-                } else {
-                    (hc_before + processed, counter_line_before)
-                };
                 if line_now == self.ppu.vdisp()
                     && counter_now & 255 == 0
                     && (130..=384).contains(&hc_now)
@@ -2894,28 +2918,11 @@ impl Snes {
                         );
                     }
                 }
-                self.nmi_flag = true;
+                // Record the vblank edge; the visible `$4210` latch is set at
+                // the next ares `nmiPoll` tick (hcounter 2, two clocks later).
                 self.nmi_line_clock = self.clock - u64::try_from(rem).unwrap_or(0);
                 self.nmi_hold = 6;
             }
-            // ares compares `vcounter(10)`/`hcounter(10)`: both counters are
-            // sampled ten clocks in the past (the interrupt pipeline delay).
-            // `hcounter` is handled inside `poll_irq`; the line must be delayed
-            // here. At the line boundary (pre_dot 340) and the first two dots
-            // the delayed counter still reads the previous line, so a V-IRQ
-            // asserts ten clocks into the new line, not on the boundary.
-            let line_now = self.ppu.line();
-            let delayed_line = if pre_dot == 340 || pre_dot <= 1 {
-                if line_now == 0 {
-                    261
-                } else {
-                    line_now - 1
-                }
-            } else {
-                line_now
-            };
-            let poll_clock = self.clock - u64::try_from(rem).unwrap_or(0);
-            self.update_irq_line(delayed_line, u32::from(pre_dot) * 4 + 2, poll_clock);
             // ares `CPU::step`: HDMA triggers at hcounter 1104 (dot 276) of
             // every visible line, so its register writes land before the next
             // line is rendered but after the current line's CPU work.
@@ -3076,26 +3083,8 @@ impl Snes {
         if scope_hit {
             self.ppu.latch_counters();
         }
-        let dot_now = self.ppu.dot();
-        let line_now = self.ppu.line();
-        let delayed_line = if dot_now <= 1 {
-            if line_now == 0 {
-                261
-            } else {
-                line_now - 1
-            }
-        } else {
-            line_now
-        };
-        self.update_irq_line(delayed_line, u32::from(dot_now) * 4 + 2, self.clock);
-        // ares `nmiPoll`: `nmiLine` follows the vblank state on both edges, so
-        // `$4210` bit 7 drops when vblank ends even if it was never read. The
-        // CPU interrupt output is still gated by $4200 bit 7.
-        let vblank = self.ppu.in_vblank();
-        if self.was_vblank && !vblank {
-            self.nmi_flag = false;
-        }
-        self.was_vblank = vblank;
+        // ares `nmiPoll` also clears the visible `$4210` latch at the first
+        // poll after vblank ends; that happens in the per-tick poll branch.
     }
 
     /// Run until `max_cycles` master clocks have elapsed, the CPU stops, or an
@@ -3349,6 +3338,11 @@ impl CpuBus for Snes {
 
     fn read(&mut self, address: u32, mdr: u8) -> u8 {
         let value = self.bus().read(address, mdr);
+        // ares `CPU::readCPU` $4211 calls `timeup()`, which clears the latched
+        // IRQ output immediately rather than at the next `irqPoll`.
+        if address & 0xFFFF == 0x4211 {
+            self.irq_line = self.io.irq_asserted();
+        }
         if std::env::var_os("READ_WATCH").is_some()
             && matches!(self.live_pc & 0xFFFF, 0x842C | 0x843B)
         {
@@ -3383,6 +3377,11 @@ impl CpuBus for Snes {
     }
 
     fn write(&mut self, address: u32, value: u8) {
+        // ares `CPU::writeCPU` $4200 calls `nmitimenUpdate()`, which clears
+        // the IRQ output immediately when IRQ sources are disabled.
+        if address & 0xFFFF == 0x4200 {
+            self.irq_line = self.irq_line && (value & 0x30 != 0);
+        }
         if std::env::var_os("PPU_REG_LOG").is_some()
             && matches!(address & 0xFFFF, 0x2100 | 0x2105 | 0x212C | 0x212D | 0x2133)
         {
@@ -3533,6 +3532,13 @@ impl CpuBus for Snes {
 
     fn advance(&mut self, clocks: u32) -> u32 {
         self.advance_peripherals(clocks)
+    }
+
+    fn take_irq_transition(&mut self) -> bool {
+        // ares `CPU::irqTest()`: `irqPoll` preserves the IRQ transition only
+        // after the next four-clock poll following the line's rise, and
+        // `lastCycle` is skipped while `irqLock` is set.
+        !self.nmi_lock && self.irq_line && self.irq_assert_clock + 4 <= self.clock
     }
 
     fn take_nmi_transition(&mut self) -> bool {
@@ -7202,9 +7208,10 @@ mod tests {
             "$4210.r7 must stay 1 for a second read inside the hold"
         );
 
-        // (b) The NMI transition is raised at hcounter 6, six clocks after
-        // the scanline boundary. It is latched into `nmi_pending` on the CPU's
-        // next bus access (ares `lastCycle`), not by the PPU advance itself.
+        // (b) The NMI transition is raised at hcounter 6, four clocks after
+        // the hcounter-2 poll that set the visible latch. It is latched into
+        // `nmi_pending` on the CPU's next bus access (ares `lastCycle`), not
+        // by the PPU advance itself.
         let mut transition_at = None;
         while system.clock < rise + 8 {
             system.advance_peripherals(2);
@@ -7213,11 +7220,42 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(transition_at, Some(rise + 6));
+        assert_eq!(transition_at, Some(rise + 4));
         assert!(!system.cpu.nmi_pending);
         assert_eq!(system.step(), 16, "NOP takes the idleIRQ bus-read cycle");
         assert_eq!(system.cpu.pc, 0x8001, "the pending NMI follows the NOP");
         assert!(system.cpu.nmi_pending);
+    }
+
+    #[test]
+    fn nmi_flag_waits_for_the_hcounter_2_poll() {
+        // ares `nmiPoll` raises the visible `$4210.r7` latch (`nmiLine`) at
+        // the first `hcounter & 2` poll after the line boundary, using
+        // `vcounter(2) >= vdisp`. The line-boundary clock itself is hcounter 0
+        // and must not expose the flag yet.
+        let mut system = Snes::new(cartridge(&[0xEA; 64]));
+        system.reset();
+        let mut prev_line = system.ppu.line();
+        let mut seen = false;
+        for _ in 0..200_000 {
+            system.advance_peripherals(2);
+            let line = system.ppu.line();
+            if line != prev_line && line == system.ppu.vdisp() {
+                assert!(
+                    !system.nmi_flag,
+                    "$4210.r7 must not rise at the line boundary (hcounter 0)"
+                );
+                system.advance_peripherals(2);
+                assert!(
+                    system.nmi_flag,
+                    "$4210.r7 must rise at the hcounter 2 nmiPoll"
+                );
+                seen = true;
+                break;
+            }
+            prev_line = line;
+        }
+        assert!(seen, "never crossed the vblank line boundary");
     }
 
     #[test]
@@ -7257,7 +7295,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(system_transition, Some(rise + 6));
+        assert_eq!(system_transition, Some(rise + 4));
         assert_eq!(restored_transition, system_transition);
     }
 

@@ -966,6 +966,11 @@ impl CpuIo {
         latch
     }
 
+    /// Whether the H/V IRQ comparator flag is currently latched.
+    pub fn irq_asserted(&self) -> bool {
+        self.irq_flag
+    }
+
     /// Poll the H/V IRQ comparator for the current PPU position.
     ///
     /// The comparator fires on the rising edge of the compare condition, then
