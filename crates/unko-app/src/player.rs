@@ -1091,6 +1091,136 @@ fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Creates a new exclusive file with the source file's Windows DACL applied
+/// at creation, before any contents are written.
+///
+/// Returns the opened handle so the caller can write to it without an
+/// intermediate window where the new file carries the directory's inheritable
+/// DACL. Falls back to an ordinary exclusive create when the source has no
+/// DACL.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Result<fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+    const GENERIC_WRITE: Dword = 0x4000_0000;
+    const FILE_SHARE_ALL: Dword = 0x0000_0007;
+    const CREATE_NEW: Dword = 1;
+    const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: Dword,
+        descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: Dword,
+            share_mode: Dword,
+            security_attributes: *const SecurityAttributes,
+            creation_disposition: Dword,
+            flags_and_attributes: Dword,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains an interior NUL",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let source_wide = wide(source)?;
+    let target_wide = wide(target)?;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: both wide paths are NUL terminated and outlive the call; the
+    // output pointers refer to valid local storage.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            source_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let result = (|| -> std::io::Result<fs::File> {
+        if dacl.is_null() {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            return options.open(target);
+        }
+        let attributes = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as Dword,
+            descriptor,
+            inherit_handle: 0,
+        };
+        // SAFETY: target_wide is NUL terminated and descriptor stays alive
+        // until LocalFree below; CreateFileW copies the security descriptor
+        // onto the new file before returning.
+        let handle = unsafe {
+            CreateFileW(
+                target_wide.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_ALL,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: handle was just returned by CreateFileW and is owned here.
+        Ok(unsafe { fs::File::from_raw_handle(handle) })
+    })();
+    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
+    // been freed yet.
+    if !descriptor.is_null() {
+        unsafe {
+            LocalFree(descriptor);
+        }
+    }
+    result
+}
+
 /// Applies the legacy state's group and permissions to the staged temp
 /// checkpoint.
 ///
@@ -1127,8 +1257,9 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 /// On Unix the temp file is created owner-only (0o600), then adopts the
 /// verified legacy state's group and permissions (refusing if the group cannot
 /// be preserved) before the contents are flushed and synced. On Windows the
-/// verified legacy state's DACL is copied onto the temp file before any
-/// contents are written.
+/// temp file is created with the verified legacy state's DACL applied at
+/// creation, before any contents are written (and the DACL copy is repeated
+/// after creation as a belt-and-braces check).
 fn create_exit_temp_state(
     state_path: &Path,
     state: &[u8],
@@ -1137,14 +1268,20 @@ fn create_exit_temp_state(
     let mut attempt = 0usize;
     loop {
         let path = exit_temp_path(state_path, attempt);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
+        #[cfg(windows)]
+        let opened = open_new_file_with_source_dacl(state_path, &path);
+        #[cfg(not(windows))]
+        let opened = {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&path)
+        };
+        match opened {
             Ok(mut file) => {
                 #[cfg(windows)]
                 if let Err(err) = copy_windows_dacl(state_path, &path) {
@@ -1233,21 +1370,28 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
 ///
 /// On Unix the backup is created owner-only (`0o600`) and stays owner-only:
 /// source mode bits and ACLs are not copied (the hard-link path preserves
-/// them). On Windows the source DACL is copied onto the backup before any
-/// contents are copied; other non-Unix platforms apply the source permissions
+/// them). On Windows the backup is created with the source DACL applied at
+/// creation, before any contents are copied (and the DACL copy is repeated
+/// after creation); other non-Unix platforms apply the source permissions
 /// after creation.
 fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
     #[cfg(not(unix))]
     let source_metadata = source_file.metadata().map_err(BackupCopyError::Io)?;
-    let mut backup_options = fs::OpenOptions::new();
-    backup_options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        backup_options.mode(0o600);
-    }
-    let mut backup_file = match backup_options.open(backup) {
+    #[cfg(windows)]
+    let opened = open_new_file_with_source_dacl(source, backup);
+    #[cfg(not(windows))]
+    let opened = {
+        let mut backup_options = fs::OpenOptions::new();
+        backup_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            backup_options.mode(0o600);
+        }
+        backup_options.open(backup)
+    };
+    let mut backup_file = match opened {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(BackupCopyError::Collision)
@@ -5800,6 +5944,48 @@ mod tests {
             "untrusted marker entry must stay untouched"
         );
         assert!(store.info(0).has_thumb, "sidecars remain visible/retained");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_owner_marker_does_not_block_save_and_rename() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("unreadable-marker-save-rename");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb = fs::read(store.thumb_path(0)).expect("initial thumb");
+        let state = fs::read(store.state_path(0)).expect("initial state");
+
+        // An owner-only marker whose owner read/write bits are missing is
+        // untrusted from metadata alone, so it must not block save/rename.
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+
+        assert!(
+            player.save_state(0),
+            "unreadable owner marker must not block save: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("state"), state);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert!(
+            marker.exists(),
+            "untrusted marker entry must stay untouched"
+        );
+
+        player.rename_slot(0, "Fresh");
+        assert_eq!(player.message, "Renamed slot 0 to Fresh");
+        assert_eq!(store.read_meta(0).name, "Fresh");
+        assert!(
+            marker.exists(),
+            "untrusted marker entry must stay untouched"
+        );
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("restore mode");
         let _ = fs::remove_dir_all(&dir);
     }
 

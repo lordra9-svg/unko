@@ -64,6 +64,10 @@ impl SlotMeta {
 }
 
 /// Bounded FNV-1a hash of a path's basename, used for hidden sibling files.
+///
+/// ASCII letters are folded to lowercase so a game stem or core id that
+/// differs only by ASCII case derives the same marker and temp paths on a
+/// case-insensitive filesystem.
 fn path_name_hash(path: &Path) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -79,7 +83,8 @@ fn path_name_hash(path: &Path) -> u64 {
         #[cfg(not(unix))]
         let bytes = bytes.as_bytes();
         for byte in bytes {
-            hash ^= u64::from(*byte);
+            let folded = byte.to_ascii_lowercase();
+            hash ^= u64::from(folded);
             hash = hash.wrapping_mul(FNV_PRIME);
         }
     }
@@ -102,7 +107,7 @@ fn current_euid() -> u32 {
 }
 
 /// Whether marker metadata names a trusted regular file owned by this user
-/// with owner-only permissions.
+/// with owner-only read/write permissions.
 fn marker_metadata_trusted(metadata: &fs::Metadata) -> bool {
     if !metadata.file_type().is_file() {
         return false;
@@ -113,7 +118,8 @@ fn marker_metadata_trusted(metadata: &fs::Metadata) -> bool {
         if metadata.uid() != current_euid() {
             return false;
         }
-        if metadata.mode() & 0o077 != 0 {
+        let mode = metadata.mode() & 0o777;
+        if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
             return false;
         }
     }
@@ -123,7 +129,8 @@ fn marker_metadata_trusted(metadata: &fs::Metadata) -> bool {
 /// Whether the entry at `path` is a trusted cleanup marker.
 ///
 /// On Unix this requires a regular file (checked without following symlinks),
-/// owned by the current effective uid with no group or other permission bits.
+/// owned by the current effective uid with owner read/write bits and no group
+/// or other permission bits.
 /// Other platforms require a regular file; ownership and mode cannot be
 /// checked portably there.
 fn marker_entry_trusted(path: &Path) -> io::Result<bool> {
@@ -760,9 +767,15 @@ impl SlotStore {
 
     /// Reads a trusted, well-formed cleanup marker for `slot`.
     ///
-    /// Untrusted entries and malformed/short markers return `None`.
+    /// Marker authority is decided from metadata before the marker contents
+    /// are opened, so another principal's owner-only marker cannot make a
+    /// metadata check appear trusted or surface a read error. Untrusted
+    /// entries and malformed/short markers return `None`.
     fn trusted_cleanup_marker(&self, slot: u8) -> Option<CleanupMarker> {
         let path = self.cleanup_marker_path(slot);
+        if !marker_entry_trusted(&path).ok()? {
+            return None;
+        }
         let file = open_regular_file(&path).ok().flatten()?;
         if !marker_metadata_trusted(&file.metadata().ok()?) {
             return None;
@@ -829,10 +842,12 @@ impl SlotStore {
 
     /// Reconciles a pending cleanup marker, returning whether one existed.
     ///
-    /// Only a trusted marker (regular file, and on Unix owned by the current
-    /// effective uid with owner-only permissions) is acted on; an untrusted
-    /// entry belongs to another principal and is left untouched, returning
-    /// `Ok(false)` so it cannot block saving or renaming.
+    /// Marker authority is decided from metadata before marker contents are
+    /// opened. Only a trusted marker (regular file, and on Unix owned by the
+    /// current effective uid with owner read/write bits and no group/other
+    /// bits) is acted on; an untrusted entry belongs to another principal and
+    /// is left untouched, returning `Ok(false)` so it cannot block saving or
+    /// renaming.
     /// When the live state header matches the magic recorded in the marker,
     /// the replacement checkpoint was published and each legacy sidecar whose
     /// current content still matches its marker-recorded fingerprint and
@@ -879,11 +894,42 @@ impl SlotStore {
     where
         F: Fn(&Path) -> io::Result<()>,
     {
+        self.reconcile_cleanup_marker_with_sync_and_open(slot, sync, open_regular_file)
+    }
+
+    /// Reconciliation implementation with injectable parent-directory sync and
+    /// marker open steps so tests can exercise sync failures and an unreadable
+    /// marker without changing the marker's on-disk ownership.
+    fn reconcile_cleanup_marker_with_sync_and_open<F, O>(
+        &self,
+        slot: u8,
+        sync: F,
+        open_marker: O,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+        O: FnOnce(&Path) -> io::Result<Option<fs::File>>,
+    {
         let marker = self.cleanup_marker_path(slot);
-        let Some(mut file) = open_regular_file(&marker)? else {
-            // No marker (or an entry that is not a trusted regular file): do
-            // not open or sync the parent directory.
+        // Decide authority from metadata before opening or reading any
+        // contents: a foreign owner-only marker must not surface a read
+        // error and block save/rename.
+        if !marker_entry_trusted(&marker)? {
             return Ok(false);
+        }
+        let mut file = match open_marker(&marker) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(false),
+            Err(err) => {
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && !marker_entry_trusted(&marker).unwrap_or(false)
+                {
+                    // The entry changed or became untrusted between the
+                    // metadata check and the open; ignore it.
+                    return Ok(false);
+                }
+                return Err(err);
+            }
         };
         if !marker_metadata_trusted(&file.metadata()?) {
             // Untrusted entries (another principal's symlink, directory,
@@ -1860,6 +1906,106 @@ mod tests {
         assert!(fs::read(&marker).expect("marker").starts_with(b"UNKOST25"));
         assert!(store.thumb_path(0).exists());
         assert!(store.meta_path(0).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_marker_unreadable_owner_mode_and_open_race_are_ignored() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("marker-open-denied");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store.write_cleanup_marker(0, b"UNKOST25").expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        // Owner-only mode 000 is not trusted (owner read/write missing); it
+        // must be rejected from metadata without opening contents.
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        assert!(!store.has_cleanup_marker(0));
+        let opened = Cell::new(false);
+        assert!(!store
+            .reconcile_cleanup_marker_with_sync_and_open(
+                0,
+                |_| Ok(()),
+                |path| {
+                    opened.set(true);
+                    open_regular_file(path)
+                },
+            )
+            .expect("untrusted mode 000 marker must be ignored"));
+        assert!(!opened.get(), "untrusted marker must not be opened");
+        assert_eq!(store.read_meta(0).name, "Legacy");
+        assert!(store.info(0).has_thumb);
+        assert!(marker.exists());
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+        // A permission-denied open after the metadata still looked trusted is
+        // ignored when the entry has since become untrusted.
+        let outcome = store
+            .reconcile_cleanup_marker_with_sync_and_open(
+                0,
+                |_| Ok(()),
+                |path| {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+                        .expect("chmod 644");
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "simulated foreign owner-only marker",
+                    ))
+                },
+            )
+            .expect("race to untrusted marker must not error");
+        assert!(!outcome);
+        assert!(marker.exists(), "untrusted entry must be left untouched");
+        assert_eq!(store.read_meta(0).name, "Legacy");
+        assert!(store.info(0).has_thumb);
+
+        // If an entry is still trusted and its open genuinely fails, the
+        // error is still reported rather than silently ignored.
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        let err = store
+            .reconcile_cleanup_marker_with_sync_and_open(
+                0,
+                |_| Ok(()),
+                |_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "own trusted marker unreadable",
+                    ))
+                },
+            )
+            .expect_err("trusted marker open error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(marker.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cleanup_marker_path_hash_folds_ascii_case_for_stem_and_core() {
+        let dir = std::env::temp_dir().join(format!("unko-marker-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let upper = SlotStore::new(&dir, "Game.nes", "Core");
+        let lower = SlotStore::new(&dir, "game.nes", "core");
+        assert_eq!(
+            upper.cleanup_marker_path(0),
+            lower.cleanup_marker_path(0),
+            "marker path hash must fold ASCII case in both stem and core id"
+        );
+        assert_eq!(
+            upper.cleanup_marker_temp_path(0, 3),
+            lower.cleanup_marker_temp_path(0, 3),
+            "marker temp path hash must fold ASCII case too"
+        );
+        assert_ne!(
+            upper.cleanup_marker_path(0),
+            upper.cleanup_marker_path(1),
+            "slots must stay distinct"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

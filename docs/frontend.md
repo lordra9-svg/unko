@@ -329,6 +329,18 @@ legacy state; an older writer whose write completes after takeover's final
 identity check can then rename its result over the new checkpoint even though
 takeover reported success. Code cannot enforce cooperation from an older
 build, so do not mix versions on the same save directory during takeover.
+Shared-directory mixed-permission limitation: do not share a save directory
+across Unix principals with different permissions (for example one principal
+able to update an existing sidecar but unable to create the per-slot lock
+file, while another can create and acquire the lock). A lockless collaborator
+can update a sidecar after takeover's pre-publish identity check and before
+the post-publish cleanup check; the post-publish check preserves the changed
+sidecar, but the new checkpoint has already been promoted with the old slot's
+metadata still beside it, so the slot is not left with rolled-back legacy
+state. Recovery deliberately does not attempt a rollback in that mixed
+permission case because restoring the legacy state under the lock and marker
+rules could risk data loss; keep save directories single-principal (or give
+all writers the same permissions, including lock creation) instead.
 Recovery requires opening the existing legacy
 state read+write; a read-only legacy state is reported as not writable and
 left untouched. Recovery writes the new `UNKOST25` checkpoint to a unique temp
@@ -383,11 +395,14 @@ cleanup marker already exists. The parent directory is synced where supported
 after installing the marker.
 Marker provenance is authenticated before it is trusted: on Unix the marker
 must be a regular file (checked without following symlinks) owned by the current
-effective uid with no group or other permission bits; untrusted markers are
-ignored when deciding whether sidecars are hidden and by reconciliation, which
-leaves them untouched and returns no pending cleanup so another principal's
-entry cannot block saving or renaming (other platforms require a regular file;
-owner and mode checks are Unix-only). The new checkpoint is
+effective uid with owner read/write bits and no group or other permission
+bits; marker authority is decided from metadata (and ownership/type/mode) before
+opening or reading marker contents, so a foreign owner-only marker's open or
+read error cannot block save/rename; untrusted markers are ignored when
+deciding whether sidecars are hidden and by reconciliation, which leaves them
+untouched and returns no pending cleanup so another principal's entry cannot
+block saving or renaming (other platforms require a regular file; owner and
+mode checks are Unix-only). The new checkpoint is
 published first (after the legacy state's captured identity is re-verified at
 publish), and the directory is fsynced on platforms that support directory
 fsync. If that publish directory sync fails, the sidecars and marker are kept
@@ -395,8 +410,15 @@ so power loss cannot restore the legacy state without its sidecars, and the
 result reports the publish sync diagnostic with the preserved backup while
 counting the live checkpoint as saved. Only after the publish sync succeeds
 are matching `.thumb`/`.meta` sidecars removed, the directory fsynced again,
-then the marker removed and the directory synced again; a cleanup sync or
-sidecar removal failure keeps the marker for the next-start reconciliation. A
+then the marker removed and the directory synced again. A sidecar removal
+failure or a sidecar-cleanup directory sync failure keeps the marker for the
+next-start reconciliation. If removing the marker itself fails, the published
+checkpoint stays saved, the already-synced sidecar removals remain, the
+diagnostic is recorded and the marker stays for a later retry. If the final
+directory sync after removing the marker fails, the checkpoint stays saved and
+the prior sidecar removals were already synced; the diagnostic is recorded and
+the marker is already gone (unlike the marker-sync failure during
+reconciliation, which reconstructs the marker to retry retirement). A
 failed publish (occupied or I/O error) removes the marker and leaves the legacy
 state and all sidecars untouched, with the temp removed or its location
 preserved as before. If the process stops after publish before sidecar cleanup,
