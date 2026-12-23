@@ -162,24 +162,86 @@ fn current_euid() -> u32 {
     euid
 }
 
-/// Whether the Windows file at `path` is owned by the current process's
-/// user SID.
+/// Classifies one DACL ACE for cleanup-marker write-authority verification.
 ///
-/// Reads the file's owner SID with `GetNamedSecurityInfoW` and compares it to
-/// the current process token's user SID with `EqualSid`. Any failure to read
-/// either SID is treated as unverifiable (untrusted).
+/// Only an allow ACE that grants a write-class access right to a principal
+/// other than the marker owner makes the marker untrusted. Deny ACEs never
+/// grant access; unknown (for example object or callback) ACE types cannot be
+/// proven harmless and are rejected conservatively. This pure policy is shared
+/// with the Windows DACL verification and unit-tested on every host.
+#[cfg(any(windows, test))]
+const fn acl_ace_grants_untrusted_write(
+    ace_type: u8,
+    access_mask: u32,
+    sid_is_owner: bool,
+) -> bool {
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const WRITE_ACCESS_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x0200_0000 // MAXIMUM_ALLOWED
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x4000_0000; // GENERIC_WRITE
+    match ace_type {
+        ACCESS_DENIED_ACE_TYPE => false,
+        ACCESS_ALLOWED_ACE_TYPE => access_mask & WRITE_ACCESS_MASK != 0 && !sid_is_owner,
+        _ => true,
+    }
+}
+
+/// Windows-only cleanup-marker security helpers.
+///
+/// Markers are created with an explicit, non-inherited DACL that grants access
+/// only to the creating user's SID, and are trusted on read only when they are
+/// owned by the current process user SID and their DACL grants no write-class
+/// access to any other principal. The access check is fail-closed: any failure
+/// to read the token, owner, DACL or ACEs makes the marker untrusted.
 #[cfg(windows)]
-#[allow(unsafe_code)]
-fn windows_path_owned_by_current_user(path: &Path) -> bool {
+mod windows_marker_security {
+    #![allow(unsafe_code)]
+
     use std::ffi::c_void;
+    use std::io;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::path::Path;
 
     type Dword = u32;
     type Handle = *mut c_void;
+
     const SE_FILE_OBJECT: Dword = 1;
     const OWNER_SECURITY_INFORMATION: Dword = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
     const TOKEN_QUERY: Dword = 0x0008;
     const TOKEN_USER: Dword = 1;
+    const ACL_REVISION: Dword = 2;
+    const ACL_SIZE_INFORMATION_CLASS: Dword = 2;
+    const SECURITY_DESCRIPTOR_REVISION: Dword = 1;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const GENERIC_WRITE: Dword = 0x4000_0000;
+    const CREATE_NEW: Dword = 1;
+    const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
+    const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: Dword,
+        acl_bytes_in_use: Dword,
+        acl_bytes_free: Dword,
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: Dword,
+        security_descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -193,6 +255,13 @@ fn windows_path_owned_by_current_user(path: &Path) -> bool {
             sacl: *mut *mut c_void,
             descriptor: *mut *mut c_void,
         ) -> Dword;
+        fn GetAclInformation(
+            acl: *mut c_void,
+            info: *mut c_void,
+            info_len: Dword,
+            info_class: Dword,
+        ) -> i32;
+        fn GetAce(acl: *mut c_void, index: Dword, ace: *mut *mut c_void) -> i32;
         fn OpenProcessToken(process: Handle, access: Dword, token: *mut Handle) -> i32;
         fn GetTokenInformation(
             token: Handle,
@@ -202,61 +271,63 @@ fn windows_path_owned_by_current_user(path: &Path) -> bool {
             return_len: *mut Dword,
         ) -> i32;
         fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+        fn GetLengthSid(sid: *mut c_void) -> Dword;
+        fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: Dword) -> i32;
+        fn SetSecurityDescriptorDacl(
+            descriptor: *mut c_void,
+            dacl_present: i32,
+            dacl: *mut c_void,
+            dacl_defaulted: i32,
+        ) -> i32;
+        fn SetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control_bits_of_interest: u16,
+            control_bits_to_set: u16,
+        ) -> i32;
+        fn InitializeAcl(acl: *mut c_void, acl_len: Dword, revision: Dword) -> i32;
+        fn AddAccessAllowedAce(
+            acl: *mut c_void,
+            revision: Dword,
+            access_mask: Dword,
+            sid: *mut c_void,
+        ) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: Dword,
+            share_mode: Dword,
+            security_attributes: *const SecurityAttributes,
+            creation_disposition: Dword,
+            flags_and_attributes: Dword,
+            template_file: Handle,
+        ) -> Handle;
     }
 
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
-        return false;
-    }
-    wide.push(0);
-
-    let mut owner: *mut c_void = std::ptr::null_mut();
-    let mut descriptor: *mut c_void = std::ptr::null_mut();
-    // SAFETY: wide is NUL terminated and outlives the call; output pointers
-    // refer to valid local storage.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 || owner.is_null() {
-        // SAFETY: descriptor is either null or was allocated by
-        // GetNamedSecurityInfoW and has not been freed.
-        if !descriptor.is_null() {
-            unsafe {
-                LocalFree(descriptor);
-            }
+    /// Copies the current process token's user SID into an aligned buffer.
+    fn current_user_sid() -> Option<Vec<u32>> {
+        let mut token: Handle = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess is a pseudo-handle; token is local storage.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token.is_null()
+        {
+            return None;
         }
-        return false;
-    }
-
-    let mut token: Handle = std::ptr::null_mut();
-    // SAFETY: GetCurrentProcess returns a valid pseudo-handle and token points
-    // to valid local storage.
-    let token_ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0;
-    let mut owned = false;
-    if token_ok && !token.is_null() {
         let mut needed: Dword = 0;
-        // SAFETY: querying the required size with a null buffer is allowed.
-        let sized =
-            unsafe { GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed) };
-        if sized == 0 && needed != 0 {
+        // SAFETY: querying the required buffer size with a null buffer is
+        // allowed and only writes the size to needed.
+        unsafe {
+            GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
+        }
+        let sid = if needed == 0 {
+            None
+        } else {
             let mut buffer = vec![0u8; needed as usize];
-            // SAFETY: buffer is writable for needed bytes and outlives the
-            // call; return_len points to valid local storage.
+            // SAFETY: buffer is writable for needed bytes and outlives the call.
             let got = unsafe {
                 GetTokenInformation(
                     token,
@@ -266,40 +337,220 @@ fn windows_path_owned_by_current_user(path: &Path) -> bool {
                     &mut needed,
                 )
             };
-            if got != 0 {
+            if got == 0 {
+                None
+            } else {
                 // TOKEN_USER starts with SID_AND_ATTRIBUTES { sid: PSID, .. }.
-                // Read the SID pointer unaligned because the byte buffer has
-                // alignment 1.
-                // SAFETY: GetTokenInformation wrote a TOKEN_USER structure
-                // into buffer; the first field is the user SID pointer.
-                let user_sid =
+                // SAFETY: buffer holds a TOKEN_USER written above; read the SID
+                // pointer unaligned because the byte buffer has alignment 1.
+                let raw_sid =
                     unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<*mut c_void>()) };
-                if !user_sid.is_null() {
-                    // SAFETY: both SIDs are valid for the duration of the call.
-                    owned = unsafe { EqualSid(owner, user_sid) } != 0;
+                if raw_sid.is_null() {
+                    None
+                } else {
+                    // SAFETY: raw_sid points into buffer, which is still alive.
+                    let len = unsafe { GetLengthSid(raw_sid) } as usize;
+                    if len == 0 {
+                        None
+                    } else {
+                        let mut copy = vec![0u32; len.div_ceil(4)];
+                        // SAFETY: copy has ceil(len / 4) * 4 >= len bytes and
+                        // raw_sid is valid for len bytes.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                raw_sid.cast::<u8>(),
+                                copy.as_mut_ptr().cast::<u8>(),
+                                len,
+                            );
+                        }
+                        Some(copy)
+                    }
                 }
             }
-        }
-        // SAFETY: token was opened by OpenProcessToken above and is owned here.
+        };
+        // SAFETY: token was opened by OpenProcessToken above.
         unsafe {
             CloseHandle(token);
         }
+        sid
     }
-    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
-    // been freed yet.
-    unsafe {
-        LocalFree(descriptor);
+
+    /// Whether the DACL grants no write-class right to a non-owner SID.
+    fn dacl_grants_owner_only_write(dacl: *mut c_void, owner_sid: *mut c_void) -> bool {
+        let mut info: AclSizeInformation = AclSizeInformation {
+            ace_count: 0,
+            acl_bytes_in_use: 0,
+            acl_bytes_free: 0,
+        };
+        // SAFETY: dacl is a valid ACL from GetNamedSecurityInfoW and info is a
+        // correctly sized local buffer.
+        let got_info = unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut AclSizeInformation).cast::<c_void>(),
+                std::mem::size_of::<AclSizeInformation>() as Dword,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        };
+        if got_info == 0 {
+            return false;
+        }
+        for index in 0..info.ace_count {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            // SAFETY: index is below the ACL's ACE count and ace is local storage.
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+                return false;
+            }
+            // SAFETY: GetAce returns a pointer to a valid ACE_HEADER followed
+            // by the ACE body within the ACL for at least ace_size bytes.
+            let bytes = ace.cast::<u8>();
+            let (ace_type, ace_size) =
+                unsafe { (*bytes, u16::from_ne_bytes([*bytes.add(2), *bytes.add(3)])) };
+            if ace_size < 4 {
+                return false;
+            }
+            let (access_mask, sid_is_owner) = if matches!(ace_type, 0 | 1) {
+                if ace_size < 8 {
+                    return false;
+                }
+                // SAFETY: an allowed/denied ACE has an access mask at offset 4
+                // and its SID at offset 8.
+                let mask = unsafe { std::ptr::read_unaligned(bytes.add(4).cast::<u32>()) };
+                let sid = unsafe { bytes.add(8).cast::<c_void>() };
+                // SAFETY: sid and owner_sid are both valid SIDs.
+                (mask, unsafe { EqualSid(sid, owner_sid) } != 0)
+            } else {
+                (0, false)
+            };
+            if super::acl_ace_grants_untrusted_write(ace_type, access_mask, sid_is_owner) {
+                return false;
+            }
+        }
+        true
     }
-    owned
+
+    /// Whether the Windows file at `path` is owned by the current process
+    /// user SID and its DACL grants no write-class access to another
+    /// principal. Fail-closed on any query or parse failure.
+    pub(super) fn marker_security_trusted(path: &Path) -> bool {
+        let Some(user_sid) = current_user_sid() else {
+            return false;
+        };
+        let user_sid_ptr = user_sid.as_ptr().cast_mut().cast::<c_void>();
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return false;
+        }
+        wide.push(0);
+        let mut owner: *mut c_void = std::ptr::null_mut();
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        // SAFETY: wide is NUL terminated and outlives the call; output pointers
+        // refer to valid local storage.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        let mut trusted = false;
+        if status == 0 && !owner.is_null() && !dacl.is_null() {
+            // A null DACL grants everyone access, so it is rejected above.
+            // SAFETY: owner and dacl are valid for the lifetime of descriptor.
+            trusted = unsafe { EqualSid(owner, user_sid_ptr) } != 0
+                && dacl_grants_owner_only_write(dacl, user_sid_ptr);
+        }
+        if !descriptor.is_null() {
+            // SAFETY: descriptor was allocated by GetNamedSecurityInfoW.
+            unsafe {
+                LocalFree(descriptor);
+            }
+        }
+        trusted
+    }
+
+    /// Creates `path` exclusively with a protected DACL granting access only
+    /// to the current process user SID. Parent inheritable ACEs are blocked by
+    /// `SE_DACL_PROTECTED`.
+    pub(super) fn create_restricted_new(path: &Path) -> io::Result<std::fs::File> {
+        let Some(user_sid) = current_user_sid() else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot read current user SID for cleanup marker creation",
+            ));
+        };
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cleanup marker path contains NUL",
+            ));
+        }
+        wide.push(0);
+        let mut acl_buffer = [0u64; 32];
+        let acl = acl_buffer.as_mut_ptr().cast::<c_void>();
+        let mut descriptor_buffer = [0u64; 4];
+        let descriptor = descriptor_buffer.as_mut_ptr().cast::<c_void>();
+        // SAFETY: buffers are properly aligned and sized for an ACL with one
+        // ACE for a user SID (max 68 bytes) and a security descriptor.
+        unsafe {
+            if InitializeAcl(acl, (acl_buffer.len() * 8) as Dword, ACL_REVISION) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if AddAccessAllowedAce(
+                acl,
+                ACL_REVISION,
+                FILE_ALL_ACCESS,
+                user_sid.as_ptr().cast_mut().cast::<c_void>(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if SetSecurityDescriptorDacl(descriptor, 1, acl, 0) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let attributes = SecurityAttributes {
+                length: std::mem::size_of::<SecurityAttributes>() as Dword,
+                security_descriptor: descriptor,
+                inherit_handle: 0,
+            };
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(std::fs::File::from_raw_handle(handle as RawHandle))
+        }
+    }
 }
 
 /// Whether marker metadata names a trusted regular file owned by this user
-/// with owner-only read/write permissions.
+/// with exclusive write authority.
 ///
 /// On Windows ownership is verified against the current process token's user
-/// SID. On platforms where ownership cannot be verified at all, an entry is
-/// treated as untrusted so another principal cannot hide sidecars with an
-/// unverifiable marker.
+/// SID and the file DACL must grant no write-class access to any other
+/// principal. On platforms where ownership cannot be verified at all, an
+/// entry is treated as untrusted so another principal cannot hide sidecars
+/// with an unverifiable marker.
 fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     let _ = path;
@@ -317,7 +568,7 @@ fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
     }
     #[cfg(windows)]
     {
-        windows_path_owned_by_current_user(path)
+        windows_marker_security::marker_security_trusted(path)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -331,8 +582,9 @@ fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
 /// On Unix this requires a regular file (checked without following symlinks),
 /// owned by the current effective uid with owner read/write bits and no group
 /// or other permission bits. On Windows it requires a regular file owned by
-/// the current process token's user SID. On other platforms ownership cannot
-/// be verified, so entries are untrusted.
+/// the current process token's user SID whose DACL grants no write-class
+/// access to any other principal. On other platforms ownership cannot be
+/// verified, so entries are untrusted.
 fn marker_entry_trusted(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(marker_metadata_trusted(path, &metadata)),
@@ -344,8 +596,9 @@ fn marker_entry_trusted(path: &Path) -> io::Result<bool> {
 /// Whether cleanup-marker ownership and mode can be verified.
 ///
 /// On Unix the marker must be an owner-only regular file owned by the current
-/// effective uid and on Windows it must be owned by the current user SID, so a
-/// read failure for a metadata-trusted marker is a genuine error there. On
+/// effective uid and on Windows it must be owned by the current user SID with
+/// no non-owner write ACE, so a read failure for a metadata-trusted marker is
+/// a genuine error there. On
 /// other platforms ownership cannot be verified; an unreadable entry may
 /// belong to another principal and must be treated as untrusted/not-owned
 /// rather than blocking save, rename or shutdown.
@@ -990,6 +1243,30 @@ impl SlotStore {
         false
     }
 
+    /// Exclusively creates a new cleanup-marker, tombstone or staging file
+    /// with owner-only write authority.
+    ///
+    /// On Unix the new file is created `0o600`; on Windows it is created with
+    /// a protected DACL granting access only to the current user SID so no
+    /// other principal can modify a marker record it does not own.
+    fn create_marker_file_new(path: &Path) -> io::Result<fs::File> {
+        #[cfg(windows)]
+        {
+            windows_marker_security::create_restricted_new(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(path)
+        }
+    }
+
     /// Temporary path used to stage a cleanup marker before installing it.
     fn cleanup_marker_temp_path(&self, slot: u8, attempt: u32) -> PathBuf {
         let state = self.state_path(slot);
@@ -1101,14 +1378,7 @@ impl SlotStore {
         let mut staged: Option<(PathBuf, fs::File)> = None;
         for attempt in 0..64u32 {
             let candidate = self.cleanup_marker_temp_path(slot, attempt);
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&candidate) {
+            match Self::create_marker_file_new(&candidate) {
                 Ok(file) => {
                     staged = Some((candidate, file));
                     break;
@@ -1164,14 +1434,7 @@ impl SlotStore {
     /// unavailable. Refuses any existing entry and removes a partial marker on
     /// a write failure.
     fn install_cleanup_marker_direct(&self, path: &Path, payload: &[u8]) -> io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = match options.open(path) {
+        let mut file = match Self::create_marker_file_new(path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(io::Error::new(
@@ -1673,20 +1936,40 @@ impl SlotStore {
         let state_path = self.state_path(slot);
         let mut reconciled = false;
         for marker in self.cleanup_marker_candidates(slot) {
-            match marker_entry_trusted_for_reconcile_platform(&marker, ownership_verifiable) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) if !ownership_verifiable => continue,
-                Err(err) => return Err(err),
+            let untrusted =
+                match marker_entry_trusted_for_reconcile_platform(&marker, ownership_verifiable) {
+                    Ok(true) => false,
+                    Ok(false) => true,
+                    Err(_) if !ownership_verifiable => true,
+                    Err(err) => return Err(err),
+                };
+            if untrusted {
+                // On a platform without directory sync a pre-publication
+                // marker owned by a predecessor account cannot be retired by
+                // the normal path, so still discard only the marker entry when
+                // the live state is readable legacy format. Current-format,
+                // unreadable and absent states keep the marker.
+                if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                    reconciled = true;
+                }
+                continue;
             }
             let file = match open_marker(&marker) {
                 Ok(Some(file)) => file,
                 Ok(None) => continue,
-                Err(_) if !ownership_verifiable => continue,
+                Err(_) if !ownership_verifiable => {
+                    if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                        reconciled = true;
+                    }
+                    continue;
+                }
                 Err(err) => {
                     if err.kind() == io::ErrorKind::PermissionDenied
                         && !marker_entry_trusted(&marker).unwrap_or(false)
                     {
+                        if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                            reconciled = true;
+                        }
                         continue;
                     }
                     return Err(err);
@@ -1694,10 +1977,18 @@ impl SlotStore {
             };
             let metadata = match file.metadata() {
                 Ok(metadata) => metadata,
-                Err(_) if !ownership_verifiable => continue,
+                Err(_) if !ownership_verifiable => {
+                    if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                        reconciled = true;
+                    }
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             if !marker_metadata_trusted(&marker, &metadata) {
+                if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                    reconciled = true;
+                }
                 continue;
             }
             let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
@@ -1813,6 +2104,25 @@ impl SlotStore {
     where
         F: Fn(&Path) -> io::Result<()>,
     {
+        if !self.remove_untrusted_marker_over_legacy_state(slot, marker)? {
+            return Ok(false);
+        }
+        sync(marker)?;
+        Ok(true)
+    }
+
+    /// Removes only an untrusted marker entry when the live state is a
+    /// readable legacy checkpoint, without syncing the directory.
+    ///
+    /// Used both by the normal reconciliation path (which syncs afterwards)
+    /// and by the platform-without-directory-sync path (which must not sync).
+    /// Sidecars, the legacy state and directories are never touched; an
+    /// absent, unreadable or current-format state keeps the marker.
+    fn remove_untrusted_marker_over_legacy_state(
+        &self,
+        slot: u8,
+        marker: &Path,
+    ) -> io::Result<bool> {
         let state_path = self.state_path(slot);
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
         match open_state_regular_file(&state_path) {
@@ -1834,16 +2144,11 @@ impl SlotStore {
         if metadata.file_type().is_dir() {
             return Ok(false);
         }
-        let removed = match fs::remove_file(marker) {
-            Ok(()) => true,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err),
-        };
-        if removed {
-            sync(marker)?;
-            return Ok(true);
+        match fs::remove_file(marker) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
         }
-        Ok(false)
     }
 
     /// Restores a tombstone unlinked before a failed directory sync and
@@ -1976,14 +2281,7 @@ impl SlotStore {
                             format!("cleanup marker disappeared: {}", marker.display()),
                         ));
                     };
-                    let mut options = fs::OpenOptions::new();
-                    options.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        options.mode(0o600);
-                    }
-                    let mut file = match options.open(&tombstone) {
+                    let mut file = match Self::create_marker_file_new(&tombstone) {
                         Ok(file) => file,
                         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                         Err(err) => return Err(err),
@@ -5134,5 +5432,136 @@ mod tests {
         assert!(store.info(0).has_thumb, "fresh thumbnail must be visible");
         assert_eq!(store.read_meta(0).name, "Slot 0");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_without_dir_sync_discards_untrusted_prepublication_marker_over_legacy_state() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("reconcile-no-dir-sync-untrusted-legacy");
+        fs::write(store.state_path(0), b"UNKOST24 legacy").expect("legacy state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        // Simulate a marker left by a predecessor account: the current user
+        // does not have owner-only permissions on it, so it is untrusted.
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(!store.has_cleanup_marker(0));
+
+        let calls = Cell::new(0u32);
+        let outcome = store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                0,
+                |_path| {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                false,
+            )
+            .expect("untracked marker over legacy state must be recovered without sync");
+        assert!(
+            outcome,
+            "pre-publication untrusted marker must be discarded"
+        );
+        assert_eq!(calls.get(), 0, "unsupported sync path must not sync");
+        assert!(!marker.exists(), "only the stale marker must be removed");
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST24 legacy"
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+        assert!(!store.has_retirement_tombstone(0));
+
+        // A current-format state keeps the untrusted marker in place.
+        fs::write(store.state_path(1), b"UNKOST25 checkpoint").expect("current state");
+        fs::write(store.thumb_path(1), b"legacy thumb").expect("thumb 1");
+        store
+            .write_cleanup_marker(1, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker 1");
+        let marker1 = store.cleanup_marker_path(1);
+        fs::set_permissions(&marker1, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(!store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                1,
+                |_| Ok(()),
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                false,
+            )
+            .expect("untrusted marker over current state stays deferred"));
+        assert!(marker1.exists(), "current-format state keeps the marker");
+        assert_eq!(
+            fs::read(store.thumb_path(1)).expect("thumb"),
+            b"legacy thumb"
+        );
+
+        // An unreadable/truncated state header keeps the untrusted marker too.
+        fs::write(store.state_path(2), b"UNK").expect("short state");
+        fs::write(store.thumb_path(2), b"legacy thumb").expect("thumb 2");
+        store
+            .write_cleanup_marker(2, b"UNKOST25", b"UNK")
+            .expect("marker 2");
+        let marker2 = store.cleanup_marker_path(2);
+        fs::set_permissions(&marker2, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(!store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                2,
+                |_| Ok(()),
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                false,
+            )
+            .expect("unreadable state keeps untrusted marker"));
+        assert!(marker2.exists(), "unreadable state keeps the marker");
+        assert_eq!(fs::read(store.state_path(2)).expect("state"), b"UNK");
+        assert_eq!(
+            fs::read(store.thumb_path(2)).expect("thumb"),
+            b"legacy thumb"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn acl_policy_rejects_non_owner_write_aces_only() {
+        const ALLOWED: u8 = 0;
+        const DENIED: u8 = 1;
+        assert!(
+            !acl_ace_grants_untrusted_write(ALLOWED, 0x0002, true),
+            "owner write ACE is trusted"
+        );
+        assert!(
+            acl_ace_grants_untrusted_write(ALLOWED, 0x0002, false),
+            "non-owner file write ACE breaks exclusive write"
+        );
+        assert!(
+            acl_ace_grants_untrusted_write(ALLOWED, 0x4000_0000, false),
+            "non-owner generic write ACE breaks exclusive write"
+        );
+        assert!(
+            !acl_ace_grants_untrusted_write(ALLOWED, 0x0001, false),
+            "non-owner read-only ACE is allowed"
+        );
+        assert!(
+            !acl_ace_grants_untrusted_write(DENIED, u32::MAX, false),
+            "deny ACE never grants write authority"
+        );
+        assert!(
+            acl_ace_grants_untrusted_write(3, 0, false),
+            "unknown ACE types are rejected conservatively"
+        );
     }
 }

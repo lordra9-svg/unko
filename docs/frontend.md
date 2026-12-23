@@ -420,13 +420,15 @@ case-sensitive filesystem while case-insensitive aliases resolve to the same
 stored name and share one marker), falling back to the ASCII-case-folded
 basename hash when the state cannot be canonicalized. The marker contents are written
 and synced in an exclusive temporary file in the same directory, created
-owner-only (`0o600`) on Unix, then installed at the final marker path with a
+owner-only (`0o600`) on Unix and on Windows with a protected DACL granting
+access only to the creating user SID, then installed at the final marker path with a
 hard link and the temp removed; a hard link atomically refuses to overwrite any
 existing entry, so a marker path never exposes a zero-byte or partial marker
 and an existing file or symlink (including a dangling symlink) is never opened,
 followed or truncated. On filesystems without hard links the install falls back
 to creating the final marker path directly with exclusive create (still
-refusing an existing file or symlink and never truncating or following); that
+refusing an existing file or symlink and never truncating or following), also
+with an owner-only protected DACL on Windows; that
 fallback can expose a partial trusted marker on a mid-write crash, which the
 incomplete-marker reconciliation path handles. If the marker path already
 exists the takeover aborts before publishing, leaves the legacy state, sidecars
@@ -436,16 +438,24 @@ after installing the marker.
 Marker provenance is authenticated before it is trusted: on Unix the marker
 must be a regular file (checked without following symlinks) owned by the current
 effective uid with owner read/write bits and no group or other permission
-bits; marker authority is decided from metadata (and ownership/type/mode) before
+bits. On Windows the marker must be a regular file owned by the current
+process token's user SID whose DACL grants no write-class access to any other
+principal (no non-owner allow ACE carrying write, delete, `WRITE_DAC`,
+`WRITE_OWNER`, generic write or generic all; a null DACL or any token, owner,
+DACL or ACE read/parse failure is untrusted); markers are created with a
+protected non-inherited DACL so parent directory permissions cannot silently
+restore broader write authority. Marker authority is decided from metadata
+(and ownership/type/mode or owner/DACL) before
 opening or reading marker contents, so a foreign owner-only marker's open or
 read error cannot block save/rename; untrusted markers are ignored when
 deciding whether sidecars are hidden and by reconciliation, which leaves them
 untouched and returns no pending cleanup so another principal's entry cannot
-block saving or renaming (other platforms require a regular file; owner and
-mode checks are Unix-only). As the one exception, an untrusted marker entry
+block saving or renaming. As the one exception, an untrusted marker entry
 left by an interrupted pre-publish takeover over a readable legacy state (a
 state header that is not the current `UNKOST25` format) is removed without
-following symlinks and its directory synced; sidecars are never touched. An
+following symlinks and its directory synced on supported platforms (or without
+a directory sync on platforms that lack one, including Windows); sidecars are
+never touched. An
 untrusted marker over a current-format, absent or unreadable state is still
 left in place. The new checkpoint is
 published first (after the legacy state's captured identity is re-verified at
@@ -508,11 +518,16 @@ durable. The marker is therefore retired before the caller can write fresh
 sidecars, so a power loss cannot restore the marker over later saves; on Unix
 the parent-directory syncs make retirement durable. On platforms without
 directory sync (Windows), reconciliation does not remove sidecars, clear
-tombstones or retire the marker at all: it leaves the cleanup records and
+tombstones or retire a published marker: it leaves the cleanup records and
 legacy sidecars untouched, continues hiding matching legacy sidecars through
 the trusted marker, and reports no reconciliation so ordinary saves and renames
 proceed without deleting anything (deferred cleanup requires a platform or
-filesystem with directory sync, or a manual slot delete). An unreadable or truncated
+filesystem with directory sync, or a manual slot delete). The only exception
+is a confirmed pre-publication or untrusted marker over a readable legacy state
+(its header is not `UNKOST25`) or an absent state with a matching identity,
+where only the marker entry is removed without any directory sync and without
+touching sidecars or the legacy state; current-format or unreadable state
+keeps the marker. An unreadable or truncated
 state header is an error: reconciliation keeps the marker and retries later. A
 malformed marker (older eight-byte markers, short markers or any other
 incomplete content) never deletes sidecars: with a readable legacy or absent
@@ -528,15 +543,18 @@ history. If a directory sync during tombstone retirement fails, reconciliation
 leaves or restores the tombstone and returns an error, so a later
 reconciliation retries retirement and the next save/rename is refused rather
 than allowing fresh sidecars to be written under a restored marker. While a
-trusted well-formed marker matches the live state's canonical basename
-identity, magic, and full published-state length and FNV-1a fingerprint (or
-while the state header or body cannot be read under that identity),
+trusted well-formed marker's recorded header magic matches the live state's
+readable header under the same canonical basename identity (or the state header
+or body cannot be read under that identity),
 `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy sidecar only
 while the current file still matches the marker-recorded legacy fingerprint and
-length; a successor-authored sidecar that differs, or a changed state
-generation or identity, is shown instead (and a matching legacy sidecar left
-under a changed state generation is removed when reconciliation retires the
-marker).
+length; a successor-authored sidecar that differs, or a state with a different
+magic or identity, is shown instead. Visibility checks the live state header
+magic without comparing the full state fingerprint, so a successor checkpoint
+with the same magic but a different state fingerprint may still leave
+marker-matching legacy sidecars hidden until reconciliation removes them or
+the successor changes them; a matching legacy sidecar left under a changed
+state generation is removed when reconciliation retires the marker.
 `Player` save, named save, rename and shutdown
 reconcile a pending marker under the held writer lock before writing any state
 or sidecar; a reconciliation failure refuses the operation with the diagnostic
@@ -577,13 +595,18 @@ thumbnail and metadata backups hash `<thumb basename>.legacy[.N]` and
 suffix group matches. To find and roll back a matching group, take the
 `.legacy` or `.legacy.N` suffix from the reported state backup path (or
 choose a suffix attempt), then assess each sidecar candidate basename
-independently: if that sidecar's plain `<sidecar basename>.legacy[.N]` name
-fits within the filesystem component limit, use that plain name; otherwise use
-the hashed `.unko-<hash>.legacy[.N]` name computed from that sidecar's own
-candidate basename with the same suffix (or list `.unko-<hash>.legacy[.N]`
-entries and match the computed hashes). Thumbnail and metadata backups can use
-different naming forms (plain for one sidecar, hashed for another) depending
-on each basename's length; the success message reports only the state backup
+independently with the implementation's 255-byte encoded-name test: encode the
+full candidate basename (including the suffix) as raw filesystem bytes on Unix
+or as lossy UTF-8 bytes on non-Unix platforms, and use the plain
+`<sidecar basename>.legacy[.N]` name only when that encoded candidate is at
+most 255 bytes; otherwise use the hashed `.unko-<hash>.legacy[.N]` name
+computed from that sidecar's own candidate basename with the same suffix (or
+list `.unko-<hash>.legacy[.N]` entries and match the computed hashes). This
+eligibility test is the implementation's own encoded name length, not the
+filesystem's component limit, and it applies separately to each sidecar
+candidate. Thumbnail and metadata backups can use different naming forms
+(plain for one sidecar, hashed for another) depending on each basename's
+encoded length; the success message reports only the state backup
 path, so derive the sidecar backups this way.
 Rolling back to a copied legacy slot
 otherwise requires moving the current `UNKOST25` slot file aside (preserve

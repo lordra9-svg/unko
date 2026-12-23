@@ -3887,6 +3887,17 @@ impl Mapper for Kaiser303 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        let accepted = (0x6000..=0x7FFF).contains(&address)
+            || address & 0xFF00 == 0x4A00
+            || address & 0xFF00 == 0x5100
+            || matches!(address, 0x4020 | 0x4021 | 0x4025);
+        if accepted {
+            self.prg_write(address, value);
+        }
+        accepted
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address & 0x1FFF))
@@ -4787,6 +4798,18 @@ impl Mapper for Nitra250 {
             }
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // $8000-$FFFF register file except the ignored odd half of the
+        // $A000 mirroring window; lower addresses are not handled and PRG-RAM
+        // is not backed.
+        let accepted = (0x8000..=0xFFFF).contains(&address)
+            && !((0xA000..=0xBFFF).contains(&address) && address & 0x0400 != 0);
+        if accepted {
+            self.prg_write(address, value);
+        }
+        accepted
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -51219,6 +51242,55 @@ pub(crate) mod tests {
             assert!(
                 !cart.cpu_write_accepted(address, 0x00),
                 "Mapper43 must reject ${address:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn nitra250_and_kaiser303_acceptance_match_decoded_windows() {
+        // Nitra 250 (MMC3-like address/data latch): $8000-$FFFF decodes,
+        // except the ignored odd half of the $A000 mirroring window; no lower
+        // registers or PRG-RAM are backed.
+        let mut cart = Cartridge::from_ines(&synth_banked(250, 128, 8)).expect("cart 250");
+        assert_eq!(cart.mapper(), 250);
+        assert!(cart.cpu_write_accepted(0x8006, 0x00));
+        assert!(cart.cpu_write_accepted(0x8000, 0x06));
+        assert!(cart.cpu_write_accepted(0xA000, 0x01));
+        assert!(cart.cpu_write_accepted(0xC000, 0x3F));
+        assert!(cart.cpu_write_accepted(0xE000, 0x01));
+        assert!(cart.cpu_write_accepted(0xFFFF, 0x00));
+        assert!(
+            !cart.cpu_write_accepted(0xA400, 0x00),
+            "odd half of the $A000 window is ignored"
+        );
+        for address in [0x4020u16, 0x5FFF, 0x6000, 0x7FFF] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x00),
+                "Nitra250 must reject ${address:04X}"
+            );
+        }
+
+        // Kaiser 303 (KS-7017): PRG-RAM at $6000-$7FFF, latch at $4A00-$4AFF,
+        // bank select at $5100-$51FF and IRQ/mirroring registers $4020/$4021/
+        // $4025; other addresses are ignored.
+        let mut cart = Cartridge::from_ines(&synth_banked(303, 128, 8)).expect("cart 303");
+        assert_eq!(cart.mapper(), 303);
+        assert!(cart.cpu_write_accepted(0x4020, 0x01));
+        assert!(cart.cpu_write_accepted(0x4021, 0x01));
+        assert!(cart.cpu_write_accepted(0x4025, 0x08));
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+        assert!(cart.cpu_write_accepted(0x4A00, 0x00));
+        assert!(cart.cpu_write_accepted(0x4AFF, 0x00));
+        assert!(cart.cpu_write_accepted(0x5100, 0x00));
+        assert!(cart.cpu_write_accepted(0x51FF, 0x00));
+        assert!(cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(cart.cpu_write_accepted(0x7FFF, 0x5A));
+        for address in [
+            0x4022u16, 0x4030, 0x4900, 0x4B00, 0x5200, 0x5FFF, 0x8000, 0xFFFF,
+        ] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x00),
+                "Kaiser303 must reject ${address:04X}"
             );
         }
     }
