@@ -391,9 +391,10 @@ impl Cpu {
     }
 
     /// ares `WDC65816::lastCycle()`: test a pending NMI transition at the
-    /// instruction's last-cycle point. Read/idle instructions test before
-    /// their final access; writes test after the final write so a `$4200`
-    /// write's `irq_lock` can defer an edge raised during that instruction.
+    /// instruction's last-cycle point. Read, write and modify instructions test
+    /// before their final bus access (ares places `L` before the last read or
+    /// write), so an edge raised during that final write waits for the next
+    /// instruction.
     fn last_cycle(&mut self, bus: &mut impl CpuBus) {
         if bus.take_nmi_transition() {
             self.nmi_pending = true;
@@ -1272,11 +1273,14 @@ impl Cpu {
             Mode::Direct => {
                 let base = u16::from(self.fetch(bus));
                 self.idle2(bus);
-                self.write_direct(bus, base, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_direct(bus, base, value as u8);
+                } else {
+                    self.write_direct(bus, base, value as u8);
+                    self.last_cycle(bus);
                     self.write_direct(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::DirectX | Mode::DirectY => {
                 let base = u16::from(self.fetch(bus));
@@ -1288,55 +1292,70 @@ impl Cpu {
                 self.idle2(bus);
                 self.idle(bus);
                 let address = base.wrapping_add(index);
-                self.write_direct(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_direct(bus, address, value as u8);
+                } else {
+                    self.write_direct(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write_direct(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::Bank => {
                 let base = self.fetch16(bus);
-                self.write_bank(bus, base, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_bank(bus, base, value as u8);
+                } else {
+                    self.write_bank(bus, base, value as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::BankX | Mode::BankY => {
                 let base = self.fetch16(bus);
                 let index = if mode == Mode::BankX { self.x } else { self.y };
                 self.idle(bus);
                 let address = self.bank_indexed(base, index);
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(
                         bus,
                         address.wrapping_add(1) & 0x00FF_FFFF,
                         (value >> 8) as u8,
                     );
                 }
-                self.last_cycle(bus);
             }
             Mode::Long | Mode::LongX => {
                 let mut address = self.fetch24(bus);
                 if mode == Mode::LongX {
                     address = address.wrapping_add(self.x as u32);
                 }
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::Indirect => {
                 let base = u16::from(self.fetch(bus));
                 self.idle2(bus);
                 let pointer = self.read_direct16(bus, base);
-                self.write_bank(bus, pointer, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_bank(bus, pointer, value as u8);
+                } else {
+                    self.write_bank(bus, pointer, value as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, pointer.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::IndexedIndirect => {
                 let base = u16::from(self.fetch(bus));
@@ -1345,11 +1364,14 @@ impl Cpu {
                 let low = self.read_direct_x(bus, base, self.x, 0);
                 let high = self.read_direct_x(bus, base, self.x, 1);
                 let pointer = u16::from_le_bytes([low, high]);
-                self.write_bank(bus, pointer, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_bank(bus, pointer, value as u8);
+                } else {
+                    self.write_bank(bus, pointer, value as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, pointer.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::IndirectIndexed => {
                 let base = u16::from(self.fetch(bus));
@@ -1357,15 +1379,18 @@ impl Cpu {
                 let pointer = self.read_direct16(bus, base);
                 self.idle(bus);
                 let address = self.bank_indexed(pointer, self.y);
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(
                         bus,
                         address.wrapping_add(1) & 0x00FF_FFFF,
                         (value >> 8) as u8,
                     );
                 }
-                self.last_cycle(bus);
             }
             Mode::IndirectLong | Mode::IndirectLongY => {
                 let base = u16::from(self.fetch(bus));
@@ -1377,20 +1402,26 @@ impl Cpu {
                 if mode == Mode::IndirectLongY {
                     address = address.wrapping_add(self.y as u32);
                 }
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::Stack => {
                 let base = u16::from(self.fetch(bus));
                 self.idle(bus);
-                self.write_stack(bus, base, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_stack(bus, base, value as u8);
+                } else {
+                    self.write_stack(bus, base, value as u8);
+                    self.last_cycle(bus);
                     self.write_stack(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::IndirectStackY => {
                 let base = u16::from(self.fetch(bus));
@@ -1398,15 +1429,18 @@ impl Cpu {
                 let pointer = self.read_stack16(bus, base);
                 self.idle(bus);
                 let address = self.bank_indexed(pointer, self.y);
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(
                         bus,
                         address.wrapping_add(1) & 0x00FF_FFFF,
                         (value >> 8) as u8,
                     );
                 }
-                self.last_cycle(bus);
             }
             Mode::Immediate => unreachable!("immediate write"),
             Mode::Implied => unreachable!("implied write"),
@@ -1437,15 +1471,16 @@ impl Cpu {
                     let value = self.read_direct(bus, base);
                     self.idle(bus);
                     let result = self.apply_modify8(op, value);
+                    self.last_cycle(bus);
                     self.write_direct(bus, base, result);
                 } else {
                     let value = self.read_direct16(bus, base);
                     self.idle(bus);
                     let result = self.apply_modify16(op, value);
                     self.write_direct(bus, base.wrapping_add(1), (result >> 8) as u8);
+                    self.last_cycle(bus);
                     self.write_direct(bus, base, result as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::DirectX => {
                 let base = u16::from(self.fetch(bus));
@@ -1456,15 +1491,16 @@ impl Cpu {
                     let value = self.read_direct(bus, address);
                     self.idle(bus);
                     let result = self.apply_modify8(op, value);
+                    self.last_cycle(bus);
                     self.write_direct(bus, address, result);
                 } else {
                     let value = self.read_direct16(bus, address);
                     self.idle(bus);
                     let result = self.apply_modify16(op, value);
                     self.write_direct(bus, address.wrapping_add(1), (result >> 8) as u8);
+                    self.last_cycle(bus);
                     self.write_direct(bus, address, result as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::Bank => {
                 let base = self.fetch16(bus);
@@ -1472,15 +1508,16 @@ impl Cpu {
                     let value = self.read_bank(bus, base);
                     self.idle(bus);
                     let result = self.apply_modify8(op, value);
+                    self.last_cycle(bus);
                     self.write_bank(bus, base, result);
                 } else {
                     let value = self.read_bank16(bus, base);
                     self.idle(bus);
                     let result = self.apply_modify16(op, value);
                     self.write_bank(bus, base.wrapping_add(1), (result >> 8) as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, base, result as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::BankX => {
                 let base = self.fetch16(bus);
@@ -1490,15 +1527,16 @@ impl Cpu {
                     let value = self.read_bank(bus, address);
                     self.idle(bus);
                     let result = self.apply_modify8(op, value);
+                    self.last_cycle(bus);
                     self.write_bank(bus, address, result);
                 } else {
                     let value = self.read_bank16(bus, address);
                     self.idle(bus);
                     let result = self.apply_modify16(op, value);
                     self.write_bank(bus, address.wrapping_add(1), (result >> 8) as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, address, result as u8);
                 }
-                self.last_cycle(bus);
             }
             _ => unreachable!("invalid modify addressing mode"),
         }
@@ -2495,5 +2533,67 @@ mod tests {
         assert_eq!(cpu.cycles - start, 12);
         assert!(!cpu.wai);
         assert_eq!(cpu.pc, 0x8001);
+    }
+
+    /// A bus that raises the NMI transition on the final write of an
+    /// instruction. ares places `L lastCycle()` before the last bus access, so
+    /// a transition raised during that write waits for the next instruction.
+    struct NmiOnWriteBus {
+        data: Vec<u8>,
+        transition: bool,
+    }
+
+    impl NmiOnWriteBus {
+        fn new(code: &[u8]) -> Self {
+            let mut data = vec![0; 0x1_0000];
+            data[0x8000..0x8000 + code.len()].copy_from_slice(code);
+            Self {
+                data,
+                transition: false,
+            }
+        }
+    }
+
+    impl CpuBus for NmiOnWriteBus {
+        fn read(&mut self, address: u32, _mdr: u8) -> u8 {
+            self.data[(address & 0xFFFF) as usize]
+        }
+
+        fn write(&mut self, address: u32, value: u8) {
+            self.data[(address & 0xFFFF) as usize] = value;
+            if address & 0xFFFF == 0x24 {
+                self.transition = true;
+            }
+        }
+
+        fn take_nmi_transition(&mut self) -> bool {
+            std::mem::take(&mut self.transition)
+        }
+    }
+
+    #[test]
+    fn nmi_edge_raised_during_final_write_waits_for_the_next_instruction() {
+        // INC $24 and STA $24 both end with a direct-page write. ares tests
+        // lastCycle before that write, so an edge raised by the write itself
+        // belongs to the next instruction's lastCycle.
+        for program in [
+            [0xE6, 0x24, 0xE6, 0x24, 0xEA],
+            [0x85, 0x24, 0x85, 0x24, 0xEA],
+        ] {
+            let mut cpu = wai_cpu();
+            let mut bus = NmiOnWriteBus::new(&program);
+            cpu.step(&mut bus);
+            assert_eq!(cpu.pc, 0x8002);
+            assert!(
+                !cpu.nmi_pending,
+                "a transition raised by the final write is not seen by that instruction"
+            );
+            cpu.step(&mut bus);
+            assert_eq!(cpu.pc, 0x8004, "the next instruction runs before the NMI");
+            assert!(
+                cpu.nmi_pending,
+                "the next instruction's lastCycle consumes the transition"
+            );
+        }
     }
 }

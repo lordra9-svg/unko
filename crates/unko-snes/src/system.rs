@@ -7264,10 +7264,10 @@ mod tests {
     #[test]
     fn sta_4200_lock_defers_nmi_rising_during_the_instruction() {
         // STA $4200; NOP; NOP. NMI is already enabled and the vblank hold
-        // expires during the STA's opcode/operand fetch, so the NMI line is
-        // pending when the final write sets ares `irqLock`. The transition
-        // must be left unconsumed at that locked boundary, the NOP must execute,
-        // and only then is the NMI taken.
+        // expires during the STA's final write access, after its last-cycle
+        // test but while the write sets ares `irqLock`. The transition must be
+        // left unconsumed at that boundary, the NOP must execute, and only then
+        // is the NMI taken.
         let mut system = Snes::new(cartridge(&[0x8D, 0x00, 0x42, 0xEA, 0xEA, 0xEA]));
         system.reset();
         while !system.ppu.in_vblank() {
@@ -7278,7 +7278,9 @@ mod tests {
         system.cpu.nmi_pending = false;
         system.nmi_lock = false;
         system.nmi_hold = 1;
-        system.nmi_line_clock = system.clock.saturating_sub(4);
+        // Opcode and two address fetches take 24 clocks; the hold expires six
+        // clocks into the final write access that follows them.
+        system.nmi_line_clock = system.clock + 20;
         assert_eq!(system.cpu.pc, 0x8000);
 
         system.step(); // STA $4200
