@@ -6431,9 +6431,20 @@ mod tests {
             .expect("marker");
         reconcile_pending_slot_cleanups(&store);
         assert!(store.state_path(0).exists());
-        assert!(!store.thumb_path(0).exists());
-        assert!(!store.meta_path(0).exists());
-        assert!(!store.has_cleanup_marker(0));
+        if sync_parent_dir_supported() {
+            assert!(!store.thumb_path(0).exists());
+            assert!(!store.meta_path(0).exists());
+            assert!(!store.has_cleanup_marker(0));
+        } else {
+            assert!(store.thumb_path(0).exists());
+            assert!(store.meta_path(0).exists());
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync defers published cleanup"
+            );
+            assert!(store.pending_cleanup_hides_thumb(0));
+            assert!(store.pending_cleanup_hides_meta(0));
+        }
 
         // Process stopped before publish: the legacy state and sidecars stay.
         fs::write(store.state_path(1), b"UNKOST24 legacy").expect("legacy state");
@@ -6549,7 +6560,14 @@ mod tests {
             "save must reconcile: {}",
             player.message
         );
-        assert!(!store.has_cleanup_marker(0), "marker must be gone");
+        if sync_parent_dir_supported() {
+            assert!(!store.has_cleanup_marker(0), "marker must be gone");
+        } else {
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync retains the marker for later cleanup"
+            );
+        }
         assert!(store.thumb_path(0).exists(), "fresh thumb must remain");
         assert_ne!(
             fs::read(store.thumb_path(0)).expect("thumb"),
@@ -6558,6 +6576,10 @@ mod tests {
         );
         assert_eq!(store.read_meta(0).name, "Slot 0");
         assert!(store.info(0).has_thumb, "fresh thumbnail must be visible");
+        assert!(
+            !store.pending_cleanup_hides_thumb(0) && !store.pending_cleanup_hides_meta(0),
+            "fresh sidecars stay visible under a retained marker"
+        );
 
         // A later startup reconciliation must not delete fresh sidecars.
         reconcile_pending_slot_cleanups(&store);
@@ -6587,12 +6609,31 @@ mod tests {
             .expect("marker");
 
         player.rename_slot(0, "Fresh");
-        assert!(!store.has_cleanup_marker(0), "marker must be gone");
         assert_eq!(store.read_meta(0).name, "Fresh");
-        assert!(
-            !store.thumb_path(0).exists(),
-            "legacy thumbnail must be cleaned up"
-        );
+        if sync_parent_dir_supported() {
+            assert!(!store.has_cleanup_marker(0), "marker must be gone");
+            assert!(
+                !store.thumb_path(0).exists(),
+                "legacy thumbnail must be cleaned up"
+            );
+        } else {
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync retains the marker"
+            );
+            assert!(
+                store.thumb_path(0).exists(),
+                "legacy thumbnail is retained for deferred cleanup"
+            );
+            assert!(
+                store.pending_cleanup_hides_thumb(0),
+                "retained legacy thumbnail stays hidden"
+            );
+            assert!(
+                !store.pending_cleanup_hides_meta(0),
+                "fresh metadata stays visible"
+            );
+        }
         assert_eq!(
             player.message, "Renamed slot 0 to Fresh",
             "rename must succeed after reconciliation"
@@ -6842,9 +6883,20 @@ mod tests {
             Player::start_with(&entry, &settings, GameProperties::default()).expect("restart");
         let store = restarted.slots();
         assert!(store.state_path(0).exists());
-        assert!(!store.thumb_path(0).exists());
-        assert!(!store.meta_path(0).exists());
-        assert!(!store.has_cleanup_marker(0));
+        if sync_parent_dir_supported() {
+            assert!(!store.thumb_path(0).exists());
+            assert!(!store.meta_path(0).exists());
+            assert!(!store.has_cleanup_marker(0));
+        } else {
+            assert!(store.thumb_path(0).exists());
+            assert!(store.meta_path(0).exists());
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync defers startup cleanup"
+            );
+            assert!(store.pending_cleanup_hides_thumb(0));
+            assert!(store.pending_cleanup_hides_meta(0));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

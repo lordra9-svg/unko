@@ -162,9 +162,147 @@ fn current_euid() -> u32 {
     euid
 }
 
+/// Whether the Windows file at `path` is owned by the current process's
+/// user SID.
+///
+/// Reads the file's owner SID with `GetNamedSecurityInfoW` and compares it to
+/// the current process token's user SID with `EqualSid`. Any failure to read
+/// either SID is treated as unverifiable (untrusted).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_path_owned_by_current_user(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Dword = u32;
+    type Handle = *mut c_void;
+    const SE_FILE_OBJECT: Dword = 1;
+    const OWNER_SECURITY_INFORMATION: Dword = 0x0000_0001;
+    const TOKEN_QUERY: Dword = 0x0008;
+    const TOKEN_USER: Dword = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+        fn OpenProcessToken(process: Handle, access: Dword, token: *mut Handle) -> i32;
+        fn GetTokenInformation(
+            token: Handle,
+            info_class: Dword,
+            info: *mut c_void,
+            info_len: Dword,
+            return_len: *mut Dword,
+        ) -> i32;
+        fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return false;
+    }
+    wide.push(0);
+
+    let mut owner: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: wide is NUL terminated and outlives the call; output pointers
+    // refer to valid local storage.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || owner.is_null() {
+        // SAFETY: descriptor is either null or was allocated by
+        // GetNamedSecurityInfoW and has not been freed.
+        if !descriptor.is_null() {
+            unsafe {
+                LocalFree(descriptor);
+            }
+        }
+        return false;
+    }
+
+    let mut token: Handle = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle and token points
+    // to valid local storage.
+    let token_ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0;
+    let mut owned = false;
+    if token_ok && !token.is_null() {
+        let mut needed: Dword = 0;
+        // SAFETY: querying the required size with a null buffer is allowed.
+        let sized =
+            unsafe { GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed) };
+        if sized == 0 && needed != 0 {
+            let mut buffer = vec![0u8; needed as usize];
+            // SAFETY: buffer is writable for needed bytes and outlives the
+            // call; return_len points to valid local storage.
+            let got = unsafe {
+                GetTokenInformation(
+                    token,
+                    TOKEN_USER,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    needed,
+                    &mut needed,
+                )
+            };
+            if got != 0 {
+                // TOKEN_USER starts with SID_AND_ATTRIBUTES { sid: PSID, .. }.
+                // Read the SID pointer unaligned because the byte buffer has
+                // alignment 1.
+                // SAFETY: GetTokenInformation wrote a TOKEN_USER structure
+                // into buffer; the first field is the user SID pointer.
+                let user_sid =
+                    unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<*mut c_void>()) };
+                if !user_sid.is_null() {
+                    // SAFETY: both SIDs are valid for the duration of the call.
+                    owned = unsafe { EqualSid(owner, user_sid) } != 0;
+                }
+            }
+        }
+        // SAFETY: token was opened by OpenProcessToken above and is owned here.
+        unsafe {
+            CloseHandle(token);
+        }
+    }
+    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
+    // been freed yet.
+    unsafe {
+        LocalFree(descriptor);
+    }
+    owned
+}
+
 /// Whether marker metadata names a trusted regular file owned by this user
 /// with owner-only read/write permissions.
-fn marker_metadata_trusted(metadata: &fs::Metadata) -> bool {
+///
+/// On Windows ownership is verified against the current process token's user
+/// SID. On platforms where ownership cannot be verified at all, an entry is
+/// treated as untrusted so another principal cannot hide sidecars with an
+/// unverifiable marker.
+fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
+    #[cfg(not(windows))]
+    let _ = path;
     if !metadata.file_type().is_file() {
         return false;
     }
@@ -175,38 +313,44 @@ fn marker_metadata_trusted(metadata: &fs::Metadata) -> bool {
             return false;
         }
         let mode = metadata.mode() & 0o777;
-        if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
-            return false;
-        }
+        !(mode & 0o077 != 0 || mode & 0o600 != 0o600)
     }
-    true
+    #[cfg(windows)]
+    {
+        windows_path_owned_by_current_user(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Whether the entry at `path` is a trusted cleanup marker.
 ///
 /// On Unix this requires a regular file (checked without following symlinks),
 /// owned by the current effective uid with owner read/write bits and no group
-/// or other permission bits.
-/// Other platforms require a regular file; ownership and mode cannot be
-/// checked portably there.
+/// or other permission bits. On Windows it requires a regular file owned by
+/// the current process token's user SID. On other platforms ownership cannot
+/// be verified, so entries are untrusted.
 fn marker_entry_trusted(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(marker_metadata_trusted(&metadata)),
+        Ok(metadata) => Ok(marker_metadata_trusted(path, &metadata)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
     }
 }
 
-/// Whether cleanup-marker ownership and mode can be verified from metadata.
+/// Whether cleanup-marker ownership and mode can be verified.
 ///
 /// On Unix the marker must be an owner-only regular file owned by the current
-/// effective uid, so a read failure for a metadata-trusted marker is a
-/// genuine error. On other platforms metadata can only confirm a regular
-/// file; an unreadable entry may belong to another principal and must be
-/// treated as untrusted/not-owned rather than blocking save, rename or
-/// shutdown.
+/// effective uid and on Windows it must be owned by the current user SID, so a
+/// read failure for a metadata-trusted marker is a genuine error there. On
+/// other platforms ownership cannot be verified; an unreadable entry may
+/// belong to another principal and must be treated as untrusted/not-owned
+/// rather than blocking save, rename or shutdown.
 const fn cleanup_marker_ownership_verifiable() -> bool {
-    cfg!(unix)
+    cfg!(any(unix, windows))
 }
 
 /// Whether this platform can make directory-entry changes durable with a
@@ -1057,7 +1201,7 @@ impl SlotStore {
             return None;
         }
         let file = open_regular_file(&path).ok().flatten()?;
-        if !marker_metadata_trusted(&file.metadata().ok()?) {
+        if !marker_metadata_trusted(&path, &file.metadata().ok()?) {
             return None;
         }
         let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
@@ -1067,15 +1211,17 @@ impl SlotStore {
     }
 
     /// Whether a trusted, well-formed marker applies to the live state: the
-    /// live checkpoint must match the exact published state generation the
-    /// marker recorded (header magic, length and full state fingerprint), or
-    /// the state header cannot be read while a marker exists, so mixed legacy
-    /// metadata must not be presented.
+    /// live checkpoint must have the current-format magic the marker recorded,
+    /// or the state header cannot be read while a marker exists, so mixed
+    /// legacy metadata must not be presented.
     ///
-    /// A changed live state (a successor save) does not match, so the
-    /// successor's sidecars are neither hidden nor deleted; reconciliation
-    /// still removes any sidecar that still matches the marker-recorded legacy
-    /// fingerprint.
+    /// The marker keeps authority over the recorded legacy sidecar identities
+    /// across a successor state-only save that keeps the same format magic and
+    /// changes the state fingerprint: only sidecars whose current content still
+    /// matches the marker-recorded legacy fingerprint are hidden, so a
+    /// successor's genuinely fresh sidecars stay visible. A live state with a
+    /// different (pre-publish legacy) magic does not hide the live legacy
+    /// sidecars.
     fn cleanup_pending_for_live_state(&self, slot: u8) -> bool {
         let Some(marker) = self.trusted_cleanup_marker(slot) else {
             return false;
@@ -1089,16 +1235,7 @@ impl SlotStore {
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
         match open_state_regular_file(&state_path) {
             Ok(Some(mut file)) => match file.read_exact(&mut live) {
-                Ok(()) => {
-                    if live[..] != marker.magic[..] {
-                        return false;
-                    }
-                    match fingerprint_after_prefix(&mut file, &live) {
-                        Ok(fingerprint) => fingerprint == marker.published_state,
-                        // Keep hiding on an unreadable state body.
-                        Err(_) => true,
-                    }
-                }
+                Ok(()) => live[..] == marker.magic[..],
                 Err(_) => true,
             },
             Ok(None) => false,
@@ -1272,12 +1409,18 @@ impl SlotStore {
     {
         if !dir_sync_supported {
             // Directory entries cannot be made durable here, so removing
-            // sidecars or retiring the marker could be undone by power loss
-            // while the replacement checkpoint stays published. Leave the
-            // marker, tombstones and sidecars untouched (the marker keeps
-            // hiding matching legacy sidecars) and report no reconciliation so
-            // ordinary saves and renames still proceed.
-            return Ok(false);
+            // sidecars or retiring a published marker could be undone by power
+            // loss while the replacement checkpoint stays published. Leave a
+            // published marker, tombstones and sidecars untouched (the marker
+            // keeps hiding matching legacy sidecars), but confirm and discard a
+            // pre-publication marker over a legacy or absent state so a process
+            // that stopped after marker installation does not leave takeover
+            // permanently stuck.
+            return self.discard_prepublication_marker_without_dir_sync(
+                slot,
+                &mut open_marker,
+                ownership_verifiable,
+            );
         }
         let primary_marker = self.cleanup_marker_path(slot);
         let candidates = self.cleanup_marker_candidates(slot);
@@ -1392,7 +1535,7 @@ impl SlotStore {
             Err(_) if !ownership_verifiable => return Ok(false),
             Err(err) => return Err(err),
         };
-        if !marker_metadata_trusted(&metadata) {
+        if !marker_metadata_trusted(marker, &metadata) {
             // Untrusted entries (another principal's symlink, directory,
             // foreign-owned or permissive file) are not ours to obey; only a
             // stale marker over a legible pre-publish state is retired.
@@ -1500,6 +1643,149 @@ impl SlotStore {
         // proceed to fresh saves.
         self.retire_cleanup_marker(slot, marker, sync)?;
         Ok(true)
+    }
+
+    /// Discards only a confirmed pre-publication cleanup marker when the
+    /// platform cannot sync directory entries.
+    ///
+    /// A trusted marker is confirmed pre-publication when the live state is
+    /// readable and its header differs from the marker's recorded published
+    /// magic (the legacy or older-format state was never replaced), or when the
+    /// state is absent and its identity matches the marker's recorded state
+    /// identity. A current-format state (`UNKOST25`) keeps the marker even if
+    /// its fingerprint differs from the marker's published generation, because
+    /// a successor state-only save still relies on the marker to hide the
+    /// recorded legacy sidecars. A malformed marker over a legacy or absent
+    /// state is likewise removed, but never over a current-format state.
+    ///
+    /// Only the marker entry is removed; the legacy state, sidecars and any
+    /// tombstones are left untouched. Returns whether a marker was removed.
+    fn discard_prepublication_marker_without_dir_sync<O>(
+        &self,
+        slot: u8,
+        open_marker: &mut O,
+        ownership_verifiable: bool,
+    ) -> io::Result<bool>
+    where
+        O: FnMut(&Path) -> io::Result<Option<fs::File>>,
+    {
+        let primary = self.cleanup_marker_path(slot);
+        let state_path = self.state_path(slot);
+        let mut reconciled = false;
+        for marker in self.cleanup_marker_candidates(slot) {
+            match marker_entry_trusted_for_reconcile_platform(&marker, ownership_verifiable) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) if !ownership_verifiable => continue,
+                Err(err) => return Err(err),
+            }
+            let file = match open_marker(&marker) {
+                Ok(Some(file)) => file,
+                Ok(None) => continue,
+                Err(_) if !ownership_verifiable => continue,
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::PermissionDenied
+                        && !marker_entry_trusted(&marker).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            let metadata = match file.metadata() {
+                Ok(metadata) => metadata,
+                Err(_) if !ownership_verifiable => continue,
+                Err(err) => return Err(err),
+            };
+            if !marker_metadata_trusted(&marker, &metadata) {
+                continue;
+            }
+            let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
+            let mut bytes = Vec::new();
+            if let Err(err) = limited.read_to_end(&mut bytes) {
+                if !ownership_verifiable {
+                    continue;
+                }
+                return Err(err);
+            }
+            let parsed = parse_cleanup_marker(&bytes);
+            if parsed.is_none() {
+                if marker != primary {
+                    continue;
+                }
+                let prepublication = match open_state_regular_file(&state_path)? {
+                    Some(mut state) => {
+                        let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
+                        state.read_exact(&mut live).map_err(|err| {
+                            if err.kind() == io::ErrorKind::UnexpectedEof {
+                                io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "state header unreadable for pending cleanup: {}",
+                                        state_path.display()
+                                    ),
+                                )
+                            } else {
+                                err
+                            }
+                        })?;
+                        &live[..] != CURRENT_STATE_MAGIC
+                    }
+                    None => true,
+                };
+                if prepublication {
+                    match fs::remove_file(&marker) {
+                        Ok(()) => reconciled = true,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                continue;
+            }
+            let parsed = parsed.expect("parsed marker checked above");
+            if marker != primary && !self.cleanup_marker_owned_by_slot(slot, &parsed) {
+                continue;
+            }
+            let prepublication = match open_state_regular_file(&state_path)? {
+                Some(mut state) => {
+                    let Some(identity) = canonical_state_identity_hash(&state_path) else {
+                        continue;
+                    };
+                    if identity != parsed.state_identity {
+                        continue;
+                    }
+                    let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
+                    state.read_exact(&mut live).map_err(|err| {
+                        if err.kind() == io::ErrorKind::UnexpectedEof {
+                            io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "state header unreadable for pending cleanup: {}",
+                                    state_path.display()
+                                ),
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                    live[..] != parsed.magic[..]
+                }
+                None => {
+                    if raw_basename_hash(&state_path) != parsed.state_identity {
+                        continue;
+                    }
+                    true
+                }
+            };
+            if prepublication {
+                match fs::remove_file(&marker) {
+                    Ok(()) => reconciled = true,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(reconciled)
     }
 
     /// Retires an untrusted marker entry when the live state is a readable
@@ -1821,7 +2107,7 @@ impl SlotStore {
         let Some(file) = open_entry(path)? else {
             return Ok(CleanupEntryState::Untrusted);
         };
-        if !marker_metadata_trusted(&file.metadata()?) {
+        if !marker_metadata_trusted(path, &file.metadata()?) {
             return Ok(CleanupEntryState::Untrusted);
         }
         let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
@@ -2240,6 +2526,21 @@ pub fn now_unix() -> u64 {
 }
 
 #[cfg(test)]
+impl SlotStore {
+    /// Reconciliation used by tests: on platforms with directory sync this
+    /// exercises the public path (asserting real Linux cleanup), while on
+    /// platforms without it this uses the injectable supported-sync path so
+    /// the cleanup algorithm is still covered independent of the host.
+    fn reconcile_cleanup_marker_in_test(&self, slot: u8) -> io::Result<bool> {
+        if directory_sync_supported() {
+            self.reconcile_cleanup_marker(slot)
+        } else {
+            self.reconcile_cleanup_marker_with_sync(slot, |_| Ok(()))
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2629,7 +2930,7 @@ mod tests {
 
         // Reconciliation clears the durable retirement tombstone.
         store
-            .reconcile_cleanup_marker(0)
+            .reconcile_cleanup_marker_in_test(0)
             .expect("reconcile clears tombstone");
         assert!(!store.has_retirement_tombstone(0));
         let _ = fs::remove_dir_all(dir);
@@ -2754,12 +3055,14 @@ mod tests {
         assert!(!info.has_thumb, "legacy thumbnail must be hidden");
 
         // Reconciliation removes the sidecars and marker, keeping the state.
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(store.state_path(0).exists());
         assert!(!store.thumb_path(0).exists());
         assert!(!store.meta_path(0).exists());
         assert!(!store.has_cleanup_marker(0));
-        assert!(!store.reconcile_cleanup_marker(0).expect("repeat"));
+        assert!(!store.reconcile_cleanup_marker_in_test(0).expect("repeat"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2789,7 +3092,9 @@ mod tests {
         assert_eq!(info.frame, 44);
         assert!(info.has_thumb);
 
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert_eq!(
             fs::read(store.state_path(0)).expect("state"),
             b"UNKOST24 legacy"
@@ -2931,7 +3236,7 @@ mod tests {
         assert!(!store.info(0).has_thumb);
 
         let err = store
-            .reconcile_cleanup_marker(0)
+            .reconcile_cleanup_marker_in_test(0)
             .expect_err("non-regular state must fail reconciliation");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(
@@ -2971,7 +3276,7 @@ mod tests {
         assert!(!info.has_thumb, "legacy thumbnail must be hidden");
 
         let err = store
-            .reconcile_cleanup_marker(0)
+            .reconcile_cleanup_marker_in_test(0)
             .expect_err("short state header must fail reconciliation");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert!(
@@ -2984,7 +3289,9 @@ mod tests {
         // Once the state header is readable and published, reconciliation
         // removes the legacy sidecars and the marker.
         fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(store.state_path(0).exists());
         assert!(!store.thumb_path(0).exists());
         assert!(!store.meta_path(0).exists());
@@ -3000,7 +3307,9 @@ mod tests {
         store
             .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
             .expect("marker");
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(!store.state_path(0).exists());
         assert!(!store.has_cleanup_marker(0));
         assert_eq!(
@@ -3077,7 +3386,9 @@ mod tests {
             .expect("zero-byte marker");
         assert_eq!(store.read_meta(0).name, "Legacy");
         assert!(store.info(0).has_thumb);
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(!store.has_cleanup_marker(0));
         assert_eq!(
             fs::read(store.state_path(0)).expect("state"),
@@ -3098,7 +3409,9 @@ mod tests {
         store
             .write_cleanup_marker(1, b"UNK", b"UNKOST25 checkpoint")
             .expect("short marker");
-        assert!(store.reconcile_cleanup_marker(1).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(1)
+            .expect("reconcile"));
         assert!(!store.has_cleanup_marker(1));
         assert!(!store.state_path(1).exists());
         assert_eq!(
@@ -3124,7 +3437,7 @@ mod tests {
 
         assert!(
             !store
-                .reconcile_cleanup_marker(0)
+                .reconcile_cleanup_marker_in_test(0)
                 .expect("malformed marker over current-format state without backup is ignored"),
             "ignored malformed marker is not a pending cleanup"
         );
@@ -3150,7 +3463,7 @@ mod tests {
         let backup_path = PathBuf::from(backup);
         fs::write(&backup_path, b"UNKOST24 legacy").expect("backup");
         assert!(
-            !store.reconcile_cleanup_marker(0).expect(
+            !store.reconcile_cleanup_marker_in_test(0).expect(
                 "malformed marker over current-format state with backup-looking sibling is ignored"
             ),
             "malformed marker must not retire based on a sibling name"
@@ -3184,7 +3497,7 @@ mod tests {
         assert!(store.info(0).has_thumb);
         assert!(
             !store
-                .reconcile_cleanup_marker(0)
+                .reconcile_cleanup_marker_in_test(0)
                 .expect("untrusted marker must be ignored"),
             "untrusted non-regular marker is not a trusted pending cleanup"
         );
@@ -3267,7 +3580,7 @@ mod tests {
         assert!(store.info(0).has_thumb);
         assert!(
             !store
-                .reconcile_cleanup_marker(0)
+                .reconcile_cleanup_marker_in_test(0)
                 .expect("untrusted symlink marker must be ignored"),
             "untrusted symlink marker is not a trusted pending cleanup"
         );
@@ -3290,7 +3603,7 @@ mod tests {
         assert!(store.info(0).has_thumb);
         assert!(
             !store
-                .reconcile_cleanup_marker(0)
+                .reconcile_cleanup_marker_in_test(0)
                 .expect("untrusted permissive marker must be ignored"),
             "untrusted permissive marker is not a trusted pending cleanup"
         );
@@ -3543,7 +3856,7 @@ mod tests {
             );
             assert!(
                 !upper
-                    .reconcile_cleanup_marker(0)
+                    .reconcile_cleanup_marker_in_test(0)
                     .expect("missing alias must not error"),
                 "a differently-cased missing alias must not consume the marker"
             );
@@ -3556,7 +3869,7 @@ mod tests {
             fs::remove_file(lower.state_path(0)).expect("remove lower state");
             assert!(
                 lower
-                    .reconcile_cleanup_marker(0)
+                    .reconcile_cleanup_marker_in_test(0)
                     .expect("same-spelling absent state retires"),
                 "same-spelling absent state must retire the marker"
             );
@@ -3570,7 +3883,7 @@ mod tests {
             let upper_marker = upper.cleanup_marker_path(0);
             assert!(
                 upper
-                    .reconcile_cleanup_marker(0)
+                    .reconcile_cleanup_marker_in_test(0)
                     .expect("same missing spelling retires"),
                 "same-spelling missing state must retire its marker"
             );
@@ -3646,7 +3959,7 @@ mod tests {
         assert!(!store.has_cleanup_marker(0));
 
         assert!(store
-            .reconcile_cleanup_marker(0)
+            .reconcile_cleanup_marker_in_test(0)
             .expect("untrusted marker over legacy state must be retired"));
         assert!(!marker.exists(), "stale permissive marker must be removed");
         assert_eq!(
@@ -3661,7 +3974,7 @@ mod tests {
             fs::read(store.meta_path(0)).expect("meta"),
             b"name=Legacy\n"
         );
-        assert!(!store.reconcile_cleanup_marker(0).expect("repeat"));
+        assert!(!store.reconcile_cleanup_marker_in_test(0).expect("repeat"));
 
         // A symlink marker over a legacy state is unlinked itself without
         // following or truncating its target.
@@ -3671,7 +3984,7 @@ mod tests {
         let marker1 = store.cleanup_marker_path(1);
         symlink(&victim, &marker1).expect("symlink marker");
         assert!(store
-            .reconcile_cleanup_marker(1)
+            .reconcile_cleanup_marker_in_test(1)
             .expect("untrusted symlink marker over legacy state must be retired"));
         assert!(
             fs::symlink_metadata(&marker1).is_err(),
@@ -3701,7 +4014,7 @@ mod tests {
         assert!(!store.has_cleanup_marker(0));
         assert!(
             !store
-                .reconcile_cleanup_marker(0)
+                .reconcile_cleanup_marker_in_test(0)
                 .expect("untrusted marker over current state stays ignored"),
             "untrusted marker over current-format state is not pending"
         );
@@ -3757,7 +4070,9 @@ mod tests {
         assert_eq!(info.name, "Successor");
         assert!(info.has_thumb);
 
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(!store.has_cleanup_marker(0));
         assert_eq!(
             fs::read(store.thumb_path(0)).expect("thumb"),
@@ -3810,10 +4125,14 @@ mod tests {
                 },
             )
             .expect("identical successor meta");
-        assert!(!store.pending_cleanup_hides_thumb(0));
-        assert!(!store.pending_cleanup_hides_meta(0));
+        // Same current-format magic: the marker keeps hiding the recorded
+        // legacy sidecar identities even though the state fingerprint changed.
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
 
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(!store.has_cleanup_marker(0));
         assert!(
             !store.thumb_path(0).exists(),
@@ -3843,9 +4162,13 @@ mod tests {
             .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 published v1")
             .expect("marker 0");
         fs::write(store.state_path(0), b"UNKOST25 published v2").expect("shutdown state 0");
-        assert!(!store.pending_cleanup_hides_thumb(0));
-        assert!(!store.pending_cleanup_hides_meta(0));
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile 0"));
+        // Same current-format magic keeps hiding unchanged recorded legacy
+        // sidecars after a state-only successor save.
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile 0"));
         assert!(!store.has_cleanup_marker(0));
         assert!(
             !store.thumb_path(0).exists(),
@@ -3867,9 +4190,13 @@ mod tests {
             .expect("marker 1");
         fs::write(store.state_path(1), b"UNKOST25 published v2").expect("successor state 1");
         fs::write(store.thumb_path(1), b"successor thumb").expect("successor thumb 1");
+        // Changed successor thumbnail is shown, unchanged legacy metadata stays
+        // hidden while the marker retains authority.
         assert!(!store.pending_cleanup_hides_thumb(1));
-        assert!(!store.pending_cleanup_hides_meta(1));
-        assert!(store.reconcile_cleanup_marker(1).expect("reconcile 1"));
+        assert!(store.pending_cleanup_hides_meta(1));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(1)
+            .expect("reconcile 1"));
         assert!(!store.has_cleanup_marker(1));
         assert_eq!(
             fs::read(store.thumb_path(1)).expect("successor thumb 1"),
@@ -3912,7 +4239,9 @@ mod tests {
         }
         assert!(!store.pending_cleanup_hides_thumb(0));
         assert!(
-            !store.reconcile_cleanup_marker(0).expect("reconcile"),
+            !store
+                .reconcile_cleanup_marker_in_test(0)
+                .expect("reconcile"),
             "malformed marker over current-format state is ignored"
         );
         assert!(store.has_cleanup_marker(0));
@@ -3936,7 +4265,9 @@ mod tests {
             fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("chmod marker");
         }
         assert!(!store.pending_cleanup_hides_thumb(0));
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(!marker.exists());
         assert_eq!(
             fs::read(store.thumb_path(0)).expect("thumb"),
@@ -3971,7 +4302,9 @@ mod tests {
         );
         assert_eq!(store.read_meta(0).name, "Slot 0");
 
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(!store.has_cleanup_marker(0));
         assert_eq!(
             fs::read(store.thumb_path(0)).expect("thumb"),
@@ -4003,7 +4336,9 @@ mod tests {
         assert!(store.pending_cleanup_hides_thumb(1));
         assert!(!store.pending_cleanup_hides_meta(1));
         assert_eq!(store.info(1).name, "New");
-        assert!(store.reconcile_cleanup_marker(1).expect("reconcile1"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(1)
+            .expect("reconcile1"));
         assert!(!store.thumb_path(1).exists());
         assert!(fs::read_to_string(store.meta_path(1))
             .expect("meta1")
@@ -4033,7 +4368,9 @@ mod tests {
             .expect("new meta");
         assert!(!store.pending_cleanup_hides_thumb(0));
         assert!(!store.pending_cleanup_hides_meta(0));
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(!store.has_cleanup_marker(0));
         assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), b"new thumb");
         assert!(store.meta_path(0).exists());
@@ -4064,7 +4401,9 @@ mod tests {
         assert_eq!(store.read_meta(0).name, "Legacy");
         assert!(store.info(0).has_thumb);
         assert!(
-            !store.reconcile_cleanup_marker(0).expect("reconcile"),
+            !store
+                .reconcile_cleanup_marker_in_test(0)
+                .expect("reconcile"),
             "malformed marker over current-format state is ignored"
         );
         assert!(store.has_cleanup_marker(0));
@@ -4112,7 +4451,9 @@ mod tests {
             "untrusted tombstone entries are not trusted"
         );
         assert!(
-            store.reconcile_cleanup_marker(0).expect("reconcile"),
+            store
+                .reconcile_cleanup_marker_in_test(0)
+                .expect("reconcile"),
             "marker retirement must proceed past untrusted tombstones"
         );
         assert!(!marker.exists(), "marker retired through another name");
@@ -4466,7 +4807,9 @@ mod tests {
             .expect("marker");
         let tombstone = store.cleanup_retirement_tombstone_path(0);
 
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(!store.has_cleanup_marker(0));
         assert!(!store.has_retirement_tombstone(0));
         assert!(!tombstone.exists());
@@ -4590,7 +4933,7 @@ mod tests {
         );
 
         // A later healthy reconciliation retires the marker and sidecars.
-        assert!(store.reconcile_cleanup_marker(0).expect("retry"));
+        assert!(store.reconcile_cleanup_marker_in_test(0).expect("retry"));
         assert!(!store.has_cleanup_marker(0));
         assert!(!store.thumb_path(0).exists());
         assert!(!store.meta_path(0).exists());
@@ -4629,7 +4972,9 @@ mod tests {
         );
         assert_eq!(store.read_meta(0).name, "Slot 0");
 
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile"));
         assert!(
             fs::symlink_metadata(store.thumb_path(0))
                 .expect("thumb entry")
@@ -4646,6 +4991,148 @@ mod tests {
 
         let _ = fs::remove_file(store.thumb_path(0));
         let _ = fs::remove_dir(store.meta_path(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn public_reconcile_branches_on_directory_sync_support() {
+        let (dir, store) = temp_store("reconcile-platform-split");
+        fs::write(store.state_path(0), b"UNKOST25 published").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 published")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        let outcome = store
+            .reconcile_cleanup_marker(0)
+            .expect("public reconcile must not error");
+        if directory_sync_supported() {
+            assert!(outcome, "supported platforms must reconcile the marker");
+            assert!(!marker.exists(), "supported platforms retire the marker");
+            assert!(
+                !store.thumb_path(0).exists() && !store.meta_path(0).exists(),
+                "supported platforms remove the legacy sidecars"
+            );
+        } else {
+            assert!(!outcome, "unsupported platforms defer published cleanup");
+            assert!(marker.exists(), "published marker is retained");
+            assert_eq!(
+                fs::read(store.thumb_path(0)).expect("thumb"),
+                b"legacy thumb",
+                "legacy thumbnail retained for deferred cleanup"
+            );
+            assert_eq!(
+                fs::read(store.meta_path(0)).expect("meta"),
+                b"name=Legacy\n",
+                "legacy metadata retained for deferred cleanup"
+            );
+            assert!(store.pending_cleanup_hides_thumb(0));
+            assert!(store.pending_cleanup_hides_meta(0));
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unsupported_sync_discards_confirmed_prepublication_marker() {
+        let (dir, store) = temp_store("reconcile-prepublication-unsupported");
+        fs::write(store.state_path(0), b"UNKOST24 legacy").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let calls = std::cell::Cell::new(0u32);
+
+        assert!(
+            store
+                .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                    0,
+                    |_path| {
+                        calls.set(calls.get() + 1);
+                        Ok(())
+                    },
+                    open_regular_file,
+                    cleanup_marker_ownership_verifiable(),
+                    false,
+                )
+                .expect("pre-publication marker discard must not error"),
+            "a confirmed pre-publication marker is discarded without dir sync"
+        );
+        assert_eq!(calls.get(), 0, "no directory sync is attempted");
+        assert!(!marker.exists(), "only the marker entry is removed");
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST24 legacy",
+            "legacy state must stay live"
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb",
+            "legacy thumbnail must stay"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n",
+            "legacy metadata must stay"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unsupported_sync_hides_legacy_sidecars_after_state_only_save() {
+        let (dir, store) = temp_store("reconcile-state-only-unsupported");
+        fs::write(store.state_path(0), b"UNKOST25 published v1").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 published v1")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        // A successor state-only save changes the fingerprint but keeps the
+        // current-format magic. The retained marker must keep hiding the
+        // unchanged recorded legacy sidecars.
+        fs::write(store.state_path(0), b"UNKOST25 published v2").expect("successor state");
+        assert!(store.cleanup_pending_for_live_state(0));
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        let info = store.info(0);
+        assert_eq!(info.name, "Slot 0");
+        assert!(!info.has_thumb, "legacy thumbnail stays hidden");
+
+        assert!(!store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                0,
+                |_| Ok(()),
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                false,
+            )
+            .expect("unsupported cleanup must defer"));
+        assert!(marker.exists(), "published marker must be retained");
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+
+        // A successor-changed sidecar is shown even though the legacy one
+        // stays hidden by its recorded fingerprint.
+        fs::write(store.thumb_path(0), b"successor thumb").expect("successor thumb");
+        assert!(!store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+        assert!(store.info(0).has_thumb, "fresh thumbnail must be visible");
+        assert_eq!(store.read_meta(0).name, "Slot 0");
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -35592,8 +35592,9 @@ impl Default for FdsAudio {
 }
 
 impl FdsAudio {
-    /// Writes an FDS audio register (`$4023` or `$4040-$408A`).
-    pub fn write(&mut self, address: u16, value: u8) {
+    /// Writes an FDS audio register (`$4023` or `$4040-$408A`), returning
+    /// whether the write was decoded and accepted by its gate.
+    pub fn write(&mut self, address: u16, value: u8) -> bool {
         match address {
             0x4023 => {
                 let was = self.enabled;
@@ -35601,11 +35602,14 @@ impl FdsAudio {
                 if was && !self.enabled {
                     self.reset();
                 }
+                true
             }
             0x4040..=0x407F => {
-                if self.wave_write {
-                    self.wave[usize::from(address - 0x4040) & 0x3F] = value & 0x3F;
+                if !self.wave_write {
+                    return false;
                 }
+                self.wave[usize::from(address - 0x4040) & 0x3F] = value & 0x3F;
+                true
             }
             0x4080 => {
                 self.volume_disabled = value & 0x80 != 0;
@@ -35615,8 +35619,12 @@ impl FdsAudio {
                     self.volume_gain = value & 0x3F;
                 }
                 self.volume_timer = self.volume_period();
+                true
             }
-            0x4082 => self.wave_pitch = (self.wave_pitch & 0x0F00) | u16::from(value),
+            0x4082 => {
+                self.wave_pitch = (self.wave_pitch & 0x0F00) | u16::from(value);
+                true
+            }
             0x4083 => {
                 self.wave_pitch = (self.wave_pitch & 0x00FF) | (u16::from(value & 0x0F) << 8);
                 let halt = value & 0x80 != 0;
@@ -35629,6 +35637,7 @@ impl FdsAudio {
                     self.volume_timer = self.volume_period();
                     self.mod_timer = self.mod_period();
                 }
+                true
             }
             0x4084 => {
                 self.mod_disabled = value & 0x80 != 0;
@@ -35638,6 +35647,7 @@ impl FdsAudio {
                     self.mod_gain = value & 0x3F;
                 }
                 self.mod_timer = self.mod_period();
+                true
             }
             0x4085 => {
                 let raw = value & 0x7F;
@@ -35646,8 +35656,12 @@ impl FdsAudio {
                 } else {
                     raw as i8
                 };
+                true
             }
-            0x4086 => self.mod_pitch = (self.mod_pitch & 0x0F00) | u16::from(value),
+            0x4086 => {
+                self.mod_pitch = (self.mod_pitch & 0x0F00) | u16::from(value);
+                true
+            }
             0x4087 => {
                 self.mod_pitch = (self.mod_pitch & 0x00FF) | (u16::from(value & 0x0F) << 8);
                 let halt = value & 0x80 != 0;
@@ -35657,20 +35671,27 @@ impl FdsAudio {
                     self.mod_acc &= 0x0003_E000;
                 }
                 self.mod_halt = halt;
+                true
             }
             0x4088 => {
-                if self.mod_halt {
-                    let pos = usize::from(self.mod_write_pos & 0x1F);
-                    self.mod_table[pos] = value & 0x07;
-                    self.mod_write_pos = (self.mod_write_pos + 1) & 0x1F;
+                if !self.mod_halt {
+                    return false;
                 }
+                let pos = usize::from(self.mod_write_pos & 0x1F);
+                self.mod_table[pos] = value & 0x07;
+                self.mod_write_pos = (self.mod_write_pos + 1) & 0x1F;
+                true
             }
             0x4089 => {
                 self.wave_write = value & 0x80 != 0;
                 self.master_volume = value & 0x03;
+                true
             }
-            0x408A => self.env_speed = value,
-            _ => {}
+            0x408A => {
+                self.env_speed = value;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -36408,7 +36429,7 @@ impl Mapper for Fds {
                 if !self.watchdog_enabled {
                     self.watchdog_irq = false;
                 }
-                self.audio.write(0x4023, value);
+                let _ = self.audio.write(0x4023, value);
                 if was_enabled && !self.disk_enabled {
                     self.irq_enabled = false;
                     self.timer_irq_flag = false;
@@ -36452,7 +36473,7 @@ impl Mapper for Fds {
                 if !self.sound_enabled && matches!(address, 0x4080 | 0x4085 | 0x4088) {
                     return;
                 }
-                self.audio.write(address, value);
+                let _ = self.audio.write(address, value);
             }
             0x6000..=0xDFFF => self.ram[usize::from(address - 0x6000)] = value,
             _ => {}
@@ -36464,20 +36485,34 @@ impl Mapper for Fds {
         // registers at `$4020-$4026` (the `$4022`/`$4024`/`$4025`/`$4026`
         // bank only runs while the disk is enabled), the wavetable audio
         // window at `$4040-$408A` (with `$4080`/`$4085`/`$4088` gated by the
-        // sound-enable bit), and the 32 KiB PRG-RAM at `$6000-$DFFF`. The BIOS
-        // at `$E000-$FFFF` and ignored addresses stay rejected.
-        let accepted = match address {
-            0x4020 | 0x4021 | 0x4023 => true,
-            0x4022 | 0x4024..=0x4026 => self.disk_enabled,
-            0x4040..=0x408A => self.sound_enabled || !matches!(address, 0x4080 | 0x4085 | 0x4088),
-            0x6000..=0xDFFF => true,
+        // sound-enable bit and the audio register's own decoded-address /
+        // `$4089` wave-write and `$4087` mod-halt gates), and the 32 KiB
+        // PRG-RAM at `$6000-$DFFF`. The BIOS at `$E000-$FFFF` and ignored
+        // addresses stay rejected.
+        match address {
+            0x4020 | 0x4021 | 0x4023 => {
+                self.prg_write(address, value);
+                true
+            }
+            0x4022 | 0x4024..=0x4026 => {
+                if !self.disk_enabled {
+                    return false;
+                }
+                self.prg_write(address, value);
+                true
+            }
+            0x4040..=0x408A => {
+                if !self.sound_enabled && matches!(address, 0x4080 | 0x4085 | 0x4088) {
+                    return false;
+                }
+                self.audio.write(address, value)
+            }
+            0x6000..=0xDFFF => {
+                self.prg_write(address, value);
+                true
+            }
             _ => false,
-        };
-        if !accepted {
-            return false;
         }
-        self.prg_write(address, value);
-        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -50991,21 +51026,49 @@ pub(crate) mod tests {
         assert!(cart.cpu_write_accepted(0x4024, 0x5A));
         assert!(cart.cpu_write_accepted(0x4025, 0x02));
         assert!(cart.cpu_write_accepted(0x4026, 0x05));
-        // Audio writes decode across $4040-$408A, but the sound-gated
-        // registers reject while sound is reset; $4089 is ungated.
-        assert!(cart.cpu_write_accepted(0x4040, 0x01));
+        // Audio acceptance follows the audio handler's decoded registers and
+        // gates: wave RAM writes need $4089 wave-write enable, mod-table writes
+        // need $4087 halt, unimplemented $4081 rejects, and sound-gated
+        // registers reject while sound is reset. $4089 itself is ungated.
+        assert!(
+            !cart.cpu_write_accepted(0x4040, 0x01),
+            "wave write needs $4089 enable"
+        );
+        assert!(
+            !cart.cpu_write_accepted(0x4081, 0x5A),
+            "undecoded audio register rejects"
+        );
         assert!(cart.cpu_write_accepted(0x4089, 0x80));
+        assert!(cart.cpu_write_accepted(0x4040, 0x01));
         assert!(cart.cpu_write_accepted(0x408A, 0xE8));
+        assert!(cart.cpu_write_accepted(0x4082, 0x40));
+        assert!(cart.cpu_write_accepted(0x4083, 0x00));
+        assert!(cart.cpu_write_accepted(0x4084, 0x00));
+        assert!(cart.cpu_write_accepted(0x4086, 0x00));
+        assert!(cart.cpu_write_accepted(0x4087, 0x00));
+        assert!(
+            !cart.cpu_write_accepted(0x4088, 0x00),
+            "mod table needs halted mod unit"
+        );
         assert!(!cart.cpu_write_accepted(0x4080, 0x00));
         assert!(!cart.cpu_write_accepted(0x4085, 0x00));
-        assert!(!cart.cpu_write_accepted(0x4088, 0x00));
         assert!(cart.cpu_write_accepted(0x4023, 0x03));
         assert!(cart.cpu_write_accepted(0x4080, 0x00));
         assert!(cart.cpu_write_accepted(0x4085, 0x00));
-        assert!(cart.cpu_write_accepted(0x4088, 0x00));
+        assert!(
+            !cart.cpu_write_accepted(0x4088, 0x00),
+            "mod table still needs halt"
+        );
+        assert!(cart.cpu_write_accepted(0x4087, 0x80));
+        assert!(cart.cpu_write_accepted(0x4088, 0x03));
+        assert!(cart.cpu_write_accepted(0x4089, 0x00));
+        assert!(
+            !cart.cpu_write_accepted(0x4040, 0x01),
+            "$4089=0 closes wave writes"
+        );
         // Ignored read-only, unmapped and BIOS addresses reject.
         for address in [
-            0x4027u16, 0x4030, 0x403F, 0x408B, 0x4090, 0x4097, 0xE000, 0xFFFF,
+            0x4027u16, 0x4030, 0x403F, 0x4081, 0x408B, 0x4090, 0x4097, 0xE000, 0xFFFF,
         ] {
             assert!(
                 !cart.cpu_write_accepted(address, 0x00),

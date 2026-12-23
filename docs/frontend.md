@@ -594,10 +594,14 @@ as an owner-only copy, moving that backup back to the live name does not restore
 collaborator group or other access; the backup owner (or another authorized
 operator) must restore the effective group/mode/ACL permissions and verify a
 compatible build can load the restored slot. For
-FDS games the slot checkpoint's fingerprint depends on the shared disk image,
-so preserve the accompanying FDS disk image as it was at session start (not a
-copy taken after shutdown) with the slot; rollback also requires the same FDS
-BIOS. `flush_persistent` writes the `.fds` disk image on every flush whenever the
+FDS games the slot checkpoint's fingerprint depends on the FDS disk image that
+was loaded when the checkpoint was created together with the same FDS BIOS.
+Preserve the disk image from the moment the checkpoint was created (not a copy
+taken after shutdown) alongside the slot: a session may create a checkpoint
+with disk image A and later flush different contents to disk image B, and
+preserving B does not match the checkpoint's recorded disk fingerprint. If the
+original disk image is unavailable the checkpoint may not load, so rollback
+also requires that same disk image and FDS BIOS. `flush_persistent` writes the `.fds` disk image on every flush whenever the
 supplied image is nonempty, whether or not its contents changed (a plain file
 write, best-effort on the shared disk). Exit legacy active-slot
 eviction is refused entirely for FDS sessions: the checkpoint's validity
