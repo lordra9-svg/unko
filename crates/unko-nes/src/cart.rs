@@ -3625,6 +3625,18 @@ impl Mapper for Multicart225 {
         };
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Address-decoded multicart: every $8000-$FFFF write updates the
+        // PRG/CHR/mirroring latch; lower addresses are ignored and the board
+        // has no PRG-RAM.
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         let bank = usize::from(self.chr_bank) % banks;
@@ -6742,6 +6754,17 @@ impl Mapper for DreamTech01 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Only the $5020 PRG bank register is decoded; the board has no
+        // PRG-RAM and ignores every other write window.
+        if address == 0x5020 {
+            self.prg_write(address, value);
+            true
+        } else {
+            false
+        }
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         self.chr
             .get(usize::from(address & 0x1FFF))
@@ -7081,6 +7104,19 @@ impl Mapper for Mapper43 {
                 self.irq_pending = false;
             }
             _ => {}
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Decode the same masked register windows prg_write handles: $4022
+        // (bank LUT), $4120 (swap), and $4122/$8122 (IRQ). Other addresses,
+        // including the unbacked $6000-$7FFF window, are ignored.
+        match address & 0xF1FF {
+            0x4022 | 0x4120 | 0x4122 | 0x8122 => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -50838,6 +50874,68 @@ pub(crate) mod tests {
         assert!(!cart.cpu_write_accepted(0x5104, 0x01));
         assert!(cart.cpu_write_accepted(0x8000, 0x01));
         assert!(cart.cpu_write_accepted(0xFFFF, 0x01));
+    }
+
+    #[test]
+    fn multicart225_prg_write_acceptance_covers_upper_address_decode() {
+        let mut cart = Cartridge::from_ines(&synth_banked(225, 128, 8)).expect("cart 225");
+        assert_eq!(cart.mapper(), 225);
+        assert!(cart.prg_ram().is_empty());
+        assert!(!cart.cpu_write_accepted(0x4020, 0x00));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x00));
+        // $8000-$FFFF is decoded purely by address; bit 13 selects mirroring.
+        assert!(cart.cpu_write_accepted(0x8000, 0x00));
+        assert_eq!(cart.mirroring(), Mirroring::Vertical);
+        assert!(cart.cpu_write_accepted(0xA000, 0x00));
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+    }
+
+    #[test]
+    fn dreamtech01_prg_write_acceptance_only_decodes_5020() {
+        let mut cart = Cartridge::from_ines(&synth_banked(521, 128, 8)).expect("cart 521");
+        assert_eq!(cart.mapper(), 521);
+        assert!(cart.prg_ram().is_empty());
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert!(cart.cpu_write_accepted(0x5020, 0x01));
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            2,
+            "16 KiB bank 1 starts at 8 KiB bank 2"
+        );
+        for address in [0x4020u16, 0x5021, 0x6000, 0x7FFF, 0x8000, 0xFFFF] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x02),
+                "DreamTech01 must reject ${address:04X}"
+            );
+        }
+        assert_eq!(cart.cpu_read(0x8000), 2, "rejected writes must not bank");
+    }
+
+    #[test]
+    fn mapper43_prg_write_acceptance_matches_decoded_register_windows() {
+        let mut cart = Cartridge::from_ines(&synth_banked(43, 128, 8)).expect("cart 43");
+        assert_eq!(cart.mapper(), 43);
+        assert_eq!(cart.cpu_read(0xC000), 0);
+        // $4022 (and its masked alias) uses the bank LUT.
+        assert!(cart.cpu_write_accepted(0x4022, 0x00));
+        assert_eq!(cart.cpu_read(0xC000), 4);
+        assert!(cart.cpu_write_accepted(0x4222, 0x01));
+        assert_eq!(cart.cpu_read(0xC000), 3);
+        // $4120 swaps the $6000-$7FFF and $E000 windows.
+        assert!(cart.cpu_write_accepted(0x4120, 0x01));
+        assert_eq!(cart.cpu_read(0x6000), 0);
+        assert_eq!(cart.cpu_read(0xE000), 8);
+        // Both $4122 and $8122 decode to the IRQ control register.
+        assert!(cart.cpu_write_accepted(0x4122, 0x01));
+        assert!(cart.cpu_write_accepted(0x8122, 0x00));
+        // Ignored and unbacked windows reject.
+        for address in [0x4020u16, 0x4021, 0x4023, 0x4121, 0x6000, 0x7FFF, 0x8000] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x00),
+                "Mapper43 must reject ${address:04X}"
+            );
+        }
     }
 }
 

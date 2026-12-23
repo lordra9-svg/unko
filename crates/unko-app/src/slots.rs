@@ -594,81 +594,6 @@ fn sidecar_matches_marker(path: &Path, expected: Option<SidecarFingerprint>) -> 
     Ok(sidecar_fingerprint(path)? == Some(expected))
 }
 
-/// Raw byte view matching the backup naming rules on the current platform.
-fn file_name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        name.as_bytes().to_vec()
-    }
-    #[cfg(not(unix))]
-    {
-        name.to_string_lossy().into_owned().into_bytes()
-    }
-}
-
-/// Whether a trailing `.legacy` or `.legacy.<digits>` suffix is present
-/// after a plain backup basename prefix.
-fn is_plain_backup_suffix(suffix: &[u8]) -> bool {
-    if suffix == b".legacy" {
-        return true;
-    }
-    let Some(digits) = suffix.strip_prefix(b".legacy.") else {
-        return false;
-    };
-    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
-}
-
-/// Whether a legacy backup sibling exists for `state_path`.
-///
-/// Scans the parent directory for the plain `<state>.legacy[.N]` names and
-/// the bounded `.unko-<hash>.legacy[.N]` names used when the plain basename
-/// would exceed the filesystem component limit. Any digit suffix is accepted
-/// for the plain names; a hashed name must carry the FNV-1a hash of the
-/// corresponding long `<state>.legacy[.N]` basename.
-fn has_legacy_backup(state_path: &Path) -> bool {
-    let Some(name) = state_path.file_name() else {
-        return false;
-    };
-    let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
-    let Ok(entries) = fs::read_dir(parent) else {
-        return false;
-    };
-    let name_bytes = file_name_bytes(name);
-    for entry in entries.flatten() {
-        if !entry.path().is_file() {
-            continue;
-        }
-        let entry_bytes = file_name_bytes(&entry.file_name());
-        if let Some(suffix) = entry_bytes.strip_prefix(name_bytes.as_slice()) {
-            if is_plain_backup_suffix(suffix) {
-                return true;
-            }
-        }
-        let Some(rest) = entry_bytes.strip_prefix(b".unko-") else {
-            continue;
-        };
-        if rest.len() < 16 {
-            continue;
-        }
-        let (hash_bytes, suffix) = rest.split_at(16);
-        if !is_plain_backup_suffix(suffix) {
-            continue;
-        }
-        let mut candidate = Vec::with_capacity(name_bytes.len() + suffix.len());
-        candidate.extend_from_slice(&name_bytes);
-        candidate.extend_from_slice(suffix);
-        if candidate.len() <= 255 {
-            continue;
-        }
-        let hash = fnv1a_hash(&candidate);
-        if hash_bytes == format!("{hash:016x}").as_bytes() {
-            return true;
-        }
-    }
-    false
-}
-
 /// Default display name for a slot.
 #[must_use]
 pub fn default_slot_name(slot: u8) -> String {
@@ -1236,11 +1161,13 @@ impl SlotStore {
     ///
     /// A malformed marker (older eight-byte or otherwise incomplete markers)
     /// is never allowed to delete sidecars. If the live state header is
-    /// readable, the marker is discarded without touching sidecars, except that
-    /// a malformed marker over a current-format state with no legacy backup
-    /// sibling is ignored (`Ok(false)`, marker and sidecars untouched) so
-    /// ordinary saves and shutdown still proceed; if the header is unreadable
-    /// the marker is kept for a later retry.
+    /// readable legacy format, or the state is absent, only the marker is
+    /// discarded without touching sidecars. If the live state header is
+    /// current-format, a malformed marker is ignored (`Ok(false)`, marker and
+    /// sidecars untouched) regardless of any backup sibling names, so ordinary
+    /// saves and shutdown still proceed and no marker retirement is attempted
+    /// from a name-only backup check; if the header is unreadable the marker
+    /// is kept for a later retry.
     ///
     /// # Errors
     ///
@@ -1570,13 +1497,35 @@ impl SlotStore {
     /// Installs the tombstone at the primary `.retiring` name, or the next
     /// bounded alternate name when an entry already occupies it without
     /// removing that entry. The tombstone is installed without overwriting an
-    /// existing entry, then the marker is unlinked, the parent directory is
-    /// synced, the tombstone is removed and synced again. A failure after the
-    /// tombstone exists leaves it in place and returns an error so the next
-    /// reconciliation clears it before a save.
+    /// existing entry: by hard link where supported, otherwise by copying the
+    /// complete marker into a new `create_new` tombstone file and syncing it
+    /// before unlinking the marker (an `AlreadyExists` race retries the next
+    /// bounded name and write/sync failure removes the new tombstone). Then
+    /// the marker is unlinked, the parent directory is synced, the tombstone
+    /// is removed and synced again. A failure after the tombstone exists
+    /// leaves it in place and returns an error so the next reconciliation
+    /// clears it before a save.
     fn retire_cleanup_marker<F>(&self, slot: u8, marker: &Path, sync: &F) -> io::Result<()>
     where
         F: Fn(&Path) -> io::Result<()>,
+    {
+        self.retire_cleanup_marker_with_link(slot, marker, sync, &|from, to| {
+            fs::hard_link(from, to)
+        })
+    }
+
+    /// Retirement implementation with an injectable hard-link step so tests
+    /// can exercise the no-hard-link fallback.
+    fn retire_cleanup_marker_with_link<F, H>(
+        &self,
+        slot: u8,
+        marker: &Path,
+        sync: &F,
+        hard_link: &H,
+    ) -> io::Result<()>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+        H: Fn(&Path, &Path) -> io::Result<()>,
     {
         // tombstone names are derived from the explicit marker path so a
         // marker resolved before its state disappeared retires under the same
@@ -1603,8 +1552,11 @@ impl SlotStore {
             }
             // A hard link atomically refuses an existing target and does not
             // follow a final symlink, giving a no-overwrite rename when links
-            // are available. On filesystems without links, re-check and rename.
-            match fs::hard_link(marker, &tombstone) {
+            // are available. On filesystems without links, copy the complete
+            // marker into a new tombstone created exclusively at the candidate
+            // name, then unlink the marker; never rename over an existing
+            // entry.
+            match hard_link(marker, &tombstone) {
                 Ok(()) => match fs::remove_file(marker) {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -1615,10 +1567,36 @@ impl SlotStore {
                 },
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(_) => {
-                    if fs::symlink_metadata(&tombstone).is_ok() {
-                        continue;
+                    let Some(bytes) = read_regular_file(marker)? else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("cleanup marker disappeared: {}", marker.display()),
+                        ));
+                    };
+                    let mut options = fs::OpenOptions::new();
+                    options.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        options.mode(0o600);
                     }
-                    fs::rename(marker, &tombstone)?;
+                    let mut file = match options.open(&tombstone) {
+                        Ok(file) => file,
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                        drop(file);
+                        let _ = fs::remove_file(&tombstone);
+                        return Err(err);
+                    }
+                    drop(file);
+                    if let Err(err) = fs::remove_file(marker) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            let _ = fs::remove_file(&tombstone);
+                            return Err(err);
+                        }
+                    }
                 }
             }
             sync(marker)?;
@@ -1685,13 +1663,13 @@ impl SlotStore {
                     err
                 }
             })?;
-            if &live[..] == CURRENT_STATE_MAGIC && !has_legacy_backup(&state_path) {
-                // A malformed marker over a current-format state with no
-                // legacy backup cannot safely authorize anything and does not
-                // describe a pending legacy cleanup (for example a foreign
-                // marker on a platform without ownership checks). Ignore it
-                // for this operation so ordinary saves/shutdown still
-                // proceed, leaving the marker and sidecars untouched.
+            if &live[..] == CURRENT_STATE_MAGIC {
+                // A malformed marker over a current-format state cannot
+                // safely authorize anything and does not describe a pending
+                // legacy cleanup. Ignore it regardless of any backup sibling
+                // names so ordinary saves/shutdown still proceed, leaving the
+                // marker and sidecars untouched and never attempting
+                // retirement from a name-only backup check.
                 return Ok(false);
             }
         }
@@ -2385,63 +2363,6 @@ mod tests {
     }
 
     #[test]
-    fn has_legacy_backup_scans_digit_suffixes_and_hashed_long_names() {
-        let dir =
-            std::env::temp_dir().join(format!("unko-legacy-backup-scan-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        let store = SlotStore::new(&dir, "Game.nes", "Core");
-        let state = store.state_path(0);
-        assert!(!has_legacy_backup(&state));
-
-        let mut backup = state.clone().into_os_string();
-        backup.push(".legacy.65");
-        let backup_path = PathBuf::from(backup);
-        fs::write(&backup_path, b"backup").expect("write backup");
-        assert!(
-            has_legacy_backup(&state),
-            ".legacy.65 must be recognized beyond the old 64 suffix scan"
-        );
-        fs::remove_file(&backup_path).expect("remove backup");
-
-        let mut non_digit = state.clone().into_os_string();
-        non_digit.push(".legacy.6x");
-        let non_digit_path = PathBuf::from(non_digit);
-        fs::write(&non_digit_path, b"backup").expect("write non-digit");
-        assert!(!has_legacy_backup(&state));
-        fs::remove_file(&non_digit_path).expect("remove non-digit");
-
-        // Long state basename: the hashed .unko-<hash>.legacy.65 name must
-        // carry the FNV-1a of the full long plain candidate basename.
-        let long_stem = "a".repeat(250);
-        let long_store = SlotStore::new(&dir, &long_stem, "nes");
-        let long_state = long_store.state_path(0);
-        let mut long_candidate = long_state.clone().into_os_string();
-        long_candidate.push(".legacy.65");
-        let candidate_path = PathBuf::from(&long_candidate);
-        let candidate_name = candidate_path.file_name().expect("candidate name");
-        assert!(file_name_bytes(candidate_name).len() > 255);
-        let hash = fnv1a_hash(&file_name_bytes(candidate_name));
-        let hashed = dir.join(format!(".unko-{hash:016x}.legacy.65"));
-        fs::write(&hashed, b"backup").expect("write hashed backup");
-        assert!(
-            has_legacy_backup(&long_state),
-            "hashed long-name backup must be recognized"
-        );
-        fs::remove_file(&hashed).expect("remove hashed backup");
-
-        let wrong_hash = dir.join(format!(".unko-{:016x}.legacy.65", hash ^ 1));
-        fs::write(&wrong_hash, b"backup").expect("write wrong hash");
-        assert!(
-            !has_legacy_backup(&long_state),
-            "hash mismatch must not count as a legacy backup"
-        );
-        fs::remove_file(&wrong_hash).expect("remove wrong hash");
-
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn prune_removes_only_orphaned_sidecars() {
         let (dir, store) = temp_store("prune");
         // Complete slot 1.
@@ -2906,13 +2827,24 @@ mod tests {
             b"name=Legacy\n"
         );
 
-        // With a legacy backup sibling present, discard only the incomplete
-        // marker and keep the sidecars.
+        // A backup-looking sibling name does not make a malformed marker
+        // authoritative or trigger retirement: keep ignoring it and leave
+        // the marker, sidecars and sibling untouched.
         let mut backup = store.state_path(0).into_os_string();
         backup.push(".legacy");
-        fs::write(PathBuf::from(backup), b"UNKOST24 legacy").expect("backup");
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
-        assert!(!store.has_cleanup_marker(0));
+        let backup_path = PathBuf::from(backup);
+        fs::write(&backup_path, b"UNKOST24 legacy").expect("backup");
+        assert!(
+            !store.reconcile_cleanup_marker(0).expect(
+                "malformed marker over current-format state with backup-looking sibling is ignored"
+            ),
+            "malformed marker must not retire based on a sibling name"
+        );
+        assert!(store.has_cleanup_marker(0));
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST25 checkpoint"
+        );
         assert_eq!(
             fs::read(store.thumb_path(0)).expect("thumb"),
             b"legacy thumb"
@@ -2921,6 +2853,7 @@ mod tests {
             fs::read(store.meta_path(0)).expect("meta"),
             b"name=Legacy\n"
         );
+        assert_eq!(fs::read(&backup_path).expect("backup"), b"UNKOST24 legacy");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3599,7 +3532,8 @@ mod tests {
         fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
         let mut backup = store.state_path(0).into_os_string();
         backup.push(".legacy");
-        fs::write(PathBuf::from(backup), b"UNKOST24 legacy").expect("backup");
+        let backup_path = PathBuf::from(backup);
+        fs::write(&backup_path, b"UNKOST24 legacy").expect("backup");
         // The previous 49-byte marker (magic, flags, identity, thumb, meta).
         let mut marker_bytes = Vec::new();
         marker_bytes.extend_from_slice(b"UNKOST25");
@@ -3614,10 +3548,14 @@ mod tests {
             fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("chmod marker");
         }
         assert!(!store.pending_cleanup_hides_thumb(0));
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
-        assert!(!store.has_cleanup_marker(0));
+        assert!(
+            !store.reconcile_cleanup_marker(0).expect("reconcile"),
+            "malformed marker over current-format state is ignored"
+        );
+        assert!(store.has_cleanup_marker(0));
         assert!(store.thumb_path(0).exists());
         assert!(store.meta_path(0).exists());
+        assert!(backup_path.exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3747,7 +3685,8 @@ mod tests {
         fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
         let mut backup = store.state_path(0).into_os_string();
         backup.push(".legacy");
-        fs::write(PathBuf::from(backup), b"UNKOST24 legacy").expect("backup");
+        let backup_path = PathBuf::from(backup);
+        fs::write(&backup_path, b"UNKOST24 legacy").expect("backup");
         // An older marker recorded only the eight-byte magic.
         let old_marker = store.cleanup_marker_path(0);
         fs::write(&old_marker, b"UNKOST25").expect("old marker");
@@ -3761,8 +3700,12 @@ mod tests {
         assert!(!store.pending_cleanup_hides_meta(0));
         assert_eq!(store.read_meta(0).name, "Legacy");
         assert!(store.info(0).has_thumb);
-        assert!(store.reconcile_cleanup_marker(0).expect("reconcile"));
-        assert!(!store.has_cleanup_marker(0));
+        assert!(
+            !store.reconcile_cleanup_marker(0).expect("reconcile"),
+            "malformed marker over current-format state is ignored"
+        );
+        assert!(store.has_cleanup_marker(0));
+        assert!(backup_path.exists());
         assert_eq!(
             fs::read(store.thumb_path(0)).expect("thumb"),
             b"legacy thumb"
@@ -4083,6 +4026,66 @@ mod tests {
         assert!(!store.cleanup_marker_path(0).exists());
         assert!(!store.thumb_path(0).exists());
         assert!(!store.meta_path(0).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tombstone_fallback_exclusive_copy_retries_occupied_name() {
+        let (dir, store) = temp_store("tombstone-fallback");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let marker_bytes = fs::read(&marker).expect("marker bytes");
+        let primary = store.cleanup_retirement_tombstone_path(0);
+        let next = store.cleanup_retirement_tombstone_path_attempt(0, 1);
+        fs::write(&primary, b"foreign tombstone").expect("occupied primary tombstone");
+
+        let fallback = |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hard links unsupported",
+            ))
+        };
+        store
+            .retire_cleanup_marker_with_link(0, &marker, &|_| Ok(()), &fallback)
+            .expect("fallback retirement must copy the marker");
+        assert!(!marker.exists(), "marker must be unlinked after fallback");
+        assert_eq!(
+            fs::read(&primary).expect("primary tombstone"),
+            b"foreign tombstone",
+            "occupied primary tombstone must not be overwritten"
+        );
+        assert!(!next.exists(), "fallback tombstone must be cleared");
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(!marker_bytes.is_empty());
+
+        // Fallback installed the exact marker bytes at the next free name
+        // before removing it: reconstruct an interrupted case by failing the
+        // parent sync after installation.
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker again");
+        let bytes = fs::read(&marker).expect("marker bytes");
+        let err = store
+            .retire_cleanup_marker_with_link(
+                0,
+                &marker,
+                &|_| Err(io::Error::other("sync fail")),
+                &fallback,
+            )
+            .expect_err("sync failure must leave fallback tombstone");
+        assert!(err.to_string().contains("sync fail"), "err: {err}");
+        assert!(
+            !marker.exists(),
+            "marker was unlinked before the failed sync"
+        );
+        assert_eq!(
+            fs::read(&next).expect("fallback tombstone"),
+            bytes,
+            "fallback tombstone must hold complete marker bytes"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

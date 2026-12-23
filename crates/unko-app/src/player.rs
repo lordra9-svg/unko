@@ -6489,6 +6489,12 @@ mod tests {
         store
             .write_cleanup_marker(0, b"UNK", &fs::read(store.state_path(0)).expect("state"))
             .expect("short marker");
+        // A backup-looking sibling name must not make the malformed marker
+        // block saves or trigger retirement.
+        let mut legacy_backup = store.state_path(0).into_os_string();
+        legacy_backup.push(".legacy");
+        let legacy_backup = std::path::PathBuf::from(legacy_backup);
+        fs::write(&legacy_backup, b"UNKOST24 legacy").expect("backup-looking sibling");
         assert!(
             !store
                 .reconcile_cleanup_marker(0)
@@ -6496,6 +6502,10 @@ mod tests {
             "ignored malformed marker is not a pending cleanup"
         );
         assert!(marker.exists(), "ignored marker stays in place");
+        assert!(
+            legacy_backup.exists(),
+            "backup-looking sibling stays in place"
+        );
 
         assert!(
             player.save_state(0),

@@ -478,8 +478,11 @@ and the full state length and FNV-1a fingerprint match the marker-recorded
 published-state generation, it removes only those legacy sidecars whose
 current content still matches their marker-recorded fingerprint and length,
 syncs the slot directory, then retires the marker through a sibling
-`.retiring` tombstone (no-overwrite install, unlink marker, sync directory,
-remove tombstone, sync directory again); a sidecar that differs (a successor
+`.retiring` tombstone (no-overwrite install by hard link, or by an exclusive
+`create_new` copy of the complete marker when hard links are unavailable,
+then unlink marker, sync directory, remove tombstone, sync directory again; an
+occupied tombstone name is skipped and the copy fallback retries the next
+bounded name without overwriting); a sidecar that differs (a successor
 saved new metadata or a thumbnail) or that was absent at marker creation is
 left untouched. A matching magic with a different state generation means a
 successor saved over the published checkpoint; reconciliation still removes
@@ -503,10 +506,11 @@ state header is an error: reconciliation keeps the marker and retries later. A
 malformed marker (older eight-byte markers, short markers or any other
 incomplete content) never deletes sidecars: with a readable legacy or absent
 state header the marker is discarded while sidecars stay (through the tombstone
-retirement); an incomplete marker over a current-format `UNKOST25` state with
-a legacy backup sibling is also discarded, while one with no legacy backup is
-ignored (`Ok(false)`) with the marker and sidecars left untouched so ordinary
-saves and shutdown still proceed; an unreadable state header keeps the marker. When reconciliation finds neither a marker nor a tombstone it
+retirement); an incomplete marker over a current-format `UNKOST25` state is
+always ignored (`Ok(false)`) with the marker and sidecars left untouched,
+regardless of whether any backup-looking sibling name exists, so ordinary
+saves and shutdown still proceed and no marker retirement is attempted from a
+name-only backup check; an unreadable state header keeps the marker. When reconciliation finds neither a marker nor a tombstone it
 returns without opening or syncing the slot directory, so ordinary saves and
 renames work in write+execute-only directories with no pending cleanup
 history. If a directory sync during tombstone retirement fails, reconciliation
@@ -530,9 +534,11 @@ success it reports the backup location on stderr; other slots are
 untouched. If the active slot is unreadable, not writable, foreign or
 current-format, or lock, backup, backup sync, sidecar identity check or publish
 fails, no existing file is overwritten: the prior legacy state stays live with
-its sidecars and its exclusive backup remains intact, and a concurrent
-successor on the active path is preserved with the temp/backup locations
-reported when applicable. If sidecar removal fails, the marker is kept for the
+its sidecars, and a concurrent successor on the active path is preserved with
+the temp/backup locations reported when applicable. An exclusive backup group
+remains intact for failures after the group was created; a failure while
+creating the backup group removes any partial group (see the exclusive backup
+step above), so no half-written backup is presented as complete. If sidecar removal fails, the marker is kept for the
 next-start reconciliation; if sidecar removal fails or a sidecar changed after a
 successful publish, the published checkpoint stays saved and the backup is
 preserved; the result reports the diagnostic with the backup location instead
@@ -559,11 +565,15 @@ thumbnail and metadata backups hash `<thumb basename>.legacy[.N]` and
 `<meta basename>.legacy[.N]`, so the three hashes differ even though the
 suffix group matches. To find and roll back a matching group, take the
 `.legacy` or `.legacy.N` suffix from the reported state backup path (or
-choose a suffix attempt) and locate the thumbnail and metadata backups by
-computing that FNV-1a hash of each sidecar's candidate basename with the same
-suffix, or by listing `.unko-<hash>.legacy[.N]` entries and matching the
-computed hashes; the success message reports only the state backup path, so
-derive the sidecar backups this way.
+choose a suffix attempt), then assess each sidecar candidate basename
+independently: if that sidecar's plain `<sidecar basename>.legacy[.N]` name
+fits within the filesystem component limit, use that plain name; otherwise use
+the hashed `.unko-<hash>.legacy[.N]` name computed from that sidecar's own
+candidate basename with the same suffix (or list `.unko-<hash>.legacy[.N]`
+entries and match the computed hashes). Thumbnail and metadata backups can use
+different naming forms (plain for one sidecar, hashed for another) depending
+on each basename's length; the success message reports only the state backup
+path, so derive the sidecar backups this way.
 Rolling back to a copied legacy slot
 otherwise requires moving the current `UNKOST25` slot file aside (preserve
 it) before placing that legacy slot back at the live
@@ -583,6 +593,12 @@ refusal leaves the legacy state, sidecars, backups and temp files untouched
 and reports that the legacy state was kept because the FDS checkpoint depends
 on the shared disk image. Normal same-format saves and empty-slot saves are
 unaffected. Older
-input movies that embed legacy NES
-start states are also not playable in the new build, and GGRS sessions need
-both peers on matching builds.
+input movies that embed a legacy NES start state (including the old
+`UNKOST24` format) are not playable on the updated Player regardless of any
+slot replacement: the core state-format cutover refuses their embedded start
+state, so replaying them requires a compatible older build. Restoring a
+`.state.legacy` slot backup (`UNKOST24` or `UNKOST22`/`UNKOST23`) repairs
+a save slot for a build that reads that format, but it does not repair or
+restore the separate input-movie workflow because the movie still embeds the
+legacy start state that the new core refuses. GGRS sessions need both peers on
+matching builds.
