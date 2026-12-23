@@ -248,7 +248,7 @@ fn legacy_lock_path(state_path: &Path) -> PathBuf {
 /// presented as metadata for the replacement checkpoint.
 fn reconcile_pending_slot_cleanups(store: &SlotStore) {
     for slot in 0..SLOT_COUNT {
-        if !store.has_cleanup_marker(slot) && !store.has_retirement_tombstone(slot) {
+        if !store.has_pending_cleanup_work(slot) {
             continue;
         }
         let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
@@ -6445,6 +6445,68 @@ mod tests {
         assert!(store.meta_path(1).exists());
         assert!(!store.has_cleanup_marker(1));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_pending_slot_cleanups_finds_raw_marker_after_mixed_case_state_disappears() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-reconcile-mixed-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = SlotStore::new(&dir, "Game.nes", "Core");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::remove_file(store.state_path(0)).expect("remove state");
+        if marker != store.cleanup_marker_path(0) {
+            assert!(
+                !store.has_cleanup_marker(0),
+                "primary folded path no longer finds the raw-spelling marker"
+            );
+            reconcile_pending_slot_cleanups(&store);
+            assert!(
+                !marker.exists(),
+                "startup prefilter must reconcile the raw-spelling marker"
+            );
+            assert_eq!(
+                fs::read(store.thumb_path(0)).expect("thumb"),
+                b"legacy thumb",
+                "pre-publish cleanup keeps legacy sidecars"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_cleanup_marker_over_current_state_does_not_block_save() {
+        let (dir, mut player) = debug_player("malformed-marker-current-save");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let marker = store.cleanup_marker_path(0);
+        store
+            .write_cleanup_marker(0, b"UNK", &fs::read(store.state_path(0)).expect("state"))
+            .expect("short marker");
+        assert!(
+            !store
+                .reconcile_cleanup_marker(0)
+                .expect("malformed marker over current-format state is ignored"),
+            "ignored malformed marker is not a pending cleanup"
+        );
+        assert!(marker.exists(), "ignored marker stays in place");
+
+        assert!(
+            player.save_state(0),
+            "save must succeed with ignored malformed marker: {}",
+            player.message
+        );
+        assert!(marker.exists(), "ignored marker stays untouched after save");
+        assert!(store.state_path(0).exists());
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

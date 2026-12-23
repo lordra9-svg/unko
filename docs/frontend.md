@@ -400,7 +400,11 @@ and the non-folded caller basename hash when it is missing. Reconciliation
 acts on a marker only when the live state's canonical basename matches the
 recorded identity, and when the state is absent it retires the marker only
 when the caller's raw basename matches, so a differently-cased missing alias
-sharing the folded marker path cannot retire another slot's marker. When a
+sharing the folded marker path cannot retire another slot's marker. Startup
+reconciliation's prefilter inspects the canonical, raw caller-spelling, folded
+fallback and current-path marker and tombstone candidates using the same
+ownership rules, so a raw-identity marker is still found after a mixed-case
+state disappears while the no-work fast path still takes no lock or sync. When a
 publish rename changes the stored canonical basename casing on a
 case-insensitive filesystem, the marker is retargeted to its post-publish path
 with the state identity recomputed from the published state while preserving
@@ -478,8 +482,11 @@ syncs the slot directory, then retires the marker through a sibling
 remove tombstone, sync directory again); a sidecar that differs (a successor
 saved new metadata or a thumbnail) or that was absent at marker creation is
 left untouched. A matching magic with a different state generation means a
-successor saved over the published checkpoint, so its sidecars are left
-untouched and only the trusted marker is retired. When the readable header
+successor saved over the published checkpoint; reconciliation still removes
+only those sidecars whose current content matches the marker-recorded legacy
+fingerprint and length (obsolete legacy sidecars, including when a
+shutdown-written checkpoint added no new sidecars) while leaving successor-
+changed sidecars untouched, then retires the marker. When the readable header
 differs (the pre-publish legacy state is still live) or the state is confirmed
 absent with a matching raw basename identity, it discards only the marker
 (through the same tombstone retirement) and keeps the legacy state and
@@ -494,11 +501,12 @@ is a no-op, so durable retirement cannot be confirmed before later saves and
 the same no-op sync applies to tombstone cleanup. An unreadable or truncated
 state header is an error: reconciliation keeps the marker and retries later. A
 malformed marker (older eight-byte markers, short markers or any other
-incomplete content) never deletes sidecars: with a readable state header the
-marker is discarded while sidecars stay (through the tombstone retirement),
-except that a current-format `UNKOST25` state requires a legacy backup sibling
-before the incomplete marker is discarded; an unreadable state header keeps
-the marker. When reconciliation finds neither a marker nor a tombstone it
+incomplete content) never deletes sidecars: with a readable legacy or absent
+state header the marker is discarded while sidecars stay (through the tombstone
+retirement); an incomplete marker over a current-format `UNKOST25` state with
+a legacy backup sibling is also discarded, while one with no legacy backup is
+ignored (`Ok(false)`) with the marker and sidecars left untouched so ordinary
+saves and shutdown still proceed; an unreadable state header keeps the marker. When reconciliation finds neither a marker nor a tombstone it
 returns without opening or syncing the slot directory, so ordinary saves and
 renames work in write+execute-only directories with no pending cleanup
 history. If a directory sync during tombstone retirement fails, reconciliation
@@ -511,7 +519,9 @@ while the state header or body cannot be read under that identity),
 `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy sidecar only
 while the current file still matches the marker-recorded legacy fingerprint and
 length; a successor-authored sidecar that differs, or a changed state
-generation or identity, is shown instead.
+generation or identity, is shown instead (and a matching legacy sidecar left
+under a changed state generation is removed when reconciliation retires the
+marker).
 `Player` save, named save, rename and shutdown
 reconcile a pending marker under the held writer lock before writing any state
 or sidecar; a reconciliation failure refuses the operation with the diagnostic
