@@ -95,12 +95,13 @@ tennis rescore, the 2026-12-19 layout-detection and DSP firmware-selection
 re-measure, the 2026-12-19 raw-audio alignment tie-break/tail-probe
 re-measure, the 2026-12-21 WAI-cadence + DSP echo `_readonly` full
 re-measure, the 2026-12-21 controller shared-shift full re-measure, the
-2026-12-22 0x69 deferred direct-direct compare I/O full rescan4, and the
-2026-12-22 remaining inline SPC700 I/O deference (`7155eb95`) full rescan5:
-current ledger 4,299 scored, **4,254 exact video**, **4,222 audio
-exact over scored rows (4,224 over all rows)**, **4,183 both exact**, **45
-video rows below 100 (44 unique contents)**, **77 audio rows below 100 (76
-unique contents)**, 18 unscored, 0 errors) are resumable
+2026-12-22 0x69 deferred direct-direct compare I/O full rescan4, the
+2026-12-22 remaining inline SPC700 I/O deference (`7155eb95`) full rescan5, and
+the 2026-12-22 CPU lastCycle before final write fix (`966f995a`) full rescan6:
+current ledger 4,299 scored, **4,254 exact video**, **4,243 audio exact over
+scored rows (4,245 over all rows)**, **4,204 both exact**, **45 video rows
+below 100 (44 unique contents)**, **56 audio rows below 100 (55 unique
+contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
@@ -185,9 +186,9 @@ rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
 Current ledger state: 4,317 rows, 4,299 scored, **4,254 exact video (99.0%)**,
-**4,224 audio exact over all rows (4,222 scored; 97.8%)**, **4,183 both exact
-(97.3%)**, **45 video rows below 100 (44 unique contents)**, **77 audio rows
-below 100 (76 unique contents)**, 18 unscored, 0 errors and 0
+**4,245 audio exact over all rows (4,243 scored; 98.7%)**, **4,204 both exact
+(97.8%)**, **45 video rows below 100 (44 unique contents)**, **56 audio rows
+below 100 (55 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -223,8 +224,25 @@ Cup Final Data (Japan)), Air Cavalry (Europe) 97.5733 -> 99.2194 and Isozuri
 (USA) 92.5264 -> 92.5262 was a 1-sample non-exact change, 4 stale pass-B
 method rows were skipped, and serial reverify confirmed Hercules (USA)
 (Pirate) and Wizardry VI remained 100 audio, the two video gains, and the 11
-enhancement-chip rows were kept. The 4,250 exact-audio target is now 26 rows
-short. The complete triage of the original 69
+enhancement-chip rows were kept. The 2026-12-22 full rescan6 after the CPU
+lastCycle before final write fix (`966f995a`) re-measured all 4,317 rows: 21
+audio rows gained 100 (16 Zhang Mahjong II - Xingzuo Nulang Pian (Hong Kong)
+(Unl), 2048 (World) (Aftermarket) (Unl), Garry Kitchen's Super Battletank -
+War in the Gulf (USA) (Rev 1), HyperZone (Europe), Keeper (Japan), Monster
+Maker III - Hikari no Majutsushi (Japan), Monster Maker Kids - Ousama ni
+Naritai (Japan), NHL 96 (USA), Shougi Saikyou (Japan), Star Trek - Deep Space
+Nine - Crossroads of Time (USA) (Beta 1), Stone Protectors (USA), Stone
+Protectors (World) (Steam), Super Battletank (Europe), Super Battletank
+(Japan), Super Famista 4 (Japan) and (Japan) (Rev 1), Super Punch-Out!!
+(Japan) (NP), (USA) and (World) (GameCube), Tactical Soccer (Japan), Young
+Merlin (Europe)); Fighter's History - Mizoguchi Kikiippatsu!! (Japan)
+improved 88.9347 -> 88.9395, while Nigel Mansell F-1 Challenge (Japan) 96.91
+-> 91.8084, Nigel Mansell's World Championship Racing (Europe) (Rev 1) 84.234
+-> 98.3727, (Germany) (En) 89.511 -> 88.3882 and (USA) 94.7192 -> 91.8651
+stayed non-exact. Video was unchanged; Mortal Kombat II Kyuukyoku Shinken's
+capture failure was serial-reverified 100/100, 4 stale pass-B method rows
+were skipped, and 11 enhancement-chip rows were kept. The 4,250 exact-audio
+target is now 5 rows short. The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the

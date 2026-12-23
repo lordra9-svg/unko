@@ -745,6 +745,31 @@ The SNES oracle is the calibrated ares capture pipeline in
 > (97.3%), 45 video rows below 100 (44 unique contents), 77 audio rows below
 > 100 (76 unique contents), 18 unscored, 0 errors**. The 4,250 exact-audio
 > target remains 26 rows short.
+>
+> **2026-12-22 (CPU lastCycle before final write full rescan6).** After the CPU
+> lastCycle before-final-write fix (`966f995a`), the full corrected rescan6
+> was merged into the ledger. Audio gained 100 on 21 rows (16 Zhang Mahjong II
+> - Xingzuo Nulang Pian (Hong Kong) (Unl), 2048 (World) (Aftermarket) (Unl),
+> Garry Kitchen's Super Battletank - War in the Gulf (USA) (Rev 1), HyperZone
+> (Europe), Keeper (Japan), Monster Maker III - Hikari no Majutsushi (Japan),
+> Monster Maker Kids - Ousama ni Naritai (Japan), NHL 96 (USA), Shougi Saikyou
+> (Japan), Star Trek - Deep Space Nine - Crossroads of Time (USA) (Beta 1),
+> Stone Protectors (USA), Stone Protectors (World) (Steam), Super Battletank
+> (Europe), Super Battletank (Japan), Super Famista 4 (Japan) and (Japan)
+> (Rev 1), Super Punch-Out!! (Japan) (NP), (USA) and (World) (GameCube),
+> Tactical Soccer (Japan), Young Merlin (Europe)); Fighter's History -
+> Mizoguchi Kikiippatsu!! (Japan) improved 88.9347 -> 88.9395, while Nigel
+> Mansell F-1 Challenge (Japan) 96.91 -> 91.8084, Nigel Mansell's World
+> Championship Racing (Europe) (Rev 1) 84.234 -> 98.3727, (Germany) (En)
+> 89.511 -> 88.3882 and (USA) 94.7192 -> 91.8651 stayed non-exact (the (USA)
+> row also moved co_rendered/ours_rendered 287 -> 288). Video was unchanged;
+> Mortal Kombat II Kyuukyoku Shinken's capture failure was serial-reverified
+> 100/100, 4 stale pass-B method rows were skipped, and the 11 enhancement-chip
+> rows were kept. Current counts are **4,299 scored, 4,254 exact video
+> (99.0%), 4,245 audio exact over all rows (4,243 scored; 98.7%), 4,204 both
+> exact (97.8%), 45 video rows below 100 (44 unique contents), 56 audio rows
+> below 100 (55 unique contents), 18 unscored, 0 errors**. The 4,250
+> exact-audio target remains 5 rows short.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing
