@@ -120,13 +120,13 @@ accuracy). The first full ares NES pass (7,101 headered images) measured 7,069
 with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
-while ares matched Unko. Full SNES stage (2026-12-19 corrected refresh
-plus the layout/DSP below-100 pass and raw-audio alignment pass, ares; 4,642
-archives, one ledger row per unique content): **4,299 scored, no harness
-errors**, **98.8%** exact video on the row own metric (4,250), **97.3%**
-raw-audio exact over scored rows (4,185; 4,187 over all rows), **96.3%** both
-exact (4,142), **49** rows below 100 (48 unique contents), **114** audio rows
-below 100 (113 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
+while ares matched Unko. Full SNES stage (ares; 4,642
+archives, one ledger row per unique content; latest full rescan7 on 2026-12-23
+after the CPU lastCycle IRQ/NMI poll phase fix `87716678`): **4,299 scored, no
+harness errors**, **99.0%** exact video on the row own metric (4,257), **99.1%**
+raw-audio exact over scored rows (4,259; 4,261 over all rows), **98.2%** both
+exact (4,222), **42** rows below 100 (40 unique contents), **40** audio rows
+below 100 (39 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
 plus 3 real game rows with no score (Aladdin 2000 ares capture failed, Natsume
@@ -143,8 +143,9 @@ equal-probe offset tie in `tools/snes-oracle/diff-audio-raw.py` (offset 0
 instead of the -max_offset boundary) and its skipped final probe window,
 re-measured all 206 rows with numeric audio below 100 at their stored frame
 rules and recovered 92 rows to 100.000 audio (4,095 -> 4,187 exact audio over
-all rows); the 4,250 exact-audio target is still short by 63 rows, with the
-remaining 114 audio rows characterised in `docs/plans/snes-zero-triage.md`.
+all rows); the subsequent 2026-12-21 to 2026-12-23 full rescans raised exact audio to
+4,261, meeting the 4,250 exact-audio target by 11 rows, with the remaining 40
+audio rows characterised in `docs/plans/snes-zero-triage.md`.
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
