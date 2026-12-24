@@ -861,6 +861,24 @@ The SNES oracle is the calibrated ares capture pipeline in
 > scored; 99.3%), 4,237 both exact (98.5%), 35 video rows below 100 (34 unique
 > contents), 32 audio rows below 100 (31 unique contents), 18 unscored, 0
 > errors**. The 4,250 exact-audio target is met at 19 rows above target.
+>
+> **2026-12-23 (GSU RAM 0xFF power-on full rescan12).** After the GSU RAM 0xFF
+> power-on fix (`3449af71`), the full corrected rescan12 was merged into the
+> ledger. Super Mario World 2 - Yoshi's Island (Europe) (En,Fr,De) video gained
+> 100 (99.475 -> 100.0). Non-exact audio improvements were Stunt Race FX (USA)
+> (Rev 1) 54.5977 -> 70.4609 and Wild Trax (Japan) (En) (Rev 1) 54.6009 ->
+> 69.7459. Two transient full-rescan oracle capture failures were serially
+> re-verified at 100.0 video / 100.0 audio and restored: Pachi-Slot Land -
+> Pachipachi Coin no Densetsu (Japan) and Sonic The Hedgehog (USA) (Pirate)
+> (Alt). The 4 stale pass-B method rows (Hayazashi Nidan Morita Shougi (Japan),
+> Mega Man X2 (USA), Mega Man X3 (USA), Power Rangers Zeo - Battle Racers
+> (USA)) were skipped keeping their existing 120/last rows; the 11
+> enhancement-chip rows were kept and Aladdin 2000's capture failure left its
+> already-unscored row unscored. Current counts are **4,299 scored, 4,265
+> exact video (99.2%), 4,269 audio exact over all rows (4,267 scored; 99.3%),
+> 4,238 both exact (98.6%), 34 video rows below 100 (33 unique contents), 32
+> audio rows below 100 (31 unique contents), 18 unscored, 0 errors**. The
+> 4,250 exact-audio target is met at 19 rows above target.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

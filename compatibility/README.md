@@ -103,11 +103,12 @@ the 2026-12-23 CPU lastCycle IRQ/NMI poll phase fix (`87716678`, from
 hcounter6 fix (`a61e685e`) full rescan8, the 2026-12-23 LoROM/ExLoROM
 SRAM bank bit mapping fix (`647eeff8`) full rescan9, the 2026-12-23 OAM
 biased-Y + `$213C` actual 2-clock latch + HDMA timing fix (`380157eb`) full
-rescan10, and the 2026-12-23 CGRAM low-byte latch fix (`e4cd52c3`) full
-rescan11:
-current ledger 4,299 scored, **4,264 exact video**, **4,267 audio exact over
-scored rows (4,269 over all rows)**, **4,237 both exact**, **35 video rows
-below 100 (34 unique contents)**, **32 audio rows below 100 (31 unique
+rescan10, the 2026-12-23 CGRAM low-byte latch fix (`e4cd52c3`) full
+rescan11, and the 2026-12-23 GSU RAM 0xFF power-on fix (`3449af71`) full
+rescan12:
+current ledger 4,299 scored, **4,265 exact video**, **4,267 audio exact over
+scored rows (4,269 over all rows)**, **4,238 both exact**, **34 video rows
+below 100 (33 unique contents)**, **32 audio rows below 100 (31 unique
 contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -192,9 +193,9 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, **4,264 exact video (99.2%)**,
-**4,269 audio exact over all rows (4,267 scored; 99.3%)**, **4,237 both exact
-(98.5%)**, **35 video rows below 100 (34 unique contents)**, **32 audio rows
+Current ledger state: 4,317 rows, 4,299 scored, **4,265 exact video (99.2%)**,
+**4,269 audio exact over all rows (4,267 scored; 99.3%)**, **4,238 both exact
+(98.6%)**, **34 video rows below 100 (33 unique contents)**, **32 audio rows
 below 100 (31 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
@@ -313,7 +314,22 @@ including Zeo's 100.0 video), while the fresh pass-B rows had proposed 400
 frames; audio was unchanged. The 11 enhancement-chip rows were kept, and
 Aladdin 2000's capture failure left its already-unscored row unscored. Exact
 video is now 4,264, both exact 4,237 and 35 video rows below 100 (34 unique
-contents); the 4,250 exact-audio target remains met at 19 rows above target. The complete triage of the original 69
+contents); the 4,250 exact-audio target remains met at 19 rows above target.
+The 2026-12-23 full rescan12 after the GSU RAM 0xFF power-on fix (`3449af71`)
+re-measured all 4,317 rows: Super Mario World 2 - Yoshi's Island (Europe)
+(En,Fr,De) video gained 100 (99.475 -> 100.0); Stunt Race FX (USA) (Rev 1)
+audio improved 54.5977 -> 70.4609 and Wild Trax (Japan) (En) (Rev 1) audio
+improved 54.6009 -> 69.7459 (both still non-exact). Two transient full-rescan
+oracle capture failures were serially re-verified at 100.0 video / 100.0 audio
+and restored: Pachi-Slot Land - Pachipachi Coin no Densetsu (Japan) and Sonic
+The Hedgehog (USA) (Pirate) (Alt). The 4 stale pass-B method rows
+(Hayazashi Nidan Morita Shougi (Japan), Mega Man X2 (USA), Mega Man X3 (USA),
+Power Rangers Zeo - Battle Racers (USA)) were skipped so their existing
+120/last rows remain; the 11 enhancement-chip rows were kept and Aladdin
+2000's capture failure left its already-unscored row unscored. Exact video is
+now 4,265, audio exact is unchanged at 4,269 over all rows (4,267 scored),
+both exact is 4,238 and below-100 video rows are 34 (33 unique contents);
+the 4,250 exact-audio target remains met at 19 rows above target. The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the

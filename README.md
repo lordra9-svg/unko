@@ -121,12 +121,12 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
 while ares matched Unko. Full SNES stage (ares; 4,642
-archives, one ledger row per unique content; latest full rescan11 on 2026-12-23
-after the CGRAM low-byte latch fix
-`e4cd52c3`): **4,299 scored, no
-harness errors**, **99.2%** exact video on the row own metric (4,264), **99.3%**
-raw-audio exact over scored rows (4,267; 4,269 over all rows), **98.5%** both
-exact (4,237), **35** rows below 100 (34 unique contents), **32** audio rows
+archives, one ledger row per unique content; latest full rescan12 on 2026-12-23
+after the GSU RAM 0xFF power-on fix
+`3449af71`): **4,299 scored, no
+harness errors**, **99.2%** exact video on the row own metric (4,265), **99.3%**
+raw-audio exact over scored rows (4,267; 4,269 over all rows), **98.6%** both
+exact (4,238), **34** rows below 100 (33 unique contents), **32** audio rows
 below 100 (31 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
@@ -171,7 +171,20 @@ video (including Power Rangers Zeo - Battle Racers 100.0, so no Zeo
 regression), whereas the fresh pass-B rows had proposed 400 frames. The 11
 enhancement-chip rows were kept and Aladdin 2000's capture failure left its
 already-unscored row unscored, bringing exact video to 4,264, both exact to
-4,237 and below-100 video rows to 35 (34 unique contents).
+4,237 and below-100 video rows to 35 (34 unique contents). The 2026-12-23
+rescan12 after the GSU RAM 0xFF power-on fix (`3449af71`) gained Super Mario
+World 2 - Yoshi's Island (Europe) (En,Fr,De) video 99.475 -> 100.0; Stunt Race
+FX (USA) (Rev 1) audio improved 54.5977 -> 70.4609 and Wild Trax (Japan) (En)
+(Rev 1) audio improved 54.6009 -> 69.7459 (both still non-exact). Two transient
+full-rescan oracle capture failures were serially re-verified at 100.0 video /
+100.0 audio and restored: Pachi-Slot Land - Pachipachi Coin no Densetsu
+(Japan) and Sonic The Hedgehog (USA) (Pirate) (Alt). The 4 stale pass-B method
+rows (Hayazashi Nidan Morita Shougi (Japan), Mega Man X2 (USA), Mega Man X3
+(USA), Power Rangers Zeo - Battle Racers (USA)) were skipped keeping their
+existing 120/last rows; the 11 enhancement-chip rows were kept and Aladdin
+2000's capture failure left its already-unscored row unscored, bringing exact
+video to 4,265, audio exact unchanged at 4,269 over all rows (4,267 scored),
+both exact to 4,238 and below-100 video rows to 34 (33 unique contents).
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
