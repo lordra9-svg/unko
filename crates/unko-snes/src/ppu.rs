@@ -957,7 +957,18 @@ impl Ppu {
                 self.counters_latched = false;
                 self.ppu2_mdr | (u8::from(self.field) << 7)
             }
-            _ => 0,
+            // ares `PPU::readIO`: the write-only PPU1-side registers return
+            // the PPU1 latch, and every remaining write-only register returns
+            // `data`, the CPU's open-bus MDR. Returning 0 lost the last byte
+            // on the bus: Best of the Best reads TM (`$212C`) to clear the
+            // OBJ bit and writes it back, so a zero read cleared BG1 as well.
+            0x2104..=0x2106
+            | 0x2108..=0x210A
+            | 0x2114..=0x2116
+            | 0x2118..=0x211A
+            | 0x2124..=0x2126
+            | 0x2128..=0x212A => self.ppu1_mdr,
+            _ => mdr,
         }
     }
 
@@ -3836,6 +3847,30 @@ mod tests {
         ppu.set_region(crate::rom::Region::Pal);
         let pal = ppu.read(0x213F, 0);
         assert_ne!(pal & 0x10, 0);
+    }
+
+    #[test]
+    fn write_only_registers_return_ppu1_latch_or_open_bus() {
+        let mut ppu = Ppu::new();
+        ppu.write(0x212C, 0x11);
+        // ares `PPU::readIO`: TM is write-only and has no case, so it returns
+        // `data` (the CPU open-bus MDR), not zero. Best of the Best reads
+        // `$212C`, clears the OBJ bit and writes it back; a zero read also
+        // clears BG1 and the title loses its background.
+        assert_eq!(ppu.read(0x212C, 0xA5), 0xA5);
+        assert_eq!(ppu.read(0x2100, 0x5A), 0x5A);
+        // The PPU1-side write-only registers return the PPU1 latch instead
+        // (ares `readIO` cases 0x2104..=0x212a return `ppu1.mdr`).
+        ppu.write(0x2100, 0x80); // force blank for OAM access
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        ppu.write(0x2104, 0x7E);
+        ppu.write(0x2104, 0x7E);
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        assert_eq!(ppu.read(0x2138, 0), 0x7E);
+        assert_eq!(ppu.read(0x2104, 0xFF), 0x7E);
+        assert_eq!(ppu.read(0x212A, 0xFF), 0x7E);
     }
 
     #[test]
