@@ -278,10 +278,21 @@ data cannot be flushed before switching games, the switch is refused with an
 error. Replacing an existing NES state slot requires both read and write
 permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
+Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
+file and rename while preserving the existing sidecar's access policy (Unix
+owner/group/mode, Windows DACL; new sidecars are created owner-only), so a
+hard-linked legacy backup is never modified through the live sidecar name. If
+the save directory refuses temp creation or rename and the existing sidecar is
+a regular single-link file, the sidecar is rewritten in place preserving its
+policy; multi-link or non-regular sidecars are never modified in place and the
+save message reports the stale-sidecar update failure even if the state itself
+was saved.
 On app exit, the app first attempts to save the active slot checkpoint
 without repeating an already-attempted persistent-data flush, and falls back
 to trying empty slots in order only if that fails (a slot with orphaned
-sidecars is treated as occupied). If a candidate empty slot fails, recovery
+sidecars is treated as occupied). A failed empty-slot write removes the
+partial artifact it created so its residue cannot later be mistaken for an
+occupied slot and authorize legacy takeover. If a candidate empty slot fails, recovery
 tries later empty candidates; a successful empty-slot recovery is silent (it
 does not report success or the recovered slot number, and suppresses the
 original active-slot checkpoint error on stderr), while recovery reports

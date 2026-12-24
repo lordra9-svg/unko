@@ -175,11 +175,28 @@ fn remove_created_file_if_same(file: &fs::File, path: &Path) {
             let _ = fs::remove_file(path);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Without a stable file-identity check, skip unlinking on failure
-        // rather than risk deleting a successor's checkpoint at the path.
+        let Ok((opened, _)) = crate::slots::windows_file_info(file) else {
+            return;
+        };
+        let Ok(current_file) = fs::File::open(path) else {
+            return;
+        };
+        let Ok((current, _)) = crate::slots::windows_file_info(&current_file) else {
+            return;
+        };
+        if opened == current {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // Without a stable file-identity check, remove the failed artifact on a
+        // best-effort basis so a partial empty-slot write is not mistaken for
+        // an occupied slot later.
         let _ = (file, path);
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -973,7 +990,7 @@ fn fchown_group(file: &fs::File, gid: u32) -> std::io::Result<()> {
 /// by the save directory's inheritable DACL.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
 
@@ -1666,12 +1683,25 @@ fn remove_created_files(paths: &[PathBuf]) {
 /// Creates a brand-new state file, never opening or overwriting an existing
 /// one. `AlreadyExists` is reported separately so callers can try the next slot.
 fn create_new_slot_state(path: &Path, state: &[u8]) -> Result<(), CreateSlotError> {
+    create_new_slot_state_with_writer(path, state, |file, state| file.write_all(state))
+}
+
+/// Creates a brand-new state file using the supplied writer so tests can inject
+/// a partial-write failure and verify the created artifact is removed.
+fn create_new_slot_state_with_writer<W>(
+    path: &Path,
+    state: &[u8],
+    writer: W,
+) -> Result<(), CreateSlotError>
+where
+    W: FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+{
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
     {
-        Ok(mut file) => match file.write_all(state) {
+        Ok(mut file) => match writer(&mut file, state) {
             Ok(()) => Ok(()),
             Err(err) => {
                 remove_created_file_if_same(&file, path);
@@ -3661,13 +3691,27 @@ impl Player {
                 match write_slot_state(&path, &state) {
                     Ok(()) => {
                         let thumb = self.thumbnail_bytes();
-                        let _ = write_slot_sidecar(&store.thumb_path(slot), &thumb);
+                        let thumb_error = write_slot_sidecar(&store.thumb_path(slot), &thumb).err();
                         let mut meta = store.read_meta(slot);
                         meta.frame = self.frames;
                         meta.saved_unix = now_unix();
-                        let _ = store.write_meta(slot, &meta);
+                        let meta_error = store.write_meta(slot, &meta).err();
                         self.slot = slot;
-                        self.message = format!("Saved state slot {slot} ({})", meta.name);
+                        let sidecar_error = match (thumb_error, meta_error) {
+                            (Some(thumb), Some(meta)) => {
+                                Some(format!("thumbnail: {thumb}; metadata: {meta}"))
+                            }
+                            (Some(thumb), None) => Some(format!("thumbnail: {thumb}")),
+                            (None, Some(meta)) => Some(format!("metadata: {meta}")),
+                            (None, None) => None,
+                        };
+                        self.message = match sidecar_error {
+                            Some(error) => format!(
+                                "Saved state slot {slot} ({}); sidecar update failed: {error} (thumbnail/metadata may be stale)",
+                                meta.name
+                            ),
+                            None => format!("Saved state slot {slot} ({})", meta.name),
+                        };
                         true
                     }
                     Err(SlotWriteError::Conflict) => {
@@ -5380,6 +5424,148 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn read_only_save_dir_updates_unique_sidecars_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("readonly-dir-unique-sidecars");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"old thumb").expect("old thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Original".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("old meta");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.frames = 77;
+        let saved = player.save_state(0);
+        let save_message = player.message.clone();
+        player.rename_slot(0, "Offline");
+        let rename_message = player.message.clone();
+        let thumb = fs::read(&thumb_path).unwrap_or_default();
+        let meta = fs::read_to_string(&meta_path).unwrap_or_default();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            saved,
+            "save with unique writable sidecars must succeed: {save_message}"
+        );
+        assert!(
+            !save_message.contains("sidecar update failed"),
+            "save message: {save_message}"
+        );
+        assert_ne!(thumb, b"old thumb", "thumbnail sidecar must update");
+        assert!(meta.contains("frame=77"), "meta: {meta}");
+        assert!(
+            rename_message.contains("Renamed slot 0 to Offline"),
+            "rename message: {rename_message}"
+        );
+        assert!(fs::read_to_string(&meta_path)
+            .expect("renamed meta")
+            .contains("name=Offline"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_save_dir_refuses_hard_linked_sidecars_and_reports_stale() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("readonly-dir-hardlink-sidecars");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"old thumb").expect("old thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Original".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("old meta");
+        let thumb_backup = legacy_backup_path(&thumb_path, 0);
+        let meta_backup = legacy_backup_path(&meta_path, 0);
+        fs::hard_link(&thumb_path, &thumb_backup).expect("thumb backup link");
+        fs::hard_link(&meta_path, &meta_backup).expect("meta backup link");
+        let original_thumb = fs::read(&thumb_path).expect("original thumb");
+        let original_meta = fs::read(&meta_path).expect("original meta");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.frames = 88;
+        let saved = player.save_state(0);
+        let save_message = player.message.clone();
+        player.rename_slot(0, "MustNotMutateBackup");
+        let rename_message = player.message.clone();
+        let backup_thumb = fs::read(&thumb_backup).unwrap_or_default();
+        let backup_meta = fs::read(&meta_backup).unwrap_or_default();
+        let live_thumb = fs::read(&thumb_path).unwrap_or_default();
+        let live_meta = fs::read(&meta_path).unwrap_or_default();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            saved,
+            "state save itself must still succeed: {save_message}"
+        );
+        assert!(
+            save_message.contains("sidecar update failed"),
+            "routine save must report stale sidecars: {save_message}"
+        );
+        assert_eq!(backup_thumb, original_thumb, "thumbnail backup changed");
+        assert_eq!(backup_meta, original_meta, "metadata backup changed");
+        assert_eq!(live_thumb, original_thumb, "live thumbnail changed");
+        assert_eq!(live_meta, original_meta, "live metadata changed");
+        assert!(
+            rename_message.contains("slot rename:"),
+            "hard-linked metadata rename must fail safely: {rename_message}"
+        );
+        assert_eq!(fs::read(&meta_backup).expect("meta backup"), original_meta);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn save_and_rename_work_in_write_execute_only_dir_with_pending_marker() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -6381,6 +6567,63 @@ mod tests {
         );
         assert!(!player.state_path(1).exists());
         let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_empty_slot_write_residue_does_not_authorize_takeover() {
+        let (dir, mut player) = debug_player("failed-empty-slot-residue");
+        let (legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let empty = store.state_path(1);
+        fs::remove_file(&empty).expect("free slot 1");
+
+        let err = match create_new_slot_state_with_writer(&empty, b"partial state", |file, _| {
+            file.write_all(b"partial").expect("write partial artifact");
+            Err(std::io::Error::other("injected empty-slot write failure"))
+        }) {
+            Ok(()) => panic!("injected write failure must fail"),
+            Err(err) => err,
+        };
+        match err {
+            CreateSlotError::Io(err) => assert!(
+                err.to_string()
+                    .contains("injected empty-slot write failure"),
+                "err: {err}"
+            ),
+            CreateSlotError::Taken => panic!("expected injected IO failure, not Taken"),
+        }
+        assert!(
+            !empty.exists(),
+            "failed empty-slot write must remove its partial artifact"
+        );
+
+        // The locked exit-checkpoint recheck sees the empty slot and refuses
+        // to displace the legacy active checkpoint.
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("another slot is available"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+
+        // Recovery saves into the still-empty slot instead of reporting full.
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::Saved(1)
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("legacy state after empty-slot save"),
+            legacy
+        );
+
+        // A genuinely occupied set still permits the legacy takeover fallback.
+        player.slot = 0;
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(fs::read(store.state_path(0))
+            .expect("published state")
+            .starts_with(b"UNKOST25"));
         let _ = fs::remove_dir_all(&dir);
     }
 

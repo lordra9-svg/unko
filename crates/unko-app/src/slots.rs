@@ -1206,39 +1206,293 @@ fn read_cleanup_marker_for_retirement(path: &Path) -> io::Result<Option<Vec<u8>>
     Ok(Some(bytes))
 }
 
-/// Writes a slot sidecar through a fresh temp file and rename so replacing a
-/// live sidecar never writes through an existing hard link (for example a
-/// preserved hard-link legacy backup).
+/// Captured access policy and link information for an existing sidecar before
+/// a replacement or in-place fallback.
+struct ExistingSidecarPolicy {
+    regular: bool,
+    link_count: Option<u64>,
+    #[cfg(unix)]
+    unix_policy: Option<(u32, u32, fs::Permissions)>,
+    #[cfg(not(unix))]
+    permissions: Option<fs::Permissions>,
+    #[cfg(windows)]
+    dacl_source: Option<PathBuf>,
+}
+
+impl ExistingSidecarPolicy {
+    fn capture(path: &Path) -> Self {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let link_count = sidecar_link_count(path, &metadata);
+                #[cfg(unix)]
+                let unix_policy = {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((metadata.uid(), metadata.gid(), metadata.permissions()))
+                };
+                #[cfg(not(unix))]
+                let permissions = Some(metadata.permissions());
+                #[cfg(windows)]
+                let dacl_source = Some(path.to_path_buf());
+                Self {
+                    regular: true,
+                    link_count,
+                    #[cfg(unix)]
+                    unix_policy,
+                    #[cfg(not(unix))]
+                    permissions,
+                    #[cfg(windows)]
+                    dacl_source,
+                }
+            }
+            _ => Self {
+                regular: false,
+                link_count: None,
+                #[cfg(unix)]
+                unix_policy: None,
+                #[cfg(not(unix))]
+                permissions: None,
+                #[cfg(windows)]
+                dacl_source: None,
+            },
+        }
+    }
+
+    fn can_write_in_place(&self) -> bool {
+        self.regular && self.link_count == Some(1)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowsFileIdentity {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+/// Returns a Windows file's stable identity and hard-link count from its open
+/// handle (via `GetFileInformationByHandle`).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn windows_file_info(file: &fs::File) -> io::Result<(WindowsFileIdentity, u32)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Dword = u32;
+
+    #[repr(C)]
+    struct FileTime {
+        low: Dword,
+        high: Dword,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: Dword,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: Dword,
+        file_size_high: Dword,
+        file_size_low: Dword,
+        number_of_links: Dword,
+        file_index_high: Dword,
+        file_index_low: Dword,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    // SAFETY: the struct is plain C integers and zeroed is a valid value.
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: file handle is live for the call and info is valid local storage.
+    let rc = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) };
+    if rc == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file_index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Ok((
+        WindowsFileIdentity {
+            volume_serial: info.volume_serial_number,
+            file_index,
+        },
+        info.number_of_links,
+    ))
+}
+
+#[cfg(unix)]
+fn sidecar_link_count(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
+    let _ = path;
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.nlink())
+}
+
+#[cfg(windows)]
+fn sidecar_link_count(path: &Path, _metadata: &fs::Metadata) -> Option<u64> {
+    let file = open_regular_file(path).ok().flatten()?;
+    windows_file_info(&file)
+        .ok()
+        .map(|(_, links)| u64::from(links))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sidecar_link_count(_path: &Path, _metadata: &fs::Metadata) -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn sidecar_link_count_from_open_file(_file: &fs::File, metadata: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.nlink())
+}
+
+#[cfg(windows)]
+fn sidecar_link_count_from_open_file(file: &fs::File, _metadata: &fs::Metadata) -> Option<u64> {
+    windows_file_info(file)
+        .ok()
+        .map(|(_, links)| u64::from(links))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sidecar_link_count_from_open_file(_file: &fs::File, _metadata: &fs::Metadata) -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn apply_unix_sidecar_policy(
+    file: &fs::File,
+    uid: u32,
+    gid: u32,
+    permissions: &fs::Permissions,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let current = file.metadata()?;
+    if current.uid() != uid || current.gid() != gid {
+        fchown_sidecar(file, uid, gid)?;
+    }
+    file.set_permissions(permissions.clone())
+}
+
+#[cfg(unix)]
+fn fchown_sidecar(file: &fs::File, uid: u32, gid: u32) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn fchown(fd: i32, owner: u32, group: u32) -> i32;
+    }
+    #[allow(unsafe_code)]
+    let rc = unsafe { fchown(file.as_raw_fd(), uid, gid) };
+    if rc == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        windows_marker_security::create_restricted_new(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+}
+
+fn sidecar_atomic_fallback_allowed(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Falls back to an in-place rewrite only for a regular, single-link existing
+/// sidecar when the directory refuses temp-create or rename. Multi-link files
+/// may be preserved hard-link backups and must never be modified in place.
+fn write_slot_sidecar_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(OPEN_READ_SAFE_FLAGS);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file()
+        || sidecar_link_count_from_open_file(&file, &metadata) != Some(1)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sidecar is not a single-link regular file; refusing in-place update: {}",
+                path.display()
+            ),
+        ));
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
+
+/// Writes a slot sidecar through a fresh restrictive temp file and rename so
+/// replacing a live sidecar never writes through an existing hard link (for
+/// example a preserved hard-link legacy backup).
 ///
-/// Existing regular-file permissions are copied to the replacement inode;
-/// the temp file is removed on any failure.
+/// The temp is created owner-only before any contents are written, then the
+/// existing sidecar's access policy (Unix owner/group/mode or Windows DACL) is
+/// applied before rename. The temp file is removed on any failure. When the
+/// directory refuses temp creation or rename and the existing sidecar is a
+/// regular single-link file, an in-place rewrite preserves an existing
+/// writable sidecar in a read-only directory without touching backups.
 pub(crate) fn write_slot_sidecar(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_slot_sidecar_with_observer(path, bytes, &|_| {})
+}
+
+fn write_slot_sidecar_with_observer(
+    path: &Path,
+    bytes: &[u8],
+    observe_temp: &dyn Fn(&Path),
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let existing_permissions = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => Some(metadata.permissions()),
-        Ok(_) | Err(_) => None,
-    };
+    let policy = ExistingSidecarPolicy::capture(path);
     let hash = raw_basename_hash(path);
     let mut last_error = None;
     for attempt in 0..64u32 {
         let temp = parent.join(format!(".unko-sidecar-{hash:016x}.tmp{attempt}"));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = match options.open(&temp) {
+        let mut file = match create_restricted_sidecar_temp(&temp) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_error = Some(err);
                 continue;
             }
+            Err(err) if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() => {
+                return write_slot_sidecar_in_place(path, bytes);
+            }
             Err(err) => return Err(err),
         };
+        observe_temp(&temp);
         let write_result = (|| -> io::Result<()> {
             file.write_all(bytes)?;
-            if let Some(permissions) = existing_permissions.clone() {
-                file.set_permissions(permissions)?;
+            #[cfg(unix)]
+            if let Some((uid, gid, permissions)) = policy.unix_policy.as_ref() {
+                apply_unix_sidecar_policy(&file, *uid, *gid, permissions)?;
+            }
+            #[cfg(not(unix))]
+            if let Some(permissions) = policy.permissions.as_ref() {
+                file.set_permissions(permissions.clone())?;
             }
             Ok(())
         })();
@@ -1247,11 +1501,23 @@ pub(crate) fn write_slot_sidecar(path: &Path, bytes: &[u8]) -> io::Result<()> {
             let _ = fs::remove_file(&temp);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&temp, path) {
-            let _ = fs::remove_file(&temp);
-            return Err(err);
+        #[cfg(windows)]
+        if let Some(source) = policy.dacl_source.as_deref() {
+            if let Err(err) = crate::player::copy_windows_dacl(source, &temp) {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
         }
-        return Ok(());
+        match fs::rename(&temp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() {
+                    return write_slot_sidecar_in_place(path, bytes);
+                }
+                return Err(err);
+            }
+        }
     }
     Err(last_error.unwrap_or_else(|| {
         io::Error::new(
@@ -3968,6 +4234,54 @@ mod tests {
                 "{context}: marker must remain pending without directory sync"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_slot_sidecar_uses_restrictive_temp_and_preserves_old_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-atomic-policy");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).expect("permissive dir");
+
+        let observed = std::cell::Cell::new(None);
+        write_slot_sidecar_with_observer(&meta, b"new meta", &|temp| {
+            let metadata = fs::symlink_metadata(temp).expect("temp metadata");
+            observed.set(Some((
+                metadata.permissions().mode() & 0o777,
+                metadata.len(),
+            )));
+        })
+        .expect("atomic sidecar write");
+
+        assert_eq!(
+            observed.get(),
+            Some((0o600, 0)),
+            "temp must be restrictive and empty before contents are written"
+        );
+        assert_eq!(fs::read(&meta).expect("meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("meta metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "replacement must preserve old sidecar mode");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "temp file must be removed after rename"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
