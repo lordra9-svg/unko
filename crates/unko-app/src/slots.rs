@@ -869,6 +869,12 @@ const fn directory_sync_supported() -> bool {
     cfg!(unix)
 }
 
+/// Test-visible wrapper for platform directory-sync capability.
+#[cfg(test)]
+pub(crate) const fn directory_sync_supported_for_test() -> bool {
+    directory_sync_supported()
+}
+
 /// Reconciliation metadata check that ignores an unreadable entry on
 /// platforms where ownership cannot be verified from metadata.
 fn marker_entry_trusted_for_reconcile_platform(
@@ -896,6 +902,40 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Internal marker for a directory-sync failure caused by a permission error,
+/// such as opening a write+execute-only parent directory for syncing.
+///
+/// Reconciliation treats this like an unavailable directory sync so ordinary
+/// saves, renames and cleanup can proceed while retaining pending cleanup
+/// records and tombstones; other sync failures remain blocking errors.
+#[derive(Debug)]
+struct DirectorySyncPermissionFailure(io::Error);
+
+impl std::fmt::Display for DirectorySyncPermissionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for DirectorySyncPermissionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn wrap_directory_sync_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        io::Error::new(err.kind(), DirectorySyncPermissionFailure(err))
+    } else {
+        err
+    }
+}
+
+fn is_deferred_directory_sync_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<DirectorySyncPermissionFailure>())
+}
+
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -919,6 +959,13 @@ const CLEANUP_MARKER_MAGIC_LEN: usize = 8;
 const CLEANUP_MARKER_META_LEN: usize = 1 + 7 * 8;
 /// Total length of a complete cleanup marker.
 const CLEANUP_MARKER_LEN: usize = CLEANUP_MARKER_MAGIC_LEN + CLEANUP_MARKER_META_LEN;
+/// Fixed bounded replacement written to a retirement tombstone when an
+/// oversized malformed marker must be retired without hard links.
+///
+/// It is deliberately not a parseable marker or pending record (invalid flags)
+/// and never copies attacker-sized bytes, so it cannot authorize sidecar
+/// deletion or hide sidecars.
+const MALFORMED_OVERSIZED_MARKER_PAYLOAD: [u8; CLEANUP_MARKER_LEN] = [0xFF; CLEANUP_MARKER_LEN];
 /// Maximum length of a cleanup marker basename: `.unko-slot-<16 hex>.cleanup`.
 const CLEANUP_MARKER_BASENAME_MAX_LEN: usize = ".unko-slot-".len() + 16 + ".cleanup".len();
 /// Maximum length of a valid encoded pending-retirement record: one complete
@@ -1140,6 +1187,25 @@ fn read_regular_file_bounded(path: &Path, max_len: usize) -> io::Result<Option<V
     Ok(Some(bytes))
 }
 
+/// Reads a cleanup marker for the copy-fallback retirement path.
+///
+/// Missing or non-regular paths return `Ok(None)` so retirement can report a
+/// disappeared marker, while an oversized marker returns the fixed bounded
+/// malformed replacement rather than being mistaken for absent or copied in
+/// full.
+fn read_cleanup_marker_for_retirement(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular_file(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take((CLEANUP_MARKER_LEN + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > CLEANUP_MARKER_LEN {
+        return Ok(Some(MALFORMED_OVERSIZED_MARKER_PAYLOAD.to_vec()));
+    }
+    Ok(Some(bytes))
+}
+
 /// Reads a file's length and FNV-1a content fingerprint.
 fn reader_fingerprint(mut reader: impl Read) -> io::Result<SidecarFingerprint> {
     let mut hash = FNV1A_OFFSET;
@@ -1357,20 +1423,14 @@ fn retirement_pending_record_path_for_marker(marker: &Path) -> PathBuf {
     marker.with_file_name(record)
 }
 
-/// Parses a pending-retirement record into its recorded marker and the target
-/// random tombstone path.
-///
-/// The record must have the marker's pending-record basename and hold a
-/// complete marker payload followed by a valid random-tombstone basename for
-/// that same marker. Anything else is ignored as malformed.
-fn parse_retirement_pending_record(path: &Path, bytes: &[u8]) -> Option<(CleanupMarker, PathBuf)> {
+/// Validates the random-tombstone basename of a pending-retirement record
+/// beside `path` and returns its target path.
+fn validate_retirement_pending_record_target(path: &Path, target: &str) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
     let marker_name = name.strip_suffix(".retiring.pending")?;
-    if marker_name.is_empty() || bytes.len() <= CLEANUP_MARKER_LEN {
+    if marker_name.is_empty() {
         return None;
     }
-    let marker = parse_cleanup_marker(&bytes[..CLEANUP_MARKER_LEN])?;
-    let target = std::str::from_utf8(&bytes[CLEANUP_MARKER_LEN..]).ok()?;
     let expected_prefix = format!("{marker_name}.retiring.r");
     if !target.starts_with(&expected_prefix) || target.len() != expected_prefix.len() + 16 {
         return None;
@@ -1383,7 +1443,42 @@ fn parse_retirement_pending_record(path: &Path, bytes: &[u8]) -> Option<(Cleanup
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    Some((marker, parent.join(target)))
+    Some(parent.join(target))
+}
+
+/// Parses a pending-retirement record into its recorded marker and the target
+/// random tombstone path.
+///
+/// The record must have the marker's pending-record basename and hold a
+/// complete marker payload followed by a valid random-tombstone basename for
+/// that same marker. Anything else is ignored as malformed.
+fn parse_retirement_pending_record(path: &Path, bytes: &[u8]) -> Option<(CleanupMarker, PathBuf)> {
+    if bytes.len() <= CLEANUP_MARKER_LEN {
+        return None;
+    }
+    let marker = parse_cleanup_marker(&bytes[..CLEANUP_MARKER_LEN])?;
+    let target = std::str::from_utf8(&bytes[CLEANUP_MARKER_LEN..]).ok()?;
+    let target_path = validate_retirement_pending_record_target(path, target)?;
+    Some((marker, target_path))
+}
+
+/// Extracts the random-tombstone target from a pending-retirement record even
+/// when it records the bounded malformed replacement for an oversized marker.
+///
+/// This is only for discovering and clearing the bounded fallback tombstone;
+/// malformed records still never classify as an owned marker.
+fn parse_retirement_pending_record_target(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.len() <= CLEANUP_MARKER_LEN {
+        return None;
+    }
+    let marker_bytes = &bytes[..CLEANUP_MARKER_LEN];
+    if marker_bytes != MALFORMED_OVERSIZED_MARKER_PAYLOAD.as_slice()
+        && parse_cleanup_marker(marker_bytes).is_none()
+    {
+        return None;
+    }
+    let target = std::str::from_utf8(&bytes[CLEANUP_MARKER_LEN..]).ok()?;
+    validate_retirement_pending_record_target(path, target)
 }
 
 /// Fixed and discovered random-suffix retirement tombstone paths beside
@@ -1412,7 +1507,7 @@ fn retirement_tombstone_candidates_for_marker(marker: &Path) -> Vec<PathBuf> {
     if let Ok(Some(bytes)) =
         read_regular_file_bounded(&pending_record, RETIREMENT_PENDING_RECORD_MAX_LEN)
     {
-        if let Some((_, target)) = parse_retirement_pending_record(&pending_record, &bytes) {
+        if let Some(target) = parse_retirement_pending_record_target(&pending_record, &bytes) {
             pending_target = Some(target);
         }
     }
@@ -2086,7 +2181,14 @@ impl SlotStore {
     /// write fresh sidecars. A missing marker and tombstone returns `Ok(false)`
     /// without opening or syncing the parent directory, so ordinary saves and
     /// renames still work in write+execute-only directories with no pending
-    /// cleanup history. On platforms without directory sync (Windows),
+    /// cleanup history. On platforms without directory sync (Windows), or
+    /// when opening the parent directory for sync fails with a permission
+    /// error (for example a write+execute-only directory), reconciliation
+    /// treats directory sync as unavailable: it leaves the marker, tombstones,
+    /// pending records and legacy sidecars untouched and returns `Ok(false)`
+    /// so saves, renames and cleanup can proceed without unsafe deletion; the
+    /// retained marker keeps hiding matching legacy sidecars and other sync
+    /// failures still block. On platforms without directory sync (Windows),
     /// reconciliation leaves the marker, tombstones and legacy sidecars
     /// untouched and returns `Ok(false)` so saves and renames proceed without
     /// deletion; the retained marker keeps hiding matching legacy sidecars.
@@ -2104,9 +2206,10 @@ impl SlotStore {
     /// # Errors
     ///
     /// Returns any filesystem error other than "not found", including
-    /// unreadable or truncated state headers and a directory sync failure while
-    /// retiring the marker; the marker is left in place or recreated so
-    /// reconciliation can retry.
+    /// unreadable or truncated state headers and a non-permission directory
+    /// sync failure while retiring the marker; the marker is left in place or
+    /// recreated so reconciliation can retry. A permission failure opening the
+    /// parent directory for sync defers instead, as documented above.
     pub fn reconcile_cleanup_marker(&self, slot: u8) -> io::Result<bool> {
         self.reconcile_cleanup_marker_with_sync_and_open_and_ownership(
             slot,
@@ -2155,7 +2258,38 @@ impl SlotStore {
     /// Reconciliation implementation with injectable marker ownership
     /// classification so tests can exercise platforms where metadata cannot
     /// verify ownership (for example Windows) on any host.
+    ///
+    /// A directory sync that fails with a permission error (for example an
+    /// unreadable write+execute-only parent directory) is treated like an
+    /// unavailable directory sync: pending records and tombstones are retained
+    /// and reconciliation defers without error. Other sync failures still
+    /// block and return their error.
     fn reconcile_cleanup_marker_with_sync_and_open_and_ownership<F, O>(
+        &self,
+        slot: u8,
+        sync: F,
+        open_marker: O,
+        ownership_verifiable: bool,
+        dir_sync_supported: bool,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+        O: FnMut(&Path) -> io::Result<Option<fs::File>>,
+    {
+        let deferrable_sync = |path: &Path| sync(path).map_err(wrap_directory_sync_error);
+        match self.reconcile_cleanup_marker_with_sync_and_open_and_ownership_inner(
+            slot,
+            deferrable_sync,
+            open_marker,
+            ownership_verifiable,
+            dir_sync_supported,
+        ) {
+            Err(err) if is_deferred_directory_sync_error(&err) => Ok(false),
+            result => result,
+        }
+    }
+
+    fn reconcile_cleanup_marker_with_sync_and_open_and_ownership_inner<F, O>(
         &self,
         slot: u8,
         sync: F,
@@ -2844,7 +2978,7 @@ impl SlotStore {
         if fs::symlink_metadata(tombstone).is_ok() {
             return Ok(false);
         }
-        let Some(marker_bytes) = read_regular_file_bounded(marker, CLEANUP_MARKER_LEN)? else {
+        let Some(marker_bytes) = read_cleanup_marker_for_retirement(marker)? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("cleanup marker disappeared: {}", marker.display()),
@@ -2993,7 +3127,7 @@ impl SlotStore {
             },
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
             Err(_) => {
-                let Some(bytes) = read_regular_file_bounded(marker, CLEANUP_MARKER_LEN)? else {
+                let Some(bytes) = read_cleanup_marker_for_retirement(marker)? else {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("cleanup marker disappeared: {}", marker.display()),
@@ -3624,6 +3758,32 @@ mod tests {
         file.set_modified(time).expect("set fixture mtime");
     }
 
+    /// Asserts the platform-specific cleanup-record result of a public
+    /// delete that removed slot data while a cleanup marker existed.
+    fn assert_public_delete_retirement(
+        diagnostic: Option<String>,
+        marker_exists: bool,
+        context: &str,
+    ) {
+        if directory_sync_supported() {
+            assert_eq!(diagnostic, None, "{context}: unexpected pending diagnostic");
+            assert!(
+                !marker_exists,
+                "{context}: marker must retire on a directory-sync platform"
+            );
+        } else {
+            let diagnostic = diagnostic.expect("{context}: missing pending diagnostic");
+            assert!(
+                diagnostic.contains("cleanup record retirement pending"),
+                "{context}: diagnostic: {diagnostic}"
+            );
+            assert!(
+                marker_exists,
+                "{context}: marker must remain pending without directory sync"
+            );
+        }
+    }
+
     #[test]
     fn names_are_defaulted_trimmed_and_limited() {
         assert_eq!(default_slot_name(3), "Slot 3");
@@ -3735,10 +3895,17 @@ mod tests {
         assert!(store.meta_path(0).exists(), "sidecars stay until retried");
 
         fs::remove_dir(store.thumb_path(0)).expect("remove blocking dir");
-        store.delete(0).expect("retry delete");
-        assert!(!marker.exists());
-        let fallback_marker = store.cleanup_marker_path(0);
-        assert!(!fallback_marker.exists());
+        let diagnostic = store.delete_with_diagnostic(0).expect("retry delete");
+        assert_public_delete_retirement(
+            diagnostic,
+            marker.exists(),
+            "mixed-case marker retry delete",
+        );
+        if directory_sync_supported() {
+            assert!(!marker.exists());
+            let fallback_marker = store.cleanup_marker_path(0);
+            assert!(!fallback_marker.exists());
+        }
         assert!(!store.meta_path(0).exists());
         assert!(!store.has_retirement_tombstone(0));
         let _ = fs::remove_dir_all(dir);
@@ -3847,8 +4014,8 @@ mod tests {
         assert!(store.meta_path(0).exists());
 
         fs::remove_dir(store.state_path(0)).expect("remove state dir");
-        store.delete(0).expect("retry delete");
-        assert!(!marker.exists());
+        let diagnostic = store.delete_with_diagnostic(0).expect("retry delete");
+        assert_public_delete_retirement(diagnostic, marker.exists(), "state unlink retry delete");
         assert!(!store.thumb_path(0).exists());
         assert!(!store.meta_path(0).exists());
         let _ = fs::remove_dir_all(dir);
@@ -3870,7 +4037,12 @@ mod tests {
         // cleanup diagnostic and the marker stays so a crash cannot leave
         // sidecars without it.
         let diagnostic = store
-            .delete_with_sync(0, |_| Err(io::Error::other("delete dir sync failed")))
+            .delete_with_sync_and_open(
+                0,
+                |_| Err(io::Error::other("delete dir sync failed")),
+                open_regular_file,
+                true,
+            )
             .expect("data deletion must not be reported as failed")
             .expect("pending cleanup diagnostic");
         assert!(
@@ -3888,7 +4060,10 @@ mod tests {
 
         // Retry with working sync retires the marker through the tombstone
         // protocol and leaves no tombstone behind.
-        store.delete(0).expect("retry delete");
+        let diagnostic = store
+            .delete_with_sync_and_open(0, |_| Ok(()), open_regular_file, true)
+            .expect("retry delete");
+        assert_eq!(diagnostic, None);
         assert!(!marker.exists());
         assert!(!store.has_retirement_tombstone(0));
         let _ = fs::remove_dir_all(dir);
@@ -4012,14 +4187,19 @@ mod tests {
         // trusted tombstone must remain and block later writes until cleared.
         let calls = std::cell::Cell::new(0u32);
         let diagnostic = store
-            .delete_with_sync(0, |_| {
-                calls.set(calls.get() + 1);
-                if calls.get() == 3 {
-                    Err(io::Error::other("tombstone dir sync failed"))
-                } else {
-                    Ok(())
-                }
-            })
+            .delete_with_sync_and_open(
+                0,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 3 {
+                        Err(io::Error::other("tombstone dir sync failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                open_regular_file,
+                true,
+            )
             .expect("data deletion must not be reported as failed")
             .expect("pending cleanup diagnostic");
         assert_eq!(
@@ -4122,10 +4302,17 @@ mod tests {
             .clear_with_sync(|_| Err(io::Error::other("clear dir sync failed")))
             .expect("data deletion must still succeed")
             .expect("pending cleanup diagnostic");
-        assert!(
-            diagnostic.contains("pending cleanup retirement"),
-            "diagnostic: {diagnostic}"
-        );
+        if directory_sync_supported() {
+            assert!(
+                diagnostic.contains("pending cleanup retirement"),
+                "diagnostic: {diagnostic}"
+            );
+        } else {
+            assert!(
+                diagnostic.contains("cleanup record retirement pending"),
+                "diagnostic: {diagnostic}"
+            );
+        }
         assert!(!store.state_path(0).exists());
         assert!(!store.thumb_path(0).exists());
         assert!(!store.meta_path(0).exists());
@@ -4246,8 +4433,9 @@ mod tests {
             .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
             .expect("marker");
         assert!(marker.exists());
-        store.delete(0).expect("delete");
-        assert!(!marker.exists());
+        let diagnostic = store.delete_with_diagnostic(0).expect("delete");
+        assert_public_delete_retirement(diagnostic, marker.exists(), "bounded marker delete");
+        assert!(!store.state_path(0).exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5399,11 +5587,19 @@ mod tests {
             assert!(lower.thumb_path(0).exists());
             assert!(lower.meta_path(0).exists());
 
-            // Same-spelling delete still removes its own marker, tombstone and
-            // artifacts.
-            lower.delete(0).expect("same-spelling delete");
-            assert!(!marker.exists());
-            assert!(!tombstone.exists());
+            // Same-spelling delete still removes its own data and retires its
+            // marker and tombstone where directory sync is supported.
+            let diagnostic = lower
+                .delete_with_diagnostic(0)
+                .expect("same-spelling delete");
+            assert_public_delete_retirement(diagnostic, marker.exists(), "same-spelling delete");
+            if directory_sync_supported() {
+                assert!(!marker.exists());
+                assert!(!tombstone.exists());
+            } else {
+                assert!(marker.exists());
+                assert!(tombstone.exists());
+            }
             assert!(!lower.state_path(0).exists());
             assert!(!lower.thumb_path(0).exists());
             assert!(!lower.meta_path(0).exists());
@@ -5728,6 +5924,158 @@ mod tests {
             .reconcile_cleanup_marker_in_test(0)
             .expect("reconcile"));
         assert!(!marker.exists());
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+
+        // Repeat with hard-link installation failing so retirement uses the
+        // bounded copy fallback: the oversized marker must still retire with
+        // a fixed malformed tombstone payload, never report a disappeared
+        // marker, and leave the sidecars untouched.
+        write_restricted_fixture(&marker, &vec![0xAA; CLEANUP_MARKER_LEN + 4096]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("chmod marker");
+        }
+        let no_hard_links = |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hard links unsupported",
+            ))
+        };
+        store
+            .retire_cleanup_marker_with_link(0, &marker, &|_| Ok(()), &no_hard_links)
+            .expect("copy-fallback retirement of oversized marker");
+        assert!(
+            !marker.exists(),
+            "oversized marker must retire on copy fallback"
+        );
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(!store.has_pending_cleanup_work(0));
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+
+        // A failed sync after copy-fallback installation leaves the bounded
+        // malformed replacement in the tombstone, not attacker-sized bytes or
+        // anything that parses as an owned cleanup marker; reconciliation
+        // clears it without touching sidecars.
+        write_restricted_fixture(&marker, &vec![0xAA; CLEANUP_MARKER_LEN + 4096]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("chmod marker");
+        }
+        store
+            .retire_cleanup_marker_with_link(
+                0,
+                &marker,
+                &|_| Err(io::Error::other("sync fail after copy")),
+                &no_hard_links,
+            )
+            .expect_err("failed sync must leave bounded tombstone");
+        let interrupted_tombstone = store.cleanup_retirement_tombstone_path(0);
+        let tombstone_bytes = fs::read(&interrupted_tombstone).expect("bounded tombstone");
+        assert_eq!(tombstone_bytes.len(), CLEANUP_MARKER_LEN);
+        assert_eq!(tombstone_bytes, MALFORMED_OVERSIZED_MARKER_PAYLOAD);
+        assert!(parse_cleanup_marker(&tombstone_bytes).is_none());
+        assert!(!marker.exists());
+        assert!(!store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile clears bounded malformed tombstone"));
+        assert!(!interrupted_tombstone.exists());
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+
+        // The random fallback path must apply the same bounded replacement
+        // when every fixed tombstone name is occupied.
+        write_restricted_fixture(&marker, &vec![0xAA; CLEANUP_MARKER_LEN + 4096]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("chmod marker");
+        }
+        let occupied: Vec<PathBuf> = (0..RETIREMENT_TOMBSTONE_ATTEMPTS)
+            .map(|attempt| {
+                let path = store.cleanup_retirement_tombstone_path_attempt(0, attempt);
+                fs::create_dir(&path).expect("occupy tombstone name");
+                path
+            })
+            .collect();
+        let pending = retirement_pending_record_path_for_marker(&marker);
+        store
+            .retire_cleanup_marker_with_link(
+                0,
+                &marker,
+                &|_| Err(io::Error::other("sync fail after random copy")),
+                &no_hard_links,
+            )
+            .expect_err("failed sync must leave random pending retirement");
+        assert!(!marker.exists());
+        assert!(pending.exists());
+        let pending_bytes = fs::read(&pending).expect("bounded pending record");
+        assert!(pending_bytes.len() <= RETIREMENT_PENDING_RECORD_MAX_LEN);
+        assert_eq!(
+            &pending_bytes[..CLEANUP_MARKER_LEN],
+            &MALFORMED_OVERSIZED_MARKER_PAYLOAD[..]
+        );
+        assert!(parse_retirement_pending_record(&pending, &pending_bytes).is_none());
+        let fallback_tombstone = parse_retirement_pending_record_target(&pending, &pending_bytes)
+            .expect("malformed pending record must still name its bounded tombstone");
+        assert_eq!(
+            fs::read(&fallback_tombstone).expect("bounded fallback tombstone"),
+            MALFORMED_OVERSIZED_MARKER_PAYLOAD
+        );
+        assert!(!store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile clears malformed random pending retirement"));
+        assert!(!pending.exists());
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(!store.has_pending_cleanup_work(0));
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+
+        write_restricted_fixture(&marker, &vec![0xAA; CLEANUP_MARKER_LEN + 4096]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("chmod marker");
+        }
+        store
+            .retire_cleanup_marker_with_link(0, &marker, &|_| Ok(()), &no_hard_links)
+            .expect("copy-fallback random retirement of oversized marker");
+        assert!(
+            !marker.exists(),
+            "oversized marker must retire through random fallback"
+        );
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(!store.has_pending_cleanup_work(0));
+        for path in &occupied {
+            assert!(path.is_dir(), "occupied tombstone name must stay untouched");
+        }
         assert_eq!(
             fs::read(store.thumb_path(0)).expect("thumb"),
             b"legacy thumb"
@@ -6110,6 +6458,103 @@ mod tests {
         assert!(!store.has_pending_cleanup_work(0));
 
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_pending_retirement_defers_and_retains_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("marker-unreadable-pending-defer");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"fresh thumb").expect("thumb");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
+            let path = store.cleanup_retirement_tombstone_path_attempt(0, attempt);
+            fs::write(&path, format!("foreign-{attempt}")).expect("tombstone");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        }
+        store
+            .retire_cleanup_marker_with_link(
+                0,
+                &marker,
+                &|_| Err(io::Error::other("retirement directory sync failed")),
+                &|from, to| fs::hard_link(from, to),
+            )
+            .expect_err("failing retirement sync must be reported");
+        assert!(store.has_retirement_tombstone(0));
+        assert!(store.has_pending_cleanup_work(0));
+
+        let original_mode = fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).expect("chmod dir");
+        if fs::read_dir(&dir).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still list the directory.
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+
+        // The parent directory cannot be opened for syncing, so reconciliation
+        // must defer like an unsupported directory sync rather than block
+        // saves/renames, retaining the pending retirement record and tombstone.
+        assert!(!store
+            .reconcile_cleanup_marker(0)
+            .expect("permission-limited directory sync must defer"));
+        assert!(store.has_retirement_tombstone(0));
+        assert!(store.has_pending_cleanup_work(0));
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST25 checkpoint"
+        );
+
+        // Known-path writes still work while the record is retained.
+        fs::write(store.state_path(0), b"UNKOST25 successor").expect("successor state");
+        fs::write(store.thumb_path(0), b"successor thumb").expect("successor thumb");
+        let diagnostic = store
+            .delete_with_diagnostic(0)
+            .expect("cleanup deletion must proceed with a pending diagnostic")
+            .expect("pending cleanup diagnostic");
+        assert!(
+            diagnostic.contains("cleanup record retirement pending")
+                || diagnostic.contains("pending cleanup retirement"),
+            "diagnostic: {diagnostic}"
+        );
+        assert!(!store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        let pending = retirement_pending_record_path_for_marker(&marker);
+        assert!(pending.exists(), "pending retirement record must remain");
+        assert!(
+            retirement_tombstone_candidates_for_marker(&marker)
+                .into_iter()
+                .any(|tombstone| marker_entry_trusted(&tombstone).unwrap_or(false)),
+            "random fallback tombstone must remain"
+        );
+        assert!(store.has_pending_cleanup_work(0));
+
+        // Once directory reads are restored, reconciliation clears the held
+        // retirement record and tombstone.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode))
+            .expect("restore chmod");
+        assert!(!store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile clears retained tombstone"));
+        assert!(!pending.exists());
+        assert!(
+            !retirement_tombstone_candidates_for_marker(&marker)
+                .into_iter()
+                .any(|tombstone| marker_entry_trusted(&tombstone).unwrap_or(false)),
+            "retained tombstone must be cleared after restore"
+        );
+        assert!(!store.has_pending_cleanup_work(0));
+
         let _ = fs::remove_dir_all(dir);
     }
 

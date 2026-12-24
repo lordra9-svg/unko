@@ -5297,6 +5297,69 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_and_rename_work_in_write_execute_only_dir_with_pending_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("pending-marker-no-dir-read");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &state)
+            .expect("pending cleanup marker");
+        let marker = store.cleanup_marker_path(0);
+        assert!(store.pending_cleanup_hides_sidecars(0));
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o300))
+            .expect("chmod save dir");
+        if fs::File::open(&player.save_dir).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still open the directory.
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let save_ok = player.save_state(0);
+        let save_message = player.message.clone();
+        player.rename_slot(0, "Fresh");
+        let rename_message = player.message.clone();
+        let meta_text = fs::read_to_string(store.meta_path(0)).unwrap_or_default();
+        let marker_still_exists = marker.exists();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            save_ok,
+            "save through a pending marker must succeed without parent dir read: {save_message}"
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        assert!(
+            rename_message.contains("Renamed slot 0 to Fresh"),
+            "rename message: {rename_message}"
+        );
+        assert!(meta_text.contains("name=Fresh"), "meta: {meta_text}");
+        assert!(
+            marker_still_exists,
+            "deferred reconciliation must retain the pending marker"
+        );
+
+        // Once directory reads are restored, reconciliation retires the marker.
+        assert!(store
+            .reconcile_cleanup_marker(0)
+            .expect("deferred marker reconciles after restore"));
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn exit_checkpoint_fds_refuses_legacy_eviction_keeping_legacy_state() {
         let (dir, mut player) = fds_debug_player("exit-evict-fds-refused");
@@ -7021,13 +7084,28 @@ mod tests {
             "message: {}",
             player.message
         );
-        assert!(
-            !player.message.contains("cleanup marker retirement pending"),
-            "reserved untrusted tombstone names must not block retirement: {}",
-            player.message
-        );
         assert!(!store.state_path(0).exists());
-        assert!(!marker.exists(), "marker must retire through fallback name");
+        match crate::slots::directory_sync_supported_for_test() {
+            true => {
+                assert!(
+                    !player.message.contains("cleanup record retirement pending"),
+                    "reserved untrusted tombstone names must not block retirement: {}",
+                    player.message
+                );
+                assert!(!marker.exists(), "marker must retire through fallback name");
+            }
+            false => {
+                assert!(
+                    player.message.contains("cleanup record retirement pending"),
+                    "message: {}",
+                    player.message
+                );
+                assert!(
+                    marker.exists(),
+                    "marker must remain pending without directory sync"
+                );
+            }
+        }
         for path in &occupied {
             assert!(
                 path.is_dir(),
