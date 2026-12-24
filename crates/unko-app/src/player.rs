@@ -6974,8 +6974,8 @@ mod tests {
     }
 
     #[test]
-    fn clear_slots_reports_pending_cleanup_when_marker_retirement_fails() {
-        let (dir, mut player) = debug_player("clear-slots-pending-cleanup");
+    fn clear_slots_retires_marker_past_full_fixed_tombstone_namespace() {
+        let (dir, mut player) = debug_player("clear-slots-full-tombstones");
         let store = player.slots();
         assert!(player.save_state(0), "initial save");
         let state = fs::read(store.state_path(0)).expect("state");
@@ -6984,6 +6984,7 @@ mod tests {
             .expect("marker");
         let marker = store.cleanup_marker_path(0);
         let base_name = marker.file_name().expect("marker file name");
+        let mut occupied = Vec::new();
         for attempt in 0..64u32 {
             let mut name = base_name.to_os_string();
             if attempt == 0 {
@@ -6991,7 +6992,9 @@ mod tests {
             } else {
                 name.push(format!(".retiring.{attempt}"));
             }
-            fs::create_dir(marker.with_file_name(name)).expect("occupy tombstone name");
+            let path = marker.with_file_name(name);
+            fs::create_dir(&path).expect("occupy tombstone name");
+            occupied.push(path);
         }
 
         player.clear_slots();
@@ -7001,12 +7004,18 @@ mod tests {
             player.message
         );
         assert!(
-            player.message.contains("cleanup marker retirement pending"),
-            "message must report pending cleanup: {}",
+            !player.message.contains("cleanup marker retirement pending"),
+            "reserved untrusted tombstone names must not block retirement: {}",
             player.message
         );
         assert!(!store.state_path(0).exists());
-        assert!(marker.exists(), "unretired marker stays for reconciliation");
+        assert!(!marker.exists(), "marker must retire through fallback name");
+        for path in &occupied {
+            assert!(
+                path.is_dir(),
+                "pre-existing untrusted tombstone entries stay untouched"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

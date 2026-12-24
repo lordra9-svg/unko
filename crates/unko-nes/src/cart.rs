@@ -27624,17 +27624,25 @@ struct Sunsoft5b {
 }
 
 impl Sunsoft5b {
+    fn select_accepted(value: u8) -> bool {
+        value & 0xF0 == 0
+    }
+
+    fn write_accepted(&self) -> bool {
+        usize::from(self.selected) < 0x0E
+    }
+
     fn select(&mut self, value: u8) {
-        if value & 0xF0 == 0 {
+        if Self::select_accepted(value) {
             self.selected = value & 0x0F;
         }
     }
 
     fn write(&mut self, value: u8) {
-        let register = usize::from(self.selected);
-        if register >= 0x0E {
+        if !self.write_accepted() {
             return;
         }
+        let register = usize::from(self.selected);
         self.registers[register] = value;
         match register {
             0x0D => self.envelope.reset(value),
@@ -27891,7 +27899,21 @@ impl Mapper for Fme7 {
             self.prg_write(address, value);
             return true;
         }
-        if (0x8000..=0xFFFF).contains(&address) {
+        if (0x8000..=0x9FFF).contains(&address) || (0xA000..=0xBFFF).contains(&address) {
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0xC000..=0xDFFF).contains(&address) {
+            if !Sunsoft5b::select_accepted(value) {
+                return false;
+            }
+            self.prg_write(address, value);
+            return true;
+        }
+        if (0xE000..=0xFFFF).contains(&address) {
+            if !self.audio.write_accepted() {
+                return false;
+            }
             self.prg_write(address, value);
             return true;
         }
@@ -50375,6 +50397,32 @@ pub(crate) mod tests {
         assert!(cart.cpu_write_accepted(0x6000, 0x5A));
         assert_eq!(cart.cpu_read(0x6000), 0x5A);
         assert!(!cart.cpu_write_accepted(0x5000, 0x5A));
+    }
+
+    #[test]
+    fn fme7_audio_write_acceptance_matches_implemented_registers() {
+        let rom = synth_banked(69, 128, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        // High-bit selector values are ignored and must not report accepted.
+        assert!(!cart.cpu_write_accepted(0xC000, 0xFF));
+        assert!(!cart.cpu_write_accepted(0xC000, 0x10));
+        // Implemented selectors and data registers $00-$0D are accepted.
+        assert!(cart.cpu_write_accepted(0xC000, 0x00));
+        assert!(cart.cpu_write_accepted(0xE000, 0x5A));
+        assert!(cart.cpu_write_accepted(0xC000, 0x0D));
+        assert!(cart.cpu_write_accepted(0xE000, 0x5A));
+        // $0E and $0F are unimplemented data registers and discard writes.
+        assert!(cart.cpu_write_accepted(0xC000, 0x0E));
+        assert!(!cart.cpu_write_accepted(0xE000, 0x5A));
+        assert!(cart.cpu_write_accepted(0xC000, 0x0F));
+        assert!(!cart.cpu_write_accepted(0xE000, 0x5A));
+        // Rejected selector writes leave the previous selection in place.
+        assert!(cart.cpu_write_accepted(0xC000, 0x01));
+        assert!(!cart.cpu_write_accepted(0xC000, 0xFF));
+        assert!(cart.cpu_write_accepted(0xE000, 0x5A));
+        // The plain CPU write path still accepts and applies the same writes.
+        cart.cpu_write(0xC000, 0x0E);
+        cart.cpu_write(0xE000, 0x5A);
     }
 
     #[test]

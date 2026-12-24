@@ -622,8 +622,14 @@ path, so derive the sidecar backups this way.
 Rolling back to a copied legacy slot
 otherwise requires moving the current `UNKOST25` slot file aside (preserve
 it) before placing that legacy slot back at the live
-`<rom>.<core>.slotN.state` path; there is no automatic backup outside the
-exit fallback. When hard links are unavailable and a fallback backup was made
+`<rom>.<core>.slotN.state` path, and doing the same for any current
+`.thumb` or `.meta` sidecar that has no matching legacy copy (for example
+one written by a later save) so stale sidecars are not mixed with the restored
+state. Before opening the game with a copied legacy slot, also copy its legacy
+`.thumb` and `.meta` sidecars (or identify their matching legacy backups)
+alongside the legacy state, and restore those legacy sidecars with the legacy
+state during rollback; there is no automatic backup outside the exit fallback
+and the takeover only removes sidecars it took over with a live legacy state. When hard links are unavailable and a fallback backup was made
 as an owner-only copy, moving that backup back to the live name does not restore
 collaborator group or other access; the backup owner (or another authorized
 operator) must restore the effective group/mode/ACL permissions and verify a

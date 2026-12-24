@@ -147,6 +147,79 @@ fn marker_state_identity_hash(state_path: &Path) -> u64 {
     canonical_state_identity_hash(state_path).unwrap_or_else(|| raw_basename_hash(state_path))
 }
 
+/// Whether a marker's recorded state identity names the live state, given
+/// whether the caller's state path is a regular file and whether the
+/// filesystem treats the current basename and its toggled ASCII case as the
+/// same file.
+fn marker_state_identity_matches(
+    state_path: &Path,
+    state_regular: bool,
+    parsed_identity: u64,
+    case_insensitive_alias: bool,
+) -> bool {
+    if state_regular {
+        canonical_state_identity_hash(state_path) == Some(parsed_identity)
+            || (path_name_hash(state_path) == parsed_identity && case_insensitive_alias)
+    } else {
+        raw_basename_hash(state_path) == parsed_identity
+    }
+}
+
+/// Toggles the first ASCII alphabetic byte/character of a basename, or returns
+/// \`None\` when it has none.
+fn toggled_ascii_case_basename(name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut bytes = name.as_bytes().to_vec();
+        let byte = bytes.iter_mut().find(|byte| byte.is_ascii_alphabetic())?;
+        *byte = if byte.is_ascii_lowercase() {
+            byte.to_ascii_uppercase()
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        Some(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = name.to_str()?;
+        let mut toggled = String::with_capacity(text.len());
+        let mut changed = false;
+        for ch in text.chars() {
+            if !changed && ch.is_ascii_alphabetic() {
+                toggled.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+                changed = true;
+            } else {
+                toggled.push(ch);
+            }
+        }
+        changed.then(|| toggled.into())
+    }
+}
+
+/// Whether the filesystem resolves a toggled ASCII-case spelling of the state
+/// basename to the same existing file. Used only to match a cleanup marker
+/// created under the pre-publication stored casing after a case-changing
+/// publish rename was interrupted before marker retargeting; on a
+/// case-sensitive filesystem this is false so case-distinct slots stay apart.
+fn state_basename_case_insensitive(state_path: &Path) -> bool {
+    let Some(toggled) = state_path.file_name().and_then(toggled_ascii_case_basename) else {
+        return false;
+    };
+    let toggled_path = state_path.with_file_name(toggled);
+    matches!(
+        (
+            fs::canonicalize(state_path),
+            fs::canonicalize(&toggled_path),
+        ),
+        (Ok(current), Ok(alias)) if current == alias
+    )
+}
+
 /// Magic prefix of the current-format Unko save state.
 const CURRENT_STATE_MAGIC: &[u8; 8] = b"UNKOST25";
 
@@ -216,17 +289,42 @@ struct SecurityDescriptor {
     dacl: *mut std::ffi::c_void,
 }
 
+/// Resolves `.` and `..` segments in an already-split Windows absolute path
+/// tail while keeping the first `base_len` root segments immutable.
+#[cfg(any(windows, test))]
+fn resolve_windows_path_segments(raw: &[Vec<u16>], base_len: usize) -> Vec<Vec<u16>> {
+    const DOT: u16 = b'.' as u16;
+
+    let mut segments: Vec<Vec<u16>> = raw[..base_len].to_vec();
+    for segment in &raw[base_len..] {
+        if segment.as_slice() == [DOT] {
+            continue;
+        }
+        if segment.as_slice() == [DOT, DOT] {
+            if segments.len() > base_len {
+                segments.pop();
+            }
+            continue;
+        }
+        segments.push(segment.clone());
+    }
+    segments
+}
+
 /// Normalizes an absolute Windows path to its extended-length form for
 /// direct Win32 path APIs, which otherwise reject paths longer than
 /// `MAX_PATH` when called without the `\\?\` prefix.
 ///
+/// - `.` and `..` segments in absolute drive and UNC paths are resolved before
+///   prefixing, because Win32 does not normalize extended-length paths (for
+///   example `C:\saves\..\actual` becomes `\\?\C:\actual`).
 /// - `C:\...` and `C:/...` become `\\?\C:\...`.
 /// - `\\server\share\...` and `//server/share/...` become
 ///   `\\?\UNC\server\share\...`.
-/// - Paths already in the `\\?\` or `\\.\` namespaces are left
-///   untouched.
+/// - Paths already in the `\\?\` or `\\.\` namespaces are left untouched.
 /// - Relative, drive-relative and rooted-but-not-qualified paths are left
-///   untouched because prefixing them would produce an invalid extended path.
+///   untouched because prefixing them would produce an invalid extended path
+///   and they may depend on the process current directory.
 ///
 /// Operates on UTF-16 code units so it preserves any Windows path, including
 /// unpaired surrogates in non-Unicode file names.
@@ -250,15 +348,44 @@ fn normalize_windows_extended_wide(path: &[u16]) -> Vec<u16> {
         return path.to_vec();
     }
 
+    let had_trailing_sep = path.last().is_some_and(|&unit| is_sep(unit));
+    let split_segments = |slice: &[u16]| -> Vec<Vec<u16>> {
+        slice
+            .split(|&unit| is_sep(unit))
+            .filter(|segment| !segment.is_empty())
+            .map(|segment| {
+                segment
+                    .iter()
+                    .map(|&unit| if unit == FWD { SEP } else { unit })
+                    .collect()
+            })
+            .collect()
+    };
+    let finish = |prefix: &str, segments: &[Vec<u16>], leading_drive: Option<u16>| {
+        let mut out: Vec<u16> = prefix.encode_utf16().collect();
+        if let Some(drive) = leading_drive {
+            out.push(drive);
+            out.push(COLON);
+            out.push(SEP);
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            if index > 0 {
+                out.push(SEP);
+            }
+            out.extend_from_slice(segment);
+        }
+        if had_trailing_sep && out.last() != Some(&SEP) {
+            out.push(SEP);
+        }
+        out
+    };
+
     // UNC path: two leading separators followed by server/share.
     if path.len() > 2 && is_sep(path[0]) && is_sep(path[1]) {
-        let mut out: Vec<u16> = "\\\\?\\UNC\\".encode_utf16().collect();
-        out.extend(
-            path[2..]
-                .iter()
-                .map(|&unit| if unit == FWD { SEP } else { unit }),
-        );
-        return out;
+        let raw = split_segments(&path[2..]);
+        let base_len = raw.len().min(2);
+        let segments = resolve_windows_path_segments(&raw, base_len);
+        return finish("\\\\?\\UNC\\", &segments, None);
     }
 
     // Drive-absolute path: single ASCII letter, ':', then a separator.
@@ -268,12 +395,9 @@ fn normalize_windows_extended_wide(path: &[u16]) -> Vec<u16> {
         && path[1] == COLON
         && is_sep(path[2])
     {
-        let mut out: Vec<u16> = "\\\\?\\".encode_utf16().collect();
-        out.extend(
-            path.iter()
-                .map(|&unit| if unit == FWD { SEP } else { unit }),
-        );
-        return out;
+        let raw = split_segments(&path[3..]);
+        let segments = resolve_windows_path_segments(&raw, 0);
+        return finish("\\\\?\\", &segments, Some(path[0]));
     }
 
     // Relative, drive-relative, empty or single-rooted paths are not
@@ -756,11 +880,21 @@ const CLEANUP_MARKER_META_LEN: usize = 1 + 7 * 8;
 /// Total length of a complete cleanup marker.
 const CLEANUP_MARKER_LEN: usize = CLEANUP_MARKER_MAGIC_LEN + CLEANUP_MARKER_META_LEN;
 
-/// Bounded number of retirement tombstone names tried beside a cleanup marker.
+/// Bounded number of fixed retirement tombstone names tried beside a cleanup
+/// marker.
 ///
 /// An untrusted entry at the primary `.retiring` name is left untouched and
 /// retirement moves on to `.retiring.1` through `.retiring.63`.
 const RETIREMENT_TOMBSTONE_ATTEMPTS: u32 = 64;
+
+/// Number of unpredictable random-suffix retirement tombstone names tried
+/// when every fixed name is occupied by an untrusted entry.
+///
+/// A shared-directory participant can pre-fill the finite fixed namespace;
+/// random 64-bit suffixes keep retirement sourceable without weakening the
+/// no-overwrite rule. Tombstones with these names are rediscovered by listing
+/// the marker's directory during reconciliation and deletion.
+const RETIREMENT_TOMBSTONE_FALLBACK_ATTEMPTS: u32 = 64;
 
 /// Content identity recorded for one legacy sidecar at marker creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1112,6 +1246,81 @@ fn retirement_tombstone_path_for_marker(marker: &Path, attempt: u32) -> PathBuf 
     marker.with_file_name(tombstone)
 }
 
+/// Unpredictable fallback retirement tombstone path beside a cleanup marker.
+///
+/// Used only after all fixed candidate names are occupied by untrusted
+/// entries, so a participant cannot reserve a finite namespace and prevent a
+/// trusted marker from retiring.
+fn retirement_tombstone_fallback_path_for_marker(marker: &Path, attempt: u32) -> PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(attempt);
+    hasher.write_u32(std::process::id());
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(elapsed.as_nanos());
+    }
+    let nonce = hasher.finish();
+    let name = marker
+        .file_name()
+        .unwrap_or(marker.as_os_str())
+        .to_os_string();
+    let mut tombstone = name;
+    tombstone.push(format!(".retiring.r{nonce:016x}"));
+    marker.with_file_name(tombstone)
+}
+
+/// Fixed and discovered random-suffix retirement tombstone paths beside
+/// `marker`.
+///
+/// Fixed names are enumerated for compatibility. Fallback names are not
+/// derivable, so reconciliation and deletion list the parent directory for
+/// entries matching the marker's retirement prefix with a fixed or random
+/// suffix. Trust and ownership checks still decide whether an entry is
+/// retired; untrusted entries are left untouched.
+fn retirement_tombstone_candidates_for_marker(marker: &Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = (0..RETIREMENT_TOMBSTONE_ATTEMPTS)
+        .map(|attempt| retirement_tombstone_path_for_marker(marker, attempt))
+        .collect();
+    let Some(name) = marker.file_name().and_then(|name| name.to_str()) else {
+        return candidates;
+    };
+    let parent = marker
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = fs::read_dir(parent) else {
+        return candidates;
+    };
+    let prefix = format!("{name}.retiring");
+    for entry in entries.flatten() {
+        let Ok(entry_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(suffix) = entry_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let is_candidate = if suffix.is_empty() {
+            true
+        } else if let Some(rest) = suffix.strip_prefix('.') {
+            (!rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+                || (rest.len() == 17
+                    && rest.starts_with('r')
+                    && rest[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+        } else {
+            false
+        };
+        if !is_candidate {
+            continue;
+        }
+        let path = parent.join(entry_name);
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    candidates
+}
+
 /// Whether the current sidecar is still the legacy sidecar a marker recorded
 /// as authorized for removal. A changed or absent file returns false, and so
 /// does a sidecar modified after the marker was created: a later ordinary save
@@ -1288,6 +1497,7 @@ impl SlotStore {
     /// interrupted retirement leaves durable state across a restart. When the
     /// primary name is occupied by an untrusted entry, retirement uses the
     /// next bounded alternate name instead of touching that entry.
+    #[cfg(test)]
     fn cleanup_retirement_tombstone_path_attempt(&self, slot: u8, attempt: u32) -> PathBuf {
         retirement_tombstone_path_for_marker(&self.cleanup_marker_path(slot), attempt)
     }
@@ -1301,10 +1511,9 @@ impl SlotStore {
     /// Whether a trusted retirement tombstone exists for `slot`.
     #[must_use]
     pub fn has_retirement_tombstone(&self, slot: u8) -> bool {
-        (0..RETIREMENT_TOMBSTONE_ATTEMPTS).any(|attempt| {
-            marker_entry_trusted(&self.cleanup_retirement_tombstone_path_attempt(slot, attempt))
-                .unwrap_or(false)
-        })
+        retirement_tombstone_candidates_for_marker(&self.cleanup_marker_path(slot))
+            .into_iter()
+            .any(|tombstone| marker_entry_trusted(&tombstone).unwrap_or(false))
     }
 
     /// Whether a trusted pending-sidecar-cleanup marker exists for `slot`.
@@ -1344,8 +1553,7 @@ impl SlotStore {
             {
                 return true;
             }
-            for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
-                let tombstone = retirement_tombstone_path_for_marker(&candidate, attempt);
+            for tombstone in retirement_tombstone_candidates_for_marker(&candidate) {
                 if !marker_entry_trusted(&tombstone).unwrap_or(false) {
                     continue;
                 }
@@ -1576,13 +1784,25 @@ impl SlotStore {
     /// metadata check appear trusted or surface a read error. Untrusted
     /// entries and malformed/short markers return `None`.
     fn trusted_cleanup_marker(&self, slot: u8) -> Option<TrustedCleanupMarker> {
-        let path = self.cleanup_marker_path(slot);
-        if !marker_entry_trusted(&path).ok()? {
+        for path in self.cleanup_marker_candidates(slot) {
+            let Some(trusted) = self.trusted_cleanup_marker_at(&path) else {
+                continue;
+            };
+            if self.cleanup_marker_owned_by_slot(slot, &trusted.marker) {
+                return Some(trusted);
+            }
+        }
+        None
+    }
+
+    /// Reads a trusted, well-formed cleanup marker from one explicit path.
+    fn trusted_cleanup_marker_at(&self, path: &Path) -> Option<TrustedCleanupMarker> {
+        if !marker_entry_trusted(path).ok()? {
             return None;
         }
-        let file = open_regular_file(&path).ok().flatten()?;
+        let file = open_regular_file(path).ok().flatten()?;
         let metadata = file.metadata().ok()?;
-        if !marker_metadata_trusted(&path, &metadata) {
+        if !marker_metadata_trusted(path, &metadata) {
             return None;
         }
         let modified = metadata.modified().ok();
@@ -1611,10 +1831,10 @@ impl SlotStore {
         };
         let marker = trusted.marker;
         let state_path = self.state_path(slot);
-        if let Some(identity) = canonical_state_identity_hash(&state_path) {
-            if identity != marker.state_identity {
-                return false;
-            }
+        if canonical_state_identity_hash(&state_path).is_some()
+            && !self.marker_matches_state_identity(&state_path, true, marker.state_identity)
+        {
+            return false;
         }
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
         match open_state_regular_file(&state_path) {
@@ -1827,8 +2047,7 @@ impl SlotStore {
         // but unparseable tombstone at the slot's primary marker path keeps
         // the legacy clearing behavior.
         for candidate in &candidates {
-            for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
-                let tombstone = retirement_tombstone_path_for_marker(candidate, attempt);
+            for tombstone in retirement_tombstone_candidates_for_marker(candidate) {
                 if !marker_entry_trusted_for_reconcile_platform(&tombstone, ownership_verifiable)? {
                     continue;
                 }
@@ -1966,11 +2185,10 @@ impl SlotStore {
                 // A marker is only obeyed for the state identity it recorded.
                 // On a case-sensitive filesystem the canonical basename must
                 // match before sidecars are removed or the marker retired; a
-                // mismatch leaves the marker and sidecars untouched.
-                let Some(identity) = canonical_state_identity_hash(&state_path) else {
-                    return Ok(false);
-                };
-                if identity != parsed.state_identity {
+                // mismatch leaves the marker and sidecars untouched, except a
+                // pre-publication casing marker on a case-insensitive
+                // filesystem whose alias resolves to the same state file.
+                if !self.marker_matches_state_identity(&state_path, true, parsed.state_identity) {
                     return Ok(false);
                 }
                 file.read_exact(&mut live).map_err(|err| {
@@ -2002,7 +2220,7 @@ impl SlotStore {
                 // raw spelling matches the identity recorded at creation, so
                 // a differently-cased missing alias sharing the folded marker
                 // path cannot consume another slot's marker.
-                if raw_basename_hash(&state_path) != parsed.state_identity {
+                if !self.marker_matches_state_identity(&state_path, false, parsed.state_identity) {
                     return Ok(false);
                 }
                 Publication::PrePublish
@@ -2173,10 +2391,8 @@ impl SlotStore {
             }
             let prepublication = match open_state_regular_file(&state_path)? {
                 Some(mut state) => {
-                    let Some(identity) = canonical_state_identity_hash(&state_path) else {
-                        continue;
-                    };
-                    if identity != parsed.state_identity {
+                    if !self.marker_matches_state_identity(&state_path, true, parsed.state_identity)
+                    {
                         continue;
                     }
                     let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
@@ -2196,7 +2412,11 @@ impl SlotStore {
                     live[..] != parsed.magic[..]
                 }
                 None => {
-                    if raw_basename_hash(&state_path) != parsed.state_identity {
+                    if !self.marker_matches_state_identity(
+                        &state_path,
+                        false,
+                        parsed.state_identity,
+                    ) {
                         continue;
                     }
                     true
@@ -2337,16 +2557,18 @@ impl SlotStore {
     /// Retires a trusted cleanup marker durably through a sibling tombstone.
     ///
     /// Installs the tombstone at the primary `.retiring` name, or the next
-    /// bounded alternate name when an entry already occupies it without
-    /// removing that entry. The tombstone is installed without overwriting an
-    /// existing entry: by hard link where supported, otherwise by copying the
-    /// complete marker into a new `create_new` tombstone file and syncing it
-    /// before unlinking the marker (an `AlreadyExists` race retries the next
-    /// bounded name and write/sync failure removes the new tombstone). Then
-    /// the marker is unlinked, the parent directory is synced, the tombstone
-    /// is removed and synced again. A failure after the tombstone exists
-    /// leaves it in place and returns an error so the next reconciliation
-    /// clears it before a save.
+    /// fixed alternate name when an entry already occupies it without
+    /// removing that entry; after all fixed names are occupied it uses an
+    /// unpredictable random suffix so a shared-directory participant cannot
+    /// reserve the finite namespace and block retirement. The tombstone is
+    /// installed without overwriting an existing entry: by hard link where
+    /// supported, otherwise by copying the complete marker into a new
+    /// `create_new` tombstone file and syncing it before unlinking the marker
+    /// (an `AlreadyExists` race retries the next name and write/sync failure
+    /// removes the new tombstone). Then the marker is unlinked, the parent
+    /// directory is synced, the tombstone is removed and synced again. A
+    /// failure after the tombstone exists leaves it in place and returns an
+    /// error so the next reconciliation clears it before a save.
     fn retire_cleanup_marker<F>(&self, slot: u8, marker: &Path, sync: &F) -> io::Result<()>
     where
         F: Fn(&Path) -> io::Result<()>,
@@ -2386,71 +2608,15 @@ impl SlotStore {
         }
         for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
             let tombstone = retirement_tombstone_path_for_marker(marker, attempt);
-            // An entry already at this name belongs to another principal or
-            // is an interrupted retirement. Never remove or overwrite it;
-            // try the next bounded alternate name instead.
-            if fs::symlink_metadata(&tombstone).is_ok() {
-                continue;
+            if self.install_retirement_tombstone(slot, marker, &tombstone, sync, hard_link)? {
+                return Ok(());
             }
-            // A hard link atomically refuses an existing target and does not
-            // follow a final symlink, giving a no-overwrite rename when links
-            // are available. On filesystems without links, copy the complete
-            // marker into a new tombstone created exclusively at the candidate
-            // name, then unlink the marker; never rename over an existing
-            // entry.
-            match hard_link(marker, &tombstone) {
-                Ok(()) => match fs::remove_file(marker) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        let _ = fs::remove_file(&tombstone);
-                        return Err(err);
-                    }
-                },
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => {
-                    let Some(bytes) = read_regular_file(marker)? else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("cleanup marker disappeared: {}", marker.display()),
-                        ));
-                    };
-                    let mut file = match Self::create_marker_file_new(&tombstone) {
-                        Ok(file) => file,
-                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                        Err(err) => return Err(err),
-                    };
-                    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                        drop(file);
-                        let _ = fs::remove_file(&tombstone);
-                        return Err(err);
-                    }
-                    drop(file);
-                    if let Err(err) = fs::remove_file(marker) {
-                        if err.kind() != io::ErrorKind::NotFound {
-                            let _ = fs::remove_file(&tombstone);
-                            return Err(err);
-                        }
-                    }
-                }
+        }
+        for attempt in 0..RETIREMENT_TOMBSTONE_FALLBACK_ATTEMPTS {
+            let tombstone = retirement_tombstone_fallback_path_for_marker(marker, attempt);
+            if self.install_retirement_tombstone(slot, marker, &tombstone, sync, hard_link)? {
+                return Ok(());
             }
-            sync(marker)?;
-            let bytes = read_regular_file(&tombstone)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let removed = match fs::remove_file(&tombstone) {
-                Ok(()) => true,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                Err(err) => return Err(err),
-            };
-            if let Err(err) = sync(&tombstone) {
-                if removed {
-                    return Err(self.restore_failed_tombstone_sync(slot, &tombstone, &bytes, err));
-                }
-                return Err(err);
-            }
-            return Ok(());
         }
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -2461,6 +2627,85 @@ impl SlotStore {
         ))
     }
 
+    /// Installs the marker at one no-overwrite tombstone candidate and
+    /// completes the durable retirement sequence, returning `false` when the
+    /// candidate is occupied so the caller can try the next name.
+    fn install_retirement_tombstone<F, H>(
+        &self,
+        slot: u8,
+        marker: &Path,
+        tombstone: &Path,
+        sync: &F,
+        hard_link: &H,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+        H: Fn(&Path, &Path) -> io::Result<()>,
+    {
+        // An entry already at this name belongs to another principal or is an
+        // interrupted retirement. Never remove or overwrite it.
+        if fs::symlink_metadata(tombstone).is_ok() {
+            return Ok(false);
+        }
+        // A hard link atomically refuses an existing target and does not
+        // follow a final symlink, giving a no-overwrite rename when links are
+        // available. On filesystems without links, copy the complete marker
+        // into a new tombstone created exclusively at the candidate name,
+        // then unlink the marker; never rename over an existing entry.
+        match hard_link(marker, tombstone) {
+            Ok(()) => match fs::remove_file(marker) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    let _ = fs::remove_file(tombstone);
+                    return Err(err);
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(_) => {
+                let Some(bytes) = read_regular_file(marker)? else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("cleanup marker disappeared: {}", marker.display()),
+                    ));
+                };
+                let mut file = match Self::create_marker_file_new(tombstone) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                    Err(err) => return Err(err),
+                };
+                if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(tombstone);
+                    return Err(err);
+                }
+                drop(file);
+                if let Err(err) = fs::remove_file(marker) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        let _ = fs::remove_file(tombstone);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        sync(marker)?;
+        let bytes = read_regular_file(tombstone)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let removed = match fs::remove_file(tombstone) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = sync(tombstone) {
+            if removed {
+                return Err(self.restore_failed_tombstone_sync(slot, tombstone, &bytes, err));
+            }
+            return Err(err);
+        }
+        Ok(true)
+    }
     /// Retires a trusted cleanup marker durably through its tombstone
     /// protocol using the platform directory sync.
     ///
@@ -2559,12 +2804,29 @@ impl SlotStore {
             fs::symlink_metadata(&state_path),
             Ok(metadata) if metadata.file_type().is_file()
         );
-        if state_regular {
-            canonical_state_identity_hash(&state_path)
-                .is_some_and(|identity| identity == parsed.state_identity)
-        } else {
-            raw_basename_hash(&state_path) == parsed.state_identity
-        }
+        self.marker_matches_state_identity(&state_path, state_regular, parsed.state_identity)
+    }
+
+    /// Whether a marker's recorded state identity names the slot's live state.
+    ///
+    /// Missing states compare only the caller's raw spelling so a
+    /// differently-cased alias cannot consume another slot's marker. Existing
+    /// states accept the canonical stored basename identity, plus the
+    /// pre-publication stored casing when a case-changing publish rename left
+    /// a marker keyed by the old spelling and the filesystem treats the case
+    /// aliases as the same file.
+    fn marker_matches_state_identity(
+        &self,
+        state_path: &Path,
+        state_regular: bool,
+        parsed_identity: u64,
+    ) -> bool {
+        marker_state_identity_matches(
+            state_path,
+            state_regular,
+            parsed_identity,
+            state_basename_case_insensitive(state_path),
+        )
     }
 
     fn cleanup_entry_owned_by_slot(&self, slot: u8, path: &Path) -> io::Result<bool> {
@@ -2786,8 +3048,7 @@ impl SlotStore {
             {
                 owned_markers.push(candidate.clone());
             }
-            for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
-                let tombstone = retirement_tombstone_path_for_marker(candidate, attempt);
+            for tombstone in retirement_tombstone_candidates_for_marker(candidate) {
                 if self.cleanup_entry_owned_by_slot_for_delete(slot, &tombstone, &mut open_entry)
                     && !owned_tombstones.contains(&tombstone)
                 {
@@ -3693,7 +3954,12 @@ mod tests {
         let err = store
             .reconcile_cleanup_marker_in_test(0)
             .expect_err("non-regular state must fail reconciliation");
+        #[cfg(unix)]
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        #[cfg(windows)]
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        #[cfg(not(any(unix, windows)))]
+        assert!(!matches!(err.kind(), io::ErrorKind::NotFound));
         assert!(
             store.has_cleanup_marker(0),
             "marker must be kept while the state is not a regular file"
@@ -4348,6 +4614,115 @@ mod tests {
     }
 
     #[test]
+    fn marker_state_identity_accepts_previous_spelling_only_for_case_alias() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-marker-prev-spelling-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let old_store = SlotStore::new(&dir, "game.nes", "core");
+        let new_store = SlotStore::new(&dir, "Game.nes", "Core");
+        let state_path = new_store.state_path(0);
+
+        fs::write(&state_path, b"UNKOST25 checkpoint").expect("new state");
+        let old_identity = raw_basename_hash(&old_store.state_path(0));
+        let current_identity = raw_basename_hash(&state_path);
+        assert_ne!(old_identity, current_identity);
+        // Without a case-insensitive alias the previous spelling is rejected.
+        assert!(!marker_state_identity_matches(
+            &state_path,
+            true,
+            old_identity,
+            false
+        ));
+        // The current canonical spelling still matches regardless.
+        assert!(marker_state_identity_matches(
+            &state_path,
+            true,
+            current_identity,
+            false
+        ));
+        // On a case-insensitive filesystem the folded previous spelling
+        // matches the current spelling's folded hash, but an unrelated
+        // identity is still rejected.
+        assert!(marker_state_identity_matches(
+            &state_path,
+            true,
+            old_identity,
+            true
+        ));
+        assert!(!marker_state_identity_matches(
+            &state_path,
+            true,
+            old_identity ^ 1,
+            true
+        ));
+        // A missing state only accepts the caller's raw spelling.
+        let missing = old_store.state_path(1);
+        let raw = raw_basename_hash(&missing);
+        assert!(marker_state_identity_matches(&missing, false, raw, true));
+        assert!(!marker_state_identity_matches(&missing, false, 0, true));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_follows_marker_across_case_changing_publication() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-marker-case-publish-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let old_store = SlotStore::new(&dir, "game.nes", "core");
+        let new_store = SlotStore::new(&dir, "Game.nes", "Core");
+        fs::write(old_store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(old_store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(old_store.meta_path(0), b"name=Legacy\n").expect("meta");
+        old_store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let old_marker = old_store.cleanup_marker_path(0);
+
+        let same_file = matches!(
+            (
+                fs::canonicalize(old_store.state_path(0)),
+                fs::canonicalize(new_store.state_path(0)),
+            ),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if same_file {
+            // Simulate an interrupted case-changing publication: the state is
+            // renamed to the new spelling and the process dies before the
+            // marker is retargeted.
+            fs::rename(old_store.state_path(0), new_store.state_path(0)).expect("case rename");
+            assert!(
+                old_marker.exists(),
+                "marker remains under the pre-publication spelling"
+            );
+            assert!(
+                new_store.has_pending_cleanup_work(0),
+                "startup prefilter must find the old-spelling marker"
+            );
+            assert!(new_store.pending_cleanup_hides_thumb(0));
+            assert!(new_store.pending_cleanup_hides_meta(0));
+            assert!(new_store
+                .reconcile_cleanup_marker_in_test(0)
+                .expect("reconcile finds old-spelling marker"));
+            assert!(!old_marker.exists());
+            assert!(!new_store.thumb_path(0).exists());
+            assert!(!new_store.meta_path(0).exists());
+        } else {
+            // On a case-sensitive filesystem the differently-cased store names
+            // a distinct state and must not consume the old marker.
+            assert!(
+                !new_store
+                    .reconcile_cleanup_marker_in_test(0)
+                    .expect("case-distinct reconcile"),
+                "a case-distinct slot must not adopt another slot's marker"
+            );
+            assert!(old_marker.exists());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn clear_does_not_delete_case_distinct_slot_marker_or_tombstone() {
         let dir =
             std::env::temp_dir().join(format!("unko-clear-case-marker-{}", std::process::id()));
@@ -4918,6 +5293,117 @@ mod tests {
         );
         assert_eq!(fs::read(&victim).expect("victim"), b"victim bytes");
         assert!(alt2.is_dir(), "untrusted directory tombstone remains");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_untrusted_fixed_tombstone_namespace_does_not_block_retirement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("marker-full-untrusted-tombstones");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        // A shared-directory participant can reserve every fixed candidate
+        // name with untrusted entries. None may be removed or overwritten, yet
+        // the trusted marker must still retire through the random fallback.
+        let mut untrusted = Vec::new();
+        for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
+            let path = store.cleanup_retirement_tombstone_path_attempt(0, attempt);
+            fs::write(&path, format!("foreign-{attempt}")).expect("untried tombstone");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            untrusted.push((path, format!("foreign-{attempt}")));
+        }
+        assert!(!store.has_retirement_tombstone(0));
+
+        assert!(
+            store
+                .reconcile_cleanup_marker_in_test(0)
+                .expect("reconcile must retire past the full fixed namespace"),
+            "trusted marker must retire despite reserved fixed names"
+        );
+        assert!(!marker.exists(), "marker must be retired");
+        assert!(!store.has_cleanup_marker(0));
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(!store.has_pending_cleanup_work(0));
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        for (path, expected) in &untrusted {
+            assert_eq!(
+                fs::read(path).expect("untrusted tombstone"),
+                expected.as_bytes(),
+                "untrusted entry must remain untouched"
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("dir")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".retiring.r"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "random fallback tombstone must be cleared"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn random_fallback_tombstone_is_discovered_and_cleared() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("marker-random-tombstone");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let mut untrusted = Vec::new();
+        for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
+            let path = store.cleanup_retirement_tombstone_path_attempt(0, attempt);
+            fs::write(&path, format!("foreign-{attempt}")).expect("tombstone");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            untrusted.push(path);
+        }
+
+        let err = store
+            .retire_cleanup_marker_with_link(
+                0,
+                &marker,
+                &|_| Err(io::Error::other("retirement directory sync failed")),
+                &|from, to| fs::hard_link(from, to),
+            )
+            .expect_err("failing retirement sync must be reported");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(!marker.exists(), "marker moved to the random tombstone");
+        assert!(
+            store.has_retirement_tombstone(0),
+            "random fallback tombstone must be discovered"
+        );
+        assert!(store.has_pending_cleanup_work(0));
+
+        // Reconciliation discovers the random tombstone, syncs it and clears
+        // it without touching the pre-existing untrusted fixed entries.
+        assert!(
+            !store
+                .reconcile_cleanup_marker_in_test(0)
+                .expect("reconcile clears random tombstone"),
+            "tombstone-only reconcile has no pending marker"
+        );
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(!store.has_pending_cleanup_work(0));
+        for (attempt, path) in untrusted.iter().enumerate() {
+            assert_eq!(
+                fs::read(path).expect("untrusted tombstone"),
+                format!("foreign-{attempt}").as_bytes()
+            );
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5882,6 +6368,33 @@ mod tests {
         assert_eq!(
             normalize_extended_str("//server/share/dir/marker"),
             r"\\?\UNC\server\share\dir\marker"
+        );
+        // Dot and dot-dot segments are resolved before prefixing.
+        assert_eq!(
+            normalize_extended_str(r"C:\saves\..\actual"),
+            r"\\?\C:\actual"
+        );
+        assert_eq!(
+            normalize_extended_str(r"C:\saves\.\nested\..\..\actual"),
+            r"\\?\C:\actual"
+        );
+        assert_eq!(
+            normalize_extended_str("C:/saves/../actual/"),
+            r"\\?\C:\actual\"
+        );
+        assert_eq!(normalize_extended_str(r"C:\..\..\rooted"), r"\\?\C:\rooted");
+        assert_eq!(
+            normalize_extended_str(r"\\server\share\dir\..\marker"),
+            r"\\?\UNC\server\share\marker"
+        );
+        assert_eq!(
+            normalize_extended_str(r"\\server\share\..\..\..\marker"),
+            r"\\?\UNC\server\share\marker"
+        );
+        // Already-prefixed paths keep their spelling, including dot segments.
+        assert_eq!(
+            normalize_extended_str(r"\\?\C:\saves\..\actual"),
+            r"\\?\C:\saves\..\actual"
         );
         // Already prefixed paths are left untouched.
         assert_eq!(
