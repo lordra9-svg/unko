@@ -804,6 +804,24 @@ enhancement-chip rows were kept; Aladdin 2000 capture failed but the row was
 already unscored. **The 4,250 exact-audio target is met at 19 rows above
 target.**
 
+**2026-12-23 (CGRAM low-byte latch full rescan11).** After the CGRAM low-byte
+latch fix (`e4cd52c3`), the full corrected rescan11 was merged into the
+ledger: 4,317 rows, 4,299 scored, **4,263 exact video (99.2%)**, **4,269 exact
+audio over all rows (4,267 scored; 99.3%)**, **4,236 both exact (98.5%)**,
+**36 video rows below 100 (35 unique contents)**, **32 audio rows below 100
+(31 unique contents)**, 18 unscored, 0 errors. Three video rows gained 100
+(Bug's Life, A (USA) (Pirate) 89.732 -> 100, Emmitt Smith Football (USA)
+99.721 -> 100, Porky Pig's Haunted Holiday (USA) (Beta 2) (Subgames) 79.688 ->
+100); Super Siika (World) (Aftermarket) (Unl) improved 60.915 -> 61.731
+without reaching 100; audio was unchanged. The 4 stale pass-B method rows
+(Hayazashi Nidan Morita Shougi, Mega Man X2, Mega Man X3, Power Rangers Zeo)
+were skipped from pass-B, but the merged ledger carries fresh 2026-12-23 rows:
+Morita, X2 and X3 remain 100 video while Power Rangers Zeo - Battle Racers
+(USA) moved 100 -> 98.061 at 400 frames, adding one below-100 video row. The
+11 enhancement-chip rows were kept and Aladdin 2000's capture failure left its
+already-unscored row unscored. **The 4,250 exact-audio target is met at 19 rows
+above target.**
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:
