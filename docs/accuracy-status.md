@@ -840,6 +840,43 @@ the 11 enhancement-chip rows were kept and Aladdin 2000's capture failure left
 its already-unscored row unscored. **The 4,250 exact-audio target is met at 19
 rows above target.**
 
+**2026-12-24 (rescan18 full scan + EVENT-CC92 competition cart).** The full
+rescan18 on `9bcbb703` (direct colour `6aebf52e`, HDMA live state
+`0885511e`, mosaic `f3d713db`, display power-on `ebd0c84c`, open-bus MDR
+`7e7440de`, mode7 hflip `7f5659f7`, vblank re-arm `9bcbb703`) was merged
+into the ledger together with the EVENT-CC92 competition-cart fix `8f24289a`;
+intermediate rescans 13-17 were superseded by rescan18 and are not recorded as
+full ledger history. The ledger now has 4,317 rows, 4,299 scored,
+**4,281 exact video (99.6%)**, **4,277 exact audio over all rows (4,275
+scored; 99.4%)**, **4,261 both exact (99.1%)**, **18 video rows below 100 (17
+unique contents)**, **24 audio rows below 100 (24 unique contents)**, 18
+unscored and 0 errors. Video gained 100 on 16 rows: Ardy Lightfoot (Japan)
+95.592 -> 100, Blues Brothers, The (Japan) (En) 97.618 -> 100, Blues Brothers,
+The (USA) 97.543 -> 100, Deae Tonosama Appare Ichiban (Japan) 0 -> 100,
+Energy Breaker (Japan) 13.395 -> 100, Hameln no Violin Hiki (Japan) 94.362 ->
+100, Hanafuda Ou (Japan) 92.777 -> 100, Itoi Shigesato no Bass Tsuri No. 1
+(Japan) 99.648 -> 100, JWP Joshi Pro Wres - Pure Wrestle Queens (Japan) 90.47
+-> 100, Nakajima Satoru Kanshuu - Super F-1 Hero (Japan) 9.375 -> 100,
+Pachinko Monogatari - Pachi-Slot mo Aru deyo!! (Japan) 96.917 -> 100, Rin
+Kaihou Kudan no Igo Taidou (Japan) 93.715 -> 100, Romance of the Three
+Kingdoms II (USA) 98.314 -> 100, Super Sangokushi II (Japan) and (Rev 1) 96.6
+-> 100, Wondrous Magic (Japan) 95.592 -> 100. Audio gained 100 on 8 rows: Deae
+Tonosama Appare Ichiban (Japan) 99.4291 -> 100, Hana no Keiji - Kumo no Kanata
+ni (Japan) 89.3343 -> 100, Nintendo Campus Challenge 1992 (USA, Europe)
+(Competition Cart) 99.5988 -> 100, Nintendo Challenge (Japan) (En)
+(Competition Cart) 99.5988 -> 100, Radical Psycho Machine Racing (USA) (Beta)
+and (Beta) (1991-08-14) 82.3966 -> 100, Super Bases Loaded (USA) 62.5612 ->
+100, Super Professional Baseball (Japan) 92.7256 -> 100. Non-exact audio
+shifts were Hercules (USA) (Pirate) 71.601 -> 71.1156 and Pipe Dream (Japan)
+68.3673 -> 70.9999. Nintendo Challenge (Japan), Nintendo Campus Challenge 1992
+and Magical Quest (Europe) (Rev 1) were serially re-verified on `8f24289a`
+at 100.0 video/audio; without EVENT-CC92 the competition carts showed 0 video /
+68.6 audio. The 4 stale pass-B method rows (Hayazashi Nidan Morita Shougi,
+Mega Man X2 (USA), Mega Man X3 (USA), Power Rangers Zeo - Battle Racers (USA))
+were skipped, retaining their 120/last rows at 100.0, the 11 enhancement-chip
+rows were kept, and Aladdin 2000's capture failure left its already-unscored
+row unscored. **The 4,250 exact-audio target is met at 27 rows above target.**
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:

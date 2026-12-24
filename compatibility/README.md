@@ -104,11 +104,13 @@ hcounter6 fix (`a61e685e`) full rescan8, the 2026-12-23 LoROM/ExLoROM
 SRAM bank bit mapping fix (`647eeff8`) full rescan9, the 2026-12-23 OAM
 biased-Y + `$213C` actual 2-clock latch + HDMA timing fix (`380157eb`) full
 rescan10, the 2026-12-23 CGRAM low-byte latch fix (`e4cd52c3`) full
-rescan11, and the 2026-12-23 GSU RAM 0xFF power-on fix (`3449af71`) full
-rescan12:
-current ledger 4,299 scored, **4,265 exact video**, **4,267 audio exact over
-scored rows (4,269 over all rows)**, **4,238 both exact**, **34 video rows
-below 100 (33 unique contents)**, **32 audio rows below 100 (31 unique
+rescan11, the 2026-12-23 GSU RAM 0xFF power-on fix (`3449af71`) full
+rescan12, and the 2026-12-24 rescan18 full scan on `9bcbb703` after the
+EVENT-CC92 competition-cart fix `8f24289a` (intermediate rescans 13-17 were
+superseded by rescan18):
+current ledger 4,299 scored, **4,281 exact video**, **4,275 audio exact over
+scored rows (4,277 over all rows)**, **4,261 both exact**, **18 video rows
+below 100 (17 unique contents)**, **24 audio rows below 100 (24 unique
 contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -193,10 +195,10 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, **4,265 exact video (99.2%)**,
-**4,269 audio exact over all rows (4,267 scored; 99.3%)**, **4,238 both exact
-(98.6%)**, **34 video rows below 100 (33 unique contents)**, **32 audio rows
-below 100 (31 unique contents)**, 18 unscored, 0 errors and 0
+Current ledger state: 4,317 rows, 4,299 scored, **4,281 exact video (99.6%)**,
+**4,277 audio exact over all rows (4,275 scored; 99.4%)**, **4,261 both exact
+(99.1%)**, **18 video rows below 100 (17 unique contents)**, **24 audio rows
+below 100 (24 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -329,7 +331,42 @@ Power Rangers Zeo - Battle Racers (USA)) were skipped so their existing
 2000's capture failure left its already-unscored row unscored. Exact video is
 now 4,265, audio exact is unchanged at 4,269 over all rows (4,267 scored),
 both exact is 4,238 and below-100 video rows are 34 (33 unique contents);
-the 4,250 exact-audio target remains met at 19 rows above target. The complete triage of the original 69
+the 4,250 exact-audio target remains met at 19 rows above target. The
+2026-12-24 rescan18 full scan on `9bcbb703` (direct colour `6aebf52e`, HDMA
+live state `0885511e`, mosaic `f3d713db`, display power-on `ebd0c84c`,
+open-bus MDR `7e7440de`, mode7 hflip `7f5659f7`, vblank re-arm `9bcbb703`)
+re-measured all 4,317 rows and was merged with the EVENT-CC92 competition-cart
+fix `8f24289a` (intermediate rescans 13-17 were superseded and are not
+recorded as ledger history): 16 video rows gained 100 (Ardy Lightfoot (Japan)
+95.592 -> 100, Blues Brothers, The (Japan) (En) 97.618 -> 100, Blues Brothers,
+The (USA) 97.543 -> 100, Deae Tonosama Appare Ichiban (Japan) 0 -> 100,
+Energy Breaker (Japan) 13.395 -> 100, Hameln no Violin Hiki (Japan) 94.362 ->
+100, Hanafuda Ou (Japan) 92.777 -> 100, Itoi Shigesato no Bass Tsuri No. 1
+(Japan) 99.648 -> 100, JWP Joshi Pro Wres - Pure Wrestle Queens (Japan) 90.47
+-> 100, Nakajima Satoru Kanshuu - Super F-1 Hero (Japan) 9.375 -> 100,
+Pachinko Monogatari - Pachi-Slot mo Aru deyo!! (Japan) 96.917 -> 100, Rin
+Kaihou Kudan no Igo Taidou (Japan) 93.715 -> 100, Romance of the Three
+Kingdoms II (USA) 98.314 -> 100, Super Sangokushi II (Japan) and (Rev 1) 96.6
+-> 100, Wondrous Magic (Japan) 95.592 -> 100) and 8 audio rows gained 100
+(Deae Tonosama Appare Ichiban (Japan) 99.4291 -> 100, Hana no Keiji - Kumo no
+Kanata ni (Japan) 89.3343 -> 100, Nintendo Campus Challenge 1992 (USA, Europe)
+(Competition Cart) 99.5988 -> 100, Nintendo Challenge (Japan) (En)
+(Competition Cart) 99.5988 -> 100, Radical Psycho Machine Racing (USA) (Beta)
+and (Beta) (1991-08-14) 82.3966 -> 100, Super Bases Loaded (USA) 62.5612 ->
+100, Super Professional Baseball (Japan) 92.7256 -> 100). Non-exact audio
+shifts were Hercules (USA) (Pirate) 71.601 -> 71.1156 and Pipe Dream (Japan)
+68.3673 -> 70.9999. The three affected rows Nintendo Challenge (Japan),
+Nintendo Campus Challenge 1992 and Magical Quest (Europe) (Rev 1) were
+serially re-verified on `8f24289a` at 100.0 video/audio; without EVENT-CC92
+the competition carts showed 0 video / 68.6 audio. The 4 stale pass-B method
+rows (Hayazashi Nidan Morita Shougi, Mega Man X2 (USA), Mega Man X3 (USA),
+Power Rangers Zeo - Battle Racers (USA)) were skipped, retaining their
+120/last rows at 100.0; the 11 enhancement-chip rows were kept and Aladdin
+2000's capture failure left its already-unscored row unscored. Exact video is
+now 4,281, audio exact is 4,277 over all rows (4,275 scored), both exact is
+4,261 and below-100 rows are 18 video (17 unique contents) and 24 audio (24
+unique contents); the 4,250 exact-audio target is met at 27 rows above target.
+The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
 ST011, ST018, Super Game Boy SGB-CPU and Super Game Boy 2 SGB2-CPU; the
