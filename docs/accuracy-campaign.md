@@ -911,11 +911,22 @@ The SNES oracle is the calibrated ares capture pipeline in
 > Mega Man X2 (USA), Mega Man X3 (USA), Power Rangers Zeo - Battle Racers
 > (USA)) were skipped, retaining their 120/last rows at 100.0, the 11
 > enhancement-chip rows were kept and Aladdin 2000's capture failure left its
-> already-unscored row unscored. Current counts are **4,299 scored, 4,281 exact
-> video (99.6%), 4,277 audio exact over all rows (4,275 scored; 99.4%), 4,261
-> both exact (99.1%), 18 video rows below 100 (17 unique contents), 24 audio
-> rows below 100 (24 unique contents), 18 unscored, 0 errors**. The 4,250
+> already-unscored row unscored. At rescan18 counts were **4,299 scored, 4,281
+> exact video (99.6%), 4,277 audio exact over all rows (4,275 scored; 99.4%),
+> 4,261 both exact (99.1%), 18 video rows below 100 (17 unique contents), 24
+> audio rows below 100 (24 unique contents), 18 unscored, 0 errors**. The 4,250
 > exact-audio target is met at 27 rows above target.
+>
+> **2026-12-24 (serial post-rescan18 Derby Stallion 96 update).** The
+> BSC-1A5M-02 3 MiB mapping fix (`f704cd45`) was applied serially after
+> rescan18 (not a second full rescan): Derby Stallion 96 (Japan) video went
+> 68.867 -> 100.0 (audio 100.0, serial-verified at 120 frames), while Sound
+> Novel Tsukuru (Japan) was already 100/100 without change. Current counts are
+> **4,299 scored, 4,282 exact video (99.6%), 4,277 audio exact over all rows
+> (4,275 scored; 99.4%), 4,262 both exact (99.1%), 17 video rows below 100 (16
+> unique contents), 24 audio rows below 100 (24 unique contents), 18 unscored,
+> 0 errors**. The 4,250 exact-audio target remains met at 27 rows above
+> target.
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

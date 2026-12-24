@@ -122,11 +122,13 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 rendering defect
 while ares matched Unko. Full SNES stage (ares; 4,642
 archives, one ledger row per unique content; latest full rescan18 on 2026-12-24
-on `9bcbb703` with the EVENT-CC92 competition-cart fix `8f24289a`):
+on `9bcbb703` with the EVENT-CC92 competition-cart fix `8f24289a`, plus the
+serial 2026-12-24 Derby Stallion 96 update after the BSC-1A5M-02 3 MiB mapping
+fix `f704cd45`):
 **4,299 scored, no
-harness errors**, **99.6%** exact video on the row own metric (4,281), **99.4%**
+harness errors**, **99.6%** exact video on the row own metric (4,282), **99.4%**
 raw-audio exact over scored rows (4,275; 4,277 over all rows), **99.1%** both
-exact (4,261), **18** rows below 100 (17 unique contents), **24** audio rows
+exact (4,262), **17** rows below 100 (16 unique contents), **24** audio rows
 below 100 (24 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
@@ -215,10 +217,19 @@ competition carts showed 0 video / 68.6 audio. The 4 stale pass-B method rows
 (Hayazashi Nidan Morita Shougi, Mega Man X2 (USA), Mega Man X3 (USA), Power
 Rangers Zeo - Battle Racers (USA)) were skipped, retaining their 120/last rows
 at 100.0, the 11 enhancement-chip rows were kept and Aladdin 2000's capture
-failure left its already-unscored row unscored. Exact video is now 4,281, audio
-exact is 4,277 over all rows (4,275 scored), both exact is 4,261 and below-100
+failure left its already-unscored row unscored. At rescan18 exact video is
+4,281, audio exact is 4,277 over all rows (4,275 scored), both exact is 4,261
+and below-100
 rows are 18 video (17 unique contents) and 24 audio (24 unique contents); the
 4,250 exact-audio target is met at 27 rows above target.
+The 2026-12-24 BSC-1A5M-02 3 MiB mapping fix (`f704cd45`) was applied serially
+after rescan18 (not a second full rescan): Derby Stallion 96 (Japan) video went
+68.867 -> 100.0 (audio 100.0, serial-verified at 120 frames), while Sound Novel
+Tsukuru (Japan) was already 100/100 without change. That is +1 exact video and
++1 both exact with audio unchanged: exact video is now 4,282, audio exact is
+4,277 over all rows (4,275 scored), both exact is 4,262 and below-100 rows are
+17 video (16 unique contents) and 24 audio (24 unique contents); the 4,250
+exact-audio target remains met at 27 rows above target.
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
