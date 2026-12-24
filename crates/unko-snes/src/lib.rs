@@ -24,6 +24,7 @@ pub mod apu;
 pub mod bsx;
 pub mod co_apu;
 pub mod co_scheduler;
+pub mod competition;
 pub mod cpu;
 pub mod cpu_coroutine;
 pub mod cx4;

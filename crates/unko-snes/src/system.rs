@@ -8,6 +8,7 @@
 
 use crate::apu::Apu;
 use crate::bsx::{Bsx, BsxBus};
+use crate::competition::Competition;
 use crate::cpu::{Cpu, CpuBus};
 use crate::cx4::{Cx4, Cx4Error};
 use crate::dma::{Dma, DmaBus};
@@ -29,7 +30,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 21;
+pub const SAVE_STATE_VERSION: u32 = 22;
 
 /// A complete `unko-snes` snapshot.
 ///
@@ -99,6 +100,8 @@ pub struct SnesState {
     pub wram: Vec<u8>,
     /// Cartridge save RAM (empty when the cart has none).
     pub sram: Vec<u8>,
+    /// Competition Cart board state (Campus/Nintendo Challenge).
+    pub competition: Option<Competition>,
     /// Carried APU master-clock credit.
     pub apu_credit: i64,
     /// Carried PPU dot-clock credit.
@@ -837,6 +840,7 @@ impl Snes {
             io: self.io.clone(),
             wram: self.wram.clone(),
             sram: self.cart.sram().to_vec(),
+            competition: self.cart.competition().copied(),
             apu_credit: self.apu_credit,
             ppu_credit: self.ppu_credit,
             nmi_enable: self.nmi_enable,
@@ -944,6 +948,7 @@ impl Snes {
         self.io = state.io.clone();
         self.wram.copy_from_slice(&state.wram);
         self.cart.sram_mut().copy_from_slice(&state.sram);
+        self.cart.set_competition(state.competition);
         self.apu_credit = state.apu_credit;
         self.ppu_credit = state.ppu_credit;
         self.nmi_enable = state.nmi_enable;
@@ -2760,6 +2765,13 @@ impl Snes {
                 let (rom, sram) = self.cart.rom_and_sram_mut();
                 let cost = sa1.run_once(rom, sram);
                 self.sa1_credit -= i64::from(cost.max(2));
+            }
+        }
+        // The Competition Cart's MCU timer thread runs at 1 Hz.
+        if self.cart.competition().is_some() {
+            let master_clock = self.region.master_clock();
+            if let Some(competition) = self.cart.competition_mut() {
+                competition.advance(clocks, master_clock);
             }
         }
         // The Sharp S-RTC ticks once per emulated second.

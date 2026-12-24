@@ -190,6 +190,23 @@ material used to implement it. No GPL emulator source is translated or copied.
 - The implementation is written from the observed register contract; no ares
   code is copied.
 
+## `src/competition.rs`
+
+- ISC-licensed ares `ares/sfc/coprocessor/competition` (`competition.cpp`,
+  `competition.hpp`) for the high-level uPD78214 model: power-on status/select
+  state, `$C0:0000` status and `$E0:0000` select ports, the 1 Hz timer and
+  time-over/score flags, and the `mcuRead` ROM-bank selection and mirroring.
+- ares `ares/System/Super Famicom/boards.bml` (`EVENT-CC92`) for the
+  `$70-$7D,$F0-$FF` save-RAM mapping, `$C0/$E0:0000` MCU port bytes, and the
+  `$00-$1F,$80-$9F:8000-$FFFF` ROM window.
+- ares `mia/Database/Super Famicom.bml` (`Campus Challenge '92`, board
+  `EVENT-CC92`) for the 7 Mbit image split (256 KiB Program plus three 512 KiB
+  level ROMs) and the 8 KiB volatile save RAM size.
+- The implementation is original Rust written from the observed register and
+  board contract; no ares code is linked or copied. The board's uPD7725 DSP
+  window is not modelled (the images do not declare an S-CPU DSP chip and the
+  120-frame boot sequence does not access it).
+
 ## `src/msu1.rs`
 
 - ISC-licensed ares `ares/sfc/coprocessor/msu1` for the `$2000-$2007`

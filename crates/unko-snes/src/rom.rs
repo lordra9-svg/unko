@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::competition::Competition;
+
 /// Size of the optional copier header prepended by old `.smc` dumps.
 pub const COPIER_HEADER_SIZE: usize = 512;
 
@@ -19,6 +21,14 @@ const EXHIROM_HEADER: usize = 0x0040_FFC0;
 
 /// Largest SRAM image accepted from an untrusted header (1 MiB).
 const MAX_SRAM_SIZE: usize = 0x10_0000;
+
+/// File size of an ares `EVENT-CC92` competition cartridge image (256 KiB
+/// Program ROM plus three 512 KiB level ROMs).
+const EVENT_CC92_ROM_SIZE: usize = 0x1c_0000;
+
+/// Volatile save RAM size the ares `EVENT-CC92` board maps at
+/// `$70-$7D,$F0-$FF:0000-$7FFF`.
+const EVENT_CC92_SRAM_SIZE: usize = 0x2000;
 
 /// Lowest header score accepted during layout detection.
 const MIN_HEADER_SCORE: u8 = 5;
@@ -296,6 +306,7 @@ pub struct Cartridge {
     header: RomHeader,
     sram: Vec<u8>,
     has_copier_header: bool,
+    competition: Option<Competition>,
 }
 
 impl Cartridge {
@@ -325,12 +336,21 @@ impl Cartridge {
             // memory, independent of the (often zero) header SRAM code.
             sram_size = crate::obc1::OBC1_RAM_SIZE;
         }
+        let is_competition = is_event_cc92(rom, &header);
+        if is_competition {
+            // ares matches the Campus Challenge '92 / Nintendo Challenge
+            // competition carts by SHA-256 and uses the EVENT-CC92 board, which
+            // maps 8 KiB of volatile save RAM at $70-$7D,$F0-$FF. The 7 Mbit
+            // image has a blank header, so nothing in the header declares it.
+            sram_size = EVENT_CC92_SRAM_SIZE;
+        }
 
         Ok(Self {
             rom: rom.to_vec(),
             header,
             sram: vec![0xFF; sram_size],
             has_copier_header,
+            competition: is_competition.then(Competition::new),
         })
     }
 
@@ -402,11 +422,17 @@ impl Cartridge {
             header_score: 0,
         };
 
+        let is_competition = is_event_cc92(rom, &header);
         Ok(Self {
             rom: rom.to_vec(),
             header,
-            sram: Vec::new(),
+            sram: if is_competition {
+                vec![0xFF; EVENT_CC92_SRAM_SIZE]
+            } else {
+                Vec::new()
+            },
             has_copier_header,
+            competition: is_competition.then(Competition::new),
         })
     }
 
@@ -427,6 +453,21 @@ impl Cartridge {
     /// Decoded cartridge header.
     pub fn header(&self) -> &RomHeader {
         &self.header
+    }
+
+    /// Competition Cart board state, when this is an `EVENT-CC92` image.
+    pub fn competition(&self) -> Option<&Competition> {
+        self.competition.as_ref()
+    }
+
+    /// Mutable Competition Cart board state.
+    pub fn competition_mut(&mut self) -> Option<&mut Competition> {
+        self.competition.as_mut()
+    }
+
+    /// Replace the Competition Cart board state (save-state restore).
+    pub fn set_competition(&mut self, state: Option<Competition>) {
+        self.competition = state;
     }
 
     /// Battery-backed save RAM.
@@ -465,6 +506,14 @@ impl Cartridge {
     /// Offsets are folded into the actual image size, matching the mirroring
     /// used by the hardware for smaller-than-bank ROMs and SRAM.
     pub fn map(&self, address: u32) -> Option<BusTarget> {
+        if let Some(competition) = &self.competition {
+            if Competition::is_register(address) {
+                return None;
+            }
+            if let Some(offset) = competition.mcu_rom_offset(address, self.rom.len()) {
+                return Some(BusTarget::Rom(offset));
+            }
+        }
         // SuperFX boards expose the ROM linearly across `$40-$5F` and
         // `$C0-$DF` (ares' board map `40-5f,c0-df:0000-ffff`, which carries no
         // address mask), so the LoROM 32 KiB stride is wrong there. Fold the
@@ -490,6 +539,11 @@ impl Cartridge {
 
     /// Read a mapped cartridge byte.
     pub fn read(&self, address: u32) -> Option<u8> {
+        if let Some(competition) = &self.competition {
+            if Competition::is_register(address) {
+                return competition.read(address);
+            }
+        }
         match self.map(address)? {
             BusTarget::Rom(offset) => self.rom.get(offset).copied(),
             BusTarget::Sram(offset) => self.sram.get(offset).copied(),
@@ -499,6 +553,11 @@ impl Cartridge {
     /// Write a mapped cartridge byte. ROM writes are ignored and return
     /// `false`; SRAM writes return `true`.
     pub fn write(&mut self, address: u32, value: u8) -> bool {
+        if let Some(competition) = self.competition.as_mut() {
+            if Competition::is_register(address) && competition.write(address, value) {
+                return true;
+            }
+        }
         match self.map(address) {
             Some(BusTarget::Sram(offset)) => {
                 if let Some(byte) = self.sram.get_mut(offset) {
@@ -794,6 +853,18 @@ pub const fn cartridge_type_name(code: u8) -> &'static str {
     }
 }
 
+/// Whether this is an ares `EVENT-CC92` competition cartridge.
+///
+/// Those images are 7 Mbit headerless LoROM dumps whose header title is blank
+/// or binary garbage; their board metadata lives in ares' database instead of
+/// the cartridge header.
+fn is_event_cc92(rom: &[u8], header: &RomHeader) -> bool {
+    rom.len() == EVENT_CC92_ROM_SIZE
+        && header.mapping == Mapping::LoRom
+        && header.reset_vector == 0x8000
+        && !title_is_plausible(&rom[header.header_offset..header.header_offset + HEADER_SIZE])
+}
+
 fn raw_map(mapping: Mapping, address: u32) -> Option<RawTarget> {
     let bank = ((address >> 16) & 0xFF) as u8;
     let offset = (address & 0xFFFF) as usize;
@@ -1081,6 +1152,50 @@ mod tests {
         assert_eq!(cartridge.read(0x70_0000), Some(0x5A));
         assert_eq!(cartridge.read(0x70_6000), Some(0x5A));
         assert_eq!(cartridge.read(0xF0_0000), Some(0x5A));
+    }
+
+    #[test]
+    fn maps_event_cc92_competition_cart_save_ram_and_mcu_ports() {
+        // Campus Challenge '92 / Nintendo Challenge are 7 Mbit headerless
+        // images. ares' EVENT-CC92 board maps 8 KiB of save RAM at
+        // $70-$7D,$F0-$FF, a status/select port at $C0/$E0:0000 and the MCU ROM
+        // window over banks $00-$1F,$80-$9F.
+        let rom = build_rom(Mapping::LoRom, EVENT_CC92_ROM_SIZE, "", 0, 0x20);
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid competition cart");
+        assert_eq!(cartridge.sram().len(), EVENT_CC92_SRAM_SIZE);
+        assert!(cartridge.competition().is_some());
+
+        // Save RAM starts at 0xFF and is writable/readable with 8 KiB mirroring.
+        assert_eq!(cartridge.read(0x70_0420), Some(0xFF));
+        assert!(cartridge.write(0x70_0420, 0x00));
+        assert_eq!(cartridge.read(0x70_0420), Some(0x00));
+        assert_eq!(cartridge.read(0xF0_0420), Some(0x00));
+        assert_eq!(cartridge.read(0x71_0420), Some(0x00));
+
+        // Status port reads 0 rather than the ROM mirror at $C0:0000; writes to
+        // $E0:0000 latch the ROM bank select.
+        assert_eq!(cartridge.read(0xC0_0000), Some(0));
+        assert_eq!(cartridge.read(0xE0_0000), None);
+        assert!(cartridge.write(0xE0_0000, 0x09));
+        assert_eq!(cartridge.read(0x00_8000), Some(rom[0x4_0000]));
+
+        // A same-sized LoROM with a real title is not an EVENT-CC92 board.
+        let titled = build_rom(
+            Mapping::LoRom,
+            EVENT_CC92_ROM_SIZE,
+            "NOT A COMP CART",
+            0,
+            0x20,
+        );
+        let titled = Cartridge::from_bytes(&titled).expect("valid LoROM");
+        assert!(titled.sram().is_empty());
+        assert!(titled.competition().is_none());
+
+        // Nor is a differently sized headerless image.
+        let other = build_rom(Mapping::LoRom, 0x18_0000, "", 0, 0x20);
+        let other = Cartridge::from_bytes(&other).expect("valid LoROM");
+        assert!(other.sram().is_empty());
+        assert!(other.competition().is_none());
     }
 
     #[test]
