@@ -7263,6 +7263,71 @@ mod tests {
     }
 
     #[test]
+    fn save_state_repairs_empty_state_with_pending_marker() {
+        let (dir, mut player) = debug_player("save-repair-empty-state-marker");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        fs::write(
+            store.meta_path(0),
+            b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n",
+        )
+        .expect("legacy meta");
+        let full_state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &full_state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        // Simulate an ordinary save interrupted after truncating the state and
+        // before writing a complete header.
+        fs::write(store.state_path(0), b"").expect("truncated state");
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+
+        assert!(
+            player.save_state(0),
+            "save must repair an empty state despite pending marker: {}",
+            player.message
+        );
+        assert!(
+            !player.message.contains("sidecar update failed"),
+            "save message: {}",
+            player.message
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("repaired state")
+            .starts_with(b"UNKOST25"));
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        assert!(store.info(0).has_thumb);
+        assert!(
+            marker.exists(),
+            "deferred reconciliation must retain the cleanup marker"
+        );
+        assert!(
+            !store.pending_cleanup_hides_thumb(0) && !store.pending_cleanup_hides_meta(0),
+            "fresh sidecars stay visible under retained marker"
+        );
+
+        if sync_parent_dir_supported() {
+            assert!(store
+                .reconcile_cleanup_marker(0)
+                .expect("reconcile after state repair"));
+            assert!(!marker.exists(), "marker retires after repaired save");
+            assert!(
+                store.thumb_path(0).exists() && store.meta_path(0).exists(),
+                "fresh sidecars survive marker retirement"
+            );
+        } else {
+            assert!(!store
+                .reconcile_cleanup_marker(0)
+                .expect("unsupported sync defers marker"));
+            assert!(marker.exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rename_slot_reconciles_pending_cleanup_marker_before_meta() {
         let (dir, mut player) = debug_player("rename-reconcile-cleanup-marker");
         let store = player.slots();
@@ -7320,7 +7385,7 @@ mod tests {
     fn save_and_rename_refuse_when_cleanup_reconciliation_fails() {
         let (dir, mut player) = debug_player("reconcile-failure-refuses-save");
         let store = player.slots();
-        fs::write(store.state_path(0), b"UNK").expect("truncated state");
+        fs::create_dir(store.state_path(0)).expect("non-regular state path");
         fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
         fs::write(store.meta_path(0), b"name=Legacy\n").expect("legacy meta");
         store
@@ -7333,7 +7398,7 @@ mod tests {
             "message: {}",
             player.message
         );
-        assert_eq!(fs::read(store.state_path(0)).expect("state"), b"UNK");
+        assert!(store.state_path(0).is_dir());
         assert_eq!(
             fs::read(store.thumb_path(0)).expect("thumb"),
             b"legacy thumb"
@@ -7350,7 +7415,7 @@ mod tests {
             "message: {}",
             player.message
         );
-        assert_eq!(fs::read(store.state_path(0)).expect("state"), b"UNK");
+        assert!(store.state_path(0).is_dir());
         assert_eq!(
             fs::read(store.thumb_path(0)).expect("thumb"),
             b"legacy thumb"

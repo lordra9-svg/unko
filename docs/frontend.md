@@ -295,9 +295,12 @@ directory refuses temp creation or rename (or a Unix `fchown` to the existing
 owner/group is denied) and the existing sidecar is a regular single-link file,
 the sidecar is rewritten in place preserving its owner/group/mode or DACL;
 multi-link or non-regular sidecars are never modified in place. The in-place
-path truncates before writing, so a failed in-place write attempts a
-best-effort restore of the previous contents by seeking to offset 0 and
-restoring the old length, and reports that the sidecar may be corrupted or
+path truncates before writing. When the existing sidecar was readable the
+fallback snapshots its previous contents and a failed write attempts a
+best-effort restore by seeking to offset 0 and restoring the old length; when
+the sidecar was writable but not readable (opened write-only), no snapshot is
+available and a failed write reports that restoration was unavailable. In
+either case the failure reports that the sidecar may be corrupted or
 incomplete rather than only stale. Sidecar update failures are reported in
 the save message, and named saves retain that warning alongside the requested
 name when the rename succeeds.

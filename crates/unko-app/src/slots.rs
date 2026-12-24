@@ -2756,8 +2756,11 @@ impl SlotStore {
     /// sidecars still matching the marker-recorded legacy fingerprints and
     /// pre-dating the marker are removed before the marker is retired; if any
     /// sidecar survives, the marker is kept instead so stale sidecars cannot
-    /// attach to a later checkpoint. An unreadable or short state header is an
-    /// error: the marker is kept until the state can be read again.
+    /// attach to a later checkpoint. A short or truncated state header (an
+    /// incomplete ordinary save) defers reconciliation with the trusted marker
+    /// and sidecars retained (`Ok(false)`) so the writer can rewrite the state
+    /// and retry later; an I/O-unreadable state header remains an error and
+    /// keeps the marker until the state can be read again.
     ///
     /// Candidate identity lookup covers the canonical existing state basename,
     /// the raw caller-spelling basename and the folded fallback, so a marker
@@ -2801,10 +2804,11 @@ impl SlotStore {
     /// # Errors
     ///
     /// Returns any filesystem error other than "not found", including
-    /// unreadable or truncated state headers and a non-permission directory
-    /// sync failure while retiring the marker; the marker is left in place or
-    /// recreated so reconciliation can retry. A permission failure opening the
-    /// parent directory for sync defers instead, as documented above.
+    /// I/O-unreadable state headers and a non-permission directory sync failure
+    /// while retiring the marker; the marker is left in place or recreated so
+    /// reconciliation can retry. A short/truncated state header, a permission
+    /// failure opening the parent directory for sync, and exhausted retirement
+    /// names defer with `Ok(false)` instead, as documented above.
     pub fn reconcile_cleanup_marker(&self, slot: u8) -> io::Result<bool> {
         self.reconcile_cleanup_marker_with_sync_and_open_and_ownership(
             slot,
@@ -3075,19 +3079,17 @@ impl SlotStore {
                 ) {
                     return Ok(false);
                 }
-                file.read_exact(&mut live).map_err(|err| {
-                    if err.kind() == io::ErrorKind::UnexpectedEof {
-                        io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!(
-                                "state header unreadable for pending cleanup: {}",
-                                state_path.display()
-                            ),
-                        )
-                    } else {
-                        err
+                match file.read_exact(&mut live) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                        // A short/truncated state is an interrupted ordinary save,
+                        // not an unreadable cleanup obligation: keep the trusted
+                        // marker and sidecars intact and defer so the writer can
+                        // rewrite and repair the state.
+                        return Ok(false);
                     }
-                })?;
+                    Err(err) => return Err(err),
+                }
                 if live[..] != parsed.magic[..] {
                     Publication::PrePublish
                 } else {
@@ -3321,19 +3323,11 @@ impl SlotStore {
                         continue;
                     }
                     let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
-                    state.read_exact(&mut live).map_err(|err| {
-                        if err.kind() == io::ErrorKind::UnexpectedEof {
-                            io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                format!(
-                                    "state header unreadable for pending cleanup: {}",
-                                    state_path.display()
-                                ),
-                            )
-                        } else {
-                            err
-                        }
-                    })?;
+                    match state.read_exact(&mut live) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => continue,
+                        Err(err) => return Err(err),
+                    }
                     live[..] != parsed.magic[..]
                 }
                 None => {
@@ -5408,7 +5402,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_marker_unreadable_state_header_keeps_marker_and_hides_sidecars() {
+    fn cleanup_marker_short_state_header_defers_and_keeps_hidden_sidecars() {
         let (dir, store) = temp_store("marker-short-state");
         fs::write(store.state_path(0), b"UNK").expect("short state");
         fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
@@ -5434,13 +5428,17 @@ mod tests {
         assert_eq!(info.name, "Slot 0");
         assert!(!info.has_thumb, "legacy thumbnail must be hidden");
 
-        let err = store
+        let outcome = store
             .reconcile_cleanup_marker_in_test(0)
-            .expect_err("short state header must fail reconciliation");
-        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            .expect("short state header must defer reconciliation, not error");
+        assert!(!outcome, "short state must defer without retiring marker");
         assert!(
             store.has_cleanup_marker(0),
-            "marker must be kept while the state header is unreadable"
+            "marker must be kept for the interrupted short state"
+        );
+        assert!(
+            store.pending_cleanup_hides_thumb(0) && store.pending_cleanup_hides_meta(0),
+            "retained marker must keep hiding legacy sidecars"
         );
         assert!(store.thumb_path(0).exists());
         assert!(store.meta_path(0).exists());
