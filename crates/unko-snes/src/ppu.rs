@@ -95,6 +95,9 @@ pub struct Ppu {
     bg_mode: u8,
     /// $2106 MOSAIC
     mosaic: u8,
+    /// ares `Mosaic::vcounter`: vertical mosaic phase, advanced once per
+    /// visible scanline and reloaded when mosaic turns on.
+    mosaic_vcounter: u16,
     /// $2107-$210A BGnSC
     bg_sc: [u8; 4],
     /// $210B/$210C BG12NBA/BG34NBA
@@ -225,6 +228,7 @@ impl Ppu {
             first_sprite: 0,
             bg_mode: 0,
             mosaic: 0,
+            mosaic_vcounter: 0,
             bg_sc: [0; 4],
             bg_nba: [0; 4],
             bg_h: [0; 4],
@@ -821,6 +825,7 @@ impl Ppu {
             }
         }
         if self.line >= 1 && self.line <= self.visible_last() {
+            self.mosaic_scanline();
             // ares `DAC::scanline`: without overscan the row pointer is
             // `vcounter + 8`, which our cropped output folds into row
             // `vcounter - 1`; with overscan it is `vcounter` (row 0 is the top
@@ -1011,7 +1016,16 @@ impl Ppu {
                 self.set_first_sprite();
             }
             0x2105 => self.bg_mode = data,
-            0x2106 => self.mosaic = data,
+            0x2106 => {
+                let was_enabled = self.mosaic & 0x0F != 0;
+                self.mosaic = data;
+                // ares `PPU::writeIO` $2106: enabling mosaic reloads the
+                // vertical counter from the new size; changing the size while
+                // already enabled leaves the running counter alone.
+                if !was_enabled && self.mosaic & 0x0F != 0 {
+                    self.mosaic_vcounter = self.mosaic_size() as u16 + 1;
+                }
+            }
             0x2107..=0x210A => self.bg_sc[usize::from(address - 0x2107)] = data,
             0x210B => {
                 self.bg_nba[0] = data & 0x0F;
@@ -1249,6 +1263,35 @@ impl Ppu {
     /// Whether mosaic is enabled for a BG layer.
     fn layer_mosaic(&self, layer: usize) -> bool {
         self.mosaic & (1 << layer) != 0
+    }
+
+    /// ares `Mosaic::scanline`: advance the vertical mosaic counter once per
+    /// visible scanline and reload it when it expires.
+    fn mosaic_scanline(&mut self) {
+        let enabled = self.mosaic & 0x0F != 0;
+        if self.line == 1 {
+            self.mosaic_vcounter = if enabled {
+                self.mosaic_size() as u16 + 1
+            } else {
+                0
+            };
+        }
+        if self.mosaic_vcounter != 0 {
+            self.mosaic_vcounter -= 1;
+            if self.mosaic_vcounter == 0 {
+                self.mosaic_vcounter = if enabled {
+                    self.mosaic_size() as u16
+                } else {
+                    0
+                };
+            }
+        }
+    }
+
+    /// ares `Mosaic::voffset`: the source-line offset for a mosaic-enabled
+    /// background on the current scanline.
+    fn mosaic_voffset(&self) -> u32 {
+        (self.mosaic_size() as u32).wrapping_sub(u32::from(self.mosaic_vcounter))
     }
 
     /// Window configuration for a layer: BG1-4 = 0-3, OBJ = 4, colour = 5.
@@ -1617,8 +1660,7 @@ impl Ppu {
         // the tile row for `size` lines, aligned so line 1 and pixel 0 start a
         // new block.
         let mosaic_y = if mosaic {
-            let offset = (y as u32).saturating_sub(1) % mosaic_size;
-            (y as u32) - offset
+            (y as u32).wrapping_sub(self.mosaic_voffset())
         } else {
             y as u32
         };
@@ -1834,17 +1876,13 @@ impl Ppu {
         } else {
             mosaic
         };
-        let base_y = y as u32;
+        let base_y = y as i32;
         let y = if vertical_mosaic {
-            base_y - (base_y.saturating_sub(1) % mosaic_size)
+            base_y.wrapping_sub(self.mosaic_voffset() as i32)
         } else {
             base_y
         };
-        let y = if self.m7sel & 0x02 != 0 {
-            255 - y as i32
-        } else {
-            y as i32
-        };
+        let y = if self.m7sel & 0x02 != 0 { 255 - y } else { y };
         // ares `io.repeatMode7` (M7SEL bits 6-7): 0/1 repeat the map, 2 makes
         // out-of-bounds pixels transparent and 3 fetches character 0.
         let repeat_mode = (self.m7sel >> 6) & 0x03;
@@ -2534,6 +2572,7 @@ mod tests {
         assert_eq!(plain, vec![255, 0, 0, 0, 255, 0, 0, 0]);
 
         ppu.write(0x2106, 0x11); // size 2, BG1 mosaic enabled
+        ppu.mosaic_scanline(); // line 1
         ppu.render_line(1, 0);
         let mosaic: Vec<u8> = ppu.framebuffer[0..8 * 4]
             .as_chunks::<4>()
@@ -2542,6 +2581,30 @@ mod tests {
             .map(|pixel| pixel[0])
             .collect();
         assert_eq!(mosaic, vec![255, 255, 0, 0, 255, 255, 0, 0]);
+    }
+
+    #[test]
+    fn mosaic_size_change_keeps_running_vertical_counter() {
+        // ares `PPU::writeIO` $2106 / `Mosaic::scanline`: changing the size
+        // while mosaic is already enabled leaves `mosaic.vcounter` running;
+        // only a disabled-to-enabled transition reloads it.
+        let mut ppu = Ppu::new();
+        ppu.write(0x2106, 0x31); // BG1 mosaic, size 4
+        assert_eq!(ppu.mosaic_vcounter, 5);
+        ppu.line = 1;
+        ppu.mosaic_scanline();
+        assert_eq!(ppu.mosaic_vcounter, 4);
+        ppu.line = 2;
+        ppu.mosaic_scanline();
+        assert_eq!(ppu.mosaic_vcounter, 3);
+        ppu.write(0x2106, 0x11); // size 2 while already enabled
+        assert_eq!(ppu.mosaic_vcounter, 3);
+        ppu.line = 3;
+        ppu.mosaic_scanline();
+        assert_eq!(ppu.mosaic_vcounter, 2);
+        ppu.write(0x2106, 0x00); // disable
+        ppu.write(0x2106, 0x11); // re-enable reloads from size
+        assert_eq!(ppu.mosaic_vcounter, 3);
     }
 
     #[test]
