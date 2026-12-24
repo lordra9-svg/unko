@@ -354,7 +354,7 @@ fn resolve_windows_path_segments(raw: &[Vec<u16>], base_len: usize) -> Vec<Vec<u
 /// Operates on UTF-16 code units so it preserves any Windows path, including
 /// unpaired surrogates in non-Unicode file names.
 #[cfg(any(windows, test))]
-fn normalize_windows_extended_wide(path: &[u16]) -> Vec<u16> {
+pub(crate) fn normalize_windows_extended_wide(path: &[u16]) -> Vec<u16> {
     const SEP: u16 = b'\\' as u16;
     const FWD: u16 = b'/' as u16;
     const COLON: u16 = b':' as u16;
@@ -2172,6 +2172,32 @@ enum FallbackRetirementOutcome {
     PendingRecordOccupied,
 }
 
+#[derive(Debug)]
+struct RetirementNamespaceExhausted(String);
+
+impl std::fmt::Display for RetirementNamespaceExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RetirementNamespaceExhausted {}
+
+fn retirement_namespace_exhausted_error(marker: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        RetirementNamespaceExhausted(format!(
+            "no free retirement tombstone or pending record name for cleanup marker: {}",
+            marker.display()
+        )),
+    )
+}
+
+fn is_retirement_namespace_exhausted(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<RetirementNamespaceExhausted>())
+}
+
 /// Paths and sidecars for one game's slots.
 #[derive(Debug, Clone)]
 pub struct SlotStore {
@@ -3131,9 +3157,15 @@ impl SlotStore {
             }
         }
         // Retire the marker durably through its tombstone before callers
-        // proceed to fresh saves.
-        self.retire_cleanup_marker(slot, marker, sync)?;
-        Ok(true)
+        // proceed to fresh saves. If every fixed tombstone and pending-record
+        // name is occupied by untrusted entries, defer like an unavailable
+        // directory sync so saves/renames can proceed while the trusted marker
+        // remains for a later reconciliation retry.
+        match self.retire_cleanup_marker(slot, marker, sync) {
+            Ok(()) => Ok(true),
+            Err(err) if is_retirement_namespace_exhausted(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Discards only a confirmed pre-publication cleanup marker when the
@@ -3538,13 +3570,7 @@ impl SlotStore {
                 }
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "no free retirement tombstone or pending record name for cleanup marker: {}",
-                marker.display()
-            ),
-        ))
+        Err(retirement_namespace_exhausted_error(marker))
     }
 
     /// Installs an unpredictable fallback tombstone and records its name in a
@@ -3815,8 +3841,11 @@ impl SlotStore {
                 return Ok(false);
             }
         }
-        self.retire_cleanup_marker(slot, marker, sync)?;
-        Ok(true)
+        match self.retire_cleanup_marker(slot, marker, sync) {
+            Ok(()) => Ok(true),
+            Err(err) if is_retirement_namespace_exhausted(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Whether the trusted cleanup marker or tombstone at `path` records the
@@ -4031,7 +4060,10 @@ impl SlotStore {
             frame: meta.frame,
             saved_unix,
             bytes,
-            has_thumb: !self.pending_cleanup_hides_thumb(slot) && self.thumb_path(slot).is_file(),
+            has_thumb: !self.pending_cleanup_hides_thumb(slot)
+                && fs::symlink_metadata(self.thumb_path(slot))
+                    .map(|metadata| metadata.file_type().is_file())
+                    .unwrap_or(false),
         }
     }
 
@@ -4446,6 +4478,27 @@ mod tests {
                 }),
             "temp file must be removed after rename"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_thumb_ignores_symlink_to_regular_file() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, store) = temp_store("has-thumb-symlink");
+        fs::write(store.state_path(0), b"state").expect("state");
+        let victim = dir.join("victim-thumb");
+        fs::write(&victim, b"victim thumb bytes").expect("victim thumb");
+        symlink(&victim, store.thumb_path(0)).expect("symlink thumb");
+
+        let info = store.info(0);
+        assert!(
+            !info.has_thumb,
+            "symlink thumbnail must not be reported as present"
+        );
+        assert!(info.exists);
+        assert!(victim.exists(), "symlink target must remain untouched");
         let _ = fs::remove_dir_all(dir);
     }
 

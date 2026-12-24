@@ -518,13 +518,17 @@ tombstone can remain absent, in which case the next reconciliation cannot retry
 its removal (the marker is already retired and the sidecar removals were
 already synced).
 A
-failed publish (occupied or I/O error) removes the marker and leaves the legacy
-state and all sidecars untouched, with the temp removed or its location
-preserved as before. If marker retirement also fails after that failed
-publish, the app reports the cleanup error without guaranteeing removal: the
-marker (before it is unlinked) or a trusted `.retiring` retirement tombstone
-(after it is unlinked or restored) can remain, and a later save must reconcile
-the retained cleanup record before writing fresh state or sidecars. If the
+failed publish removes the marker. An `Occupied` publish failure (another
+writer replaced or removed the active state before publication) keeps the
+current path as that writer left it, preserves the legacy checkpoint in its
+exclusive backup, and reports the backup and temp locations; the legacy state
+is not guaranteed to still be live at the active path in this case. An I/O
+publish failure removes the temp and leaves the legacy state and all sidecars
+untouched. If marker retirement also fails after a failed publish, the app
+reports the cleanup error without guaranteeing removal: the marker (before it
+is unlinked) or a trusted `.retiring` retirement tombstone (after it is
+unlinked or restored) can remain, and a later save must reconcile the retained
+cleanup record before writing fresh state or sidecars. If the
 process stops after publish before sidecar cleanup, the marker remains and
 the next `Player::start_with` reconciles it under the
 per-slot writer lock: when the live state's canonical basename matches the
@@ -538,7 +542,10 @@ syncs the slot directory, then retires the marker through a sibling
 `create_new` copy of the complete marker when hard links are unavailable,
 then unlink marker, sync directory, remove tombstone, sync directory again; an
 occupied tombstone name is skipped and the copy fallback retries the next
-bounded name without overwriting); a sidecar that differs (a successor
+bounded name without overwriting; if all bounded fixed tombstone names and
+all pending-record names are occupied by untrusted entries, retirement is
+deferred like an unavailable directory sync, leaving the trusted marker for a
+later retry so saves and renames still proceed); a sidecar that differs (a successor
 saved new metadata or a thumbnail) or that was absent at marker creation is
 left untouched. A matching magic with a different state generation means a
 successor saved over the published checkpoint; reconciliation still removes
@@ -618,10 +625,13 @@ or sidecar; a reconciliation failure refuses the operation with the diagnostic
 instead of writing fresh files that the marker would later delete. On
 success it reports the backup location on stderr; other slots are
 untouched. If the active slot is unreadable, not writable, foreign or
-current-format, or lock, backup, backup sync, sidecar identity check or publish
-fails, no existing file is overwritten: the prior legacy state stays live with
-its sidecars, and a concurrent successor on the active path is preserved with
-the temp/backup locations reported when applicable. An exclusive backup group
+current-format, or lock, backup, backup sync, sidecar identity check or I/O
+publish fails, no existing file is overwritten: the prior legacy state stays
+live with its sidecars. If publication returns `Occupied` because another
+writer replaced or removed the active state before publication, the current
+path is preserved (possibly that successor or absence), the legacy state is
+preserved in its exclusive backup rather than guaranteed live, and the
+temp/backup locations are reported. An exclusive backup group
 remains intact for failures after the group was created; a failure while
 creating the backup group attempts best-effort removal of any partial group
 (see the exclusive backup step above), but cleanup ignores removal errors, so

@@ -1033,13 +1033,14 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
     }
 
     fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "path contains an interior NUL",
             ));
         }
+        let mut wide = crate::slots::normalize_windows_extended_wide(&wide);
         wide.push(0);
         Ok(wide)
     }
@@ -1176,13 +1177,14 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
     }
 
     fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "path contains an interior NUL",
             ));
         }
+        let mut wide = crate::slots::normalize_windows_extended_wide(&wide);
         wide.push(0);
         Ok(wide)
     }
@@ -4929,6 +4931,81 @@ mod tests {
         assert_eq!(player.slot_infos()[1].name, "Boss");
         assert_eq!(player.message, "Renamed slot 1 to Boss");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exhausted_retirement_namespace_defers_and_allows_save_and_rename() {
+        let (dir, mut player) = debug_player("retirement-namespace-exhausted");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let state = fs::read(store.state_path(0)).expect("initial state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let base = marker.file_name().expect("marker name").to_os_string();
+        let mut occupied_fixed = Vec::new();
+        for attempt in 0..64u32 {
+            let mut name = base.clone();
+            if attempt == 0 {
+                name.push(".retiring");
+            } else {
+                name.push(format!(".retiring.{attempt}"));
+            }
+            let path = marker.with_file_name(name);
+            fs::create_dir(&path).expect("occupy fixed tombstone name");
+            occupied_fixed.push(path);
+        }
+        let mut occupied_pending = Vec::new();
+        for attempt in 0..64u32 {
+            let mut name = base.clone();
+            name.push(".retiring.pending");
+            if attempt > 0 {
+                name.push(format!(".{attempt}"));
+            }
+            let path = marker.with_file_name(name);
+            fs::create_dir(&path).expect("occupy pending record name");
+            occupied_pending.push(path);
+        }
+
+        assert!(
+            player.save_state(0),
+            "save must proceed when retirement namespace is exhausted: {}",
+            player.message
+        );
+        assert!(
+            !player.message.contains("sidecar update failed"),
+            "save message: {}",
+            player.message
+        );
+        assert!(marker.exists(), "deferred retirement must retain marker");
+
+        player.rename_slot(0, "Still Works");
+        assert!(
+            player.message.contains("Renamed slot 0 to Still Works"),
+            "rename message: {}",
+            player.message
+        );
+        assert!(marker.exists(), "rename must retain deferred marker");
+        assert_eq!(store.read_meta(0).name, "Still Works");
+        for path in occupied_fixed.iter().chain(occupied_pending.iter()) {
+            assert!(path.is_dir(), "untrusted entry must remain untouched");
+        }
+
+        fs::remove_dir(&occupied_fixed[0]).expect("free one tombstone name");
+        assert!(
+            store
+                .reconcile_cleanup_marker(0)
+                .expect("retry retirement after freeing a name"),
+            "marker must retire once a tombstone name is free"
+        );
+        assert!(!marker.exists(), "retired marker must be removed");
+        assert!(!store.has_cleanup_marker(0));
+        for path in occupied_fixed[1..].iter().chain(occupied_pending.iter()) {
+            assert!(path.is_dir(), "remaining untrusted entries stay untouched");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
