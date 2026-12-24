@@ -704,10 +704,19 @@ impl Ppu {
             self.oam_address = self.oam_base << 1;
             self.set_first_sprite();
         }
-        if self.line >= self.vdisp() && !self.nmi_fired {
-            self.nmi_fired = true;
-            self.vblank = true;
-            self.nmi = true;
+        // ares `CPU::nmiPoll` edge-detects `vcounter(2) >= vdisp` every
+        // poll. If a mid-frame SETINI overscan switch raises vdisp past the
+        // current line, vblank must fall and the new line's edge must fire
+        // again (Blues Brothers, JWP).
+        if self.line >= self.vdisp() {
+            if !self.nmi_fired {
+                self.nmi_fired = true;
+                self.vblank = true;
+                self.nmi = true;
+            }
+        } else {
+            self.vblank = false;
+            self.nmi_fired = false;
         }
         // ares `PPU::main` presents the frame at vcounter 240 in both modes.
         if self.line == 240 {
@@ -1153,7 +1162,13 @@ impl Ppu {
                     self.color_blue = data & 0x1F;
                 }
             }
-            0x2133 => self.setini = data,
+            0x2133 => {
+                self.setini = data;
+                if self.line < self.vdisp() {
+                    self.vblank = false;
+                    self.nmi_fired = false;
+                }
+            }
             0x2137 => {}
             _ => {}
         }
@@ -3091,6 +3106,29 @@ mod tests {
         extbg.tm = 0x03; // BG1 + BG2 on the main screen
         extbg.render_line(0, 0);
         assert_eq!(&extbg.framebuffer[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn midframe_overscan_enable_rearms_vblank_edge() {
+        // ares `CPU::nmiPoll`: vblank is a live edge detector on
+        // `vcounter >= vdisp`. Raising vdisp with SETINI mid-vblank clears
+        // the flag and fires a second edge when the line reaches 240.
+        let mut ppu = Ppu::new();
+        for _ in 0..(u32::from(VBLANK_LINE) * u32::from(DOTS_PER_LINE)) {
+            ppu.tick();
+        }
+        assert_eq!(ppu.line(), VBLANK_LINE);
+        assert!(ppu.in_vblank());
+        assert!(ppu.take_nmi());
+        ppu.write(0x2133, 0x04);
+        assert!(!ppu.in_vblank());
+        assert!(!ppu.take_nmi());
+        for _ in 0..(15 * u32::from(DOTS_PER_LINE)) {
+            ppu.tick();
+        }
+        assert_eq!(ppu.line(), 240);
+        assert!(ppu.in_vblank());
+        assert!(ppu.take_nmi());
     }
 
     #[test]
