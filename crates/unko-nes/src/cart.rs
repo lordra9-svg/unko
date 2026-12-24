@@ -5158,6 +5158,14 @@ impl Mapper for Sachen147 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if matches!(address, 0x4100..=0x5FFF | 0x8000..=0xFFFF) {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         let bank = self.chr_bank() % banks;
@@ -5338,6 +5346,14 @@ impl Mapper for Sachen3014 {
         if address >= 0x8000 {
             self.latch = value >> 4;
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -5690,6 +5706,14 @@ impl Mapper for Sunsoft2_89 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         self.chr
@@ -5767,6 +5791,14 @@ impl Mapper for Irem97 {
                 Mirroring::Horizontal
             };
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -6022,6 +6054,14 @@ impl Mapper for Ntdec81 {
             self.prg_bank = (value >> 2) & 0x03;
             self.chr_bank = value & 0x03;
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -15547,6 +15587,17 @@ impl Mapper for StudyBox186 {
             }
             _ => {}
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if matches!(
+            address,
+            0x4200..=0x4203 | 0x4400..=0x4FFF | 0x6000..=0x7FFF
+        ) {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn read_io(&mut self, address: u16) -> u8 {
@@ -51464,6 +51515,71 @@ pub(crate) mod tests {
                 "Kaiser303 must reject ${address:04X}"
             );
         }
+    }
+
+    #[test]
+    fn register_mapper_acceptance_covers_sachen_sunsoft_irem_ntdec_and_studybox() {
+        // Sachen 147: JV001 accepts $4100-$5FFF and $8000-$FFFF only.
+        let mut cart = Cartridge::from_ines(&synth_banked(147, 128, 8)).expect("cart 147");
+        assert_eq!(cart.mapper(), 147);
+        for address in [0x4100u16, 0x5FFF, 0x8000, 0xFFFF] {
+            assert!(
+                cart.cpu_write_accepted(address, 0x00),
+                "147 accept {address:04X}"
+            );
+        }
+        for address in [0x4020u16, 0x40FF, 0x6000, 0x7FFF] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x00),
+                "147 reject {address:04X}"
+            );
+        }
+
+        // Sachen 3014 (mapper 533), Sunsoft-2 (89), Irem 97 and NTDEC 81 all
+        // decode only the upper register window and have no lower window.
+        for mapper in [533u16, 89, 97, 81] {
+            let mut cart = Cartridge::from_ines(&synth_banked(mapper, 128, 8)).expect("cart");
+            assert_eq!(cart.mapper(), mapper);
+            assert!(cart.cpu_write_accepted(0x8000, 0x00), "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0xFFFF, 0x00), "mapper {mapper}");
+            for address in [0x4020u16, 0x5FFF, 0x6000, 0x7FFF] {
+                assert!(
+                    !cart.cpu_write_accepted(address, 0x00),
+                    "mapper {mapper} reject {address:04X}"
+                );
+            }
+        }
+
+        // Irem 97: an accepted upper write latches mirroring, while a rejected
+        // lower write leaves the CPU path/state untouched.
+        let mut cart = Cartridge::from_ines(&synth_banked(97, 128, 8)).expect("cart 97");
+        let initial = cart.mirroring();
+        assert!(!cart.cpu_write_accepted(0x6000, 0x80));
+        assert_eq!(cart.mirroring(), initial, "rejected write must not latch");
+        assert!(cart.cpu_write_accepted(0x8000, 0x80));
+        assert_eq!(cart.mirroring(), Mirroring::Vertical);
+
+        // Study Box 186: control registers and both backed work-RAM windows;
+        // other windows are ignored.
+        let mut cart = Cartridge::from_ines(&synth_banked(186, 128, 8)).expect("cart 186");
+        assert_eq!(cart.mapper(), 186);
+        for address in [0x4200u16, 0x4203, 0x4400, 0x4FFF, 0x6000, 0x7FFF] {
+            assert!(
+                cart.cpu_write_accepted(address, 0x00),
+                "186 accept {address:04X}"
+            );
+        }
+        for address in [0x4020u16, 0x4204, 0x43FF, 0x5000, 0x8000, 0xFFFF] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x00),
+                "186 reject {address:04X}"
+            );
+        }
+        assert!(cart.cpu_write_accepted(0x4400, 0x33));
+        assert_eq!(cart.cpu_read_io(0x4400), 0x33);
+        // Direct CPU writes still apply the same decoded windows unchanged.
+        cart.cpu_write(0x6000, 0x11);
+        assert_eq!(cart.cpu_read(0x6000), 0x11);
     }
 }
 

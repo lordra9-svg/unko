@@ -1305,13 +1305,61 @@ fn retirement_tombstone_fallback_path_for_marker(marker: &Path, attempt: u32) ->
     marker.with_file_name(tombstone)
 }
 
+/// Deterministic pending-retirement record path beside a cleanup marker.
+///
+/// A random-suffix fallback tombstone is not derivable without listing the
+/// parent directory. This owner-only record stores the complete marker payload
+/// followed by the fallback tombstone's basename so reconciliation and deletion
+/// can still find the tombstone in write+execute-only directories where
+/// `read_dir` fails.
+fn retirement_pending_record_path_for_marker(marker: &Path) -> PathBuf {
+    let name = marker
+        .file_name()
+        .unwrap_or(marker.as_os_str())
+        .to_os_string();
+    let mut record = name;
+    record.push(".retiring.pending");
+    marker.with_file_name(record)
+}
+
+/// Parses a pending-retirement record into its recorded marker and the target
+/// random tombstone path.
+///
+/// The record must have the marker's pending-record basename and hold a
+/// complete marker payload followed by a valid random-tombstone basename for
+/// that same marker. Anything else is ignored as malformed.
+fn parse_retirement_pending_record(path: &Path, bytes: &[u8]) -> Option<(CleanupMarker, PathBuf)> {
+    let name = path.file_name()?.to_str()?;
+    let marker_name = name.strip_suffix(".retiring.pending")?;
+    if marker_name.is_empty() || bytes.len() <= CLEANUP_MARKER_LEN {
+        return None;
+    }
+    let marker = parse_cleanup_marker(&bytes[..CLEANUP_MARKER_LEN])?;
+    let target = std::str::from_utf8(&bytes[CLEANUP_MARKER_LEN..]).ok()?;
+    let expected_prefix = format!("{marker_name}.retiring.r");
+    if !target.starts_with(&expected_prefix) || target.len() != expected_prefix.len() + 16 {
+        return None;
+    }
+    let suffix = &target[expected_prefix.len()..];
+    if !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Some((marker, parent.join(target)))
+}
+
 /// Fixed and discovered random-suffix retirement tombstone paths beside
 /// `marker`.
 ///
-/// Fixed names are enumerated for compatibility. Fallback names are not
-/// derivable, so reconciliation and deletion list the parent directory for
-/// entries matching the marker's retirement prefix with a fixed or random
-/// suffix. Trust and ownership checks still decide whether an entry is
+/// Fixed names are enumerated for compatibility. A pending-retirement record
+/// names a fallback tombstone without needing directory listing, so it is read
+/// first; its target is included before the record itself so clearing removes
+/// the tombstone before its pointer. When listing succeeds, entries matching
+/// the marker's retirement prefix with a fixed or random suffix are also
+/// included. Trust and ownership checks still decide whether an entry is
 /// retired; untrusted entries are left untouched.
 fn retirement_tombstone_candidates_for_marker(marker: &Path) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = (0..RETIREMENT_TOMBSTONE_ATTEMPTS)
@@ -1324,34 +1372,48 @@ fn retirement_tombstone_candidates_for_marker(marker: &Path) -> Vec<PathBuf> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let Ok(entries) = fs::read_dir(parent) else {
-        return candidates;
-    };
-    let prefix = format!("{name}.retiring");
-    for entry in entries.flatten() {
-        let Ok(entry_name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Some(suffix) = entry_name.strip_prefix(&prefix) else {
-            continue;
-        };
-        let is_candidate = if suffix.is_empty() {
-            true
-        } else if let Some(rest) = suffix.strip_prefix('.') {
-            (!rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
-                || (rest.len() == 17
-                    && rest.starts_with('r')
-                    && rest[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
-        } else {
-            false
-        };
-        if !is_candidate {
-            continue;
+    let pending_record = retirement_pending_record_path_for_marker(marker);
+    let mut pending_target = None;
+    if let Ok(Some(bytes)) = read_regular_file(&pending_record) {
+        if let Some((_, target)) = parse_retirement_pending_record(&pending_record, &bytes) {
+            pending_target = Some(target);
         }
-        let path = parent.join(entry_name);
-        if !candidates.contains(&path) {
-            candidates.push(path);
+    }
+    if let Ok(entries) = fs::read_dir(parent) {
+        let prefix = format!("{name}.retiring");
+        for entry in entries.flatten() {
+            let Ok(entry_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(suffix) = entry_name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let is_candidate = if suffix.is_empty() {
+                true
+            } else if let Some(rest) = suffix.strip_prefix('.') {
+                (!rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+                    || (rest.len() == 17
+                        && rest.starts_with('r')
+                        && rest[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+            } else {
+                false
+            };
+            if !is_candidate {
+                continue;
+            }
+            let path = parent.join(entry_name);
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
         }
+    }
+    if let Some(target) = pending_target {
+        if !candidates.contains(&target) {
+            candidates.push(target);
+        }
+    }
+    if !candidates.contains(&pending_record) {
+        candidates.push(pending_record);
     }
     candidates
 }
@@ -2659,9 +2721,26 @@ impl SlotStore {
                 return Ok(());
             }
         }
+        let pending_record = retirement_pending_record_path_for_marker(marker);
+        if fs::symlink_metadata(&pending_record).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "pending retirement record name is occupied for cleanup marker: {}",
+                    marker.display()
+                ),
+            ));
+        }
         for attempt in 0..RETIREMENT_TOMBSTONE_FALLBACK_ATTEMPTS {
             let tombstone = retirement_tombstone_fallback_path_for_marker(marker, attempt);
-            if self.install_retirement_tombstone(slot, marker, &tombstone, sync, hard_link)? {
+            if self.install_fallback_retirement_tombstone(
+                slot,
+                marker,
+                &tombstone,
+                &pending_record,
+                sync,
+                hard_link,
+            )? {
                 return Ok(());
             }
         }
@@ -2672,6 +2751,145 @@ impl SlotStore {
                 marker.display()
             ),
         ))
+    }
+
+    /// Installs an unpredictable fallback tombstone and records its name in a
+    /// deterministic pending-retirement record before unlinking the marker.
+    ///
+    /// The record makes the fallback tombstone discoverable without listing
+    /// the parent directory, so a write+execute-only directory still blocks a
+    /// fresh save until the pending retirement is confirmed durable. Returns
+    /// `false` when the random tombstone name is already occupied so the
+    /// caller can try the next attempt; the record is removed again in that
+    /// case. Any other failure returns an error with the marker left in place
+    /// or the record left for reconciliation to clear.
+    fn install_fallback_retirement_tombstone<F, H>(
+        &self,
+        slot: u8,
+        marker: &Path,
+        tombstone: &Path,
+        pending_record: &Path,
+        sync: &F,
+        hard_link: &H,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&Path) -> io::Result<()>,
+        H: Fn(&Path, &Path) -> io::Result<()>,
+    {
+        if fs::symlink_metadata(tombstone).is_ok() {
+            return Ok(false);
+        }
+        let Some(marker_bytes) = read_regular_file(marker)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("cleanup marker disappeared: {}", marker.display()),
+            ));
+        };
+        let Some(tombstone_name) = tombstone.file_name().and_then(|name| name.to_str()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fallback tombstone has a non-UTF-8 name: {}",
+                    tombstone.display()
+                ),
+            ));
+        };
+        let mut record_bytes = marker_bytes.clone();
+        record_bytes.extend_from_slice(tombstone_name.as_bytes());
+        let mut record_file = match Self::create_marker_file_new(pending_record) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = record_file
+            .write_all(&record_bytes)
+            .and_then(|()| record_file.sync_all())
+        {
+            drop(record_file);
+            let _ = fs::remove_file(pending_record);
+            return Err(err);
+        }
+        drop(record_file);
+        // Install the fallback tombstone without overwriting any entry.
+        match hard_link(marker, tombstone) {
+            Ok(()) => match fs::remove_file(marker) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    let _ = fs::remove_file(tombstone);
+                    let _ = fs::remove_file(pending_record);
+                    return Err(err);
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(pending_record);
+                return Ok(false);
+            }
+            Err(_) => {
+                let mut file = match Self::create_marker_file_new(tombstone) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        let _ = fs::remove_file(pending_record);
+                        return Ok(false);
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_file(pending_record);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = file.write_all(&marker_bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(tombstone);
+                    let _ = fs::remove_file(pending_record);
+                    return Err(err);
+                }
+                drop(file);
+                if let Err(err) = fs::remove_file(marker) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        let _ = fs::remove_file(tombstone);
+                        let _ = fs::remove_file(pending_record);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        sync(marker)?;
+        let bytes = read_regular_file(tombstone)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let removed = match fs::remove_file(tombstone) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = sync(tombstone) {
+            if removed {
+                return Err(self.restore_failed_tombstone_sync(slot, tombstone, &bytes, err));
+            }
+            return Err(err);
+        }
+        let record_removed = match fs::remove_file(pending_record) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = sync(pending_record) {
+            if record_removed {
+                return Err(match self.restore_cleanup_marker(slot, pending_record, &record_bytes)
+                {
+                    Ok(()) => err,
+                    Err(restore_err) => io::Error::new(
+                        err.kind(),
+                        format!(
+                            "directory sync after pending retirement record removal failed ({err}) and record recreation failed ({restore_err})"
+                        ),
+                    ),
+                });
+            }
+            return Err(err);
+        }
+        Ok(true)
     }
 
     /// Installs the marker at one no-overwrite tombstone candidate and
@@ -2834,10 +3052,15 @@ impl SlotStore {
         if !marker_metadata_trusted(path, &file.metadata()?) {
             return Ok(CleanupEntryState::Untrusted);
         }
-        let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
+        let mut limited = file.take((CLEANUP_MARKER_LEN + 512) as u64);
         let mut bytes = Vec::new();
         limited.read_to_end(&mut bytes)?;
-        Ok(match parse_cleanup_marker(&bytes) {
+        let parsed = if bytes.len() == CLEANUP_MARKER_LEN {
+            parse_cleanup_marker(&bytes)
+        } else {
+            parse_retirement_pending_record(path, &bytes).map(|(parsed, _)| parsed)
+        };
+        Ok(match parsed {
             Some(parsed) => CleanupEntryState::Parsed(parsed),
             None => CleanupEntryState::Malformed,
         })
@@ -5624,6 +5847,104 @@ mod tests {
                 format!("foreign-{attempt}").as_bytes()
             );
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn random_fallback_pending_retirement_blocks_without_dir_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("marker-random-unreadable");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
+            let path = store.cleanup_retirement_tombstone_path_attempt(0, attempt);
+            fs::write(&path, format!("foreign-{attempt}")).expect("tombstone");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        }
+
+        // Leave the marker retired into a random-suffix tombstone with only
+        // the deterministic pending record naming it.
+        store
+            .retire_cleanup_marker_with_link(
+                0,
+                &marker,
+                &|_| Err(io::Error::other("retirement directory sync failed")),
+                &|from, to| fs::hard_link(from, to),
+            )
+            .expect_err("failing retirement sync must be reported");
+        assert!(!marker.exists(), "marker moved to the random tombstone");
+        assert!(store.has_retirement_tombstone(0));
+        assert!(store.has_pending_cleanup_work(0));
+
+        let original_mode = fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).expect("chmod dir");
+        if fs::read_dir(&dir).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still list the directory.
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+
+        // Discovery must not depend on directory listing: the deterministic
+        // pending record names the fallback tombstone, so a failing sync blocks
+        // reconciliation instead of silently skipping the pending retirement.
+        let blocked = store.reconcile_cleanup_marker_with_sync(0, |_| {
+            Err(io::Error::other("directory sync blocked"))
+        });
+        assert!(blocked.is_err(), "pending retirement must block on sync");
+        assert!(store.has_retirement_tombstone(0));
+        assert!(store.has_pending_cleanup_work(0));
+
+        // Once the sync succeeds reconciliation clears the fallback tombstone
+        // and its pending record even with the directory still unreadable.
+        let outcome = store
+            .reconcile_cleanup_marker_with_sync(0, |_| Ok(()))
+            .expect("retry clears pending retirement");
+        assert!(!outcome, "tombstone-only reconcile has no pending marker");
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(!store.has_pending_cleanup_work(0));
+
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_without_cleanup_history_reconciles_without_sync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("marker-no-history-unreadable");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        let original_mode = fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).expect("chmod dir");
+        if fs::read_dir(&dir).is_ok() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+
+        assert!(!store.has_pending_cleanup_work(0));
+        let outcome = store
+            .reconcile_cleanup_marker_with_sync(0, |_| {
+                panic!("no cleanup history must not sync the parent directory")
+            })
+            .expect("ordinary reconcile without history");
+        assert!(!outcome);
+
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
         let _ = fs::remove_dir_all(dir);
     }
 
