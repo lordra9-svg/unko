@@ -54,13 +54,31 @@ impl Default for DmaChannel {
 }
 
 /// Per-channel HDMA table cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+///
+/// ares stores these live fields in `CPU::Channel` itself, sharing the
+/// `hdmaAddress` and `lineCounter` register fields and the
+/// `transferSize`/`indirectAddress` union. All of them power on as
+/// `0xFF...`, so a channel enabled mid-frame before its first `hdmaSetup`
+/// transfers from the stale indirect address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct HdmaState {
     address: u16,
     indirect_address: u16,
     line_counter: u8,
     completed: bool,
     do_transfer: bool,
+}
+
+impl Default for HdmaState {
+    fn default() -> Self {
+        Self {
+            address: 0xFFFF,
+            indirect_address: 0xFFFF,
+            line_counter: 0xFF,
+            completed: false,
+            do_transfer: false,
+        }
+    }
 }
 
 /// The eight DMA channels and their enable latches.
@@ -160,6 +178,16 @@ impl Dma {
             0xB | 0xF => channel.unknown = value,
             _ => {}
         }
+        // ares shares these register fields with the live HDMA engine state:
+        // $43x5/$43x6 are the transferSize/indirectAddress union, and
+        // $43x8/$43x9/$43xA are hdmaAddress/lineCounter.
+        let live = self.channels[index];
+        match address & 0x0F {
+            0x5 | 0x6 => self.hdma[index].indirect_address = live.size,
+            0x8 | 0x9 => self.hdma[index].address = live.hdma_address,
+            0xA => self.hdma[index].line_counter = live.line_counter,
+            _ => {}
+        }
     }
 
     /// Start any channels whose bit is set and return a copy of the channel
@@ -202,10 +230,12 @@ impl Dma {
         }
     }
 
-    /// Enable HDMA channels and reset their table cursors.
+    /// Latch the HDMA enable mask (ares `$420C`).
+    ///
+    /// ares only updates each channel's `hdmaEnable` bit here; it does not
+    /// reset the HDMA completion/transfer latches or the live cursors.
     pub fn set_hdma_enable(&mut self, mask: u8) {
         self.hdma_enable = mask;
-        self.hdma_reset();
     }
 
     /// Reset every HDMA table cursor to the channel's table address.
@@ -228,6 +258,7 @@ impl Dma {
     /// `lineCounter`), so a CPU read-back shows where the table actually is; this
     /// state struct has to publish it back after every change.
     fn hdma_publish(&mut self, index: usize) {
+        self.channels[index].size = self.hdma[index].indirect_address;
         self.channels[index].hdma_address = self.hdma[index].address;
         self.channels[index].line_counter = self.hdma[index].line_counter;
     }
@@ -645,6 +676,53 @@ mod tests {
         }
 
         fn write_b(&mut self, _address: u8, _value: u8) {}
+    }
+
+    #[test]
+    fn hdma_enable_midframe_keeps_live_state_like_ares() {
+        // ares `$420C` only sets hdmaEnable; it does not reset the live
+        // channels. A channel enabled after the line-0 `hdmaSetup` runs from
+        // the power-on 0xFF live state: indirectAddress 0xFFFF, lineCounter
+        // 0xFF, with `hdmaDoTransfer` already set by setup for every channel.
+        let mut dma = Dma::new();
+        // A different channel being enabled makes the line-0 setup run and set
+        // doTransfer on channel 0 too, while leaving channel 0's live state
+        // untouched because its enable bit is clear.
+        dma.write(0x4310, 0x00); // channel 1: direct, one byte
+        dma.write(0x4311, 0x00);
+        dma.write(0x4312, 0x00);
+        dma.write(0x4313, 0x10);
+        dma.write(0x4314, 0x7E);
+        dma.set_hdma_enable(0x02);
+        let mut bus = Bus {
+            ram: vec![0; 0x10000],
+            writes: Vec::new(),
+        };
+        bus.ram[0x1000] = 0x01;
+        dma.hdma_setup(&mut bus);
+
+        // Mid-frame the game configures channel 0 as indirect mode 3 (four
+        // bytes: CGADD, CGADD, CGDATA, CGDATA) and writes A2A = 0x8001.
+        dma.write(0x4300, 0x43);
+        dma.write(0x4301, 0x21);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x80);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4307, 0x7E);
+        dma.write(0x4308, 0x01);
+        dma.write(0x4309, 0x80);
+        dma.set_hdma_enable(0x01);
+        bus.ram[0xFFFF] = 0xE9;
+        bus.ram[0x0000] = 0x00;
+        bus.ram[0x0001] = 0x00;
+        bus.ram[0x0002] = 0xB2;
+
+        let start = bus.writes.len();
+        dma.hdma_line(&mut bus);
+        assert_eq!(
+            &bus.writes[start..],
+            &[(0x21, 0xE9), (0x21, 0x00), (0x22, 0x00), (0x22, 0xB2)]
+        );
     }
 
     #[test]

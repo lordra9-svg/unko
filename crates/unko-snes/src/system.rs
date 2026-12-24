@@ -2935,8 +2935,11 @@ impl Snes {
             }
             // ares `CPU::step`: HDMA triggers at hcounter 1104 (dot 276) of
             // every visible line, so its register writes land before the next
-            // line is rendered but after the current line's CPU work.
-            if pre_dot == 275 && !self.ppu.in_vblank() && !self.hdma_run_done {
+            // line is rendered but after the current line's CPU work. Use the
+            // current `vdisp` rather than the latched vblank flag: a mid-frame
+            // SETINI overscan switch moves vdisp from 225 to 240 and makes
+            // lines 225-239 visible for HDMA again (Blues Brothers frame 21).
+            if pre_dot == 275 && self.ppu.line() < self.ppu.vdisp() && !self.hdma_run_done {
                 self.hdma_run_done = true;
                 let pending_line = self.ppu.line();
                 let mut bus = HdmaBus {
