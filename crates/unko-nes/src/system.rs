@@ -5586,6 +5586,36 @@ mod tests {
 
     #[cfg(feature = "debug")]
     #[test]
+    fn debug_poke_cpu_mapper127_register_aliases_match_decode() {
+        let rom = crate::cart::tests::synth_banked(127, 128, 128);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 127);
+        assert!(system.cart.prg_ram().is_empty());
+
+        assert!(
+            system.debug_poke(DebugSpace::Cpu, 0x6000, 0x02),
+            "handled mapper 127 register alias must be accepted"
+        );
+        assert_eq!(
+            system.debug_peek(DebugSpace::Cpu, 0x8000),
+            rom[16 + 2 * 0x2000]
+        );
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6050, 0x01));
+        assert_eq!(system.cart.nametable_map(), Some([1, 0, 0, 0]));
+
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6060, 0x03),
+            "ignored mapper 127 decoded group must be rejected"
+        );
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6070, 0x03));
+        assert_eq!(
+            system.debug_peek(DebugSpace::Cpu, 0x8000),
+            rom[16 + 2 * 0x2000]
+        );
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
     fn debug_poke_cpu_accepts_writable_ram_on_generic_mapper() {
         let mut rom = crate::cart::tests::synth_banked(0, 32, 8);
         rom[7] |= 0x08; // NES 2.0 header so byte 10 declares PRG-RAM

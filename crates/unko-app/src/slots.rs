@@ -1206,6 +1206,61 @@ fn read_cleanup_marker_for_retirement(path: &Path) -> io::Result<Option<Vec<u8>>
     Ok(Some(bytes))
 }
 
+/// Writes a slot sidecar through a fresh temp file and rename so replacing a
+/// live sidecar never writes through an existing hard link (for example a
+/// preserved hard-link legacy backup).
+///
+/// Existing regular-file permissions are copied to the replacement inode;
+/// the temp file is removed on any failure.
+pub(crate) fn write_slot_sidecar(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let existing_permissions = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata.permissions()),
+        Ok(_) | Err(_) => None,
+    };
+    let hash = raw_basename_hash(path);
+    let mut last_error = None;
+    for attempt in 0..64u32 {
+        let temp = parent.join(format!(".unko-sidecar-{hash:016x}.tmp{attempt}"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = match options.open(&temp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let write_result = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            if let Some(permissions) = existing_permissions.clone() {
+                file.set_permissions(permissions)?;
+            }
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        return Ok(());
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("could not create sidecar temp for {}", path.display()),
+        )
+    }))
+}
+
 /// Reads a file's length and FNV-1a content fingerprint.
 fn reader_fingerprint(mut reader: impl Read) -> io::Result<SidecarFingerprint> {
     let mut hash = FNV1A_OFFSET;
@@ -1481,6 +1536,59 @@ fn parse_retirement_pending_record_target(path: &Path, bytes: &[u8]) -> Option<P
     validate_retirement_pending_record_target(path, target)
 }
 
+/// Directory entry names captured once for cleanup prefilter lookups.
+///
+/// `names` is `None` when the directory cannot be listed (for example a
+/// write+execute-only directory); pending-record candidates are still found by
+/// their deterministic paths without a directory snapshot.
+struct DirectoryEntrySnapshot {
+    directory: PathBuf,
+    names: Option<Vec<String>>,
+}
+
+impl DirectoryEntrySnapshot {
+    fn scan(directory: &Path) -> Self {
+        let names = fs::read_dir(directory).ok().map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        });
+        Self {
+            directory: directory.to_path_buf(),
+            names,
+        }
+    }
+}
+
+fn push_retirement_candidate_name(
+    candidates: &mut Vec<PathBuf>,
+    parent: &Path,
+    prefix: &str,
+    entry_name: &str,
+) {
+    let Some(suffix) = entry_name.strip_prefix(prefix) else {
+        return;
+    };
+    let is_candidate = if suffix.is_empty() {
+        true
+    } else if let Some(rest) = suffix.strip_prefix('.') {
+        (!rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+            || (rest.len() == 17
+                && rest.starts_with('r')
+                && rest[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+    } else {
+        false
+    };
+    if !is_candidate {
+        return;
+    }
+    let path = parent.join(entry_name);
+    if !candidates.contains(&path) {
+        candidates.push(path);
+    }
+}
+
 /// Fixed and discovered random-suffix retirement tombstone paths beside
 /// `marker`.
 ///
@@ -1492,6 +1600,13 @@ fn parse_retirement_pending_record_target(path: &Path, bytes: &[u8]) -> Option<P
 /// included. Trust and ownership checks still decide whether an entry is
 /// retired; untrusted entries are left untouched.
 fn retirement_tombstone_candidates_for_marker(marker: &Path) -> Vec<PathBuf> {
+    retirement_tombstone_candidates_for_marker_with_snapshot(marker, None)
+}
+
+fn retirement_tombstone_candidates_for_marker_with_snapshot(
+    marker: &Path,
+    snapshot: Option<&DirectoryEntrySnapshot>,
+) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = (0..RETIREMENT_TOMBSTONE_ATTEMPTS)
         .map(|attempt| retirement_tombstone_path_for_marker(marker, attempt))
         .collect();
@@ -1511,31 +1626,24 @@ fn retirement_tombstone_candidates_for_marker(marker: &Path) -> Vec<PathBuf> {
             pending_target = Some(target);
         }
     }
-    if let Ok(entries) = fs::read_dir(parent) {
-        let prefix = format!("{name}.retiring");
-        for entry in entries.flatten() {
-            let Ok(entry_name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Some(suffix) = entry_name.strip_prefix(&prefix) else {
-                continue;
-            };
-            let is_candidate = if suffix.is_empty() {
-                true
-            } else if let Some(rest) = suffix.strip_prefix('.') {
-                (!rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
-                    || (rest.len() == 17
-                        && rest.starts_with('r')
-                        && rest[1..].bytes().all(|byte| byte.is_ascii_hexdigit()))
-            } else {
-                false
-            };
-            if !is_candidate {
-                continue;
+    let prefix = format!("{name}.retiring");
+    let snapshot_names = snapshot
+        .and_then(|snapshot| (snapshot.directory == parent).then_some(snapshot.names.as_deref()));
+    match snapshot_names {
+        Some(Some(names)) => {
+            for entry_name in names {
+                push_retirement_candidate_name(&mut candidates, parent, &prefix, entry_name);
             }
-            let path = parent.join(entry_name);
-            if !candidates.contains(&path) {
-                candidates.push(path);
+        }
+        Some(None) => {}
+        None => {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let Ok(entry_name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    push_retirement_candidate_name(&mut candidates, parent, &prefix, &entry_name);
+                }
             }
         }
     }
@@ -1739,6 +1847,7 @@ impl SlotStore {
 
     /// Whether a trusted retirement tombstone exists for `slot`.
     #[must_use]
+    #[allow(dead_code)]
     pub fn has_retirement_tombstone(&self, slot: u8) -> bool {
         retirement_tombstone_candidates_for_marker(&self.cleanup_marker_path(slot))
             .into_iter()
@@ -1764,11 +1873,38 @@ impl SlotStore {
     /// no-work fast path stays cheap and takes no writer lock or directory
     /// sync.
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn has_pending_cleanup_work(&self, slot: u8) -> bool {
-        if self.has_cleanup_marker(slot) || self.has_retirement_tombstone(slot) {
+        let snapshot = DirectoryEntrySnapshot::scan(&self.directory);
+        self.has_pending_cleanup_work_with_snapshot(slot, &snapshot)
+    }
+
+    /// Startup prefilter flags for every slot using one shared directory
+    /// snapshot, so the directory is listed once across all slots and alternate
+    /// marker identities.
+    #[must_use]
+    pub(crate) fn pending_cleanup_work_flags(&self) -> [bool; SLOT_COUNT as usize] {
+        let snapshot = DirectoryEntrySnapshot::scan(&self.directory);
+        std::array::from_fn(|slot| {
+            self.has_pending_cleanup_work_with_snapshot(slot as u8, &snapshot)
+        })
+    }
+
+    fn has_pending_cleanup_work_with_snapshot(
+        &self,
+        slot: u8,
+        snapshot: &DirectoryEntrySnapshot,
+    ) -> bool {
+        if self.has_cleanup_marker(slot) {
             return true;
         }
         let primary_marker = self.cleanup_marker_path(slot);
+        if retirement_tombstone_candidates_for_marker_with_snapshot(&primary_marker, Some(snapshot))
+            .into_iter()
+            .any(|tombstone| marker_entry_trusted(&tombstone).unwrap_or(false))
+        {
+            return true;
+        }
         for candidate in self.cleanup_marker_candidates(slot) {
             if candidate == primary_marker {
                 continue;
@@ -1782,7 +1918,9 @@ impl SlotStore {
             {
                 return true;
             }
-            for tombstone in retirement_tombstone_candidates_for_marker(&candidate) {
+            for tombstone in
+                retirement_tombstone_candidates_for_marker_with_snapshot(&candidate, Some(snapshot))
+            {
                 if !marker_entry_trusted(&tombstone).unwrap_or(false) {
                     continue;
                 }
@@ -2158,11 +2296,14 @@ impl SlotStore {
     /// the marker (obsolete legacy sidecars) are removed while successor-
     /// changed or successor-written ones are left untouched, then the trusted
     /// marker is retired.
-    /// When the state header is readable and differs, or the state is
-    /// confirmed absent, the process stopped before publish, so the legacy
-    /// state and its sidecars stay intact and only the marker is discarded. An
-    /// unreadable or short state header is an error: the marker is kept until
-    /// the state can be read again.
+    /// When the state header is readable and differs, the process stopped
+    /// before publish, so the legacy state and its sidecars stay intact and
+    /// only the marker is discarded. When the state is confirmed absent,
+    /// sidecars still matching the marker-recorded legacy fingerprints and
+    /// pre-dating the marker are removed before the marker is retired; if any
+    /// sidecar survives, the marker is kept instead so stale sidecars cannot
+    /// attach to a later checkpoint. An unreadable or short state header is an
+    /// error: the marker is kept until the state can be read again.
     ///
     /// Candidate identity lookup covers the canonical existing state basename,
     /// the raw caller-spelling basename and the folded fallback, so a marker
@@ -2450,13 +2591,17 @@ impl SlotStore {
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
         // PublishedMatch: live state is exactly the generation recorded in the
         // marker, so the marker's legacy sidecars may be cleaned. PrePublish:
-        // the marker was written before publication and the legacy state (or
-        // no state) is still live; discard only the marker. PublishedChanged:
-        // a successor saved a different state generation after publication;
-        // remove only sidecars that still match the marker-recorded legacy
-        // fingerprints (obsolete legacy sidecars) and retire the marker.
+        // the marker was written before publication and the legacy state is
+        // still live; discard only the marker. Absent: the state is gone, so
+        // matching legacy sidecars must be removed and the marker retired only
+        // when no surviving sidecars remain to attach to a later checkpoint.
+        // PublishedChanged: a successor saved a different state generation
+        // after publication; remove only sidecars that still match the
+        // marker-recorded legacy fingerprints (obsolete legacy sidecars) and
+        // retire the marker.
         enum Publication {
             PrePublish,
+            Absent,
             PublishedMatch,
             PublishedChanged,
         }
@@ -2514,7 +2659,7 @@ impl SlotStore {
                 ) {
                     return Ok(false);
                 }
-                Publication::PrePublish
+                Publication::Absent
             }
         };
         if !matches!(publication, Publication::PrePublish) {
@@ -2545,6 +2690,18 @@ impl SlotStore {
             // and no fresh save writes sidecars a restored marker could delete.
             sync(marker)?;
         }
+        if matches!(publication, Publication::Absent) {
+            // An absent state must not retire its marker while any sidecar
+            // survives (for example an unmatched or successor-written file),
+            // otherwise a later checkpoint could inherit stale sidecars.
+            for sidecar in [self.thumb_path(slot), self.meta_path(slot)] {
+                match fs::symlink_metadata(&sidecar) {
+                    Ok(_) => return Ok(false),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         // Retire the marker durably through its tombstone before callers
         // proceed to fresh saves.
         self.retire_cleanup_marker(slot, marker, sync)?;
@@ -2557,12 +2714,13 @@ impl SlotStore {
     /// A trusted marker is confirmed pre-publication when the live state is
     /// readable and its header differs from the marker's recorded published
     /// magic (the legacy or older-format state was never replaced), or when the
-    /// state is absent and its identity matches the marker's recorded state
-    /// identity. A current-format state (`UNKOST25`) keeps the marker even if
-    /// its fingerprint differs from the marker's published generation, because
-    /// a successor state-only save still relies on the marker to hide the
-    /// recorded legacy sidecars. A malformed marker over a legacy or absent
-    /// state is likewise removed, but never over a current-format state.
+    /// state is absent, its identity matches the marker's recorded state
+    /// identity, and no sidecar survives. A current-format state (`UNKOST25`)
+    /// keeps the marker even if its fingerprint differs from the marker's
+    /// published generation, because a successor state-only save still relies
+    /// on the marker to hide the recorded legacy sidecars. A malformed marker
+    /// over a legacy or absent state is likewise removed, but never over a
+    /// current-format state.
     ///
     /// Only the marker entry is removed; the legacy state, sidecars and any
     /// tombstones are left untouched. Returns whether a marker was removed.
@@ -2725,6 +2883,15 @@ impl SlotStore {
                         parsed.state_identity,
                         parsed.folded_identity,
                     ) {
+                        continue;
+                    }
+                    // Without directory sync, surviving sidecars cannot be
+                    // removed durably; keep the marker rather than retiring it
+                    // and leaving orphan sidecars for a later checkpoint.
+                    if [self.thumb_path(slot), self.meta_path(slot)]
+                        .iter()
+                        .any(|path| fs::symlink_metadata(path).is_ok())
+                    {
                         continue;
                     }
                     true
@@ -3403,7 +3570,7 @@ impl SlotStore {
     pub fn write_meta(&self, slot: u8, meta: &SlotMeta) -> io::Result<()> {
         let mut meta = meta.clone();
         meta.name = sanitize_slot_name(&meta.name).unwrap_or_else(|| default_slot_name(slot));
-        fs::write(self.meta_path(slot), meta.to_text())
+        write_slot_sidecar(&self.meta_path(slot), meta.to_text().as_bytes())
     }
 
     /// Current information for one slot.
@@ -3448,12 +3615,15 @@ impl SlotStore {
     ///
     /// Ordering keeps the recoverable cleanup record until it is no longer
     /// needed: owned marker/tombstone paths are resolved while the state still
-    /// exists, then the state is unlinked. If the state unlink fails the
-    /// marker and sidecars stay intact. Only after the state and sidecars are
-    /// gone is the state/sidecar removal synced and the owned marker/tombstone
-    /// retired through the durable tombstone sequence (sync before and after
-    /// removal). A crash or failure before that keeps the marker so the slot
-    /// never presents legacy sidecars without the marker that authorizes their
+    /// exists, both sidecars are unlinked first, then the state is unlinked.
+    /// A sidecar removal failure aborts before the state or marker changes. An
+    /// interruption after sidecars are removed leaves the state and marker, so
+    /// no orphan sidecars can attach to a later checkpoint with an absent
+    /// state. Only after the state and sidecars are confirmed gone is the
+    /// state/sidecar removal synced and the owned marker/tombstone retired
+    /// through the durable tombstone sequence (sync before and after removal).
+    /// A crash or failure before that keeps the marker so the slot never
+    /// presents legacy sidecars without the marker that authorizes their
     /// cleanup. A slot with no owned cleanup record does not sync the parent
     /// directory.
     ///
@@ -3542,16 +3712,32 @@ impl SlotStore {
         let thumb = self.thumb_path(slot);
         let meta = self.meta_path(slot);
 
-        // Remove the state first. If this fails (or the process stops), the
-        // marker, tombstones and sidecars remain as a recoverable record.
+        // Remove sidecars before the state. A sidecar removal failure aborts
+        // with the state and cleanup record intact, and an interruption after
+        // sidecar removal still has the state to prevent orphan sidecars from
+        // attaching to a later checkpoint with an absent state.
+        for path in [&thumb, &meta] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
         match fs::remove_file(&state) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        for path in [&thumb, &meta] {
-            match fs::remove_file(path) {
-                Ok(()) => {}
+        // Retire cleanup records only after the state and both sidecars are
+        // confirmed absent.
+        for path in [&state, &thumb, &meta] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("slot data still present after delete: {}", path.display()),
+                    ));
+                }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
@@ -3887,7 +4073,10 @@ mod tests {
         store
             .delete(0)
             .expect_err("thumb directory must fail the first delete");
-        assert!(!store.state_path(0).exists());
+        assert!(
+            store.state_path(0).exists(),
+            "state must stay when sidecar removal fails"
+        );
         assert!(
             marker.exists(),
             "recoverable marker must stay after a partial delete failure"
@@ -3947,8 +4136,10 @@ mod tests {
             "durable marker retirement must sync the directory, got {}",
             calls.get()
         );
-        assert!(store.thumb_path(0).exists(), "pre-publish sidecars stay");
-        assert!(store.meta_path(0).exists(), "pre-publish sidecars stay");
+        assert!(
+            !store.thumb_path(0).exists() && !store.meta_path(0).exists(),
+            "absent-state reconciliation must remove matching legacy sidecars"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3992,7 +4183,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_keeps_marker_and_sidecars_when_state_unlink_fails() {
+    fn delete_removes_sidecars_before_state_unlink_failure() {
         let (dir, store) = temp_store("delete-state-fail");
         fs::create_dir(store.state_path(0)).expect("state directory");
         fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
@@ -4004,20 +4195,56 @@ mod tests {
 
         store
             .delete(0)
-            .expect_err("state directory must fail removal first");
+            .expect_err("state directory must fail removal after sidecars");
         assert!(store.state_path(0).is_dir());
         assert!(
             marker.exists(),
             "marker must remain while state unlink fails"
         );
-        assert!(store.thumb_path(0).exists());
-        assert!(store.meta_path(0).exists());
+        assert!(
+            !store.thumb_path(0).exists() && !store.meta_path(0).exists(),
+            "sidecars must be removed before state"
+        );
 
         fs::remove_dir(store.state_path(0)).expect("remove state dir");
         let diagnostic = store.delete_with_diagnostic(0).expect("retry delete");
         assert_public_delete_retirement(diagnostic, marker.exists(), "state unlink retry delete");
-        assert!(!store.thumb_path(0).exists());
-        assert!(!store.meta_path(0).exists());
+        assert!(!store.state_path(0).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_sidecar_failure_keeps_state_and_marker() {
+        let (dir, store) = temp_store("delete-sidecar-fail");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::create_dir(store.thumb_path(0)).expect("blocking thumb dir");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        store
+            .delete_with_sync_and_open(
+                0,
+                |_| panic!("sidecar removal failure must abort before sync"),
+                open_regular_file,
+                true,
+            )
+            .expect_err("blocking thumb directory must fail delete");
+        assert!(store.state_path(0).exists(), "state must remain intact");
+        assert!(marker.exists(), "marker must remain intact");
+        assert!(store.thumb_path(0).is_dir());
+        assert!(store.meta_path(0).exists(), "meta must remain untouched");
+        assert!(!store.has_retirement_tombstone(0));
+
+        fs::remove_dir(store.thumb_path(0)).expect("remove blocking dir");
+        let diagnostic = store
+            .delete_with_sync_and_open(0, |_| Ok(()), open_regular_file, true)
+            .expect("retry delete");
+        assert_eq!(diagnostic, None);
+        assert!(!store.state_path(0).exists());
+        assert!(!marker.exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -4605,7 +4832,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_marker_absent_state_discards_marker_and_keeps_legacy_sidecars() {
+    fn cleanup_marker_absent_state_removes_matching_sidecars_before_retiring_marker() {
         let (dir, store) = temp_store("marker-absent-state");
         fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
         fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
@@ -4617,14 +4844,31 @@ mod tests {
             .expect("reconcile"));
         assert!(!store.state_path(0).exists());
         assert!(!store.has_cleanup_marker(0));
-        assert_eq!(
-            fs::read(store.thumb_path(0)).expect("thumb"),
-            b"legacy thumb"
+        assert!(
+            !store.thumb_path(0).exists() && !store.meta_path(0).exists(),
+            "absent-state reconciliation must not leave legacy sidecars behind"
         );
+
+        // A surviving unmatched sidecar keeps the marker so a later checkpoint
+        // cannot inherit it.
+        fs::write(store.thumb_path(1), b"legacy thumb").expect("thumb 1");
+        fs::write(store.meta_path(1), b"name=Legacy\n").expect("meta 1");
+        store
+            .write_cleanup_marker(1, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker 1");
+        set_modified_before(&store.thumb_path(1), 120);
+        set_modified_before(&store.meta_path(1), 120);
+        set_modified_before(&store.cleanup_marker_path(1), 60);
+        fs::write(store.thumb_path(1), b"successor thumb").expect("new thumb 1");
+        assert!(!store
+            .reconcile_cleanup_marker_in_test(1)
+            .expect("reconcile with surviving sidecar"));
+        assert!(store.has_cleanup_marker(1), "marker must remain pending");
         assert_eq!(
-            fs::read(store.meta_path(0)).expect("meta"),
-            b"name=Legacy\n"
+            fs::read(store.thumb_path(1)).expect("thumb 1"),
+            b"successor thumb"
         );
+        assert!(!store.meta_path(1).exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -6391,6 +6635,120 @@ mod tests {
                 format!("foreign-{attempt}").as_bytes()
             );
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_cleanup_prefilter_reuses_directory_snapshot_across_slots() {
+        let (dir, store) = temp_store("prefilter-snapshot");
+
+        // Slot 0: marker created while the state existed, then state removed
+        // so prefilter must find the alternate marker identity.
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state 0");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker 0");
+        fs::remove_file(store.state_path(0)).expect("remove state 0");
+
+        // Slot 1: ordinary marker beside live state.
+        fs::write(store.state_path(1), b"UNKOST25 checkpoint").expect("state 1");
+        store
+            .write_cleanup_marker(1, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker 1");
+
+        // Slot 2: random fallback pending retirement whose fixed tombstone
+        // namespace is occupied; discovered through pending record and listing.
+        fs::write(store.state_path(2), b"UNKOST25 checkpoint").expect("state 2");
+        store
+            .write_cleanup_marker(2, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker 2");
+        let marker2 = store.cleanup_marker_path(2);
+        for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
+            let path = store.cleanup_retirement_tombstone_path_attempt(2, attempt);
+            fs::write(&path, format!("foreign-{attempt}")).expect("tombstone 2");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                    .expect("chmod tombstone 2");
+            }
+        }
+        store
+            .retire_cleanup_marker_with_link(
+                2,
+                &marker2,
+                &|_| Err(io::Error::other("retirement sync failed")),
+                &|from, to| fs::hard_link(from, to),
+            )
+            .expect_err("random fallback retirement sync must fail");
+
+        let snapshot = DirectoryEntrySnapshot::scan(&dir);
+        assert!(snapshot.names.is_some(), "readable directory snapshot");
+        let flags = store.pending_cleanup_work_flags();
+        for slot in 0..SLOT_COUNT {
+            assert_eq!(
+                flags[usize::from(slot)],
+                store.has_pending_cleanup_work(slot),
+                "snapshot prefilter must match direct prefilter for slot {slot}"
+            );
+            assert_eq!(
+                flags[usize::from(slot)],
+                store.has_pending_cleanup_work_with_snapshot(slot, &snapshot)
+            );
+        }
+        assert!([flags[0], flags[1], flags[2], flags[3]] == [true, true, true, false]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_cleanup_prefilter_unreadable_directory_keeps_pending_record_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("prefilter-unreadable");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        for attempt in 0..RETIREMENT_TOMBSTONE_ATTEMPTS {
+            let path = store.cleanup_retirement_tombstone_path_attempt(0, attempt);
+            fs::write(&path, format!("foreign-{attempt}")).expect("tombstone");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        }
+        store
+            .retire_cleanup_marker_with_link(
+                0,
+                &marker,
+                &|_| Err(io::Error::other("retirement sync failed")),
+                &|from, to| fs::hard_link(from, to),
+            )
+            .expect_err("random fallback retirement sync must fail");
+        assert!(store.has_pending_cleanup_work(0));
+
+        let original_mode = fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).expect("chmod dir");
+        if fs::read_dir(&dir).is_ok() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+
+        let snapshot = DirectoryEntrySnapshot::scan(&dir);
+        assert!(snapshot.names.is_none(), "listing must be unavailable");
+        assert!(
+            store.has_pending_cleanup_work_with_snapshot(0, &snapshot),
+            "pending record must still be found when snapshot cannot list"
+        );
+        let flags = store.pending_cleanup_work_flags();
+        assert!(flags[0]);
+        assert!(store.has_pending_cleanup_work(0));
+
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -15208,6 +15208,21 @@ pub struct DdPirate127 {
 }
 
 impl DdPirate127 {
+    /// Whether `address` decodes to one of the register writes handled by
+    /// `prg_write` (mask `0x73`, low two bits select the lane and bits 4..6
+    /// select the register group).
+    fn decoded_write_handled(address: u16) -> bool {
+        matches!(
+            address & 0x73,
+            0x00..=0x03
+                | 0x10..=0x13
+                | 0x20..=0x23
+                | 0x30..=0x33
+                | 0x40..=0x43
+                | 0x50..=0x53
+        )
+    }
+
     fn new(prg: Vec<u8>, chr: Vec<u8>, _header: Header) -> Self {
         Self {
             prg,
@@ -15242,6 +15257,14 @@ impl Mapper for DdPirate127 {
             .get(bank * 0x2000 + usize::from(address & 0x1FFF))
             .copied()
             .unwrap_or(0)
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if !Self::decoded_write_handled(address) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn prg_write(&mut self, address: u16, value: u8) {
@@ -45335,6 +45358,35 @@ pub(crate) mod tests {
         assert!(cart.irq_line());
         cart.acknowledge_irq();
         assert!(!cart.irq_line());
+    }
+
+    #[test]
+    fn dd_pirate_127_prg_write_accepted_matches_decode() {
+        let rom = synth_banked(127, 128, 128);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 127);
+        assert!(cart.prg_ram().is_empty());
+
+        // Handled register aliases in the $6000-$7FFF debug window.
+        assert!(cart.cpu_write_accepted(0x6000, 2));
+        assert_eq!(cart.cpu_read(0x8000), rom[16 + 2 * 0x2000]);
+        assert!(cart.cpu_write_accepted(0x6010, 5));
+        let chr = 16 + 128 * 1024;
+        assert_eq!(cart.ppu_read(0x0000), rom[chr + 5 * 0x400]);
+        assert!(cart.cpu_write_accepted(0x6050, 1));
+        assert_eq!(cart.nametable_map(), Some([1, 0, 0, 0]));
+        assert!(cart.cpu_write_accepted(0x6030, 1));
+        for _ in 0..256 {
+            cart.clock_cpu();
+        }
+        assert!(cart.irq_line());
+        assert!(cart.cpu_write_accepted(0x6040, 0));
+        assert!(!cart.irq_line());
+
+        // Ignored decoded groups must report rejection and leave state alone.
+        assert!(!cart.cpu_write_accepted(0x6060, 0x0A));
+        assert!(!cart.cpu_write_accepted(0x6070, 0x0B));
+        assert_eq!(cart.cpu_read(0x8000), rom[16 + 2 * 0x2000]);
     }
 
     #[test]

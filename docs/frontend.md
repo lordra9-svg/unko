@@ -656,7 +656,12 @@ compatible build can load the restored slot. For
 FDS games the slot checkpoint's fingerprint depends on the FDS disk image that
 was loaded at the start of the session that created the checkpoint, together
 with the same FDS BIOS. Keep that session-start disk image alongside the slot;
-do not preserve an image captured at checkpoint creation or after shutdown: a
+because the Player loads the save-directory `<stem>.fds` image, keeping the
+session-start copy beside the slot is not enough. Before opening the game, move
+the current save-directory `<stem>.fds` image aside and restore the preserved
+session-start image to that live path; otherwise the save-directory image may
+contain later flushed contents and fail the checkpoint's recorded fingerprint.
+Do not preserve an image captured at checkpoint creation or after shutdown: a
 failed Stop can flush modified disk contents, and the checkpoint fingerprint is
 from the session load, so a later image may not match the checkpoint's recorded
 disk fingerprint. If the

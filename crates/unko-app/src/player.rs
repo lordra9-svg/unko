@@ -21,7 +21,8 @@ use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
     default_slot_name, now_unix, path_name_hash, read_regular_file,
-    retarget_cleanup_marker_payload, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore, SLOT_COUNT,
+    retarget_cleanup_marker_payload, sanitize_slot_name, write_slot_sidecar, SlotInfo, SlotMeta,
+    SlotStore, SLOT_COUNT,
 };
 use unko_netplay::{
     DesyncInfo, DesyncMonitor, GgrsNetplay, HolePunchTransport, InputFrame, PredictionMode,
@@ -247,8 +248,9 @@ fn legacy_lock_path(state_path: &Path) -> PathBuf {
 /// lock, so a takeover interrupted after publish cannot leave legacy sidecars
 /// presented as metadata for the replacement checkpoint.
 fn reconcile_pending_slot_cleanups(store: &SlotStore) {
+    let pending = store.pending_cleanup_work_flags();
     for slot in 0..SLOT_COUNT {
-        if !store.has_pending_cleanup_work(slot) {
+        if !pending[usize::from(slot)] {
             continue;
         }
         let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
@@ -3659,7 +3661,7 @@ impl Player {
                 match write_slot_state(&path, &state) {
                     Ok(()) => {
                         let thumb = self.thumbnail_bytes();
-                        let _ = fs::write(store.thumb_path(slot), thumb);
+                        let _ = write_slot_sidecar(&store.thumb_path(slot), &thumb);
                         let mut meta = store.read_meta(slot);
                         meta.frame = self.frames;
                         meta.saved_unix = now_unix();
@@ -5297,6 +5299,85 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn hard_link_sidecar_backups_survive_save_and_rename() {
+        let (dir, mut player) = debug_player("hardlink-sidecar-backups");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"legacy thumb bytes").expect("legacy thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Original name".into(),
+                    frame: 12,
+                    saved_unix: 34,
+                },
+            )
+            .expect("legacy meta");
+        let original_thumb = fs::read(&thumb_path).expect("original thumb");
+        let original_meta = fs::read(&meta_path).expect("original meta");
+        let thumb_backup = legacy_backup_path(&thumb_path, 0);
+        let meta_backup = legacy_backup_path(&meta_path, 0);
+        fs::hard_link(&thumb_path, &thumb_backup).expect("thumb backup hard link");
+        fs::hard_link(&meta_path, &meta_backup).expect("meta backup hard link");
+
+        player.frames = 99;
+        assert!(
+            player.save_state(0),
+            "save after hard-linked sidecar backups: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&thumb_backup).expect("thumb backup"),
+            original_thumb,
+            "save must not write through a hard-linked thumbnail backup"
+        );
+        assert_eq!(
+            fs::read(&meta_backup).expect("meta backup"),
+            original_meta,
+            "save must not write through a hard-linked metadata backup"
+        );
+        let saved_meta = fs::read_to_string(&meta_path).expect("saved meta");
+        assert!(saved_meta.contains("frame=99"), "saved meta: {saved_meta}");
+
+        let rename_backup = legacy_backup_path(&meta_path, 1);
+        let before_rename = fs::read(&meta_path).expect("meta before rename");
+        fs::hard_link(&meta_path, &rename_backup).expect("rename meta backup hard link");
+        player.rename_slot(0, "Renamed");
+        assert!(
+            player.message.contains("Renamed slot 0 to Renamed"),
+            "rename message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&rename_backup).expect("rename meta backup"),
+            before_rename,
+            "rename must not write through a hard-linked metadata backup"
+        );
+        assert!(fs::read_to_string(&meta_path)
+            .expect("renamed meta")
+            .contains("name=Renamed"));
+
+        // Rollback from the preserved backup links restores the original
+        // checkpoint metadata and thumbnail.
+        fs::remove_file(&thumb_path).expect("remove live thumb");
+        fs::copy(&thumb_backup, &thumb_path).expect("restore thumb from backup");
+        fs::remove_file(&meta_path).expect("remove live meta");
+        fs::copy(&meta_backup, &meta_path).expect("restore meta from backup");
+        assert_eq!(
+            fs::read(&thumb_path).expect("restored thumb"),
+            original_thumb
+        );
+        let restored_meta = store.read_meta(0);
+        assert_eq!(restored_meta.name, "Original name");
+        assert_eq!(restored_meta.frame, 12);
+        assert_eq!(restored_meta.saved_unix, 34);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_and_rename_work_in_write_execute_only_dir_with_pending_marker() {
@@ -6559,10 +6640,9 @@ mod tests {
                 !marker.exists(),
                 "startup prefilter must reconcile the raw-spelling marker"
             );
-            assert_eq!(
-                fs::read(store.thumb_path(0)).expect("thumb"),
-                b"legacy thumb",
-                "pre-publish cleanup keeps legacy sidecars"
+            assert!(
+                !store.thumb_path(0).exists(),
+                "absent-state reconciliation must not leave surviving legacy sidecars"
             );
         }
         let _ = fs::remove_dir_all(dir);
