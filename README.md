@@ -124,9 +124,9 @@ while ares matched Unko. Full SNES stage (ares; 4,642
 archives, one ledger row per unique content; latest full rescan11 on 2026-12-23
 after the CGRAM low-byte latch fix
 `e4cd52c3`): **4,299 scored, no
-harness errors**, **99.2%** exact video on the row own metric (4,263), **99.3%**
+harness errors**, **99.2%** exact video on the row own metric (4,264), **99.3%**
 raw-audio exact over scored rows (4,267; 4,269 over all rows), **98.5%** both
-exact (4,236), **36** rows below 100 (35 unique contents), **32** audio rows
+exact (4,237), **35** rows below 100 (34 unique contents), **32** audio rows
 below 100 (31 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
@@ -164,14 +164,14 @@ unscored. The 2026-12-23 rescan11 after the CGRAM low-byte latch fix
 Emmitt Smith Football (USA) 99.721 -> 100, Porky Pig's Haunted Holiday (USA)
 (Beta 2) (Subgames) 79.688 -> 100); Super Siika (World) (Aftermarket) (Unl)
 improved 60.915 -> 61.731 without reaching 100; audio was unchanged. The 4
-stale pass-B method rows (Hayazashi Nidan Morita Shougi, Mega Man X2, Mega Man
-X3, Power Rangers Zeo) were skipped from pass-B, but the merged ledger carries
-fresh 2026-12-23 rows: Morita, X2 and X3 remain 100 video while Power Rangers
-Zeo - Battle Racers (USA) moved 100 -> 98.061 at 400 frames, adding one
-below-100 video row. The 11 enhancement-chip rows were kept and Aladdin
-2000's capture failure left its already-unscored row unscored, bringing exact
-video to 4,263, both exact to 4,236 and below-100 video rows to 36 (35 unique
-contents).
+stale pass-B method rows (Hayazashi Nidan Morita Shougi (Japan), Mega Man X2
+(USA), Mega Man X3 (USA), Power Rangers Zeo - Battle Racers (USA)) were
+skipped so the existing 120/last method and values remain; all four stay 100
+video (including Power Rangers Zeo - Battle Racers 100.0, so no Zeo
+regression), whereas the fresh pass-B rows had proposed 400 frames. The 11
+enhancement-chip rows were kept and Aladdin 2000's capture failure left its
+already-unscored row unscored, bringing exact video to 4,264, both exact to
+4,237 and below-100 video rows to 35 (34 unique contents).
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
