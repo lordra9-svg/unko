@@ -989,6 +989,10 @@ const RETIREMENT_TOMBSTONE_ATTEMPTS: u32 = 64;
 /// the marker's directory during reconciliation and deletion.
 const RETIREMENT_TOMBSTONE_FALLBACK_ATTEMPTS: u32 = 64;
 
+/// Bounded number of deterministic pending-retirement record names tried when
+/// earlier names are occupied by untrusted entries.
+const RETIREMENT_PENDING_RECORD_ATTEMPTS: u32 = 64;
+
 /// Content identity recorded for one legacy sidecar at marker creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SidecarFingerprint {
@@ -1856,24 +1860,45 @@ fn retirement_tombstone_fallback_path_for_marker(marker: &Path, attempt: u32) ->
 /// followed by the fallback tombstone's basename so reconciliation and deletion
 /// can still find the tombstone in write+execute-only directories where
 /// `read_dir` fails.
+#[cfg(test)]
 fn retirement_pending_record_path_for_marker(marker: &Path) -> PathBuf {
+    retirement_pending_record_path_for_marker_attempt(marker, 0)
+}
+
+fn retirement_pending_record_path_for_marker_attempt(marker: &Path, attempt: u32) -> PathBuf {
     let name = marker
         .file_name()
         .unwrap_or(marker.as_os_str())
         .to_os_string();
     let mut record = name;
     record.push(".retiring.pending");
+    if attempt > 0 {
+        record.push(format!(".{attempt}"));
+    }
     marker.with_file_name(record)
+}
+
+fn pending_record_marker_name(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let (marker_name, suffix) = name.split_once(".retiring.pending")?;
+    if marker_name.is_empty() {
+        return None;
+    }
+    if suffix.is_empty() {
+        return Some(marker_name);
+    }
+    let rest = suffix.strip_prefix('.')?;
+    if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(marker_name)
+    } else {
+        None
+    }
 }
 
 /// Validates the random-tombstone basename of a pending-retirement record
 /// beside `path` and returns its target path.
 fn validate_retirement_pending_record_target(path: &Path, target: &str) -> Option<PathBuf> {
-    let name = path.file_name()?.to_str()?;
-    let marker_name = name.strip_suffix(".retiring.pending")?;
-    if marker_name.is_empty() {
-        return None;
-    }
+    let marker_name = pending_record_marker_name(path)?;
     let expected_prefix = format!("{marker_name}.retiring.r");
     if !target.starts_with(&expected_prefix) || target.len() != expected_prefix.len() + 16 {
         return None;
@@ -2005,14 +2030,20 @@ fn retirement_tombstone_candidates_for_marker_with_snapshot(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let pending_record = retirement_pending_record_path_for_marker(marker);
-    let mut pending_target = None;
-    if let Ok(Some(bytes)) =
-        read_regular_file_bounded(&pending_record, RETIREMENT_PENDING_RECORD_MAX_LEN)
-    {
-        if let Some(target) = parse_retirement_pending_record_target(&pending_record, &bytes) {
-            pending_target = Some(target);
+    let mut pending_records = Vec::with_capacity(RETIREMENT_PENDING_RECORD_ATTEMPTS as usize);
+    let mut pending_targets = Vec::new();
+    for attempt in 0..RETIREMENT_PENDING_RECORD_ATTEMPTS {
+        let pending_record = retirement_pending_record_path_for_marker_attempt(marker, attempt);
+        if let Ok(Some(bytes)) =
+            read_regular_file_bounded(&pending_record, RETIREMENT_PENDING_RECORD_MAX_LEN)
+        {
+            if let Some(target) = parse_retirement_pending_record_target(&pending_record, &bytes) {
+                if !pending_targets.contains(&target) {
+                    pending_targets.push(target);
+                }
+            }
         }
+        pending_records.push(pending_record);
     }
     let prefix = format!("{name}.retiring");
     let snapshot_names = snapshot
@@ -2035,13 +2066,15 @@ fn retirement_tombstone_candidates_for_marker_with_snapshot(
             }
         }
     }
-    if let Some(target) = pending_target {
+    for target in pending_targets {
         if !candidates.contains(&target) {
             candidates.push(target);
         }
     }
-    if !candidates.contains(&pending_record) {
-        candidates.push(pending_record);
+    for pending_record in pending_records {
+        if !candidates.contains(&pending_record) {
+            candidates.push(pending_record);
+        }
     }
     candidates
 }
@@ -2130,6 +2163,13 @@ pub struct SlotInfo {
     pub bytes: u64,
     /// Whether a thumbnail sidecar exists.
     pub has_thumb: bool,
+}
+
+/// Outcome of installing a random-suffix fallback retirement tombstone.
+enum FallbackRetirementOutcome {
+    Installed,
+    TombstoneOccupied,
+    PendingRecordOccupied,
 }
 
 /// Paths and sidecars for one game's slots.
@@ -3475,33 +3515,33 @@ impl SlotStore {
                 return Ok(());
             }
         }
-        let pending_record = retirement_pending_record_path_for_marker(marker);
-        if fs::symlink_metadata(&pending_record).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "pending retirement record name is occupied for cleanup marker: {}",
-                    marker.display()
-                ),
-            ));
-        }
-        for attempt in 0..RETIREMENT_TOMBSTONE_FALLBACK_ATTEMPTS {
-            let tombstone = retirement_tombstone_fallback_path_for_marker(marker, attempt);
-            if self.install_fallback_retirement_tombstone(
-                slot,
-                marker,
-                &tombstone,
-                &pending_record,
-                sync,
-                hard_link,
-            )? {
-                return Ok(());
+        'pending_record: for record_attempt in 0..RETIREMENT_PENDING_RECORD_ATTEMPTS {
+            let pending_record =
+                retirement_pending_record_path_for_marker_attempt(marker, record_attempt);
+            if fs::symlink_metadata(&pending_record).is_ok() {
+                continue;
+            }
+            for tombstone_attempt in 0..RETIREMENT_TOMBSTONE_FALLBACK_ATTEMPTS {
+                let tombstone =
+                    retirement_tombstone_fallback_path_for_marker(marker, tombstone_attempt);
+                match self.install_fallback_retirement_tombstone(
+                    slot,
+                    marker,
+                    &tombstone,
+                    &pending_record,
+                    sync,
+                    hard_link,
+                )? {
+                    FallbackRetirementOutcome::Installed => return Ok(()),
+                    FallbackRetirementOutcome::TombstoneOccupied => {}
+                    FallbackRetirementOutcome::PendingRecordOccupied => continue 'pending_record,
+                }
             }
         }
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
-                "no free retirement tombstone name for cleanup marker: {}",
+                "no free retirement tombstone or pending record name for cleanup marker: {}",
                 marker.display()
             ),
         ))
@@ -3513,10 +3553,11 @@ impl SlotStore {
     /// The record makes the fallback tombstone discoverable without listing
     /// the parent directory, so a write+execute-only directory still blocks a
     /// fresh save until the pending retirement is confirmed durable. Returns
-    /// `false` when the random tombstone name is already occupied so the
-    /// caller can try the next attempt; the record is removed again in that
-    /// case. Any other failure returns an error with the marker left in place
-    /// or the record left for reconciliation to clear.
+    /// `TombstoneOccupied` when the random tombstone name is already occupied
+    /// so the caller can try the next attempt; `PendingRecordOccupied` when the
+    /// pending-record name is already taken without overwriting it; the record
+    /// is removed again in those cases. Any other failure returns an error with
+    /// the marker left in place or the record left for reconciliation to clear.
     fn install_fallback_retirement_tombstone<F, H>(
         &self,
         slot: u8,
@@ -3525,13 +3566,13 @@ impl SlotStore {
         pending_record: &Path,
         sync: &F,
         hard_link: &H,
-    ) -> io::Result<bool>
+    ) -> io::Result<FallbackRetirementOutcome>
     where
         F: Fn(&Path) -> io::Result<()>,
         H: Fn(&Path, &Path) -> io::Result<()>,
     {
         if fs::symlink_metadata(tombstone).is_ok() {
-            return Ok(false);
+            return Ok(FallbackRetirementOutcome::TombstoneOccupied);
         }
         let Some(marker_bytes) = read_cleanup_marker_for_retirement(marker)? else {
             return Err(io::Error::new(
@@ -3552,7 +3593,9 @@ impl SlotStore {
         record_bytes.extend_from_slice(tombstone_name.as_bytes());
         let mut record_file = match Self::create_marker_file_new(pending_record) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return Ok(FallbackRetirementOutcome::PendingRecordOccupied);
+            }
             Err(err) => return Err(err),
         };
         if let Err(err) = record_file
@@ -3577,14 +3620,14 @@ impl SlotStore {
             },
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(pending_record);
-                return Ok(false);
+                return Ok(FallbackRetirementOutcome::TombstoneOccupied);
             }
             Err(_) => {
                 let mut file = match Self::create_marker_file_new(tombstone) {
                     Ok(file) => file,
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                         let _ = fs::remove_file(pending_record);
-                        return Ok(false);
+                        return Ok(FallbackRetirementOutcome::TombstoneOccupied);
                     }
                     Err(err) => {
                         let _ = fs::remove_file(pending_record);
@@ -3643,7 +3686,7 @@ impl SlotStore {
             }
             return Err(err);
         }
-        Ok(true)
+        Ok(FallbackRetirementOutcome::Installed)
     }
 
     /// Installs the marker at one no-overwrite tombstone candidate and
@@ -7082,6 +7125,12 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
             untrusted.push((path, format!("foreign-{attempt}")));
         }
+        let occupied_pending = retirement_pending_record_path_for_marker(&marker);
+        fs::write(&occupied_pending, b"foreign pending").expect("occupied pending record");
+        fs::set_permissions(&occupied_pending, fs::Permissions::from_mode(0o644))
+            .expect("chmod pending record");
+        let occupied_pending_alt = retirement_pending_record_path_for_marker_attempt(&marker, 1);
+        fs::create_dir(&occupied_pending_alt).expect("occupied alternate pending record");
         assert!(!store.has_retirement_tombstone(0));
 
         assert!(
@@ -7103,6 +7152,19 @@ mod tests {
                 "untrusted entry must remain untouched"
             );
         }
+        assert_eq!(
+            fs::read(&occupied_pending).expect("untrusted pending record"),
+            b"foreign pending",
+            "untaken pending record must remain untouched"
+        );
+        assert!(
+            occupied_pending_alt.is_dir(),
+            "untrusted alternate pending record must remain untouched"
+        );
+        assert!(
+            !retirement_pending_record_path_for_marker_attempt(&marker, 2).exists(),
+            "allocated pending record must be cleared after retirement"
+        );
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .expect("dir")
             .flatten()
@@ -7300,6 +7362,13 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
         }
 
+        // Occupy the primary pending-record name with an untrusted entry so
+        // retirement must use an alternate deterministic record name.
+        let occupied_pending = retirement_pending_record_path_for_marker(&marker);
+        fs::write(&occupied_pending, b"foreign pending").expect("foreign pending record");
+        fs::set_permissions(&occupied_pending, fs::Permissions::from_mode(0o644))
+            .expect("chmod foreign pending");
+
         // Leave the marker retired into a random-suffix tombstone with only
         // the deterministic pending record naming it.
         store
@@ -7313,6 +7382,11 @@ mod tests {
         assert!(!marker.exists(), "marker moved to the random tombstone");
         assert!(store.has_retirement_tombstone(0));
         assert!(store.has_pending_cleanup_work(0));
+        let alternate_pending = retirement_pending_record_path_for_marker_attempt(&marker, 1);
+        assert!(
+            alternate_pending.exists(),
+            "alternate pending record must name the fallback tombstone"
+        );
 
         let original_mode = fs::metadata(&dir)
             .expect("dir metadata")
@@ -7345,6 +7419,15 @@ mod tests {
         assert!(!outcome, "tombstone-only reconcile has no pending marker");
         assert!(!store.has_retirement_tombstone(0));
         assert!(!store.has_pending_cleanup_work(0));
+        assert!(
+            !alternate_pending.exists(),
+            "allocated pending record cleared"
+        );
+        assert_eq!(
+            fs::read(&occupied_pending).expect("foreign pending record"),
+            b"foreign pending",
+            "untrusted primary pending record must remain untouched"
+        );
 
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
         let _ = fs::remove_dir_all(dir);

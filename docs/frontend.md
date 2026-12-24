@@ -174,8 +174,11 @@ between machines; see `docs/platforms.md` for the resolution order and the
   current machine state and writes `<save dir>/recordings/<stem>.movie`
   (`UNKOMOV1`: stem, full start state, one 4x u16 input word per frame).
   Playback reloads the start state first, so a movie can be captured or
-  resumed mid-game. The status bar shows `MOVIE REC n` while recording and
-  `MOVIE n/total` during playback; playback stops and pauses at the end.
+  resumed mid-game. Movies embed the current `UNKOST25` state; older movies
+  whose embedded NES start state is legacy (including `UNKOST24`) are refused
+  by the current core and require a compatible older build (see the
+  state-format notes below). The status bar shows `MOVIE REC n` while recording
+  and `MOVIE n/total` during playback; playback stops and pauses at the end.
 - Pacing: a `Duration`-based accumulator targets 60.0988 Hz and runs at most
   four catch-up frames per repaint; vsync is left to the windowing backend.
   The UI sleeps until the next frame deadline (`request_repaint_after`), so an
@@ -279,12 +282,18 @@ error. Replacing an existing NES state slot requires both read and write
 permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
 Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
-file and rename while preserving the existing sidecar's access policy (Unix
-owner/group/mode, Windows DACL; new sidecars are created owner-only), so a
-hard-linked legacy backup is never modified through the live sidecar name. If
-the save directory refuses temp creation or rename (or a Unix `fchown` to the
-existing owner/group is denied) and the existing sidecar is a regular
-single-link file, the sidecar is rewritten in place preserving its policy;
+file (Unix created `0o600`, Windows owner-only restricted DACL) and rename.
+For an existing sidecar the replacement copies Unix owner, group and mode
+(`fchown`/mode may be denied and then use the in-place fallback below) or the
+Windows DACL; it does not copy Unix ACL entries or extended attributes. On
+Unix the temp file is created under the directory's default ACL, and applying
+the saved mode changes the ACL mask, so a named user granted access by that
+default ACL may gain read access to the replacement sidecar that the previous
+sidecar did not grant. New sidecars are created owner-only. A hard-linked
+legacy backup is never modified through the live sidecar name. If the save
+directory refuses temp creation or rename (or a Unix `fchown` to the existing
+owner/group is denied) and the existing sidecar is a regular single-link file,
+the sidecar is rewritten in place preserving its owner/group/mode or DACL;
 multi-link or non-regular sidecars are never modified in place. The in-place
 path truncates before writing, so a failed in-place write attempts a
 best-effort restore of the previous contents by seeking to offset 0 and
@@ -614,8 +623,10 @@ fails, no existing file is overwritten: the prior legacy state stays live with
 its sidecars, and a concurrent successor on the active path is preserved with
 the temp/backup locations reported when applicable. An exclusive backup group
 remains intact for failures after the group was created; a failure while
-creating the backup group removes any partial group (see the exclusive backup
-step above), so no half-written backup is presented as complete. If sidecar removal fails, the marker is kept for the
+creating the backup group attempts best-effort removal of any partial group
+(see the exclusive backup step above), but cleanup ignores removal errors, so
+a partial group can remain. A failed operation does not report a leftover
+group as a completed backup. If sidecar removal fails, the marker is kept for the
 next-start reconciliation; if sidecar removal fails or a sidecar changed after a
 successful publish, the published checkpoint stays saved and the backup is
 preserved; the result reports the diagnostic with the backup location instead

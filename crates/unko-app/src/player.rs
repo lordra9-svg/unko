@@ -3673,16 +3673,17 @@ impl Player {
     }
 
     /// Saves the current state into `slot` while the caller already holds the
-    /// writer lock (if one could be acquired).
-    fn save_state_with_lock(
+    /// writer lock (if one could be acquired), returning whether the state was
+    /// saved and any structured sidecar warning for the caller.
+    fn save_state_with_lock_detailed(
         &mut self,
         slot: u8,
         store: &SlotStore,
         _held: Option<&RecoveryLock>,
-    ) -> bool {
+    ) -> (bool, Option<String>) {
         if let Err(err) = store.reconcile_cleanup_marker(slot) {
             self.message = format!("slot {slot} cleanup reconciliation: {err}");
-            return false;
+            return (false, None);
         }
         let mut state = Vec::new();
         match self.core.save_state(&mut state) {
@@ -3705,32 +3706,47 @@ impl Player {
                             (None, Some(meta)) => Some(format!("metadata: {meta}")),
                             (None, None) => None,
                         };
-                        self.message = match sidecar_error {
-                            Some(error) => format!(
-                                "Saved state slot {slot} ({}); sidecar update failed: {error} (thumbnail/metadata may be stale or corrupted)",
-                                meta.name
-                            ),
+                        let sidecar_warning = sidecar_error.map(|error| {
+                            format!(
+                                "sidecar update failed: {error} (thumbnail/metadata may be stale or corrupted)"
+                            )
+                        });
+                        self.message = match sidecar_warning.as_deref() {
+                            Some(warning) => {
+                                format!("Saved state slot {slot} ({}); {warning}", meta.name)
+                            }
                             None => format!("Saved state slot {slot} ({})", meta.name),
                         };
-                        true
+                        (true, sidecar_warning)
                     }
                     Err(SlotWriteError::Conflict) => {
                         self.message = format!(
                             "slot {slot} holds an older-format state; choose another slot or move it aside"
                         );
-                        false
+                        (false, None)
                     }
                     Err(SlotWriteError::Io(err)) => {
                         self.message = format!("state write: {err}");
-                        false
+                        (false, None)
                     }
                 }
             }
             Err(err) => {
                 self.message = err.to_string();
-                false
+                (false, None)
             }
         }
+    }
+
+    /// Saves the current state into `slot` while the caller already holds the
+    /// writer lock (if one could be acquired).
+    fn save_state_with_lock(
+        &mut self,
+        slot: u8,
+        store: &SlotStore,
+        held: Option<&RecoveryLock>,
+    ) -> bool {
+        self.save_state_with_lock_detailed(slot, store, held).0
     }
 
     /// Saves a state into `slot` with a new name, returning save success.
@@ -3746,11 +3762,9 @@ impl Player {
                 return false;
             }
         };
-        if self.save_state_with_lock(slot, &store, lock.as_ref()) {
-            let sidecar_warning = self
-                .message
-                .split_once("; sidecar update failed: ")
-                .map(|(_, warning)| format!("sidecar update failed: {warning}"));
+        let (saved, sidecar_warning) =
+            self.save_state_with_lock_detailed(slot, &store, lock.as_ref());
+        if saved {
             self.rename_slot_with_lock_and_warning(slot, name, &store, sidecar_warning.as_deref());
             true
         } else {
@@ -5664,6 +5678,88 @@ mod tests {
         assert!(fs::read(store.state_path(0))
             .expect("saved state")
             .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn named_save_delimiter_in_existing_name_does_not_fake_warning() {
+        let (dir, mut player) = debug_player("named-save-delimiter-no-warning");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "A; sidecar update failed: B".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("delimiter meta");
+
+        assert!(player.save_state_named(0, "Clean Name"));
+        assert_eq!(player.message, "Renamed slot 0 to Clean Name");
+        assert_eq!(store.read_meta(0).name, "Clean Name");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_save_delimiter_name_keeps_only_real_sidecar_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("named-save-delimiter-real-warning");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        fs::write(&thumb_path, b"old thumb").expect("old thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Old; sidecar update failed: Fake".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("delimiter meta");
+        let thumb_backup = legacy_backup_path(&thumb_path, 0);
+        fs::hard_link(&thumb_path, &thumb_backup).expect("thumb backup link");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.frames = 44;
+        assert!(player.save_state_named(0, "Named"));
+        let message = player.message.clone();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            message.contains("Renamed slot 0 to Named"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("sidecar update failed: thumbnail:"),
+            "message: {message}"
+        );
+        assert!(
+            !message.contains("Fake"),
+            "delimiter in old name must not become a warning: {message}"
+        );
+        assert_eq!(store.read_meta(0).name, "Named");
         let _ = fs::remove_dir_all(&dir);
     }
 
