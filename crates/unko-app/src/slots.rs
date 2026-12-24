@@ -216,6 +216,71 @@ struct SecurityDescriptor {
     dacl: *mut std::ffi::c_void,
 }
 
+/// Normalizes an absolute Windows path to its extended-length form for
+/// direct Win32 path APIs, which otherwise reject paths longer than
+/// `MAX_PATH` when called without the `\\?\` prefix.
+///
+/// - `C:\...` and `C:/...` become `\\?\C:\...`.
+/// - `\\server\share\...` and `//server/share/...` become
+///   `\\?\UNC\server\share\...`.
+/// - Paths already in the `\\?\` or `\\.\` namespaces are left
+///   untouched.
+/// - Relative, drive-relative and rooted-but-not-qualified paths are left
+///   untouched because prefixing them would produce an invalid extended path.
+///
+/// Operates on UTF-16 code units so it preserves any Windows path, including
+/// unpaired surrogates in non-Unicode file names.
+#[cfg(any(windows, test))]
+fn normalize_windows_extended_wide(path: &[u16]) -> Vec<u16> {
+    const SEP: u16 = b'\\' as u16;
+    const FWD: u16 = b'/' as u16;
+    const COLON: u16 = b':' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+
+    let is_sep = |unit: u16| unit == SEP || unit == FWD;
+
+    // Already extended-length (`\\?\`) or device (`\\.\`): leave intact.
+    if path.len() >= 4
+        && path[0] == SEP
+        && path[1] == SEP
+        && (path[2] == QUESTION || path[2] == DOT)
+        && path[3] == SEP
+    {
+        return path.to_vec();
+    }
+
+    // UNC path: two leading separators followed by server/share.
+    if path.len() > 2 && is_sep(path[0]) && is_sep(path[1]) {
+        let mut out: Vec<u16> = "\\\\?\\UNC\\".encode_utf16().collect();
+        out.extend(
+            path[2..]
+                .iter()
+                .map(|&unit| if unit == FWD { SEP } else { unit }),
+        );
+        return out;
+    }
+
+    // Drive-absolute path: single ASCII letter, ':', then a separator.
+    if path.len() >= 3
+        && path[0] < 0x80
+        && (path[0] as u8).is_ascii_alphabetic()
+        && path[1] == COLON
+        && is_sep(path[2])
+    {
+        let mut out: Vec<u16> = "\\\\?\\".encode_utf16().collect();
+        out.extend(
+            path.iter()
+                .map(|&unit| if unit == FWD { SEP } else { unit }),
+        );
+        return out;
+    }
+
+    // Relative, drive-relative, empty or single-rooted paths are not
+    // interchangeable with an extended-length path; leave them unchanged.
+    path.to_vec()
+}
+
 /// Windows-only cleanup-marker security helpers.
 ///
 /// Markers are created with an explicit, non-inherited DACL that grants access
@@ -459,10 +524,11 @@ mod windows_marker_security {
             return false;
         };
         let user_sid_ptr = user_sid.as_ptr().cast_mut().cast::<c_void>();
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return false;
         }
+        let mut wide = super::normalize_windows_extended_wide(&wide);
         wide.push(0);
         let mut owner: *mut c_void = std::ptr::null_mut();
         let mut dacl: *mut c_void = std::ptr::null_mut();
@@ -507,13 +573,14 @@ mod windows_marker_security {
                 "cannot read current user SID for cleanup marker creation",
             ));
         };
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cleanup marker path contains NUL",
             ));
         }
+        let mut wide = super::normalize_windows_extended_wide(&wide);
         wide.push(0);
         let mut acl_buffer = [0u64; 32];
         let acl = acl_buffer.as_mut_ptr().cast::<c_void>();
@@ -5794,5 +5861,57 @@ mod tests {
             acl_ace_grants_untrusted_write(3, 0, false),
             "unknown ACE types are rejected conservatively"
         );
+    }
+
+    fn normalize_extended_str(path: &str) -> String {
+        let wide: Vec<u16> = path.encode_utf16().collect();
+        String::from_utf16(&normalize_windows_extended_wide(&wide)).expect("valid utf16")
+    }
+
+    #[test]
+    fn extended_path_normalization_prefixes_only_absolute_windows_paths() {
+        assert_eq!(
+            normalize_extended_str(r"C:\save\slot.slot1.state.marker"),
+            r"\\?\C:\save\slot.slot1.state.marker"
+        );
+        assert_eq!(normalize_extended_str("D:/a/b/c"), r"\\?\D:\a\b\c");
+        assert_eq!(
+            normalize_extended_str(r"\\server\share\dir\marker"),
+            r"\\?\UNC\server\share\dir\marker"
+        );
+        assert_eq!(
+            normalize_extended_str("//server/share/dir/marker"),
+            r"\\?\UNC\server\share\dir\marker"
+        );
+        // Already prefixed paths are left untouched.
+        assert_eq!(
+            normalize_extended_str(r"\\?\C:\already\extended"),
+            r"\\?\C:\already\extended"
+        );
+        assert_eq!(
+            normalize_extended_str(r"\\?\UNC\server\share\marker"),
+            r"\\?\UNC\server\share\marker"
+        );
+        assert_eq!(normalize_extended_str(r"\\.\pipe\unko"), r"\\.\pipe\unko");
+        // Relative, drive-relative and single-rooted paths are not prefixed.
+        for unchanged in [
+            "",
+            "relative\\marker",
+            "C:relative\\marker",
+            r"\rooted\marker",
+            "/rooted/marker",
+            "\\\\",
+        ] {
+            assert_eq!(normalize_extended_str(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn extended_path_normalization_preserves_nul_for_caller_check() {
+        let wide: Vec<u16> = "C:\\bad\u{0}name".encode_utf16().collect();
+        let normalized = normalize_windows_extended_wide(&wide);
+        assert!(normalized.contains(&0));
+        let prefix: Vec<u16> = "\\\\?\\C:\\".encode_utf16().collect();
+        assert!(normalized.starts_with(&prefix));
     }
 }
