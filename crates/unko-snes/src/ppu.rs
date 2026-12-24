@@ -170,8 +170,9 @@ pub struct Ppu {
     /// ares `latch.oamAddress`: the sprite index the renderer last evaluated;
     /// OAM accesses during active display are redirected here.
     latch_oam_address: u8,
-    /// ares `latch.cgramAddress`: the palette index the renderer last looked
-    /// up; CGRAM accesses during active display are redirected here.
+    /// ares `latch.cgramAddress`: CGRAM accesses during active display are
+    /// redirected here. In ares' default `ppu-performance` PPU the renderer
+    /// never updates it, so it remains at its power-on value 0.
     latch_cgram_address: u8,
     line_event: bool,
     layer_mask: Option<u8>,
@@ -1403,7 +1404,9 @@ impl Ppu {
     }
 
     /// ares `PPU::readCGRAM`/`writeCGRAM`: during the visible window the access
-    /// is redirected to the palette index the renderer last looked up.
+    /// is redirected to `latch.cgramAddress`. ares' `ppu-performance` renderer
+    /// never assigns that latch (only the pixel-accurate `DAC::paletteColor`
+    /// does), so it stays 0 for the oracle path used here.
     fn cgram_target(&self) -> usize {
         let visible = !self.display_disable
             && self.line > 0
@@ -2227,8 +2230,10 @@ impl Ppu {
             let above = main[x];
             let below = sub[x];
             let above_backdrop = above.priority == 0;
-            // ares `DAC::paletteColor` latches the palette index it looked up.
-            self.latch_cgram_address = if above_backdrop { 0 } else { above.color };
+            // ares' default `ppu-performance` path never assigns
+            // `latch.cgramAddress` from rendering (`DAC::paletteColor` exists
+            // only in the pixel-accurate PPU), so it stays at its power-on 0.
+            // The oracle runs with PixelAccuracy=false; do not latch `above.color`.
             // ares `Object::render`: palette < 192 is OBJ1, >= 192 is OBJ2.
             // `DAC::pixel` indexes `colorEnable[]` by that source, and
             // `colorEnable[OBJ1]` is hard-wired to zero, so OBJ1 never gets
@@ -3602,18 +3607,19 @@ mod tests {
     fn cgram_low_byte_latches_instead_of_writing_during_active_display() {
         let mut ppu = Ppu::new();
         ppu.cgram[1] = 0x0000;
-        ppu.cgram[7] = 0x0123;
+        ppu.cgram[0] = 0x0123;
         ppu.line = 100;
         ppu.dot = 100;
-        ppu.latch_cgram_address = 7;
+        // ares `ppu-performance` never updates latch.cgramAddress from
+        // rendering, so active-display writes are redirected to palette 0.
         ppu.write(0x2121, 1);
         ppu.write(0x2122, 0x84); // low byte: ares stores latch.cgram only
-        assert_eq!(ppu.cgram[7], 0x0123);
+        assert_eq!(ppu.cgram[0], 0x0123);
         assert_eq!(ppu.cgram[1], 0x0000);
         ppu.dot = 10; // outside visible window: write uses CGADD address
         ppu.write(0x2122, 0x10);
         assert_eq!(ppu.cgram[1], 0x1084);
-        assert_eq!(ppu.cgram[7], 0x0123);
+        assert_eq!(ppu.cgram[0], 0x0123);
     }
 
     #[test]
@@ -3622,11 +3628,10 @@ mod tests {
         ppu.write(0x2100, 0x0F);
         ppu.line = 100;
         ppu.dot = 100; // inside the visible window
-        ppu.latch_cgram_address = 7; // the DAC last looked up palette 7
         ppu.write(0x2121, 0x02);
         ppu.write(0x2122, 0x1F);
         ppu.write(0x2122, 0x00);
-        assert_eq!(ppu.cgram[7], 0x001F);
+        assert_eq!(ppu.cgram[0], 0x001F);
         ppu.write(0x2121, 0x02);
         assert_eq!(ppu.read(0x213B, 0), 0x1F);
         assert_eq!(ppu.read(0x213B, 0), 0x00);
@@ -3636,6 +3641,34 @@ mod tests {
         ppu.write(0x2122, 0xE0);
         ppu.write(0x2122, 0x03);
         assert_eq!(ppu.cgram[2], 0x03E0);
+    }
+
+    #[test]
+    fn rendering_does_not_latch_cgram_address_like_ares_performance() {
+        // Regression for Super Siika (USA)/World aftermarket: the game updates
+        // CGRAM on every active-display line. ares `ppu-performance` never
+        // assigns `latch.cgramAddress` while rendering, so those writes land in
+        // `cgram[0]` and palette 0 entries 4/6/7 keep their last vblank values.
+        let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x0F); // full brightness
+        ppu.write(0x2105, 0x01); // mode 1
+        ppu.write(0x2107, 0x04); // BG1 map at $0400
+        ppu.write(0x210B, 0x00); // BG1 characters at $0000
+        ppu.write(0x2121, 0x01);
+        ppu.write(0x2122, 0x1F); // palette colour 1 = red
+        ppu.write(0x2122, 0x00);
+        ppu.write(0x212C, 0x01); // BG1 on the main screen
+        ppu.vram[1] = 0x0088; // 4bpp tile 0 row 1: colour 1 at pixels 0 and 4
+        ppu.render_line(1, 0);
+        assert_eq!(ppu.latch_cgram_address, 0);
+
+        ppu.line = 100;
+        ppu.dot = 100;
+        ppu.write(0x2121, 0x07);
+        ppu.write(0x2122, 0x34);
+        ppu.write(0x2122, 0x12);
+        assert_eq!(ppu.cgram[0], 0x1234);
+        assert_eq!(ppu.cgram[7], 0x0000);
     }
 
     #[test]
