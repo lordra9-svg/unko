@@ -4160,7 +4160,10 @@ impl CpuBus for SnesBus<'_> {
         if self.bsx.is_some() {
             return mdr;
         }
-        self.cart.read(address).unwrap_or(0)
+        // ares `Bus::read`: unmapped addresses return the CPU MDR (open bus).
+        // A LoROM $70-$7D low window on a cartridge with no SRAM is unmapped
+        // and must not read back as zero.
+        self.cart.read(address).unwrap_or(mdr)
     }
 
     fn write(&mut self, address: u32, value: u8) {
@@ -5192,6 +5195,16 @@ mod tests {
         assert_eq!(bus.read(0x005000, 0x3C), 0x3C);
         // Mapped reads still return their own value and do not leak the MDR.
         assert_eq!(bus.read(0x001234, 0x5A), wram_1234);
+
+        // A LoROM cart with no populated SRAM leaves the $70-$7D low window
+        // unmapped; ares returns open bus there too (Hameln boot probe reads
+        // $70:0000/$70:0002).
+        let mut rom = build_lorom(&[0xDB]);
+        rom[Mapping::LoRom.header_offset() + 0x18] = 0; // no SRAM
+        let mut system = Snes::new(Cartridge::from_bytes(&rom).expect("valid LoROM"));
+        let mut bus = system.bus();
+        assert_eq!(bus.read(0x700000, 0x5A), 0x5A);
+        assert_eq!(bus.read(0x700002, 0x3C), 0x3C);
     }
 
     #[test]
