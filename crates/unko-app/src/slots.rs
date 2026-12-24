@@ -146,7 +146,8 @@ pub(crate) fn marker_path_hash(state_path: &Path) -> u64 {
     }
 }
 
-/// State basename identity recorded in a cleanup marker.
+/// State basename identity recorded in a cleanup marker, and whether it uses
+/// the ASCII-case-folded basename on a case-insensitive filesystem.
 ///
 /// When the state file exists this is the ASCII-case-folded basename hash on a
 /// case-insensitive filesystem (so a case-only publish rename still matches)
@@ -154,32 +155,36 @@ pub(crate) fn marker_path_hash(state_path: &Path) -> u64 {
 /// case-distinct slots stay isolated). When the state is missing it is the
 /// caller's raw basename hash so a differently-cased missing alias cannot
 /// retire a marker created for another spelling.
-fn marker_state_identity_hash(state_path: &Path) -> u64 {
+fn marker_state_identity_hash(state_path: &Path) -> (u64, bool) {
     match canonical_state_identity_hash(state_path) {
         Some(canonical) => {
             if state_basename_case_insensitive(state_path) {
-                path_name_hash(state_path)
+                (path_name_hash(state_path), true)
             } else {
-                canonical
+                (canonical, false)
             }
         }
-        None => raw_basename_hash(state_path),
+        None => (raw_basename_hash(state_path), false),
     }
 }
 
 /// Whether a marker's recorded state identity names the live state, given
-/// whether the caller's state path is a regular file and whether the
-/// filesystem treats the current basename and its toggled ASCII case as the
-/// same file.
+/// whether the caller's state path is a regular file, whether the session was
+/// created with a folded identity on a case-insensitive filesystem, and
+/// whether the filesystem treats the current basename and its toggled ASCII
+/// case as the same file.
 fn marker_state_identity_matches(
     state_path: &Path,
     state_regular: bool,
     parsed_identity: u64,
+    parsed_folded_identity: bool,
     case_insensitive_alias: bool,
 ) -> bool {
     if state_regular {
         canonical_state_identity_hash(state_path) == Some(parsed_identity)
             || (path_name_hash(state_path) == parsed_identity && case_insensitive_alias)
+    } else if parsed_folded_identity {
+        path_name_hash(state_path) == parsed_identity
     } else {
         raw_basename_hash(state_path) == parsed_identity
     }
@@ -914,6 +919,12 @@ const CLEANUP_MARKER_MAGIC_LEN: usize = 8;
 const CLEANUP_MARKER_META_LEN: usize = 1 + 7 * 8;
 /// Total length of a complete cleanup marker.
 const CLEANUP_MARKER_LEN: usize = CLEANUP_MARKER_MAGIC_LEN + CLEANUP_MARKER_META_LEN;
+/// Maximum length of a cleanup marker basename: `.unko-slot-<16 hex>.cleanup`.
+const CLEANUP_MARKER_BASENAME_MAX_LEN: usize = ".unko-slot-".len() + 16 + ".cleanup".len();
+/// Maximum length of a valid encoded pending-retirement record: one complete
+/// cleanup marker payload followed by the longest valid tombstone basename.
+const RETIREMENT_PENDING_RECORD_MAX_LEN: usize =
+    CLEANUP_MARKER_LEN + CLEANUP_MARKER_BASENAME_MAX_LEN + ".retiring.r".len() + 16;
 
 /// Bounded number of fixed retirement tombstone names tried beside a cleanup
 /// marker.
@@ -950,6 +961,7 @@ struct TrustedCleanupMarker {
 struct CleanupMarker {
     magic: [u8; CLEANUP_MARKER_MAGIC_LEN],
     state_identity: u64,
+    folded_identity: bool,
     published_state: SidecarFingerprint,
     thumb: Option<SidecarFingerprint>,
     meta: Option<SidecarFingerprint>,
@@ -1111,6 +1123,23 @@ pub(crate) fn read_regular_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// Reads at most `max_len` bytes from a regular file and rejects a longer
+/// record as `Ok(None)` without buffering the rest.
+///
+/// Missing or non-regular paths also return `Ok(None)`.
+fn read_regular_file_bounded(path: &Path, max_len: usize) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular_file(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(max_len.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_len {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
 /// Reads a file's length and FNV-1a content fingerprint.
 fn reader_fingerprint(mut reader: impl Read) -> io::Result<SidecarFingerprint> {
     let mut hash = FNV1A_OFFSET;
@@ -1166,6 +1195,7 @@ fn sidecar_fingerprint(path: &Path) -> io::Result<Option<SidecarFingerprint>> {
 fn encode_cleanup_marker(
     magic: &[u8],
     state_identity: u64,
+    folded_identity: bool,
     published_state: SidecarFingerprint,
     thumb: Option<SidecarFingerprint>,
     meta: Option<SidecarFingerprint>,
@@ -1178,6 +1208,9 @@ fn encode_cleanup_marker(
     }
     if meta.is_some() {
         flags |= 0x02;
+    }
+    if folded_identity {
+        flags |= 0x04;
     }
     out.push(flags);
     out.extend_from_slice(&state_identity.to_le_bytes());
@@ -1198,7 +1231,7 @@ fn parse_cleanup_marker(bytes: &[u8]) -> Option<CleanupMarker> {
     let mut magic = [0u8; CLEANUP_MARKER_MAGIC_LEN];
     magic.copy_from_slice(&bytes[..CLEANUP_MARKER_MAGIC_LEN]);
     let flags = bytes[CLEANUP_MARKER_MAGIC_LEN];
-    if flags & !0x03 != 0 {
+    if flags & !0x07 != 0 {
         return None;
     }
     let state_identity = u64::from_le_bytes(
@@ -1235,6 +1268,7 @@ fn parse_cleanup_marker(bytes: &[u8]) -> Option<CleanupMarker> {
     Some(CleanupMarker {
         magic,
         state_identity,
+        folded_identity: flags & 0x04 != 0,
         published_state,
         thumb,
         meta,
@@ -1253,10 +1287,11 @@ pub(crate) fn retarget_cleanup_marker_payload(
     state_path: &Path,
 ) -> Option<Vec<u8>> {
     let parsed = parse_cleanup_marker(payload)?;
-    let state_identity = marker_state_identity_hash(state_path);
+    let (state_identity, folded_identity) = marker_state_identity_hash(state_path);
     Some(encode_cleanup_marker(
         &parsed.magic,
         state_identity,
+        folded_identity,
         parsed.published_state,
         parsed.thumb,
         parsed.meta,
@@ -1374,7 +1409,9 @@ fn retirement_tombstone_candidates_for_marker(marker: &Path) -> Vec<PathBuf> {
         .unwrap_or_else(|| Path::new("."));
     let pending_record = retirement_pending_record_path_for_marker(marker);
     let mut pending_target = None;
-    if let Ok(Some(bytes)) = read_regular_file(&pending_record) {
+    if let Ok(Some(bytes)) =
+        read_regular_file_bounded(&pending_record, RETIREMENT_PENDING_RECORD_MAX_LEN)
+    {
         if let Some((_, target)) = parse_retirement_pending_record(&pending_record, &bytes) {
             pending_target = Some(target);
         }
@@ -1755,9 +1792,16 @@ impl SlotStore {
         let path = self.cleanup_marker_path(slot);
         let thumb = sidecar_fingerprint(&self.thumb_path(slot))?;
         let meta = sidecar_fingerprint(&self.meta_path(slot))?;
-        let state_identity = marker_state_identity_hash(&self.state_path(slot));
+        let (state_identity, folded_identity) = marker_state_identity_hash(&self.state_path(slot));
         let published_state = state_bytes_fingerprint(published_state);
-        let payload = encode_cleanup_marker(magic, state_identity, published_state, thumb, meta);
+        let payload = encode_cleanup_marker(
+            magic,
+            state_identity,
+            folded_identity,
+            published_state,
+            thumb,
+            meta,
+        );
         self.install_cleanup_marker_payload(slot, &path, &payload, hard_link)?;
         let trusted = match marker_entry_trusted(&path) {
             Ok(trusted) => trusted,
@@ -1929,7 +1973,12 @@ impl SlotStore {
         let marker = trusted.marker;
         let state_path = self.state_path(slot);
         if canonical_state_identity_hash(&state_path).is_some()
-            && !self.marker_matches_state_identity(&state_path, true, marker.state_identity)
+            && !self.marker_matches_state_identity(
+                &state_path,
+                true,
+                marker.state_identity,
+                marker.folded_identity,
+            )
         {
             return false;
         }
@@ -2285,7 +2334,12 @@ impl SlotStore {
                 // mismatch leaves the marker and sidecars untouched, except a
                 // pre-publication casing marker on a case-insensitive
                 // filesystem whose alias resolves to the same state file.
-                if !self.marker_matches_state_identity(&state_path, true, parsed.state_identity) {
+                if !self.marker_matches_state_identity(
+                    &state_path,
+                    true,
+                    parsed.state_identity,
+                    parsed.folded_identity,
+                ) {
                     return Ok(false);
                 }
                 file.read_exact(&mut live).map_err(|err| {
@@ -2314,10 +2368,16 @@ impl SlotStore {
             }
             None => {
                 // A missing state retires the marker only when the caller's
-                // raw spelling matches the identity recorded at creation, so
-                // a differently-cased missing alias sharing the folded marker
-                // path cannot consume another slot's marker.
-                if !self.marker_matches_state_identity(&state_path, false, parsed.state_identity) {
+                // raw spelling matches a raw recorded identity, or its folded
+                // spelling matches a marker that recorded a folded identity
+                // on a case-insensitive filesystem. A differently-cased
+                // missing alias cannot consume another slot's marker.
+                if !self.marker_matches_state_identity(
+                    &state_path,
+                    false,
+                    parsed.state_identity,
+                    parsed.folded_identity,
+                ) {
                     return Ok(false);
                 }
                 Publication::PrePublish
@@ -2500,8 +2560,12 @@ impl SlotStore {
             }
             let prepublication = match open_state_regular_file(&state_path)? {
                 Some(mut state) => {
-                    if !self.marker_matches_state_identity(&state_path, true, parsed.state_identity)
-                    {
+                    if !self.marker_matches_state_identity(
+                        &state_path,
+                        true,
+                        parsed.state_identity,
+                        parsed.folded_identity,
+                    ) {
                         continue;
                     }
                     let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
@@ -2525,6 +2589,7 @@ impl SlotStore {
                         &state_path,
                         false,
                         parsed.state_identity,
+                        parsed.folded_identity,
                     ) {
                         continue;
                     }
@@ -3074,27 +3139,36 @@ impl SlotStore {
             fs::symlink_metadata(&state_path),
             Ok(metadata) if metadata.file_type().is_file()
         );
-        self.marker_matches_state_identity(&state_path, state_regular, parsed.state_identity)
+        self.marker_matches_state_identity(
+            &state_path,
+            state_regular,
+            parsed.state_identity,
+            parsed.folded_identity,
+        )
     }
 
     /// Whether a marker's recorded state identity names the slot's live state.
     ///
-    /// Missing states compare only the caller's raw spelling so a
-    /// differently-cased alias cannot consume another slot's marker. Existing
-    /// states accept the canonical stored basename identity, plus the
-    /// pre-publication stored casing when a case-changing publish rename left
-    /// a marker keyed by the old spelling and the filesystem treats the case
-    /// aliases as the same file.
+    /// Missing states compare only the caller's raw spelling unless the marker
+    /// recorded a folded identity on a case-insensitive filesystem, in which
+    /// case the folded basename must match so the same mixed-case slot still
+    /// owns its marker after the state disappears while case-distinct slots
+    /// stay isolated. Existing states accept the canonical stored basename
+    /// identity, plus the pre-publication stored casing when a case-changing
+    /// publish rename left a marker keyed by the old spelling and the
+    /// filesystem treats the case aliases as the same file.
     fn marker_matches_state_identity(
         &self,
         state_path: &Path,
         state_regular: bool,
         parsed_identity: u64,
+        parsed_folded_identity: bool,
     ) -> bool {
         marker_state_identity_matches(
             state_path,
             state_regular,
             parsed_identity,
+            parsed_folded_identity,
             state_basename_case_insensitive(state_path),
         )
     }
@@ -4902,6 +4976,7 @@ mod tests {
             &state_path,
             true,
             old_identity,
+            false,
             false
         ));
         // The current canonical spelling still matches regardless.
@@ -4909,6 +4984,7 @@ mod tests {
             &state_path,
             true,
             current_identity,
+            false,
             false
         ));
         // On a case-insensitive filesystem the folded previous spelling
@@ -4918,19 +4994,33 @@ mod tests {
             &state_path,
             true,
             old_identity,
+            false,
             true
         ));
         assert!(!marker_state_identity_matches(
             &state_path,
             true,
             old_identity ^ 1,
+            false,
             true
         ));
-        // A missing state only accepts the caller's raw spelling.
-        let missing = old_store.state_path(1);
+        // A missing state only accepts the caller's raw spelling unless the
+        // marker recorded a folded identity.
+        let missing = new_store.state_path(1);
         let raw = raw_basename_hash(&missing);
-        assert!(marker_state_identity_matches(&missing, false, raw, true));
-        assert!(!marker_state_identity_matches(&missing, false, 0, true));
+        let folded = path_name_hash(&missing);
+        assert!(marker_state_identity_matches(
+            &missing, false, raw, false, true
+        ));
+        assert!(!marker_state_identity_matches(
+            &missing, false, folded, false, true
+        ));
+        assert!(marker_state_identity_matches(
+            &missing, false, folded, true, true
+        ));
+        assert!(!marker_state_identity_matches(
+            &missing, false, 0, true, true
+        ));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5011,24 +5101,78 @@ mod tests {
             &state_path,
             true,
             old_raw,
+            false,
             true
         ));
         assert!(marker_state_identity_matches(
             &state_path,
             true,
             folded,
+            true,
             true
         ));
         assert!(!marker_state_identity_matches(
             &state_path,
             true,
             folded,
+            true,
             false
         ));
         for name in ["Game.nes", "gAmE.nes", "GAME.nes", "game.nes"] {
             let variant = SlotStore::new(&dir, name, "Core");
             assert_eq!(path_name_hash(&variant.state_path(0)), folded);
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn marker_state_identity_missing_state_uses_folded_identity_only_when_flagged() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-marker-missing-folded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let mixed_store = SlotStore::new(&dir, "Game.nes", "Core");
+        let alias_store = SlotStore::new(&dir, "game.nes", "core");
+        let mixed = mixed_store.state_path(0);
+        let alias = alias_store.state_path(0);
+        let folded = path_name_hash(&mixed);
+        let mixed_raw = raw_basename_hash(&mixed);
+        let alias_raw = raw_basename_hash(&alias);
+        assert_eq!(folded, path_name_hash(&alias));
+        assert_ne!(mixed_raw, folded);
+        assert_ne!(mixed_raw, alias_raw);
+
+        // A case-insensitive marker records the folded identity with the flag
+        // set, so the same slot's mixed-case marker still matches after the
+        // state disappears under either case spelling.
+        assert!(marker_state_identity_matches(
+            &mixed, false, folded, true, false
+        ));
+        assert!(marker_state_identity_matches(
+            &alias, false, folded, true, false
+        ));
+
+        // A case-sensitive marker records the raw identity without the flag,
+        // so a case-distinct missing alias cannot consume it.
+        assert!(marker_state_identity_matches(
+            &mixed, false, mixed_raw, false, false
+        ));
+        assert!(!marker_state_identity_matches(
+            &alias, false, mixed_raw, false, true
+        ));
+
+        // The flag survives marker encoding and old flag layouts still parse.
+        let fingerprint = SidecarFingerprint { len: 0, hash: 0 };
+        let flagged = encode_cleanup_marker(b"UNKOST25", 0x1234, true, fingerprint, None, None);
+        let parsed = parse_cleanup_marker(&flagged).expect("flagged marker parses");
+        assert!(parsed.folded_identity);
+        assert_eq!(parsed.state_identity, 0x1234);
+        let old = encode_cleanup_marker(b"UNKOST25", 0x1234, false, fingerprint, None, None);
+        let parsed = parse_cleanup_marker(&old).expect("old marker parses");
+        assert!(!parsed.folded_identity);
+        let mut unknown_flag = flagged.clone();
+        unknown_flag[CLEANUP_MARKER_MAGIC_LEN] |= 0x08;
+        assert!(parse_cleanup_marker(&unknown_flag).is_none());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5914,6 +6058,66 @@ mod tests {
         assert!(!store.has_pending_cleanup_work(0));
 
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_pending_retirement_record_is_rejected_without_full_read() {
+        let (dir, store) = temp_store("pending-oversized");
+        let marker = store.cleanup_marker_path(0);
+        let pending = retirement_pending_record_path_for_marker(&marker);
+        let marker_name = marker
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("name");
+        let target = format!("{marker_name}.retiring.r{:016x}", 0x1234);
+        let marker_payload = encode_cleanup_marker(
+            b"UNKOST25",
+            7,
+            true,
+            SidecarFingerprint { len: 0, hash: 0 },
+            None,
+            None,
+        );
+        let mut valid = marker_payload;
+        valid.extend_from_slice(target.as_bytes());
+        assert_eq!(valid.len(), RETIREMENT_PENDING_RECORD_MAX_LEN);
+        write_restricted_fixture(&pending, &valid);
+        assert_eq!(
+            read_regular_file_bounded(&pending, RETIREMENT_PENDING_RECORD_MAX_LEN)
+                .expect("bounded read")
+                .as_deref(),
+            Some(valid.as_slice())
+        );
+        assert!(parse_retirement_pending_record(&pending, &valid).is_some());
+
+        // One byte past the maximum valid encoded length is rejected before
+        // parsing.
+        fs::remove_file(&pending).expect("remove valid record");
+        let mut oversized = valid.clone();
+        oversized.push(b'0');
+        write_restricted_fixture(&pending, &oversized);
+        assert!(
+            read_regular_file_bounded(&pending, RETIREMENT_PENDING_RECORD_MAX_LEN)
+                .expect("bounded read")
+                .is_none()
+        );
+
+        // An arbitrarily large record is rejected without being fully buffered
+        // and candidate discovery ignores its recorded target.
+        fs::remove_file(&pending).expect("remove oversized record");
+        write_restricted_fixture(
+            &pending,
+            &vec![0xAA; RETIREMENT_PENDING_RECORD_MAX_LEN + 65536],
+        );
+        assert!(
+            read_regular_file_bounded(&pending, RETIREMENT_PENDING_RECORD_MAX_LEN)
+                .expect("bounded read")
+                .is_none()
+        );
+        let candidates = retirement_tombstone_candidates_for_marker(&marker);
+        assert!(!candidates.contains(&dir.join(&target)));
+        assert!(candidates.contains(&pending));
         let _ = fs::remove_dir_all(dir);
     }
 

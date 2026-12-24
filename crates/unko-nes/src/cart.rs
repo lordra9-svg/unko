@@ -5159,7 +5159,8 @@ impl Mapper for Sachen147 {
     }
 
     fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
-        if matches!(address, 0x4100..=0x5FFF | 0x8000..=0xFFFF) {
+        let low_window = (0x4100..=0x5FFF).contains(&address) && address & 0x0100 != 0;
+        if low_window || matches!(address, 0x8000..=0xFFFF) {
             self.prg_write(address, value);
             return true;
         }
@@ -51519,16 +51520,17 @@ pub(crate) mod tests {
 
     #[test]
     fn register_mapper_acceptance_covers_sachen_sunsoft_irem_ntdec_and_studybox() {
-        // Sachen 147: JV001 accepts $4100-$5FFF and $8000-$FFFF only.
+        // Sachen 147: JV001 accepts $4100-$5FFF with address bit 8 set and
+        // $8000-$FFFF only.
         let mut cart = Cartridge::from_ines(&synth_banked(147, 128, 8)).expect("cart 147");
         assert_eq!(cart.mapper(), 147);
-        for address in [0x4100u16, 0x5FFF, 0x8000, 0xFFFF] {
+        for address in [0x4100u16, 0x41FF, 0x5F00, 0x5FFF, 0x8000, 0xFFFF] {
             assert!(
                 cart.cpu_write_accepted(address, 0x00),
                 "147 accept {address:04X}"
             );
         }
-        for address in [0x4020u16, 0x40FF, 0x6000, 0x7FFF] {
+        for address in [0x4020u16, 0x40FF, 0x4200, 0x4400, 0x5EFF, 0x6000, 0x7FFF] {
             assert!(
                 !cart.cpu_write_accepted(address, 0x00),
                 "147 reject {address:04X}"
