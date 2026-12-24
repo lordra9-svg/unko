@@ -1635,8 +1635,9 @@ impl Ppu {
         };
 
         // One background pixel: ares `Background::fetchNameTable` +
-        // `fetchCharacter`, returning the palette entry and priority bit.
-        let fetch = |h: u32, v: u32, screen_col: u32| -> Option<(u8, u8)> {
+        // `fetchCharacter`, returning the palette entry, priority bit and, for
+        // BG1 direct colour in modes 3/4, the 15-bit direct colour.
+        let fetch = |h: u32, v: u32, screen_col: u32| -> Option<(u8, u8, Option<u16>)> {
             let mut h = h;
             let mut v = v;
             // Offset per tile (ares `Background::fetchNameTable`, confirmed by
@@ -1722,9 +1723,17 @@ impl Ppu {
             }
             let palette_group = (attributes >> 10) & 0x07;
             let palette = palette_offset + (palette_group << palette_shift) + color;
+            // ares `Background::render`: direct colour applies to BG1 in
+            // modes 3 and 4 when $2130 bit 0 is set.
+            let direct = if layer == 0 && matches!(mode, 3 | 4) && self.cgwsel & 0x01 != 0 {
+                Some(direct_color(color as u8, palette_group as u8))
+            } else {
+                None
+            };
             Some((
                 palette as u8,
                 priority[usize::from(attributes & 0x2000 != 0)],
+                direct,
             ))
         };
 
@@ -1768,7 +1777,7 @@ impl Ppu {
                 let pixel = fetch(h_below, v, mosaic_x);
                 (pixel, pixel)
             };
-            if let Some((color, layer_priority)) = above {
+            if let Some((color, layer_priority, direct)) = above {
                 if main_enable && !(self.tmw & (1 << layer) != 0 && self.window_masks(layer, x)) {
                     plot(
                         main,
@@ -1777,11 +1786,12 @@ impl Ppu {
                             color,
                             priority: layer_priority,
                             layer: layer as u8,
+                            direct,
                         },
                     );
                 }
             }
-            if let Some((color, layer_priority)) = below {
+            if let Some((color, layer_priority, direct)) = below {
                 if sub_enable && !(self.tsw & (1 << layer) != 0 && self.window_masks(layer, x)) {
                     plot(
                         sub,
@@ -1790,6 +1800,7 @@ impl Ppu {
                             color,
                             priority: layer_priority,
                             layer: layer as u8,
+                            direct,
                         },
                     );
                 }
@@ -1888,10 +1899,17 @@ impl Ppu {
             if palette == 0 {
                 continue;
             }
+            // ares `Background::runMode7`: BG1 direct colour uses palette group 0.
+            let direct = if layer == 0 && self.cgwsel & 0x01 != 0 {
+                Some(direct_color(palette, 0))
+            } else {
+                None
+            };
             let pixel = Pixel {
                 color: palette,
                 priority,
                 layer: layer as u8,
+                direct,
             };
             let screen_x = x as usize;
             if main_enable && !(self.tmw & (1 << layer) != 0 && self.window_masks(layer, screen_x))
@@ -2088,6 +2106,7 @@ impl Ppu {
                         color: palette as u8,
                         priority: layer_priority,
                         layer: 4,
+                        direct: None,
                     };
                     let masked = self.window_masks(4, screen_x);
                     if main_enable && !(self.tmw & 0x10 != 0 && masked) {
@@ -2168,6 +2187,8 @@ impl Ppu {
             };
             let above_color = if above_backdrop {
                 self.cgram[0]
+            } else if let Some(direct) = above.direct {
+                direct
             } else {
                 self.cgram[usize::from(above.color)]
             };
@@ -2181,6 +2202,8 @@ impl Ppu {
                 } else {
                     fixed
                 }
+            } else if let Some(direct) = below.direct {
+                direct
             } else {
                 self.cgram[usize::from(below.color)]
             };
@@ -2358,6 +2381,9 @@ struct Pixel {
     color: u8,
     priority: u8,
     layer: u8,
+    /// ares `DAC::directColor` value for BG1 direct-colour modes 3/4/7, when
+    /// $2130 bit 0 is set; `None` means the colour is `cgram[color]`.
+    direct: Option<u16>,
 }
 
 /// Plot an object pixel: a later draw replaces an earlier object pixel
@@ -2379,6 +2405,19 @@ fn plot(buffer: &mut [Pixel; SCREEN_WIDTH], x: usize, pixel: Pixel) {
     if pixel.priority > buffer[x].priority {
         buffer[x] = pixel;
     }
+}
+
+/// ares `PPU::DAC::directColor`: mode 3/4/7 BG1 direct colour, built from
+/// the raw palette byte and the tile's 3-bit palette group.
+fn direct_color(palette: u8, palette_group: u8) -> u16 {
+    let palette = u16::from(palette);
+    let group = u16::from(palette_group & 0x07);
+    ((palette << 7) & 0x6000)
+        + ((group << 10) & 0x1000)
+        + ((palette << 4) & 0x0380)
+        + ((group << 5) & 0x0040)
+        + ((palette << 2) & 0x001C)
+        + ((group << 1) & 0x0002)
 }
 
 /// 15-bit add/subtract blend with optional halving, matching ares `DAC::blend`.
@@ -2963,6 +3002,44 @@ mod tests {
         extbg.tm = 0x03; // BG1 + BG2 on the main screen
         extbg.render_line(0, 0);
         assert_eq!(&extbg.framebuffer[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn mode7_direct_color_uses_vram_palette_not_cgram() {
+        // ares `Background::runMode7`: when $2130 bit 0 is set, BG1 takes
+        // `DAC::directColor(palette, 0)` from the VRAM palette byte instead of
+        // looking the index up in CGRAM.
+        let mut ppu = mode7_plane();
+        ppu.write(0x2130, 0x01); // direct colour
+        ppu.render_line(0, 0);
+        // directColor(0x02, 0) = 0x0008 = BGR555 (8, 0, 0); brightness 15.
+        assert_eq!(direct_color(0x02, 0), 0x0008);
+        assert_eq!(&ppu.framebuffer[0..4], &[66, 0, 0, 255]);
+    }
+
+    #[test]
+    fn mode3_bg1_direct_color_uses_tile_palette_group() {
+        // ares `Background::render`: direct colour applies to BG1 in modes 3
+        // and 4 and folds the tile's 3-bit palette group into the colour.
+        let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x0F);
+        ppu.write(0x2105, 0x03); // mode 3
+        ppu.write(0x2107, 0x04); // BG1 map at $0400
+        ppu.write(0x210B, 0x00); // BG1 characters at $0000
+        ppu.write(0x212C, 0x01); // BG1 on main screen
+        ppu.write(0x2130, 0x01); // direct colour
+        ppu.write(0x2121, 0x12);
+        ppu.write(0x2122, 0xE0); // cgram[0x12]: green (must be ignored)
+        ppu.write(0x2122, 0x03);
+        ppu.vram[0x400] = 3 << 10; // map entry: character 0, palette group 3
+                                   // Line 1 fetches tile row 1 (address 1): 8bpp colour 0x12 at pixel 0.
+        ppu.vram[1] = 0x8000;
+        ppu.vram[17] = 0x0080;
+        ppu.line = 1;
+        ppu.render_current_line();
+        // directColor(0x12, 3) = 0x014A = BGR555 (10, 10, 0).
+        assert_eq!(direct_color(0x12, 3), 0x014A);
+        assert_eq!(&ppu.framebuffer[0..4], &[82, 82, 0, 255]);
     }
 
     #[test]
