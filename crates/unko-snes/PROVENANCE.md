@@ -206,10 +206,23 @@ material used to implement it. No GPL emulator source is translated or copied.
 - ares `mia/Database/Super Famicom.bml` (`Campus Challenge '92`, board
   `EVENT-CC92`) for the 7 Mbit image split (256 KiB Program plus three 512 KiB
   level ROMs) and the 8 KiB volatile save RAM size.
+- ISC-licensed ares `ares/sfc/coprocessor/competition` (`competition.cpp`,
+  `competition.hpp`) for the `EVENT-PF94` (PowerFest '94) additions: the
+  `$10/$20:6000` status/select ports, the `select` mapping to Level-1/2/3
+  (`$09`/`$0C`/`$0A`), the Program override on addresses with bits 21 and 15
+  set, the `$C0-$FF` 64 KiB window, the Level-2 linear versus Level-1/3
+  32 KiB-bank folding, and the `bus.mirror` per-ROM folding.
+- ares `ares/System/Super Famicom/boards.bml` (`EVENT-PF94`) for the
+  `$30-$3F,$B0-$BF:6000-$7FFF` save-RAM window, `$10/$20:6000` port bytes and
+  the `$00-$3F,$80-$BF:8000-$FFFF` plus `$C0-$FF:0000-$FFFF` ROM windows.
+- ares `mia/Database/Super Famicom.bml` (`PowerFest '94 (10k pts)` and
+  `PowerFest '94 (1m pts)`, board `EVENT-PF94`) for the 18 Mbit image split
+  (256 KiB Program + 512 KiB Level-1 + 512 KiB Level-2 + 1 MiB Level-3) and
+  the 8 KiB volatile save RAM size.
 - The implementation is original Rust written from the observed register and
   board contract; no ares code is linked or copied. The board's uPD7725 DSP
   window is not modelled (the images do not declare an S-CPU DSP chip and the
-  120-frame boot sequence does not access it).
+  measured boot/game sequence does not access it).
 
 ## `src/msu1.rs`
 

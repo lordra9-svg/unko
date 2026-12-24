@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use crate::competition::Competition;
+use crate::competition::{Board, Competition};
 
 /// Size of the optional copier header prepended by old `.smc` dumps.
 pub const COPIER_HEADER_SIZE: usize = 512;
@@ -26,9 +26,12 @@ const MAX_SRAM_SIZE: usize = 0x10_0000;
 /// Program ROM plus three 512 KiB level ROMs).
 const EVENT_CC92_ROM_SIZE: usize = 0x1c_0000;
 
-/// Volatile save RAM size the ares `EVENT-CC92` board maps at
-/// `$70-$7D,$F0-$FF:0000-$7FFF`.
-const EVENT_CC92_SRAM_SIZE: usize = 0x2000;
+/// Volatile save RAM size the `EVENT-CC92` / `EVENT-PF94` boards map.
+const EVENT_SRAM_SIZE: usize = 0x2000;
+
+/// File size of an ares `EVENT-PF94` competition cartridge image (256 KiB
+/// Program ROM, two 512 KiB level ROMs and one 1 MiB Level-3 ROM).
+const EVENT_PF94_ROM_SIZE: usize = 0x24_0000;
 
 /// File size of the 3 MiB `BSC-1A5M-02` / `BSC-1A7M-(01,10)` images
 /// (Derby Stallion '96 and Sound Novel Tsukuuru).
@@ -345,14 +348,13 @@ impl Cartridge {
             // memory, independent of the (often zero) header SRAM code.
             sram_size = crate::obc1::OBC1_RAM_SIZE;
         }
-        let is_competition = is_event_cc92(rom, &header);
+        let competition = competition_board(rom, &header).map(Competition::new);
         let is_bsc = is_bsc_1a5m(rom, &header);
-        if is_competition {
-            // ares matches the Campus Challenge '92 / Nintendo Challenge
-            // competition carts by SHA-256 and uses the EVENT-CC92 board, which
-            // maps 8 KiB of volatile save RAM at $70-$7D,$F0-$FF. The 7 Mbit
-            // image has a blank header, so nothing in the header declares it.
-            sram_size = EVENT_CC92_SRAM_SIZE;
+        if competition.is_some() {
+            // ares matches the competition carts by SHA-256 and uses the
+            // EVENT-CC92 / EVENT-PF94 boards, which both map 8 KiB of volatile
+            // save RAM. The images' headers do not reliably declare the board.
+            sram_size = EVENT_SRAM_SIZE;
         }
 
         Ok(Self {
@@ -360,7 +362,7 @@ impl Cartridge {
             header,
             sram: vec![0xFF; sram_size],
             has_copier_header,
-            competition: is_competition.then(Competition::new),
+            competition,
             bsc_1a5m: is_bsc,
         })
     }
@@ -433,18 +435,18 @@ impl Cartridge {
             header_score: 0,
         };
 
-        let is_competition = is_event_cc92(rom, &header);
+        let competition = competition_board(rom, &header).map(Competition::new);
         let is_bsc = is_bsc_1a5m(rom, &header);
         Ok(Self {
             rom: rom.to_vec(),
             header,
-            sram: if is_competition {
-                vec![0xFF; EVENT_CC92_SRAM_SIZE]
+            sram: if competition.is_some() {
+                vec![0xFF; EVENT_SRAM_SIZE]
             } else {
                 Vec::new()
             },
             has_copier_header,
-            competition: is_competition.then(Competition::new),
+            competition,
             bsc_1a5m: is_bsc,
         })
     }
@@ -520,11 +522,19 @@ impl Cartridge {
     /// used by the hardware for smaller-than-bank ROMs and SRAM.
     pub fn map(&self, address: u32) -> Option<BusTarget> {
         if let Some(competition) = &self.competition {
-            if Competition::is_register(address) {
+            if competition.is_register(address) {
                 return None;
             }
             if let Some(offset) = competition.mcu_rom_offset(address, self.rom.len()) {
                 return Some(BusTarget::Rom(offset));
+            }
+            if let Some(offset) = competition.save_ram_offset(address, self.sram.len()) {
+                return Some(BusTarget::Sram(offset));
+            }
+            if competition.board() == Board::PowerFest94 {
+                // EVENT-PF94 has no generic LoROM mirror; outside its save-RAM
+                // and MCU windows the cartridge bus is open.
+                return None;
             }
         }
         if self.bsc_1a5m {
@@ -556,7 +566,7 @@ impl Cartridge {
     /// Read a mapped cartridge byte.
     pub fn read(&self, address: u32) -> Option<u8> {
         if let Some(competition) = &self.competition {
-            if Competition::is_register(address) {
+            if competition.is_register(address) {
                 return competition.read(address);
             }
         }
@@ -570,7 +580,7 @@ impl Cartridge {
     /// `false`; SRAM writes return `true`.
     pub fn write(&mut self, address: u32, value: u8) -> bool {
         if let Some(competition) = self.competition.as_mut() {
-            if Competition::is_register(address) && competition.write(address, value) {
+            if competition.is_register(address) && competition.write(address, value) {
                 return true;
             }
         }
@@ -869,16 +879,28 @@ pub const fn cartridge_type_name(code: u8) -> &'static str {
     }
 }
 
-/// Whether this is an ares `EVENT-CC92` competition cartridge.
+/// Competition board for this image, if any.
 ///
-/// Those images are 7 Mbit headerless LoROM dumps whose header title is blank
-/// or binary garbage; their board metadata lives in ares' database instead of
-/// the cartridge header.
-fn is_event_cc92(rom: &[u8], header: &RomHeader) -> bool {
-    rom.len() == EVENT_CC92_ROM_SIZE
-        && header.mapping == Mapping::LoRom
-        && header.reset_vector == 0x8000
+/// Campus Challenge '92 / Nintendo Challenge are 7 Mbit headerless LoROM dumps
+/// whose header title is blank or binary garbage. PowerFest '94's two images
+/// are 18 Mbit LoROM images; the 1m-points image carries a leftover
+/// `PREHISTORIK MAN` header with an invalid checksum, while the 10k-points
+/// header is garbage. Their board metadata lives in ares' database (by
+/// SHA-256), so without a database the unique 7 Mbit / 18 Mbit sizes plus the
+/// LoROM layout and reset vector identify them.
+fn competition_board(rom: &[u8], header: &RomHeader) -> Option<Board> {
+    if header.mapping != Mapping::LoRom || header.reset_vector != 0x8000 {
+        return None;
+    }
+    if rom.len() == EVENT_CC92_ROM_SIZE
         && !title_is_plausible(&rom[header.header_offset..header.header_offset + HEADER_SIZE])
+    {
+        return Some(Board::CampusChallenge92);
+    }
+    if rom.len() == EVENT_PF94_ROM_SIZE {
+        return Some(Board::PowerFest94);
+    }
+    None
 }
 
 /// Whether this is one of the 3 MiB `BSC-1A5M-02` / `BSC-1A7M-(01,10)`
@@ -1221,7 +1243,7 @@ mod tests {
         // window over banks $00-$1F,$80-$9F.
         let rom = build_rom(Mapping::LoRom, EVENT_CC92_ROM_SIZE, "", 0, 0x20);
         let mut cartridge = Cartridge::from_bytes(&rom).expect("valid competition cart");
-        assert_eq!(cartridge.sram().len(), EVENT_CC92_SRAM_SIZE);
+        assert_eq!(cartridge.sram().len(), EVENT_SRAM_SIZE);
         assert!(cartridge.competition().is_some());
 
         // Save RAM starts at 0xFF and is writable/readable with 8 KiB mirroring.
@@ -1255,6 +1277,59 @@ mod tests {
         let other = Cartridge::from_bytes(&other).expect("valid LoROM");
         assert!(other.sram().is_empty());
         assert!(other.competition().is_none());
+    }
+
+    #[test]
+    fn maps_event_pf94_powerfest_windows_ports_and_save_ram() {
+        // PowerFest '94 is an 18 Mbit image whose ares database entry uses
+        // EVENT-PF94: Program $40000, Level-1 $80000, Level-2 $80000,
+        // Level-3 $100000; save RAM at $30-$3F,$B0-$BF:6000-$7FFF; ports at
+        // $10/$20:6000; and MCU ROM windows over $00-$3F,$80-$BF:8000-$FFFF
+        // plus $C0-$FF:0000-$FFFF.
+        let mut rom = build_rom(
+            Mapping::LoRom,
+            EVENT_PF94_ROM_SIZE,
+            "PREHISTORIK MAN",
+            0,
+            0x30,
+        );
+        rom[0x0_0000] = 0x11;
+        rom[0x4_0000] = 0x21; // Level-1 start
+        rom[0xC_0000] = 0x31; // Level-2 start
+        rom[0xC_8000] = 0x32; // Level-2 bank $00:$8000
+        rom[0x14_0000] = 0x41; // Level-3 start
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid PowerFest LoROM");
+        let competition = cartridge.competition().expect("EVENT-PF94 board");
+        assert_eq!(competition.board(), Board::PowerFest94);
+        assert_eq!(cartridge.sram().len(), EVENT_SRAM_SIZE);
+
+        // Default select 0 maps Program ROM; banks $08-$1F mirror it.
+        assert_eq!(cartridge.read(0x00_8000), Some(0x11));
+        assert_eq!(cartridge.read(0x08_8000), Some(0x11));
+        assert_eq!(cartridge.read(0x20_8000), Some(0x11));
+        // Ports: status at $10:6000, select at $20:6000.
+        assert_eq!(cartridge.read(0x10_6000), Some(0));
+        assert_eq!(cartridge.read(0x20_6000), None);
+        assert!(cartridge.write(0x10_6000, 0x09));
+        assert_eq!(cartridge.read(0x10_6000), Some(0));
+        assert!(cartridge.write(0x20_6000, 0x09));
+        assert_eq!(cartridge.read(0x00_8000), Some(0x21));
+        assert_eq!(cartridge.read(0xC0_0000), Some(0x21));
+        assert!(cartridge.write(0x20_6000, 0x0C));
+        assert_eq!(cartridge.read(0x00_8000), Some(0x32));
+        assert_eq!(cartridge.read(0xC0_0000), Some(0x31));
+        assert!(cartridge.write(0x20_6000, 0x0A));
+        assert_eq!(cartridge.read(0x00_8000), Some(0x41));
+        assert_eq!(cartridge.read(0xC0_0000), Some(0x41));
+
+        // Save RAM occupies the lower half of $30-$3F,$B0-$BF; other lower
+        // windows are open bus on this board.
+        assert_eq!(cartridge.read(0x30_6000), Some(0xFF));
+        assert!(cartridge.write(0x30_6000, 0x5A));
+        assert_eq!(cartridge.read(0x30_6000), Some(0x5A));
+        assert_eq!(cartridge.read(0xBF_7FFF), Some(0xFF));
+        assert_eq!(cartridge.read(0x40_8000), None);
+        assert_eq!(cartridge.read(0x40_6000), None);
     }
 
     #[test]

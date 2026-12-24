@@ -30,7 +30,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 22;
+pub const SAVE_STATE_VERSION: u32 = 23;
 
 /// A complete `unko-snes` snapshot.
 ///
@@ -4160,8 +4160,14 @@ impl CpuBus for SnesBus<'_> {
             }
             if offset < 0x8000 {
                 // HiROM maps $20-$3F/$A0-$BF:$6000-$7FFF to save RAM; LoROM
-                // maps nothing there, so let the cartridge decide.
-                if bank & 0x20 != 0 {
+                // maps nothing there, so let the cartridge decide. The
+                // EVENT-PF94 competition board also maps a port into the low
+                // window of bank $10, which has bit 5 clear.
+                let competition_port = self
+                    .cart
+                    .competition()
+                    .is_some_and(|competition| competition.is_register(address));
+                if bank & 0x20 != 0 || competition_port {
                     if let Some(value) = self.cart.read(address) {
                         return value;
                     }
@@ -4485,8 +4491,14 @@ impl CpuBus for SnesBus<'_> {
             }
             if offset < 0x8000 {
                 // HiROM maps $20-$3F/$A0-$BF:$6000-$7FFF to save RAM; LoROM
-                // maps nothing there, so let the cartridge decide.
-                if bank & 0x20 != 0 {
+                // maps nothing there, so let the cartridge decide. The
+                // EVENT-PF94 competition board also maps a port into the low
+                // window of bank $10, which has bit 5 clear.
+                let competition_port = self
+                    .cart
+                    .competition()
+                    .is_some_and(|competition| competition.is_register(address));
+                if bank & 0x20 != 0 || competition_port {
                     self.cart.write(address, value);
                 }
                 return;
@@ -5975,6 +5987,41 @@ mod tests {
         assert_eq!(system.cpu.a, 0x42);
         assert_eq!(instructions, 2);
         assert!(cycles >= 5);
+    }
+
+    #[test]
+    fn powerfest_status_port_in_bank_10_reaches_the_cartridge() {
+        // EVENT-PF94 maps its status port at $10:6000. Bank $10 has bit 5
+        // clear, so the generic low-window path must still ask the cartridge.
+        let mut image = vec![0u8; 0x24_0000];
+        let header = Mapping::LoRom.header_offset();
+        image[header..header + 15].copy_from_slice(b"PREHISTORIK MAN");
+        image[header + 0x15] = 0x30;
+        image[header + 0x16] = 0x02;
+        image[header + 0x17] = 8;
+        image[header + 0x19] = 0x01;
+        image[header + 0x1A] = 0x01;
+        image[header + 0x3C..header + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let mut checksum_source = image.clone();
+        checksum_source[header + 0x1C..header + 0x20].fill(0);
+        let base: u32 = checksum_source.iter().map(|&byte| u32::from(byte)).sum();
+        let checksum = ((base + 0x01FE) & 0xFFFF) as u16;
+        image[header + 0x1C..header + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        image[header + 0x1E..header + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        let cart = Cartridge::from_bytes(&image).expect("valid PowerFest LoROM");
+        let mut system = Snes::new(cart);
+        {
+            let mut bus = system.bus();
+            // The status port returns 0 rather than the open-bus MDR ($AA).
+            assert_eq!(bus.read(0x10_6000, 0xAA), 0);
+            // Neighbouring bytes are still open bus.
+            assert_eq!(bus.read(0x10_6001, 0x42), 0x42);
+            // Select port write and PF94 save RAM work through the bus.
+            bus.write(0x20_6000, 0x09);
+            bus.write(0x30_6000, 0x77);
+            assert_eq!(bus.read(0x30_6000, 0), 0x77);
+        }
+        assert_eq!(system.cart.sram()[0], 0x77);
     }
 
     #[test]
