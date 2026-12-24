@@ -107,11 +107,13 @@ rescan10, the 2026-12-23 CGRAM low-byte latch fix (`e4cd52c3`) full
 rescan11, the 2026-12-23 GSU RAM 0xFF power-on fix (`3449af71`) full
 rescan12, the 2026-12-24 rescan18 full scan on `9bcbb703` after the
 EVENT-CC92 competition-cart fix `8f24289a` (intermediate rescans 13-17 were
-superseded by rescan18), and the 2026-12-24 serial Derby Stallion 96 update
-after the BSC-1A5M-02 3 MiB mapping fix `f704cd45` (not a second full rescan):
-current ledger 4,299 scored, **4,282 exact video**, **4,275 audio exact over
-scored rows (4,277 over all rows)**, **4,262 both exact**, **17 video rows
-below 100 (16 unique contents)**, **24 audio rows below 100 (24 unique
+superseded by rescan18), the 2026-12-24 serial Derby Stallion 96 update
+after the BSC-1A5M-02 3 MiB mapping fix `f704cd45`, and the 2026-12-24 serial
+PowerFest 94 update after the EVENT-PF94 board model `680f9acf` (neither a
+second full rescan):
+current ledger 4,299 scored, **4,284 exact video**, **4,277 audio exact over
+scored rows (4,279 over all rows)**, **4,264 both exact**, **15 video rows
+below 100 (14 unique contents)**, **22 audio rows below 100 (22 unique
 contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -196,10 +198,10 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, **4,282 exact video (99.6%)**,
-**4,277 audio exact over all rows (4,275 scored; 99.4%)**, **4,262 both exact
-(99.1%)**, **17 video rows below 100 (16 unique contents)**, **24 audio rows
-below 100 (24 unique contents)**, 18 unscored, 0 errors and 0
+Current ledger state: 4,317 rows, 4,299 scored, **4,284 exact video (99.6%)**,
+**4,279 audio exact over all rows (4,277 scored; 99.4%)**, **4,264 both exact
+(99.1%)**, **15 video rows below 100 (14 unique contents)**, **22 audio rows
+below 100 (22 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -375,6 +377,15 @@ Tsukuru (Japan) was already 100/100 without change. Exact video is now 4,282,
 audio exact is 4,277 over all rows (4,275 scored), both exact is 4,262 and
 below-100 rows are 17 video (16 unique contents) and 24 audio (24 unique
 contents); the 4,250 exact-audio target remains met at 27 rows above target.
+The 2026-12-24 EVENT-PF94 PowerFest 94 competition board model (`680f9acf`) was
+applied serially after rescan18 (not a second full rescan): both PowerFest 94
+(USA) Competition Cart rows (1m and 10k points) went 71.402 -> 100.0 video and
+25.2826 -> 100.0 audio at 400 frames, serial-verified on the final binary. That
+is +2 exact video, +2 exact audio over all rows (+2 scored) and +2 both exact:
+exact video is now 4,284, audio exact is 4,279 over all rows (4,277 scored),
+both exact is 4,264 and below-100 rows are 15 video (14 unique contents) and
+22 audio (22 unique contents); the 4,250 exact-audio target is met at 29 rows
+above target (all rows).
 The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,

@@ -927,6 +927,17 @@ The SNES oracle is the calibrated ares capture pipeline in
 > unique contents), 24 audio rows below 100 (24 unique contents), 18 unscored,
 > 0 errors**. The 4,250 exact-audio target remains met at 27 rows above
 > target.
+>
+> **2026-12-24 (serial post-rescan18 PowerFest 94 update).** The EVENT-PF94
+> PowerFest 94 competition board model (`680f9acf`) was applied serially after
+> rescan18 (not a second full rescan): both PowerFest 94 (USA) Competition Cart
+> rows (1m and 10k points) went 71.402 -> 100.0 video and 25.2826 -> 100.0
+> audio at 400 frames, serial-verified on the final binary. Current counts are
+> **4,299 scored, 4,284 exact video (99.6%), 4,279 audio exact over all rows
+> (4,277 scored; 99.4%), 4,264 both exact (99.1%), 15 video rows below 100 (14
+> unique contents), 22 audio rows below 100 (22 unique contents), 18 unscored,
+> 0 errors**. The 4,250 exact-audio target remains met at 29 rows above target
+> (all rows).
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

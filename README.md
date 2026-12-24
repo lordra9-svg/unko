@@ -124,12 +124,13 @@ while ares matched Unko. Full SNES stage (ares; 4,642
 archives, one ledger row per unique content; latest full rescan18 on 2026-12-24
 on `9bcbb703` with the EVENT-CC92 competition-cart fix `8f24289a`, plus the
 serial 2026-12-24 Derby Stallion 96 update after the BSC-1A5M-02 3 MiB mapping
-fix `f704cd45`):
+fix `f704cd45`, plus the serial PowerFest 94 competition-cart update after the
+EVENT-PF94 board model `680f9acf`):
 **4,299 scored, no
-harness errors**, **99.6%** exact video on the row own metric (4,282), **99.4%**
-raw-audio exact over scored rows (4,275; 4,277 over all rows), **99.1%** both
-exact (4,262), **17** rows below 100 (16 unique contents), **24** audio rows
-below 100 (24 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
+harness errors**, **99.6%** exact video on the row own metric (4,284), **99.4%**
+raw-audio exact over scored rows (4,277; 4,279 over all rows), **99.1%** both
+exact (4,264), **15** rows below 100 (14 unique contents), **22** audio rows
+below 100 (22 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
 plus 3 real game rows with no score (Aladdin 2000 ares capture failed, Natsume
@@ -230,6 +231,15 @@ Tsukuru (Japan) was already 100/100 without change. That is +1 exact video and
 4,277 over all rows (4,275 scored), both exact is 4,262 and below-100 rows are
 17 video (16 unique contents) and 24 audio (24 unique contents); the 4,250
 exact-audio target remains met at 27 rows above target.
+The 2026-12-24 EVENT-PF94 PowerFest 94 competition board model (`680f9acf`) was
+applied serially after rescan18 (not a second full rescan): both PowerFest 94
+(USA) Competition Cart rows (1m and 10k points) went 71.402 -> 100.0 video and
+25.2826 -> 100.0 audio at 400 frames, serial-verified on the final binary. That
+is +2 exact video and +2 exact audio over all rows (+2 scored audio) and +2 both
+exact: exact video is now 4,284, audio exact is 4,279 over all rows (4,277
+scored), both exact is 4,264 and below-100 rows are 15 video (14 unique
+contents) and 22 audio (22 unique contents); the 4,250 exact-audio target is
+met at 29 rows above target (all rows).
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
