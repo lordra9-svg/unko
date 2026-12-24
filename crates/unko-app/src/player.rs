@@ -3707,7 +3707,7 @@ impl Player {
                         };
                         self.message = match sidecar_error {
                             Some(error) => format!(
-                                "Saved state slot {slot} ({}); sidecar update failed: {error} (thumbnail/metadata may be stale)",
+                                "Saved state slot {slot} ({}); sidecar update failed: {error} (thumbnail/metadata may be stale or corrupted)",
                                 meta.name
                             ),
                             None => format!("Saved state slot {slot} ({})", meta.name),
@@ -3747,7 +3747,11 @@ impl Player {
             }
         };
         if self.save_state_with_lock(slot, &store, lock.as_ref()) {
-            self.rename_slot_with_lock(slot, name, &store);
+            let sidecar_warning = self
+                .message
+                .split_once("; sidecar update failed: ")
+                .map(|(_, warning)| format!("sidecar update failed: {warning}"));
+            self.rename_slot_with_lock_and_warning(slot, name, &store, sidecar_warning.as_deref());
             true
         } else {
             false
@@ -4230,18 +4234,45 @@ impl Player {
     }
 
     fn rename_slot_with_lock(&mut self, slot: u8, name: &str, store: &SlotStore) {
+        self.rename_slot_with_lock_and_warning(slot, name, store, None);
+    }
+
+    fn rename_slot_with_lock_and_warning(
+        &mut self,
+        slot: u8,
+        name: &str,
+        store: &SlotStore,
+        sidecar_warning: Option<&str>,
+    ) {
         if !store.state_path(slot).is_file() {
             return;
         }
         if let Err(err) = store.reconcile_cleanup_marker(slot) {
-            self.message = format!("slot {slot} cleanup reconciliation: {err}");
+            self.message = match sidecar_warning {
+                Some(warning) => {
+                    format!("slot {slot} cleanup reconciliation: {err}; {warning}")
+                }
+                None => format!("slot {slot} cleanup reconciliation: {err}"),
+            };
             return;
         }
         let mut meta: SlotMeta = store.read_meta(slot);
         meta.name = sanitize_slot_name(name).unwrap_or_else(|| default_slot_name(slot));
         match store.write_meta(slot, &meta) {
-            Ok(()) => self.message = format!("Renamed slot {slot} to {}", meta.name),
-            Err(err) => self.message = format!("slot rename: {err}"),
+            Ok(()) => {
+                self.message = match sidecar_warning {
+                    Some(warning) => {
+                        format!("Renamed slot {slot} to {}; {warning}", meta.name)
+                    }
+                    None => format!("Renamed slot {slot} to {}", meta.name),
+                };
+            }
+            Err(err) => {
+                self.message = match sidecar_warning {
+                    Some(warning) => format!("slot rename: {err}; {warning}"),
+                    None => format!("slot rename: {err}"),
+                };
+            }
         }
     }
 
@@ -4882,6 +4913,7 @@ mod tests {
         let saved = std::fs::read(player.state_path(1)).expect("saved state");
         assert!(saved.starts_with(b"UNKOST25"));
         assert_eq!(player.slot_infos()[1].name, "Boss");
+        assert_eq!(player.message, "Renamed slot 1 to Boss");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5561,6 +5593,77 @@ mod tests {
             "hard-linked metadata rename must fail safely: {rename_message}"
         );
         assert_eq!(fs::read(&meta_backup).expect("meta backup"), original_meta);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_save_preserves_sidecar_warning_and_requested_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("named-save-sidecar-warning");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"old thumb").expect("old thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Original".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("old meta");
+        let thumb_backup = legacy_backup_path(&thumb_path, 0);
+        fs::hard_link(&thumb_path, &thumb_backup).expect("thumb backup link");
+        let original_thumb = fs::read(&thumb_path).expect("original thumb");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.frames = 55;
+        let saved = player.save_state_named(0, "Named Warning");
+        let message = player.message.clone();
+        let meta = fs::read_to_string(&meta_path).unwrap_or_default();
+        let live_thumb = fs::read(&thumb_path).unwrap_or_default();
+        let backup_thumb = fs::read(&thumb_backup).unwrap_or_default();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(saved, "named save must succeed: {message}");
+        assert!(
+            message.contains("Renamed slot 0 to Named Warning"),
+            "named save must keep requested name: {message}"
+        );
+        assert!(
+            message.contains("sidecar update failed"),
+            "named save must retain sidecar warning: {message}"
+        );
+        assert!(
+            message.contains("thumbnail:"),
+            "warning must identify stale thumbnail: {message}"
+        );
+        assert!(meta.contains("name=Named Warning"), "meta: {meta}");
+        assert_eq!(live_thumb, original_thumb, "hard-linked thumbnail changed");
+        assert_eq!(backup_thumb, original_thumb, "thumbnail backup changed");
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
         let _ = fs::remove_dir_all(&dir);
     }
 

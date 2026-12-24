@@ -282,18 +282,28 @@ Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
 file and rename while preserving the existing sidecar's access policy (Unix
 owner/group/mode, Windows DACL; new sidecars are created owner-only), so a
 hard-linked legacy backup is never modified through the live sidecar name. If
-the save directory refuses temp creation or rename and the existing sidecar is
-a regular single-link file, the sidecar is rewritten in place preserving its
-policy; multi-link or non-regular sidecars are never modified in place and the
-save message reports the stale-sidecar update failure even if the state itself
-was saved.
+the save directory refuses temp creation or rename (or a Unix `fchown` to the
+existing owner/group is denied) and the existing sidecar is a regular
+single-link file, the sidecar is rewritten in place preserving its policy;
+multi-link or non-regular sidecars are never modified in place. The in-place
+path truncates before writing, so a failed in-place write attempts a
+best-effort restore of the previous contents by seeking to offset 0 and
+restoring the old length, and reports that the sidecar may be corrupted or
+incomplete rather than only stale. Sidecar update failures are reported in
+the save message, and named saves retain that warning alongside the requested
+name when the rename succeeds.
 On app exit, the app first attempts to save the active slot checkpoint
 without repeating an already-attempted persistent-data flush, and falls back
 to trying empty slots in order only if that fails (a slot with orphaned
-sidecars is treated as occupied). A failed empty-slot write removes the
-partial artifact it created so its residue cannot later be mistaken for an
-occupied slot and authorize legacy takeover. If a candidate empty slot fails, recovery
-tries later empty candidates; a successful empty-slot recovery is silent (it
+sidecars is treated as occupied). A failed empty-slot write attempts
+best-effort cleanup of the partial artifact it created, but cleanup ignores
+removal errors: a residue may remain, later recovery counts that path as
+occupied and skips it, retrying recovery does not clear it, and residue can
+contribute to authorizing the legacy takeover fallback even though the legacy
+state is preserved in its exclusive backup. If manually removing a suspected
+residue, first verify it is the failed partial write because the filename
+alone does not distinguish it from a valid checkpoint. If a candidate empty
+slot fails, recovery tries later empty candidates; a successful empty-slot recovery is silent (it
 does not report success or the recovered slot number, and suppresses the
 original active-slot checkpoint error on stderr), while recovery reports
 failure only when none succeeds. The legacy active-slot

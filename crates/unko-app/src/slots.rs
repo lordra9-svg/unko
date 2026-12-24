@@ -6,7 +6,7 @@
 //! three files of a slot in sync.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1363,6 +1363,39 @@ fn sidecar_link_count_from_open_file(_file: &fs::File, _metadata: &fs::Metadata)
 }
 
 #[cfg(unix)]
+#[derive(Debug)]
+struct SidecarOwnershipPolicyFailure(io::Error);
+
+#[cfg(unix)]
+impl std::fmt::Display for SidecarOwnershipPolicyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for SidecarOwnershipPolicyFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[cfg(unix)]
+fn wrap_sidecar_ownership_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        io::Error::new(err.kind(), SidecarOwnershipPolicyFailure(err))
+    } else {
+        err
+    }
+}
+
+#[cfg(unix)]
+fn is_sidecar_ownership_policy_failure(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<SidecarOwnershipPolicyFailure>())
+}
+
+#[cfg(unix)]
 fn apply_unix_sidecar_policy(
     file: &fs::File,
     uid: u32,
@@ -1372,7 +1405,7 @@ fn apply_unix_sidecar_policy(
     use std::os::unix::fs::MetadataExt;
     let current = file.metadata()?;
     if current.uid() != uid || current.gid() != gid {
-        fchown_sidecar(file, uid, gid)?;
+        fchown_sidecar(file, uid, gid).map_err(wrap_sidecar_ownership_error)?;
     }
     file.set_permissions(permissions.clone())
 }
@@ -1420,14 +1453,38 @@ fn sidecar_atomic_fallback_allowed(err: &io::Error) -> bool {
 /// sidecar when the directory refuses temp-create or rename. Multi-link files
 /// may be preserved hard-link backups and must never be modified in place.
 fn write_slot_sidecar_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true);
+    write_slot_sidecar_in_place_with_writer(path, bytes, |file, bytes| file.write_all(bytes))
+}
+
+fn write_slot_sidecar_in_place_with_writer<W>(
+    path: &Path,
+    bytes: &[u8],
+    writer: W,
+) -> io::Result<()>
+where
+    W: FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
+{
+    let mut read_write = fs::OpenOptions::new();
+    read_write.read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(OPEN_READ_SAFE_FLAGS);
+        read_write.custom_flags(OPEN_READ_SAFE_FLAGS);
     }
-    let mut file = options.open(path)?;
+    let (mut file, can_snapshot) = match read_write.open(path) {
+        Ok(file) => (file, true),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let mut write_only = fs::OpenOptions::new();
+            write_only.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                write_only.custom_flags(OPEN_READ_SAFE_FLAGS);
+            }
+            (write_only.open(path)?, false)
+        }
+        Err(err) => return Err(err),
+    };
     let metadata = file.metadata()?;
     if !metadata.file_type().is_file()
         || sidecar_link_count_from_open_file(&file, &metadata) != Some(1)
@@ -1440,8 +1497,52 @@ fn write_slot_sidecar_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
             ),
         ));
     }
+    let previous_contents = if can_snapshot {
+        let mut old = Vec::new();
+        file.read_to_end(&mut old)?;
+        Some(old)
+    } else {
+        None
+    };
+    file.seek(SeekFrom::Start(0))?;
     file.set_len(0)?;
-    file.write_all(bytes)
+    let write_err = match writer(&mut file, bytes) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    let base = format!("in-place sidecar write failed: {write_err}");
+    if let Some(old) = previous_contents {
+        let restore = (|| -> io::Result<()> {
+            file.seek(SeekFrom::Start(0))?;
+            file.set_len(0)?;
+            file.write_all(&old)?;
+            file.set_len(old.len() as u64)
+        })();
+        match restore {
+            Ok(()) => Err(io::Error::new(
+                write_err.kind(),
+                format!(
+                    "{base}; previous contents restored best-effort, but sidecar may be corrupted or incomplete if the failure persists: {}",
+                    path.display()
+                ),
+            )),
+            Err(restore_err) => Err(io::Error::new(
+                write_err.kind(),
+                format!(
+                    "{base}; restoring previous contents failed ({restore_err}); sidecar may be corrupted or incomplete: {}",
+                    path.display()
+                ),
+            )),
+        }
+    } else {
+        Err(io::Error::new(
+            write_err.kind(),
+            format!(
+                "{base}; previous contents could not be saved for restoration; sidecar may be corrupted or incomplete: {}",
+                path.display()
+            ),
+        ))
+    }
 }
 
 /// Writes a slot sidecar through a fresh restrictive temp file and rename so
@@ -1455,13 +1556,25 @@ fn write_slot_sidecar_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// regular single-link file, an in-place rewrite preserves an existing
 /// writable sidecar in a read-only directory without touching backups.
 pub(crate) fn write_slot_sidecar(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_slot_sidecar_with_observer(path, bytes, &|_| {})
+    write_slot_sidecar_with_hooks(path, bytes, &|_| {}, None)
 }
 
+type SidecarPolicyHook<'a> = &'a dyn Fn(&fs::File) -> io::Result<()>;
+
+#[cfg(all(test, unix))]
 fn write_slot_sidecar_with_observer(
     path: &Path,
     bytes: &[u8],
     observe_temp: &dyn Fn(&Path),
+) -> io::Result<()> {
+    write_slot_sidecar_with_hooks(path, bytes, observe_temp, None)
+}
+
+fn write_slot_sidecar_with_hooks(
+    path: &Path,
+    bytes: &[u8],
+    observe_temp: &dyn Fn(&Path),
+    policy_hook: Option<SidecarPolicyHook<'_>>,
 ) -> io::Result<()> {
     let parent = path
         .parent()
@@ -1487,18 +1600,27 @@ fn write_slot_sidecar_with_observer(
         let write_result = (|| -> io::Result<()> {
             file.write_all(bytes)?;
             #[cfg(unix)]
-            if let Some((uid, gid, permissions)) = policy.unix_policy.as_ref() {
+            if let Some(hook) = policy_hook {
+                hook(&file)?;
+            } else if let Some((uid, gid, permissions)) = policy.unix_policy.as_ref() {
                 apply_unix_sidecar_policy(&file, *uid, *gid, permissions)?;
             }
             #[cfg(not(unix))]
-            if let Some(permissions) = policy.permissions.as_ref() {
-                file.set_permissions(permissions.clone())?;
+            {
+                let _ = policy_hook;
+                if let Some(permissions) = policy.permissions.as_ref() {
+                    file.set_permissions(permissions.clone())?;
+                }
             }
             Ok(())
         })();
         drop(file);
         if let Err(err) = write_result {
             let _ = fs::remove_file(&temp);
+            #[cfg(unix)]
+            if is_sidecar_ownership_policy_failure(&err) && policy.can_write_in_place() {
+                return write_slot_sidecar_in_place(path, bytes);
+            }
             return Err(err);
         }
         #[cfg(windows)]
@@ -4280,6 +4402,101 @@ mod tests {
                         .contains(".unko-sidecar-")
                 }),
             "temp file must be removed after rename"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_ownership_policy_failure_falls_back_in_place_for_single_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-ownership-fallback");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        let deny = |_: &fs::File| {
+            Err(wrap_sidecar_ownership_error(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated fchown denial",
+            )))
+        };
+
+        write_slot_sidecar_with_hooks(&meta, b"new meta", &|_| {}, Some(&deny))
+            .expect("single-link sidecar must fall back in place after fchown denial");
+        assert_eq!(fs::read(&meta).expect("meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("meta metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "in-place fallback must preserve mode");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "restrictive temp must be removed before fallback"
+        );
+
+        let linked = store.meta_path(1);
+        fs::write(&linked, b"linked old").expect("linked old");
+        let backup = dir.join("linked.backup");
+        fs::hard_link(&linked, &backup).expect("hard link backup");
+        let err = write_slot_sidecar_with_hooks(&linked, b"new linked", &|_| {}, Some(&deny))
+            .expect_err("hard-linked sidecar must refuse in-place fallback");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&linked).expect("linked live"), b"linked old");
+        assert_eq!(fs::read(&backup).expect("linked backup"), b"linked old");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "restrictive temp must be removed on hard-link refusal"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_in_place_sidecar_write_restores_and_reports_possible_corruption() {
+        let (dir, store) = temp_store("sidecar-in-place-rollback");
+        let meta = store.meta_path(0);
+        let original = b"original metadata payload".to_vec();
+        fs::write(&meta, &original).expect("original meta");
+
+        let err = write_slot_sidecar_in_place_with_writer(
+            &meta,
+            b"replacement contents",
+            |file, bytes| {
+                file.write_all(&bytes[..4])?;
+                Err(io::Error::other("injected in-place write failure"))
+            },
+        )
+        .expect_err("injected in-place write failure must be reported");
+        let message = err.to_string();
+        assert!(
+            message.contains("sidecar may be corrupted or incomplete"),
+            "error must report corruption possibility: {message}"
+        );
+        assert!(
+            message.contains("previous contents restored best-effort"),
+            "error must describe restoration attempt: {message}"
+        );
+        assert_eq!(
+            fs::read(&meta).expect("restored meta"),
+            original,
+            "restore must seek to offset 0 and restore original length"
         );
         let _ = fs::remove_dir_all(dir);
     }
