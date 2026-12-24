@@ -397,12 +397,16 @@ identity checks pass, it stages a pending-cleanup marker
 checkpoint magic together with a recorded raw state basename identity, plus a
 fingerprint (length and FNV-1a hash) and presence flag for each legacy
 `.thumb`/`.meta` sidecar as it exists before publish. The state identity is
-the canonical stored basename hash without case folding when the state exists,
-and the non-folded caller basename hash when it is missing. Reconciliation
-acts on a marker only when the live state's canonical basename matches the
-recorded identity, and when the state is absent it retires the marker only
-when the caller's raw basename matches, so a differently-cased missing alias
-sharing the folded marker path cannot retire another slot's marker. Startup
+the ASCII-case-folded basename hash, flagged as folded, when the state exists
+on a case-insensitive filesystem, the unfolded canonical stored basename hash
+when it exists on a case-sensitive filesystem, and the non-folded caller
+basename hash when it is missing. Reconciliation acts on a marker when the
+live state exists and its canonical basename matches the recorded identity (a
+folded marker also matches a case-insensitive alias), and when the state is
+absent it retires an unflagged marker only when the caller's raw basename
+matches while a flagged folded marker accepts the folded spelling. A
+differently-cased missing alias sharing the folded marker path therefore
+cannot retire another slot's unfolded marker. Startup
 reconciliation's prefilter inspects the canonical, raw caller-spelling, folded
 fallback and current-path marker and tombstone candidates using the same
 ownership rules, so a raw-identity marker is still found after a mixed-case
@@ -412,13 +416,13 @@ case-insensitive filesystem, the marker is retargeted to its post-publish path
 with the state identity recomputed from the published state while preserving
 the recorded magic, published-state fingerprint and sidecar fingerprints; an
 unreadable or malformed marker keeps the previous move/error behavior. The
-bounded marker and
-temp names derive from the canonicalized state
-file name when the state exists
-(so two state files differing only by case keep distinct markers on a
-case-sensitive filesystem while case-insensitive aliases resolve to the same
-stored name and share one marker), falling back to the ASCII-case-folded
-basename hash when the state cannot be canonicalized. The marker contents are written
+bounded marker and temp names derive from the canonicalized state file name
+when the state exists on a case-sensitive filesystem (so two state files
+differing only by case keep distinct markers), while on a case-insensitive
+filesystem they derive from the ASCII-case-folded basename even when the state
+exists (so any case-only alias resolves to the same stored name and shares one
+marker), falling back to the ASCII-case-folded basename hash when the state
+cannot be canonicalized. The marker contents are written
 and synced in an exclusive temporary file in the same directory, created
 owner-only (`0o600`) on Unix and on Windows with a protected DACL granting
 access only to the creating user SID, then installed at the final marker path with a
@@ -514,13 +518,20 @@ marker's (obsolete legacy sidecars, including when a shutdown-written
 checkpoint added no new sidecars) while leaving successor-changed sidecars
 untouched, then retires the marker. When the readable header
 differs (the pre-publish legacy state is still live) or the state is confirmed
-absent with a matching raw basename identity, it discards only the marker
-(through the same tombstone retirement) and keeps the legacy state and
-sidecars. When reconciliation finds a trusted `.retiring` tombstone it syncs
+absent with a matching identity under the marker's ownership rule (a raw
+basename match for an unflagged marker, the folded basename match for a
+flagged folded marker, keeping unfolded case-distinct matching on
+case-sensitive filesystems), it discards only the marker (through the same
+tombstone retirement) and keeps the legacy state and sidecars. When
+reconciliation finds a trusted `.retiring` tombstone it syncs
 the directory to make the prior retirement durable, removes the tombstone and
 syncs again; if either sync fails the tombstone is kept (or restored) and
 reconciliation returns an error so no save proceeds until retirement is
-durable. The marker is therefore retired before the caller can write fresh
+durable, except when the failure is a permission error opening the Unix save
+directory for synchronization (for example a write+execute-only save
+directory), which reconciliation converts to `Ok(false)`: the retained
+tombstone or cleanup record then does not block a subsequent save or rename.
+The marker is therefore retired before the caller can write fresh
 sidecars, so a power loss cannot restore the marker over later saves; on Unix
 the parent-directory syncs make retirement durable. On platforms without
 directory sync (Windows), reconciliation does not remove sidecars, clear
@@ -549,10 +560,14 @@ saves and shutdown still proceed and no marker retirement is attempted from a
 name-only backup check; an unreadable state header keeps the marker. When reconciliation finds neither a marker nor a tombstone it
 returns without opening or syncing the slot directory, so ordinary saves and
 renames work in write+execute-only directories with no pending cleanup
-history. If a directory sync during tombstone retirement fails, reconciliation
-leaves or restores the tombstone and returns an error, so a later
-reconciliation retries retirement and the next save/rename is refused rather
-than allowing fresh sidecars to be written under a restored marker. While a
+history. If a directory sync during tombstone retirement fails with a
+non-permission error, reconciliation leaves or restores the tombstone and
+returns an error, so a later reconciliation retries retirement and the next
+save/rename is refused rather than allowing fresh sidecars to be written under
+a restored marker. A permission failure opening a Unix save directory for
+synchronization is the exception: reconciliation converts it to `Ok(false)`, so
+a retained tombstone or cleanup record does not block a subsequent save or
+rename. While a
 trusted well-formed marker's recorded header magic matches the live state's
 readable header under the same canonical basename identity (or the state header
 or body cannot be read under that identity),

@@ -6145,7 +6145,7 @@ submappers 0/1/2/3/8/9. The probe confirms the outer-register window,
 mirroring, lockout, GNROM PRG/CHR mapping, CHR mode 0/1 mapping and the
 `$xxx0` CHR mask/alternate-A17 bit agree with at least one oracle (the
 remaining differences are FCEUX ignoring nonzero `$xxx2` TTT and puNES
-aliasing `$7000-$7FFF` for even submitters and enforcing lockout in
+aliasing `$7000-$7FFF` for even submappers and enforcing lockout in
 GNROM mode, both already recorded as oracle quirks).
 
 The probe exposed one real unko defect: `Coolboy` ignored the MMC3
