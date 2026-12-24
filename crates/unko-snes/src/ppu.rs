@@ -122,6 +122,7 @@ pub struct Ppu {
     /// $2121/$2122 CGRAM
     cgram_address: u8,
     cgram_latch: bool,
+    cgram_write_latch: u8,
     cgram_read_latch: u16,
     /// $2123-$2129 windows and main/sub screens
     w12sel: u8,
@@ -245,6 +246,7 @@ impl Ppu {
             m7y: 0,
             cgram_address: 0,
             cgram_latch: false,
+            cgram_write_latch: 0,
             cgram_read_latch: 0,
             w12sel: 0,
             w34sel: 0,
@@ -1093,15 +1095,21 @@ impl Ppu {
                 self.cgram_latch = false;
             }
             0x2122 => {
-                let address = self.cgram_target();
                 if self.cgram_latch {
                     self.cgram_latch = false;
+                    // ares `writeCGRAM`: the first byte only fills
+                    // `latch.cgram`; the low byte is committed with the high
+                    // byte on the second write. Writing the first byte
+                    // straight into CGRAM could land it on a different
+                    // redirected address during active display and left the
+                    // real palette entry with a stale low byte.
+                    let address = self.cgram_target();
                     self.cgram[address] =
-                        (self.cgram[address] & 0x00FF) | (u16::from(data & 0x7F) << 8);
+                        (u16::from(data & 0x7F) << 8) | u16::from(self.cgram_write_latch);
                     self.cgram_address = self.cgram_address.wrapping_add(1);
                 } else {
                     self.cgram_latch = true;
-                    self.cgram[address] = (self.cgram[address] & 0xFF00) | u16::from(data);
+                    self.cgram_write_latch = data;
                 }
             }
             0x2123 => self.w12sel = data,
@@ -3365,6 +3373,24 @@ mod tests {
         ppu.write(0x2118, 0x12);
         ppu.write(0x2119, 0x34);
         assert_eq!(ppu.vram[0], 0x3412);
+    }
+
+    #[test]
+    fn cgram_low_byte_latches_instead_of_writing_during_active_display() {
+        let mut ppu = Ppu::new();
+        ppu.cgram[1] = 0x0000;
+        ppu.cgram[7] = 0x0123;
+        ppu.line = 100;
+        ppu.dot = 100;
+        ppu.latch_cgram_address = 7;
+        ppu.write(0x2121, 1);
+        ppu.write(0x2122, 0x84); // low byte: ares stores latch.cgram only
+        assert_eq!(ppu.cgram[7], 0x0123);
+        assert_eq!(ppu.cgram[1], 0x0000);
+        ppu.dot = 10; // outside visible window: write uses CGADD address
+        ppu.write(0x2122, 0x10);
+        assert_eq!(ppu.cgram[1], 0x1084);
+        assert_eq!(ppu.cgram[7], 0x0123);
     }
 
     #[test]
