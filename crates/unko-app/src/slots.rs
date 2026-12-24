@@ -126,25 +126,45 @@ fn canonical_state_identity_hash(state_path: &Path) -> Option<u64> {
 /// Bounded identity hash for a slot's cleanup marker, temp files and writer
 /// lock.
 ///
-/// When the state file exists, canonicalize it and hash the stored canonical
-/// file name without folding case. On a case-sensitive filesystem two state
-/// files whose names differ only by case keep distinct marker identities; on a
-/// case-insensitive filesystem both aliases canonicalize to the same stored
-/// name and still share one marker. If the state path cannot be canonicalized
-/// (the state file is missing or unreadable), fall back to the folded basename
-/// hash.
+/// When the state file exists, canonicalize it. On a case-sensitive filesystem
+/// hash the stored canonical basename without folding case so two state files
+/// whose names differ only by case keep distinct marker identities. On a
+/// case-insensitive filesystem hash the ASCII-case-folded basename instead so
+/// any case-only rename of the same file keeps one stable marker identity and
+/// path. If the state path cannot be canonicalized (the state file is missing
+/// or unreadable), fall back to the folded basename hash.
 pub(crate) fn marker_path_hash(state_path: &Path) -> u64 {
-    canonical_state_identity_hash(state_path).unwrap_or_else(|| path_name_hash(state_path))
+    match canonical_state_identity_hash(state_path) {
+        Some(canonical) => {
+            if state_basename_case_insensitive(state_path) {
+                path_name_hash(state_path)
+            } else {
+                canonical
+            }
+        }
+        None => path_name_hash(state_path),
+    }
 }
 
-/// Raw, non-folded state basename identity recorded in a cleanup marker.
+/// State basename identity recorded in a cleanup marker.
 ///
-/// When the state file exists this is the canonical stored basename hash so a
-/// reconcile that sees the file can compare the same identity; when the state
-/// is missing it is the caller's raw basename hash so a differently-cased
-/// missing alias cannot retire a marker created for another spelling.
+/// When the state file exists this is the ASCII-case-folded basename hash on a
+/// case-insensitive filesystem (so a case-only publish rename still matches)
+/// and the canonical stored basename hash on a case-sensitive filesystem (so
+/// case-distinct slots stay isolated). When the state is missing it is the
+/// caller's raw basename hash so a differently-cased missing alias cannot
+/// retire a marker created for another spelling.
 fn marker_state_identity_hash(state_path: &Path) -> u64 {
-    canonical_state_identity_hash(state_path).unwrap_or_else(|| raw_basename_hash(state_path))
+    match canonical_state_identity_hash(state_path) {
+        Some(canonical) => {
+            if state_basename_case_insensitive(state_path) {
+                path_name_hash(state_path)
+            } else {
+                canonical
+            }
+        }
+        None => raw_basename_hash(state_path),
+    }
 }
 
 /// Whether a marker's recorded state identity names the live state, given
@@ -484,6 +504,11 @@ mod windows_marker_security {
         fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
         fn GetLengthSid(sid: *mut c_void) -> Dword;
         fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: Dword) -> i32;
+        fn SetSecurityDescriptorOwner(
+            descriptor: *mut c_void,
+            owner: *mut c_void,
+            owner_defaulted: i32,
+        ) -> i32;
         fn SetSecurityDescriptorDacl(
             descriptor: *mut c_void,
             dacl_present: i32,
@@ -687,9 +712,11 @@ mod windows_marker_security {
         trusted
     }
 
-    /// Creates `path` exclusively with a protected DACL granting access only
-    /// to the current process user SID. Parent inheritable ACEs are blocked by
-    /// `SE_DACL_PROTECTED`.
+    /// Creates `path` exclusively owned by the current process user SID with
+    /// a protected DACL granting access only to that SID. Parent inheritable
+    /// ACEs are blocked by `SE_DACL_PROTECTED`, and the owner is set explicitly
+    /// so a token whose default owner differs from its user SID still passes
+    /// the marker trust check.
     pub(super) fn create_restricted_new(path: &Path) -> io::Result<std::fs::File> {
         let Some(user_sid) = current_user_sid() else {
             return Err(io::Error::new(
@@ -729,6 +756,14 @@ mod windows_marker_security {
                 return Err(io::Error::last_os_error());
             }
             if InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if SetSecurityDescriptorOwner(
+                descriptor,
+                user_sid.as_ptr().cast_mut().cast::<c_void>(),
+                0,
+            ) == 0
+            {
                 return Err(io::Error::last_os_error());
             }
             if SetSecurityDescriptorDacl(descriptor, 1, acl, 0) == 0 {
@@ -2288,6 +2323,7 @@ impl SlotStore {
         let state_path = self.state_path(slot);
         let mut reconciled = false;
         for marker in self.cleanup_marker_candidates(slot) {
+            let is_primary = marker == primary;
             let untrusted =
                 match marker_entry_trusted_for_reconcile_platform(&marker, ownership_verifiable) {
                     Ok(true) => false,
@@ -2296,13 +2332,19 @@ impl SlotStore {
                     Err(err) => return Err(err),
                 };
             if untrusted {
-                // On a platform without directory sync a pre-publication
-                // marker owned by a predecessor account cannot be retired by
-                // the normal path, so still discard only the marker entry when
-                // the live state is readable legacy format. Current-format,
-                // unreadable and absent states keep the marker.
-                if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
-                    reconciled = true;
+                // Only the primary marker may be removed on legacy-state
+                // evidence. An untrusted alternate or folded candidate can
+                // name another case-distinct slot's canonical marker, so it
+                // must be left untouched like the synchronized path does.
+                if is_primary {
+                    // On a platform without directory sync a pre-publication
+                    // marker owned by a predecessor account cannot be retired
+                    // by the normal path, so still discard only the marker
+                    // entry when the live state is readable legacy format.
+                    // Current-format, unreadable and absent states keep it.
+                    if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                        reconciled = true;
+                    }
                 }
                 continue;
             }
@@ -2310,13 +2352,16 @@ impl SlotStore {
                 Ok(Some(file)) => file,
                 Ok(None) => continue,
                 Err(_) if !ownership_verifiable => {
-                    if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                    if is_primary
+                        && self.remove_untrusted_marker_over_legacy_state(slot, &marker)?
+                    {
                         reconciled = true;
                     }
                     continue;
                 }
                 Err(err) => {
-                    if err.kind() == io::ErrorKind::PermissionDenied
+                    if is_primary
+                        && err.kind() == io::ErrorKind::PermissionDenied
                         && !marker_entry_trusted(&marker).unwrap_or(false)
                     {
                         if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
@@ -2330,7 +2375,9 @@ impl SlotStore {
             let metadata = match file.metadata() {
                 Ok(metadata) => metadata,
                 Err(_) if !ownership_verifiable => {
-                    if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                    if is_primary
+                        && self.remove_untrusted_marker_over_legacy_state(slot, &marker)?
+                    {
                         reconciled = true;
                     }
                     continue;
@@ -2338,7 +2385,7 @@ impl SlotStore {
                 Err(err) => return Err(err),
             };
             if !marker_metadata_trusted(&marker, &metadata) {
-                if self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
+                if is_primary && self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
                     reconciled = true;
                 }
                 continue;
@@ -4719,6 +4766,179 @@ mod tests {
             );
             assert!(old_marker.exists());
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn marker_state_identity_accepts_mixed_case_rename_identity() {
+        let dir = std::env::temp_dir().join(format!("unko-marker-mixed-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let old_store = SlotStore::new(&dir, "gAmE.nes", "core");
+        let new_store = SlotStore::new(&dir, "GAME.nes", "Core");
+        let state_path = new_store.state_path(0);
+        fs::write(&state_path, b"UNKOST25 checkpoint").expect("state");
+        let old_raw = raw_basename_hash(&old_store.state_path(0));
+        let new_raw = raw_basename_hash(&state_path);
+        let folded = path_name_hash(&old_store.state_path(0));
+        assert_ne!(old_raw, folded, "mixed-case raw hash differs from folded");
+        assert_ne!(old_raw, new_raw);
+        assert_eq!(folded, path_name_hash(&state_path));
+        assert!(!marker_state_identity_matches(
+            &state_path,
+            true,
+            old_raw,
+            true
+        ));
+        assert!(marker_state_identity_matches(
+            &state_path,
+            true,
+            folded,
+            true
+        ));
+        assert!(!marker_state_identity_matches(
+            &state_path,
+            true,
+            folded,
+            false
+        ));
+        for name in ["Game.nes", "gAmE.nes", "GAME.nes", "game.nes"] {
+            let variant = SlotStore::new(&dir, name, "Core");
+            assert_eq!(path_name_hash(&variant.state_path(0)), folded);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_follows_marker_across_mixed_case_publication() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-marker-mixed-publish-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let old_store = SlotStore::new(&dir, "gAmE.nes", "core");
+        let new_store = SlotStore::new(&dir, "GAME.nes", "Core");
+        fs::write(old_store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(old_store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(old_store.meta_path(0), b"name=Legacy\n").expect("meta");
+        old_store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let old_marker = old_store.cleanup_marker_path(0);
+
+        let same_file = matches!(
+            (
+                fs::canonicalize(old_store.state_path(0)),
+                fs::canonicalize(new_store.state_path(0)),
+            ),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if same_file {
+            // On a case-insensitive filesystem the marker uses the folded
+            // identity, so a mixed-case publish rename keeps it discoverable
+            // even before the marker is retargeted.
+            assert_eq!(old_marker, new_store.cleanup_marker_path(0));
+            fs::rename(old_store.state_path(0), new_store.state_path(0)).expect("case rename");
+            assert!(old_marker.exists());
+            assert!(new_store.has_pending_cleanup_work(0));
+            assert!(new_store.pending_cleanup_hides_thumb(0));
+            assert!(new_store.pending_cleanup_hides_meta(0));
+            assert!(new_store
+                .reconcile_cleanup_marker_in_test(0)
+                .expect("reconcile finds mixed-case marker"));
+            assert!(!old_marker.exists());
+            assert!(!new_store.thumb_path(0).exists());
+            assert!(!new_store.meta_path(0).exists());
+        } else {
+            assert!(!new_store
+                .reconcile_cleanup_marker_in_test(0)
+                .expect("case-distinct reconcile"));
+            assert!(old_marker.exists());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_without_dir_sync_does_not_retire_case_distinct_slot_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-no-sync-case-marker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let other = SlotStore::new(&dir, "game.nes", "core");
+        let store = SlotStore::new(&dir, "Game.nes", "Core");
+        fs::write(other.state_path(0), b"UNKOST25 checkpoint").expect("other state");
+        other
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("other marker");
+        let other_marker = other.cleanup_marker_path(0);
+        fs::set_permissions(&other_marker, fs::Permissions::from_mode(0o644))
+            .expect("make other marker untrusted");
+        fs::write(store.state_path(0), b"UNKOST24 legacy").expect("legacy state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+
+        let distinct_files = matches!(
+            (
+                fs::canonicalize(store.state_path(0)),
+                fs::canonicalize(other.state_path(0)),
+            ),
+            (Ok(a), Ok(b)) if a != b
+        );
+        if distinct_files {
+            assert_eq!(
+                store.cleanup_marker_path_for_identity(0, path_name_hash(&store.state_path(0))),
+                other_marker,
+                "slot A folded candidate names slot B's canonical marker"
+            );
+            assert!(!store
+                .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                    0,
+                    |_| Ok(()),
+                    open_regular_file,
+                    cleanup_marker_ownership_verifiable(),
+                    false,
+                )
+                .expect("no-sync reconcile must not error"));
+            assert!(
+                other_marker.exists(),
+                "case-distinct slot A must not retire slot B's marker"
+            );
+            assert_eq!(
+                fs::read(other.state_path(0)).expect("other state"),
+                b"UNKOST25 checkpoint"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_without_dir_sync_discards_same_slot_folded_prepublication_marker() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-no-sync-folded-marker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let store = SlotStore::new(&dir, "Game.nes", "Core");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        assert_eq!(
+            marker,
+            store.cleanup_marker_path_for_identity(0, path_name_hash(&store.state_path(0))),
+            "missing state marker uses the folded path"
+        );
+        assert!(store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                0,
+                |_| Ok(()),
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                false,
+            )
+            .expect("same-slot folded marker still retired"));
+        assert!(!marker.exists());
         let _ = fs::remove_dir_all(dir);
     }
 

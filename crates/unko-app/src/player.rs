@@ -979,7 +979,7 @@ fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
     const SE_FILE_OBJECT: Dword = 1;
     const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
-    const SE_DACL_PROTECTED: u16 = 0x0400;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -1095,10 +1095,12 @@ fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
 /// Creates a new exclusive file with the source file's Windows DACL applied
 /// at creation, before any contents are written.
 ///
-/// Returns the opened handle so the caller can write to it without an
-/// intermediate window where the new file carries the directory's inheritable
-/// DACL. Falls back to an ordinary exclusive create when the source has no
-/// DACL.
+/// The creation-time descriptor has `SE_DACL_PROTECTED` set so the destination
+/// directory's inheritable ACEs cannot widen access between `CreateFileW` and
+/// the belt-and-braces `copy_windows_dacl` call. Returns the opened handle so
+/// the caller can write to it without an intermediate window where the new
+/// file carries the directory's inheritable DACL. Falls back to an ordinary
+/// exclusive create when the source has no DACL.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Result<fs::File> {
@@ -1109,6 +1111,7 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
     type Dword = u32;
     const SE_FILE_OBJECT: Dword = 1;
     const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
     const GENERIC_WRITE: Dword = 0x4000_0000;
     const FILE_SHARE_ALL: Dword = 0x0000_0007;
     const CREATE_NEW: Dword = 1;
@@ -1133,6 +1136,11 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
             sacl: *mut *mut c_void,
             descriptor: *mut *mut c_void,
         ) -> Dword;
+        fn SetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control_bits_of_interest: u16,
+            control_bits_to_set: u16,
+        ) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -1186,6 +1194,16 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
             return options.open(target);
+        }
+        // Protect the DACL so the destination directory's inheritable ACEs
+        // are not merged into the creation-time descriptor before the source
+        // DACL copy below runs.
+        // SAFETY: descriptor is a valid self-relative security descriptor
+        // returned by GetNamedSecurityInfoW.
+        if unsafe { SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
         }
         let attributes = SecurityAttributes {
             length: std::mem::size_of::<SecurityAttributes>() as Dword,

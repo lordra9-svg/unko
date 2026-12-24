@@ -5011,6 +5011,16 @@ impl Mapper for Sachen149 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Only the upper-window CHR bank register is decoded; the lower
+        // $6000-$7FFF window is unbacked and ignored.
+        if address < 0x8000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         let bank = usize::from(self.chr_bank) % banks;
@@ -5243,6 +5253,16 @@ impl Mapper for Cne244 {
                     CNE244_PRG[usize::from((value >> 4) & 0x03)][usize::from(value & 0x03)];
             }
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // The scramble registers decode the upper window; the lower
+        // $6000-$7FFF window is unbacked and ignored.
+        if address < 0x8000 {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -26965,6 +26985,16 @@ impl Mapper for Nina79 {
             // Errata: some mislabeled CNROM games write here for CHR banking.
             self.chr_bank = usize::from(value & 0x07);
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        // Accept exactly the decoded control-register mirror window and the
+        // upper-window CNROM errata register; reject everything else.
+        if !(address & 0xE100 == 0x4100 || address >= 0x8000) {
+            return false;
+        }
+        self.prg_write(address, value);
+        true
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -51079,6 +51109,47 @@ pub(crate) mod tests {
         assert!(!cart.cpu_write_accepted(0x6000, 0x00));
         assert!(!cart.cpu_write_accepted(0x7FFF, 0x00));
         assert!(cart.cpu_write_accepted(0x41FF, 0x01));
+    }
+
+    #[test]
+    fn nina79_sachen149_cne244_acceptance_match_decoded_registers() {
+        // Nina79/NINA-06 (79): the control register decodes the $4100 mirror
+        // window and upper-window CNROM errata; everything else is ignored.
+        let mut cart = Cartridge::from_ines(&synth_banked(79, 64, 16)).expect("cart 79");
+        assert_eq!(cart.mapper(), 79);
+        assert!(!cart.cpu_write_accepted(0x4020, 0x00));
+        assert!(!cart.cpu_write_accepted(0x4000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x4200, 0x00));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x10));
+        assert!(!cart.cpu_write_accepted(0x7FFF, 0x10));
+        assert_eq!(cart.cpu_read(0x8000), 0, "rejected writes must not bank");
+        assert!(cart.cpu_write_accepted(0x4100, 0x10));
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            4,
+            "control register selects PRG bank 1"
+        );
+        assert!(cart.cpu_write_accepted(0x4102, 0x00));
+        assert_eq!(cart.cpu_read(0x8000), 0);
+        assert!(cart.cpu_write_accepted(0x5D00, 0x10));
+        assert_eq!(cart.cpu_read(0x8000), 4, "control register mirror accepted");
+        // Upper-window errata write selects CHR banking without PRG banking.
+        assert!(cart.cpu_write_accepted(0x8000, 0x03));
+        assert_eq!(cart.cpu_read(0x8000), 4);
+
+        // Sachen 149 and C&E Decathlon (244) decode only the upper window.
+        for mapper in [149u16, 244] {
+            let mut cart = Cartridge::from_ines(&synth_banked_ff(mapper, 64, 16))
+                .expect("cart upper register");
+            assert_eq!(cart.mapper(), mapper);
+            assert!(!cart.cpu_write_accepted(0x4020, 0x00), "mapper {mapper}");
+            assert!(!cart.cpu_write_accepted(0x5000, 0x00), "mapper {mapper}");
+            assert!(!cart.cpu_write_accepted(0x6000, 0x00), "mapper {mapper}");
+            assert!(!cart.cpu_write_accepted(0x7FFF, 0x00), "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0x8000, 0x00), "mapper {mapper}");
+            assert!(cart.cpu_write_accepted(0xFFFF, 0x00), "mapper {mapper}");
+        }
     }
 
     #[test]
