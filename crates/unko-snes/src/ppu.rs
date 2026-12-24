@@ -1952,7 +1952,10 @@ impl Ppu {
                 layer: layer as u8,
                 direct,
             };
-            let screen_x = x as usize;
+            // ares `Background::renderMode7`: the flip selects the source
+            // column `x`; the output column is the loop index `X`, not the
+            // flipped source coordinate.
+            let screen_x = raw_x as usize;
             if main_enable && !(self.tmw & (1 << layer) != 0 && self.window_masks(layer, screen_x))
             {
                 plot(main, screen_x, pixel);
@@ -3088,6 +3091,23 @@ mod tests {
         extbg.tm = 0x03; // BG1 + BG2 on the main screen
         extbg.render_line(0, 0);
         assert_eq!(&extbg.framebuffer[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn mode7_hflip_flips_source_not_output_column() {
+        // ares `Background::renderMode7`: `x = hflip ? 255 - X : X`, but the
+        // DAC plots to column `X`. Flipping the output column too cancels the
+        // mirror and mirrors the whole frame relative to ares.
+        let mut ppu = mode7_plane();
+        ppu.vram[8] = 0x0200; // source x=0 row 1: colour 2 (green)
+        ppu.vram[15] = 0x0300; // source x=255 row 1: colour 3
+        ppu.write(0x2121, 0x03);
+        ppu.write(0x2122, 0x1F); // colour 3: red
+        ppu.write(0x2122, 0x00);
+        ppu.m7sel = 0x01; // horizontal flip
+        ppu.render_line(1, 0);
+        assert_eq!(&ppu.framebuffer[0..3], &[0xFF, 0x00, 0x00]);
+        assert_eq!(&ppu.framebuffer[255 * 4..255 * 4 + 3], &[0x00, 0xFF, 0x00]);
     }
 
     #[test]
