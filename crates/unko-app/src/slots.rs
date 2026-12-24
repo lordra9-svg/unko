@@ -2710,7 +2710,7 @@ impl SlotStore {
         F: Fn(&Path) -> io::Result<()>,
     {
         sync(tombstone)?;
-        let bytes = read_regular_file(tombstone)
+        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -2844,7 +2844,7 @@ impl SlotStore {
         if fs::symlink_metadata(tombstone).is_ok() {
             return Ok(false);
         }
-        let Some(marker_bytes) = read_regular_file(marker)? else {
+        let Some(marker_bytes) = read_regular_file_bounded(marker, CLEANUP_MARKER_LEN)? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("cleanup marker disappeared: {}", marker.display()),
@@ -2919,7 +2919,7 @@ impl SlotStore {
             }
         }
         sync(marker)?;
-        let bytes = read_regular_file(tombstone)
+        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -2993,7 +2993,7 @@ impl SlotStore {
             },
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
             Err(_) => {
-                let Some(bytes) = read_regular_file(marker)? else {
+                let Some(bytes) = read_regular_file_bounded(marker, CLEANUP_MARKER_LEN)? else {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("cleanup marker disappeared: {}", marker.display()),
@@ -3019,7 +3019,7 @@ impl SlotStore {
             }
         }
         sync(marker)?;
-        let bytes = read_regular_file(tombstone)
+        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -3327,8 +3327,12 @@ impl SlotStore {
     /// succeeded; a later directory-sync or cleanup-retirement failure leaves
     /// the trusted marker/tombstone for reconciliation or a retry and returns
     /// `Ok` (the diagnostic is available through
-    /// `delete_with_diagnostic`). A state or sidecar unlink failure still
-    /// returns that error with the cleanup record intact.
+    /// `delete_with_diagnostic`). On platforms without directory sync the
+    /// cleanup record is not retired (removal cannot be confirmed durable) and
+    /// a pending-cleanup diagnostic is returned while the marker keeps hiding
+    /// matching legacy sidecars; reconciliation keeps the same semantics. A
+    /// state or sidecar unlink failure still returns that error with the
+    /// cleanup record intact.
     ///
     /// Unreadable, malformed, untrusted or foreign cleanup candidates are
     /// treated as not owned and left untouched; they never block deletion.
@@ -3356,7 +3360,7 @@ impl SlotStore {
     where
         F: Fn(&Path) -> io::Result<()>,
     {
-        self.delete_with_sync_and_open(slot, sync, open_regular_file)
+        self.delete_with_sync_and_open(slot, sync, open_regular_file, directory_sync_supported())
     }
 
     /// Delete implementation with injectable directory sync and cleanup-entry
@@ -3366,6 +3370,7 @@ impl SlotStore {
         slot: u8,
         sync: F,
         mut open_entry: O,
+        dir_sync_supported: bool,
     ) -> io::Result<Option<String>>
     where
         F: Fn(&Path) -> io::Result<()>,
@@ -3420,7 +3425,14 @@ impl SlotStore {
 
         let has_cleanup_record = !owned_markers.is_empty() || !owned_tombstones.is_empty();
         let mut pending_cleanup: Option<String> = None;
-        if has_cleanup_record {
+        if has_cleanup_record && !dir_sync_supported {
+            // Directory edits cannot be confirmed durable here, so keep the
+            // owned cleanup records pending (the marker keeps hiding matching
+            // legacy sidecars) instead of reporting a durable retirement.
+            pending_cleanup = Some(format!(
+                "slot {slot} data deleted; cleanup record retirement pending (directory sync unsupported)"
+            ));
+        } else if has_cleanup_record {
             // Make the state and sidecar removals durable before retiring the
             // cleanup record, so power loss cannot restore a state or legacy
             // sidecar after its marker is gone. If this sync fails we must not
@@ -3883,6 +3895,45 @@ mod tests {
     }
 
     #[test]
+    fn delete_without_directory_sync_keeps_cleanup_marker_pending() {
+        let (dir, store) = temp_store("delete-no-dir-sync");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        let diagnostic = store
+            .delete_with_sync_and_open(0, |_| Ok(()), open_regular_file, false)
+            .expect("data deletion must not be reported as failed")
+            .expect("pending cleanup diagnostic");
+        assert!(
+            diagnostic.contains("directory sync unsupported"),
+            "diagnostic: {diagnostic}"
+        );
+        assert!(!store.state_path(0).exists());
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(
+            marker.exists(),
+            "marker must stay pending when deletion durability cannot be confirmed"
+        );
+        assert!(store.has_pending_cleanup_work(0));
+        assert!(!store.has_retirement_tombstone(0));
+
+        // On a directory-sync platform the retry retires the marker durably.
+        let diagnostic = store
+            .delete_with_sync_and_open(0, |_| Ok(()), open_regular_file, true)
+            .expect("retry delete");
+        assert_eq!(diagnostic, None);
+        assert!(!marker.exists());
+        assert!(!store.has_retirement_tombstone(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn delete_ignores_unreadable_cleanup_candidate_and_removes_owned_record() {
         use std::cell::Cell;
 
@@ -3923,6 +3974,7 @@ mod tests {
                         open_regular_file(path)
                     }
                 },
+                true,
             )
             .expect("unreadable cleanup candidate must not block delete");
         assert!(injected.get(), "marker open error must be exercised");
@@ -6118,6 +6170,74 @@ mod tests {
         let candidates = retirement_tombstone_candidates_for_marker(&marker);
         assert!(!candidates.contains(&dir.join(&target)));
         assert!(candidates.contains(&pending));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_trusted_pending_record_reconciles_with_bounded_clear() {
+        let (dir, store) = temp_store("pending-oversized-reconcile");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        let marker = store.cleanup_marker_path(0);
+        let pending = retirement_pending_record_path_for_marker(&marker);
+        write_restricted_fixture(
+            &pending,
+            &vec![0xAA; RETIREMENT_PENDING_RECORD_MAX_LEN + 65536],
+        );
+        assert!(store.has_pending_cleanup_work(0));
+        assert!(!store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile clears oversized pending record"));
+        assert!(
+            !pending.exists(),
+            "oversized trusted pending record must be cleared without a full read"
+        );
+        assert!(!store.has_pending_cleanup_work(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn valid_pending_record_restore_after_failed_sync_preserves_full_bytes() {
+        let (dir, store) = temp_store("pending-restore-valid");
+        let marker = store.cleanup_marker_path(0);
+        let pending = retirement_pending_record_path_for_marker(&marker);
+        let marker_name = marker
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("name");
+        let target = format!("{marker_name}.retiring.r{:016x}", 0x5678);
+        let mut valid = encode_cleanup_marker(
+            b"UNKOST25",
+            7,
+            true,
+            SidecarFingerprint { len: 0, hash: 0 },
+            None,
+            None,
+        );
+        valid.extend_from_slice(target.as_bytes());
+        write_restricted_fixture(&pending, &valid);
+
+        let calls = std::cell::Cell::new(0u32);
+        let err = store
+            .clear_retirement_tombstone(0, &pending, &|_| {
+                let call = calls.get() + 1;
+                calls.set(call);
+                if call == 2 {
+                    Err(io::Error::other("post-removal sync failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("post-removal sync failure");
+        assert!(
+            err.to_string().contains("post-removal sync failed"),
+            "err: {err}"
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            fs::read(&pending).expect("restored pending record"),
+            valid,
+            "complete valid pending record payload must be restored"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

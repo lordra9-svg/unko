@@ -37198,9 +37198,16 @@ impl Mapper for Vrc7 {
                 self.prg_write(address, value);
                 true
             }
-            0x8000 | 0x8008 | 0x8010 | 0x9000 | 0x9010 | 0x9030 | 0xA000 | 0xA008 | 0xA010
-            | 0xB000 | 0xB008 | 0xB010 | 0xC000 | 0xC008 | 0xC010 | 0xD000 | 0xD008 | 0xD010
-            | 0xE000 | 0xE008 | 0xE010 | 0xF000 | 0xF008 | 0xF010 => {
+            0x8000 | 0x8008 | 0x8010 | 0x9000 | 0xA000 | 0xA008 | 0xA010 | 0xB000 | 0xB008
+            | 0xB010 | 0xC000 | 0xC008 | 0xC010 | 0xD000 | 0xD008 | 0xD010 | 0xE000 | 0xE008
+            | 0xE010 | 0xF000 | 0xF008 | 0xF010 => {
+                self.prg_write(address, value);
+                true
+            }
+            0x9010 | 0x9030 => {
+                if self.audio.silenced {
+                    return false;
+                }
                 self.prg_write(address, value);
                 true
             }
@@ -49695,6 +49702,8 @@ pub(crate) mod tests {
             cart.cpu_write(0x9010, register);
             cart.cpu_write(0x9030, value);
         };
+        assert!(cart.cpu_write_accepted(0x9010, 0x00));
+        assert!(cart.cpu_write_accepted(0x9030, 0x00));
 
         // Custom patch: sustain on both operators, fast attack, release 15.
         for (register, value) in [
@@ -49731,6 +49740,18 @@ pub(crate) mod tests {
         // $E000 bit 5 silences and clears the audio registers.
         cart.cpu_write(0xE000, 0x40);
         assert_eq!(cart.audio_mix(), 0.0);
+        assert!(
+            !cart.cpu_write_accepted(0x9010, 0x10),
+            "silenced VRC7 must reject OPLL register select"
+        );
+        assert!(
+            !cart.cpu_write_accepted(0x9030, 0x01),
+            "silenced VRC7 must reject OPLL register data"
+        );
+        assert!(
+            cart.cpu_write_accepted(0x8000, 0x00),
+            "other VRC7 writes stay accepted after silencing"
+        );
         write(&mut cart, 0x10, 0x01);
         for _ in 0..1000 {
             cart.clock_cpu();

@@ -528,7 +528,11 @@ tombstones or retire a published marker: it leaves the cleanup records and
 legacy sidecars untouched, continues hiding matching legacy sidecars through
 the trusted marker, and reports no reconciliation so ordinary saves and renames
 proceed without deleting anything (deferred cleanup requires a platform or
-filesystem with directory sync, or a manual slot delete). The only exception
+filesystem with directory sync). Manual slot deletion and clear-all remove the
+state and sidecars but, without directory sync, leave any owned cleanup marker
+or tombstone pending and report a pending-cleanup diagnostic rather than
+claiming durable retirement; supported-sync platforms retire the cleanup record
+as before. The only exception
 is a confirmed pre-publication or untrusted marker over a readable legacy state
 (its header is not `UNKOST25`) or an absent state with a matching identity,
 where only the marker entry is removed without any directory sync and without
