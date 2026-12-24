@@ -7328,6 +7328,61 @@ mod tests {
     }
 
     #[test]
+    fn repaired_fresh_thumbnail_with_legacy_fingerprint_survives_by_mtime() {
+        let (dir, mut player) = debug_player("save-repair-equal-thumb-fingerprint");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let legacy_thumb = fs::read(store.thumb_path(0)).expect("thumbnail bytes");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("legacy meta");
+        let full_state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &full_state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)
+            .expect("marker handle")
+            .set_modified(old_time)
+            .expect("age marker");
+
+        fs::write(store.state_path(0), b"").expect("truncated state");
+        assert!(
+            player.save_state(0),
+            "save must repair an empty state with pending marker: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("fresh thumb"),
+            legacy_thumb,
+            "fresh thumbnail bytes match the recorded legacy fingerprint"
+        );
+        assert!(
+            !store.pending_cleanup_hides_thumb(0),
+            "fresh thumbnail with identical bytes must stay visible because its modification time is newer than the marker (mtime rule)"
+        );
+
+        if sync_parent_dir_supported() {
+            assert!(store
+                .reconcile_cleanup_marker(0)
+                .expect("reconcile after repaired equal-fingerprint save"));
+            assert_eq!(
+                fs::read(store.thumb_path(0)).expect("thumb after reconcile"),
+                legacy_thumb,
+                "fresh thumbnail with identical bytes must survive reconciliation because its mtime is newer than the marker (mtime rule)"
+            );
+            assert!(!marker.exists());
+        } else {
+            assert!(!store
+                .reconcile_cleanup_marker(0)
+                .expect("unsupported sync defers marker"));
+            assert!(marker.exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rename_slot_reconciles_pending_cleanup_marker_before_meta() {
         let (dir, mut player) = debug_player("rename-reconcile-cleanup-marker");
         let store = player.slots();
@@ -7408,24 +7463,65 @@ mod tests {
             b"name=Legacy\n"
         );
         assert!(store.has_cleanup_marker(0));
-
-        player.rename_slot(0, "Blocked");
-        assert!(
-            player.message.contains("cleanup reconciliation"),
-            "message: {}",
-            player.message
-        );
-        assert!(store.state_path(0).is_dir());
-        assert_eq!(
-            fs::read(store.thumb_path(0)).expect("thumb"),
-            b"legacy thumb"
-        );
-        assert_eq!(
-            fs::read(store.meta_path(0)).expect("meta"),
-            b"name=Legacy\n"
-        );
-        assert!(store.has_cleanup_marker(0));
         let _ = fs::remove_dir_all(&dir);
+
+        // A regular state file that cannot be read makes rename reconcile
+        // fail after it passes the state-file existence check, proving rename
+        // does not ignore the error and write metadata anyway.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let (dir, mut player) = debug_player("reconcile-failure-refuses-rename");
+            let store = player.slots();
+            assert!(player.save_state(0), "initial save");
+            store
+                .write_meta(
+                    0,
+                    &SlotMeta {
+                        name: "Original".into(),
+                        frame: 5,
+                        saved_unix: 6,
+                    },
+                )
+                .expect("original meta");
+            let state = fs::read(store.state_path(0)).expect("state");
+            store
+                .write_cleanup_marker(0, b"UNKOST25", &state)
+                .expect("marker");
+            let marker = store.cleanup_marker_path(0);
+            fs::set_permissions(store.state_path(0), fs::Permissions::from_mode(0o000))
+                .expect("chmod unreadable state");
+            if fs::File::open(store.state_path(0)).is_ok() {
+                // Root or CAP_DAC_OVERRIDE can still read the file.
+                let _ = fs::set_permissions(store.state_path(0), fs::Permissions::from_mode(0o600));
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+
+            let original_meta = fs::read(store.meta_path(0)).expect("original meta bytes");
+            player.message.clear();
+            player.rename_slot(0, "Blocked");
+            assert!(
+                player.message.contains("cleanup reconciliation"),
+                "rename must report reconciliation error: {}",
+                player.message
+            );
+            assert_ne!(
+                store.read_meta(0).name,
+                "Blocked",
+                "failed reconciliation must not write the requested name"
+            );
+            assert_eq!(
+                fs::read(store.meta_path(0)).expect("meta"),
+                original_meta,
+                "metadata file must remain untouched"
+            );
+            assert!(marker.exists(), "marker must remain after failed rename");
+            assert!(store.state_path(0).is_file());
+            let _ = fs::set_permissions(store.state_path(0), fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
