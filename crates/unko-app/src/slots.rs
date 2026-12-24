@@ -194,6 +194,28 @@ const fn acl_ace_grants_untrusted_write(
     }
 }
 
+/// ABI layout of the Windows `SECURITY_DESCRIPTOR` record written by
+/// `InitializeSecurityDescriptor` and `SetSecurityDescriptorDacl`.
+///
+/// Windows defines `BYTE Revision; BYTE Sbz1; WORD Control; PVOID Owner;
+/// PVOID Group; PACL Sacl; PACL Dacl;`. On 64-bit Windows the pointer fields
+/// are 8-byte aligned, so the 4-byte header is followed by 4 bytes of padding
+/// and the record is 40 bytes with `Dacl` at offset 32; on 32-bit Windows it
+/// is 20 bytes. The definition is compiled on the host too so its layout can
+/// be asserted without a Windows toolchain.
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[allow(dead_code)]
+struct SecurityDescriptor {
+    revision: u8,
+    sbz1: u8,
+    control: u16,
+    owner: *mut std::ffi::c_void,
+    group: *mut std::ffi::c_void,
+    sacl: *mut std::ffi::c_void,
+    dacl: *mut std::ffi::c_void,
+}
+
 /// Windows-only cleanup-marker security helpers.
 ///
 /// Markers are created with an explicit, non-inherited DACL that grants access
@@ -495,10 +517,13 @@ mod windows_marker_security {
         wide.push(0);
         let mut acl_buffer = [0u64; 32];
         let acl = acl_buffer.as_mut_ptr().cast::<c_void>();
-        let mut descriptor_buffer = [0u64; 4];
-        let descriptor = descriptor_buffer.as_mut_ptr().cast::<c_void>();
+        // Use the ABI-correct, pointer-aligned Windows SECURITY_DESCRIPTOR
+        // storage rather than a fixed u64 array: on 64-bit Windows the record
+        // is 40 bytes with the Dacl pointer at offset 32.
+        let mut descriptor_storage = std::mem::MaybeUninit::<super::SecurityDescriptor>::zeroed();
+        let descriptor = descriptor_storage.as_mut_ptr().cast::<c_void>();
         // SAFETY: buffers are properly aligned and sized for an ACL with one
-        // ACE for a user SID (max 68 bytes) and a security descriptor.
+        // ACE for a user SID (max 68 bytes) and a SECURITY_DESCRIPTOR.
         unsafe {
             if InitializeAcl(acl, (acl_buffer.len() * 8) as Dword, ACL_REVISION) == 0 {
                 return Err(io::Error::last_os_error());
@@ -675,6 +700,12 @@ const RETIREMENT_TOMBSTONE_ATTEMPTS: u32 = 64;
 struct SidecarFingerprint {
     len: u64,
     hash: u64,
+}
+
+/// Parsed trusted cleanup marker plus the marker file's own modification time.
+struct TrustedCleanupMarker {
+    marker: CleanupMarker,
+    modified: Option<SystemTime>,
 }
 
 /// Decoded cleanup marker recording which legacy sidecars it authorizes and
@@ -1014,13 +1045,32 @@ fn retirement_tombstone_path_for_marker(marker: &Path, attempt: u32) -> PathBuf 
     marker.with_file_name(tombstone)
 }
 
-/// Whether the current sidecar still matches the identity a marker recorded
-/// as authorized for removal. A changed or absent file returns false.
-fn sidecar_matches_marker(path: &Path, expected: Option<SidecarFingerprint>) -> io::Result<bool> {
+/// Whether the current sidecar is still the legacy sidecar a marker recorded
+/// as authorized for removal. A changed or absent file returns false, and so
+/// does a sidecar modified after the marker was created: a later ordinary save
+/// may write sidecar bytes identical to the legacy fingerprint, and its
+/// publication time proves it is successor-authored rather than legacy.
+fn sidecar_matches_marker(
+    path: &Path,
+    expected: Option<SidecarFingerprint>,
+    marker_modified: Option<SystemTime>,
+) -> io::Result<bool> {
     let Some(expected) = expected else {
         return Ok(false);
     };
-    Ok(sidecar_fingerprint(path)? == Some(expected))
+    if sidecar_fingerprint(path)? != Some(expected) {
+        return Ok(false);
+    }
+    if let Some(marker_modified) = marker_modified {
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            if let Ok(sidecar_modified) = metadata.modified() {
+                if sidecar_modified > marker_modified {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Default display name for a slot.
@@ -1249,7 +1299,7 @@ impl SlotStore {
     /// On Unix the new file is created `0o600`; on Windows it is created with
     /// a protected DACL granting access only to the current user SID so no
     /// other principal can modify a marker record it does not own.
-    fn create_marker_file_new(path: &Path) -> io::Result<fs::File> {
+    pub(crate) fn create_marker_file_new(path: &Path) -> io::Result<fs::File> {
         #[cfg(windows)]
         {
             windows_marker_security::create_restricted_new(path)
@@ -1458,19 +1508,21 @@ impl SlotStore {
     /// are opened, so another principal's owner-only marker cannot make a
     /// metadata check appear trusted or surface a read error. Untrusted
     /// entries and malformed/short markers return `None`.
-    fn trusted_cleanup_marker(&self, slot: u8) -> Option<CleanupMarker> {
+    fn trusted_cleanup_marker(&self, slot: u8) -> Option<TrustedCleanupMarker> {
         let path = self.cleanup_marker_path(slot);
         if !marker_entry_trusted(&path).ok()? {
             return None;
         }
         let file = open_regular_file(&path).ok().flatten()?;
-        if !marker_metadata_trusted(&path, &file.metadata().ok()?) {
+        let metadata = file.metadata().ok()?;
+        if !marker_metadata_trusted(&path, &metadata) {
             return None;
         }
+        let modified = metadata.modified().ok();
         let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
         let mut bytes = Vec::new();
         limited.read_to_end(&mut bytes).ok()?;
-        parse_cleanup_marker(&bytes)
+        parse_cleanup_marker(&bytes).map(|marker| TrustedCleanupMarker { marker, modified })
     }
 
     /// Whether a trusted, well-formed marker applies to the live state: the
@@ -1481,14 +1533,16 @@ impl SlotStore {
     /// The marker keeps authority over the recorded legacy sidecar identities
     /// across a successor state-only save that keeps the same format magic and
     /// changes the state fingerprint: only sidecars whose current content still
-    /// matches the marker-recorded legacy fingerprint are hidden, so a
-    /// successor's genuinely fresh sidecars stay visible. A live state with a
-    /// different (pre-publish legacy) magic does not hide the live legacy
-    /// sidecars.
+    /// matches the marker-recorded legacy fingerprint and that were not
+    /// modified after the marker was created are hidden, so a successor's
+    /// genuinely fresh sidecars stay visible even when their bytes match the
+    /// legacy fingerprint. A live state with a different (pre-publish legacy)
+    /// magic does not hide the live legacy sidecars.
     fn cleanup_pending_for_live_state(&self, slot: u8) -> bool {
-        let Some(marker) = self.trusted_cleanup_marker(slot) else {
+        let Some(trusted) = self.trusted_cleanup_marker(slot) else {
             return false;
         };
+        let marker = trusted.marker;
         let state_path = self.state_path(slot);
         if let Some(identity) = canonical_state_identity_hash(&state_path) {
             if identity != marker.state_identity {
@@ -1508,16 +1562,22 @@ impl SlotStore {
 
     /// Whether a trusted pending-cleanup marker still hides `slot`'s legacy
     /// thumbnail. A successor-authored thumbnail that differs from the
-    /// recorded legacy identity is shown instead.
+    /// recorded legacy identity, or was written after the marker, is shown
+    /// instead.
     #[must_use]
     pub fn pending_cleanup_hides_thumb(&self, slot: u8) -> bool {
         if !self.cleanup_pending_for_live_state(slot) {
             return false;
         }
-        let Some(marker) = self.trusted_cleanup_marker(slot) else {
+        let Some(trusted) = self.trusted_cleanup_marker(slot) else {
             return false;
         };
-        sidecar_matches_marker(&self.thumb_path(slot), marker.thumb).unwrap_or(false)
+        sidecar_matches_marker(
+            &self.thumb_path(slot),
+            trusted.marker.thumb,
+            trusted.modified,
+        )
+        .unwrap_or(false)
     }
 
     /// Whether a trusted pending-cleanup marker still hides `slot`'s legacy
@@ -1527,10 +1587,11 @@ impl SlotStore {
         if !self.cleanup_pending_for_live_state(slot) {
             return false;
         }
-        let Some(marker) = self.trusted_cleanup_marker(slot) else {
+        let Some(trusted) = self.trusted_cleanup_marker(slot) else {
             return false;
         };
-        sidecar_matches_marker(&self.meta_path(slot), marker.meta).unwrap_or(false)
+        sidecar_matches_marker(&self.meta_path(slot), trusted.marker.meta, trusted.modified)
+            .unwrap_or(false)
     }
 
     /// Whether a trusted pending-cleanup marker hides any legacy sidecar for
@@ -1558,14 +1619,17 @@ impl SlotStore {
     /// and its full length and FNV-1a fingerprint match the published state
     /// generation recorded in the marker, the replacement checkpoint was
     /// published and each legacy sidecar whose current content still matches
-    /// its marker-recorded fingerprint and length is removed before the
-    /// marker; a sidecar that differs (a successor's fresh metadata or
-    /// thumbnail) or was absent at marker creation is left untouched.
+    /// its marker-recorded fingerprint and length and whose modification time
+    /// is not later than the marker's is removed before the marker; a sidecar
+    /// that differs (a successor's fresh metadata or thumbnail), was written
+    /// after the marker even with identical bytes, or was absent at marker
+    /// creation is left untouched.
     /// When the state header matches the marker magic but the state generation
     /// differs, a successor saved over the published checkpoint, so sidecars
-    /// that still match the marker-recorded legacy fingerprints (obsolete
-    /// legacy sidecars) are removed while successor-changed ones are left
-    /// untouched, then the trusted marker is retired.
+    /// that still match the marker-recorded legacy fingerprints and pre-date
+    /// the marker (obsolete legacy sidecars) are removed while successor-
+    /// changed or successor-written ones are left untouched, then the trusted
+    /// marker is retired.
     /// When the state header is readable and differs, or the state is
     /// confirmed absent, the process stopped before publish, so the legacy
     /// state and its sidecars stay intact and only the marker is discarded. An
@@ -1804,6 +1868,7 @@ impl SlotStore {
             // stale marker over a legible pre-publish state is retired.
             return self.discard_untrusted_marker_over_legacy_state(slot, marker, sync);
         }
+        let marker_modified = metadata.modified().ok();
         let mut limited = file.take((CLEANUP_MARKER_LEN + 1) as u64);
         let mut bytes = Vec::new();
         if let Err(err) = limited.read_to_end(&mut bytes) {
@@ -1886,9 +1951,11 @@ impl SlotStore {
                 (self.thumb_path(slot), parsed.thumb),
                 (self.meta_path(slot), parsed.meta),
             ] {
-                if !sidecar_matches_marker(&sidecar, recorded)? {
+                if !sidecar_matches_marker(&sidecar, recorded, marker_modified)? {
                     // The sidecar was absent at marker creation or a successor
-                    // wrote its own metadata/thumbnail; leave it untouched.
+                    // wrote its own metadata/thumbnail (even with identical
+                    // bytes, which the newer modification time reveals); leave
+                    // it untouched.
                     continue;
                 }
                 match fs::remove_file(&sidecar) {
@@ -2850,6 +2917,29 @@ mod tests {
         (dir, store)
     }
 
+    /// Writes a cleanup marker or tombstone fixture through the production
+    /// restricted creation helper so it carries owner-only permissions/DACL on
+    /// every platform.
+    fn write_restricted_fixture(path: &Path, bytes: &[u8]) {
+        let mut file = SlotStore::create_marker_file_new(path).expect("restricted fixture create");
+        file.write_all(bytes).expect("restricted fixture write");
+        file.sync_all().expect("restricted fixture sync");
+    }
+
+    /// Sets a fixture file's modification time to `secs_ago` seconds before
+    /// now so marker/sidecar authorship ordering is deterministic even on
+    /// filesystems with coarse timestamp resolution.
+    fn set_modified_before(path: &Path, secs_ago: u64) {
+        let time = SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(secs_ago))
+            .expect("timestamp in the past");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open fixture for mtime");
+        file.set_modified(time).expect("set fixture mtime");
+    }
+
     #[test]
     fn names_are_defaulted_trimmed_and_limited() {
         assert_eq!(default_slot_name(3), "Slot 3");
@@ -3134,7 +3224,7 @@ mod tests {
         let marker = store.cleanup_marker_path(0);
         let marker_bytes = fs::read(&marker).expect("marker bytes");
         let owned_tombstone = store.cleanup_retirement_tombstone_path(0);
-        fs::write(&owned_tombstone, &marker_bytes).expect("owned tombstone");
+        write_restricted_fixture(&owned_tombstone, &marker_bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4407,22 +4497,12 @@ mod tests {
         assert!(store.pending_cleanup_hides_thumb(0));
         assert!(store.pending_cleanup_hides_meta(0));
 
-        // A successor saves a new state generation and leaves sidecars whose
-        // bytes still match the marker-recorded legacy ones. They are
-        // obsolete legacy sidecars, so reconciliation removes them instead of
-        // leaving the successor checkpoint with inherited metadata.
+        // A successor state-only save changes the state generation and leaves
+        // the legacy sidecars untouched (still pre-dating the marker and
+        // matching the marker-recorded bytes). They are obsolete legacy
+        // sidecars, so reconciliation removes them instead of leaving the
+        // successor checkpoint with inherited metadata.
         fs::write(store.state_path(0), b"UNKOST25 published v2").expect("successor state");
-        fs::write(store.thumb_path(0), b"legacy thumb").expect("identical successor thumb");
-        store
-            .write_meta(
-                0,
-                &SlotMeta {
-                    name: "Legacy name".into(),
-                    frame: 44,
-                    saved_unix: 123,
-                },
-            )
-            .expect("identical successor meta");
         // Same current-format magic: the marker keeps hiding the recorded
         // legacy sidecar identities even though the state fingerprint changed.
         assert!(store.pending_cleanup_hides_thumb(0));
@@ -4529,7 +4609,7 @@ mod tests {
         marker_bytes.extend_from_slice(&[0u8; 40]);
         assert_eq!(marker_bytes.len(), 49);
         let marker = store.cleanup_marker_path(0);
-        fs::write(&marker, &marker_bytes).expect("old marker");
+        write_restricted_fixture(&marker, &marker_bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4556,7 +4636,7 @@ mod tests {
         fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
         fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
         let marker = store.cleanup_marker_path(0);
-        fs::write(&marker, vec![0xAA; CLEANUP_MARKER_LEN + 4096]).expect("oversized marker");
+        write_restricted_fixture(&marker, &vec![0xAA; CLEANUP_MARKER_LEN + 4096]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4687,7 +4767,7 @@ mod tests {
         fs::write(&backup_path, b"UNKOST24 legacy").expect("backup");
         // An older marker recorded only the eight-byte magic.
         let old_marker = store.cleanup_marker_path(0);
-        fs::write(&old_marker, b"UNKOST25").expect("old marker");
+        write_restricted_fixture(&old_marker, b"UNKOST25");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5434,6 +5514,126 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn unsupported_sync_shows_successor_identical_sidecars_and_hides_state_only_legacy() {
+        let (dir, store) = temp_store("reconcile-successor-identical-unsupported");
+
+        // Slot 0: a trusted deferred marker over legacy sidecars, then a
+        // successor ordinary save writes sidecars with bytes identical to the
+        // recorded legacy fingerprint. Publication time marks them newer than
+        // the marker, so they must be shown.
+        fs::write(store.state_path(0), b"UNKOST25 published v1").expect("state 0");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb 0");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("meta 0");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 published v1")
+            .expect("marker 0");
+        let marker0 = store.cleanup_marker_path(0);
+        set_modified_before(&store.thumb_path(0), 120);
+        set_modified_before(&store.meta_path(0), 120);
+        set_modified_before(&marker0, 60);
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+
+        assert!(!store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                0,
+                |_| Ok(()),
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                false,
+            )
+            .expect("unsupported cleanup must defer"));
+        assert!(marker0.exists(), "published marker must be retained");
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+
+        // Ordinary save order on unsupported directory sync: state, then
+        // thumbnail and metadata (written now, after the aged marker).
+        fs::write(store.state_path(0), b"UNKOST25 published v2").expect("successor state 0");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("identical successor thumb 0");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("identical successor meta 0");
+        assert!(
+            !store.pending_cleanup_hides_thumb(0),
+            "successor thumbnail with identical bytes must be visible"
+        );
+        assert!(
+            !store.pending_cleanup_hides_meta(0),
+            "successor metadata with identical bytes must be visible"
+        );
+        let info = store.info(0);
+        assert!(info.has_thumb, "successor thumbnail must be shown");
+        assert_eq!(store.read_meta(0).name, "Legacy name");
+
+        // Slot 1: a state-only change that leaves the legacy sidecars in place
+        // keeps them hidden by fingerprint plus pre-marker modification time.
+        fs::write(store.state_path(1), b"UNKOST25 published v1").expect("state 1");
+        fs::write(store.thumb_path(1), b"legacy thumb").expect("thumb 1");
+        store
+            .write_meta(
+                1,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("meta 1");
+        store
+            .write_cleanup_marker(1, b"UNKOST25", b"UNKOST25 published v1")
+            .expect("marker 1");
+        let marker1 = store.cleanup_marker_path(1);
+        set_modified_before(&store.thumb_path(1), 120);
+        set_modified_before(&store.meta_path(1), 120);
+        set_modified_before(&marker1, 60);
+        fs::write(store.state_path(1), b"UNKOST25 published v2").expect("state-only successor 1");
+        assert!(store.pending_cleanup_hides_thumb(1));
+        assert!(store.pending_cleanup_hides_meta(1));
+        assert!(!store.info(1).has_thumb);
+        assert_eq!(store.read_meta(1).name, "Slot 1");
+
+        // Tampering with the marker still makes it untrusted: it cannot hide
+        // sidecars, is left in place, and reconciliation does not obey it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&marker1, fs::Permissions::from_mode(0o644))
+                .expect("chmod marker 1");
+            assert!(!store.has_cleanup_marker(1));
+            assert!(!store.pending_cleanup_hides_thumb(1));
+            assert!(!store.pending_cleanup_hides_meta(1));
+            assert!(!store
+                .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                    1,
+                    |_| Ok(()),
+                    open_regular_file,
+                    cleanup_marker_ownership_verifiable(),
+                    false,
+                )
+                .expect("untrusted marker over current state stays deferred"));
+            assert!(marker1.exists(), "untrusted marker must be left in place");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn reconcile_without_dir_sync_discards_untrusted_prepublication_marker_over_legacy_state() {
@@ -5533,6 +5733,37 @@ mod tests {
             b"legacy thumb"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn security_descriptor_layout_matches_windows_abi() {
+        use std::mem::{align_of, offset_of, size_of};
+        let pointer_size = size_of::<*mut std::ffi::c_void>();
+        let pointer_align = align_of::<*mut std::ffi::c_void>();
+        let header = 4usize;
+        let owner_offset = header.next_multiple_of(pointer_align);
+        let expected_size = owner_offset + 4 * pointer_size;
+        assert_eq!(size_of::<SecurityDescriptor>(), expected_size);
+        assert_eq!(
+            offset_of!(SecurityDescriptor, owner),
+            owner_offset,
+            "Owner follows the 4-byte header and pointer padding"
+        );
+        assert_eq!(
+            offset_of!(SecurityDescriptor, dacl),
+            owner_offset + 3 * pointer_size,
+            "Dacl is the fourth pointer field"
+        );
+        assert_eq!(
+            align_of::<SecurityDescriptor>(),
+            pointer_align,
+            "descriptor must be pointer-aligned for the Win32 APIs"
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<SecurityDescriptor>(), 40);
+            assert_eq!(offset_of!(SecurityDescriptor, dacl), 32);
+        }
     }
 
     #[test]

@@ -478,7 +478,11 @@ after it leaves (or restores) a trusted `.retiring` tombstone that blocks
 fresh sidecar writes until reconciliation clears it. If the final directory
 sync after removing the tombstone fails, the checkpoint stays saved and the
 prior sidecar removals were already synced; the diagnostic is recorded and the
-tombstone is restored or kept so the next reconciliation retries its removal.
+code attempts to restore the tombstone so the next reconciliation retries its
+removal. Tombstone restoration can also fail: both errors are reported and the
+tombstone can remain absent, in which case the next reconciliation cannot retry
+its removal (the marker is already retired and the sidecar removals were
+already synced).
 A
 failed publish (occupied or I/O error) removes the marker and leaves the legacy
 state and all sidecars untouched, with the temp removed or its location
@@ -493,7 +497,8 @@ per-slot writer lock: when the live state's canonical basename matches the
 recorded identity, the readable state header begins with the recorded magic,
 and the full state length and FNV-1a fingerprint match the marker-recorded
 published-state generation, it removes only those legacy sidecars whose
-current content still matches their marker-recorded fingerprint and length,
+current content still matches their marker-recorded fingerprint and length
+and whose modification time is not later than the marker's,
 syncs the slot directory, then retires the marker through a sibling
 `.retiring` tombstone (no-overwrite install by hard link, or by an exclusive
 `create_new` copy of the complete marker when hard links are unavailable,
@@ -504,9 +509,10 @@ saved new metadata or a thumbnail) or that was absent at marker creation is
 left untouched. A matching magic with a different state generation means a
 successor saved over the published checkpoint; reconciliation still removes
 only those sidecars whose current content matches the marker-recorded legacy
-fingerprint and length (obsolete legacy sidecars, including when a
-shutdown-written checkpoint added no new sidecars) while leaving successor-
-changed sidecars untouched, then retires the marker. When the readable header
+fingerprint and length and whose modification time is not later than the
+marker's (obsolete legacy sidecars, including when a shutdown-written
+checkpoint added no new sidecars) while leaving successor-changed sidecars
+untouched, then retires the marker. When the readable header
 differs (the pre-publish legacy state is still live) or the state is confirmed
 absent with a matching raw basename identity, it discards only the marker
 (through the same tombstone retirement) and keeps the legacy state and
@@ -548,12 +554,14 @@ readable header under the same canonical basename identity (or the state header
 or body cannot be read under that identity),
 `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy sidecar only
 while the current file still matches the marker-recorded legacy fingerprint and
-length; a successor-authored sidecar that differs, or a state with a different
-magic or identity, is shown instead. Visibility checks the live state header
-magic without comparing the full state fingerprint, so a successor checkpoint
-with the same magic but a different state fingerprint may still leave
-marker-matching legacy sidecars hidden until reconciliation removes them or
-the successor changes them; a matching legacy sidecar left under a changed
+length and was not modified after the marker was created; a successor-authored
+sidecar that differs, was written after the marker (even when its bytes happen
+to equal the legacy fingerprint), or a state with a different magic or identity
+is shown instead. Visibility checks the live state header magic without
+comparing the full state fingerprint, so a successor checkpoint with the same
+magic but a different state fingerprint may still leave marker-matching legacy
+sidecars hidden until reconciliation removes them or the successor changes
+them or writes new sidecars; a matching legacy sidecar left under a changed
 state generation is removed when reconciliation retires the marker.
 `Player` save, named save, rename and shutdown
 reconcile a pending marker under the held writer lock before writing any state
@@ -579,7 +587,10 @@ load leaves the running game intact. Rolling back an exit checkpoint created
 by this fallback requires moving the current
 `UNKOST25` slot file aside and restoring the `.state.legacy` (or
 `.state.legacy.N`) backup and matching `.thumb.legacy`/`.meta.legacy`
-sidecars to their original names; for very long state basenames, backup and
+sidecars to their original names. Before restoring the legacy state, also move
+aside any current `.thumb` or `.meta` sidecar that has no matching legacy
+backup (for example one written by a later save), so stale later sidecars are
+not shown or mixed with the restored legacy state; for very long state basenames, backup and
 temp names use a bounded hashed `.unko-<hash>.legacy`/`.unko-<hash>.tmp`
 form in the same directory while keeping the `.legacy`/`.tmp` markers.
 The hash is 64-bit FNV-1a (offset basis `0xcbf29ce484222325`, prime
@@ -618,11 +629,12 @@ collaborator group or other access; the backup owner (or another authorized
 operator) must restore the effective group/mode/ACL permissions and verify a
 compatible build can load the restored slot. For
 FDS games the slot checkpoint's fingerprint depends on the FDS disk image that
-was loaded when the checkpoint was created together with the same FDS BIOS.
-Preserve the disk image from the moment the checkpoint was created (not a copy
-taken after shutdown) alongside the slot: a session may create a checkpoint
-with disk image A and later flush different contents to disk image B, and
-preserving B does not match the checkpoint's recorded disk fingerprint. If the
+was loaded at the start of the session that created the checkpoint, together
+with the same FDS BIOS. Keep that session-start disk image alongside the slot;
+do not preserve an image captured at checkpoint creation or after shutdown: a
+failed Stop can flush modified disk contents, and the checkpoint fingerprint is
+from the session load, so a later image may not match the checkpoint's recorded
+disk fingerprint. If the
 original disk image is unavailable the checkpoint may not load, so rollback
 also requires that same disk image and FDS BIOS. `flush_persistent` writes the `.fds` disk image on every flush whenever the
 supplied image is nonempty, whether or not its contents changed (a plain file

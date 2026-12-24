@@ -1496,14 +1496,7 @@ fn install_retargeted_cleanup_marker(new_path: &Path, payload: &[u8]) -> std::io
     let mut staged: Option<(PathBuf, fs::File)> = None;
     for attempt in 0..64u32 {
         let candidate = parent.join(format!(".{file_name}.retarget.{attempt}.tmp"));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
+        match SlotStore::create_marker_file_new(&candidate) {
             Ok(file) => {
                 staged = Some((candidate, file));
                 break;

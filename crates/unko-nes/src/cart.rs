@@ -26166,10 +26166,12 @@ impl Mmc5 {
 
     /// Whether `address` is an MMC5 register implemented by
     /// [`Mmc5::write_register`], excluding EXRAM which is gated separately.
+    /// Pulse register 1 (`$5001`/`$5005`) has no implemented behavior in
+    /// [`Mmc5Pulse::write`] and is therefore not accepted as a write edit.
     fn register_writable(address: u16) -> bool {
         matches!(
             address,
-            0x5000..=0x5007
+            0x5000 | 0x5002..=0x5004 | 0x5006..=0x5007
                 | 0x5010
                 | 0x5011
                 | 0x5100..=0x5107
@@ -39203,6 +39205,11 @@ impl Mapper for Mmc3_114 {
         if address < 0x6000 {
             return false;
         }
+        // Some remapped $8000-family writes decode to $A001, which
+        // `prg_write` ignores; reject acceptance for those discarded writes.
+        if address >= 0x8000 && self.real_address(address) & 0xE001 == 0xA001 {
+            return false;
+        }
         self.prg_write(address, value);
         true
     }
@@ -41126,7 +41133,7 @@ pub(crate) mod tests {
                 &[0x5000, 0x5FFF, 0x7000, 0x7FFF],
                 &[0x6000, 0x6FFF, 0x8000],
             ),
-            (114, &[0x6000, 0x7FFF, 0x8000], &[0x5FFF, 0x4020]),
+            (114, &[0x6000, 0x7FFF], &[0x5FFF, 0x4020, 0x8000]),
             (115, &[0x4100, 0x6000, 0x7FFF, 0x8000], &[0x40FF, 0x1000]),
             (145, &[0x6100, 0x7FFF], &[0x6000, 0x7000, 0x4000]),
             (183, &[0x6000, 0x7FFF, 0x8000], &[0x5000, 0x4020]),
@@ -41228,6 +41235,28 @@ pub(crate) mod tests {
             );
         }
         assert!(!cart.cpu_write_accepted(0x8000, 0x00));
+    }
+
+    #[test]
+    fn mmc5_prg_write_acceptance_rejects_unimplemented_pulse_register_one() {
+        let rom = synth_banked(5, 128, 64);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        for address in [0x5001u16, 0x5005] {
+            assert!(
+                !cart.cpu_write_accepted(address, 0x5A),
+                "MMC5 pulse register 1 at {address:#06X} is not implemented"
+            );
+            // The CPU write path stays unchanged and must not panic.
+            cart.cpu_write(address, 0x5A);
+        }
+        for address in [0x5000u16, 0x5002, 0x5003, 0x5004, 0x5006, 0x5007] {
+            assert!(
+                cart.cpu_write_accepted(address, 0x5A),
+                "implemented MMC5 pulse register {address:#06X} must be accepted"
+            );
+        }
+        assert!(cart.cpu_write_accepted(0x5010, 0x00));
+        assert!(cart.cpu_write_accepted(0x5011, 0x7F));
     }
 
     #[test]
@@ -43856,6 +43885,29 @@ pub(crate) mod tests {
         // NROM override maps 16 KiB bank 2 at $8000.
         cart.cpu_write(0x6000, 0x42);
         assert_eq!(cart.cpu_read(0x8000), 4);
+    }
+
+    #[test]
+    fn mmc3_114_acceptance_rejects_unhandled_remapped_a001_writes() {
+        for submapper in [0u8, 1] {
+            let rom = if submapper == 0 {
+                synth_banked(114, 128, 32)
+            } else {
+                nes2_image(114, submapper, 0)
+            };
+            let mut cart = Cartridge::from_ines(&rom).expect("cart");
+            assert_eq!(cart.header().submapper, submapper);
+            assert!(
+                !cart.cpu_write_accepted(0x8000, 0x5A),
+                "submapper {submapper}: $8000 remaps to the discarded $A001 address"
+            );
+            for accepted in [0x8001u16, 0xA000, 0xC000, 0xE000, 0x6000] {
+                assert!(
+                    cart.cpu_write_accepted(accepted, 0x5A),
+                    "submapper {submapper}: {accepted:#06X} must remain accepted"
+                );
+            }
+        }
     }
 
     #[test]
