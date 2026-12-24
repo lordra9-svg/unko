@@ -125,11 +125,12 @@ archives, one ledger row per unique content; latest full rescan18 on 2026-12-24
 on `9bcbb703` with the EVENT-CC92 competition-cart fix `8f24289a`, plus the
 serial 2026-12-24 Derby Stallion 96 update after the BSC-1A5M-02 3 MiB mapping
 fix `f704cd45`, plus the serial PowerFest 94 competition-cart update after the
-EVENT-PF94 board model `680f9acf`):
+EVENT-PF94 board model `680f9acf`, plus the serial Super Siika update after the
+ares-performance CGRAM latch fix `b7651a4c`):
 **4,299 scored, no
-harness errors**, **99.6%** exact video on the row own metric (4,284), **99.4%**
-raw-audio exact over scored rows (4,277; 4,279 over all rows), **99.1%** both
-exact (4,264), **15** rows below 100 (14 unique contents), **22** audio rows
+harness errors**, **99.6%** exact video on the row own metric (4,285), **99.4%**
+raw-audio exact over scored rows (4,277; 4,279 over all rows), **99.2%** both
+exact (4,265), **14** rows below 100 (13 unique contents), **22** audio rows
 below 100 (22 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
@@ -240,6 +241,15 @@ exact: exact video is now 4,284, audio exact is 4,279 over all rows (4,277
 scored), both exact is 4,264 and below-100 rows are 15 video (14 unique
 contents) and 22 audio (22 unique contents); the 4,250 exact-audio target is
 met at 29 rows above target (all rows).
+The 2026-12-24 ares-performance CGRAM latch behavior fix (`b7651a4c`,
+cherry-pick of `5fd1ec3e`) was applied serially after rescan18 (not a second
+full rescan): Super Siika (World) (Aftermarket) (Unl) video went 61.731 ->
+100.0 while audio stayed 100.0 at 120 frames, serial-verified on the final
+binary. That is +1 exact video and +1 both exact with audio unchanged: exact
+video is now 4,285, audio exact is 4,279 over all rows (4,277 scored), both
+exact is 4,265 and below-100 rows are 14 video (13 unique contents) and 22
+audio (22 unique contents); the 4,250 exact-audio target remains met at 29
+rows above target (all rows).
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the

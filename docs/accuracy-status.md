@@ -899,6 +899,17 @@ below 100 (14 unique contents)**, **22 audio rows below 100 (22 unique
 contents)**, 18 unscored and 0 errors. The 4,250 exact-audio target remains met
 at 29 rows above target (all rows).
 
+**2026-12-24 (serial post-rescan18 Super Siika update).** The ares-performance
+CGRAM latch behavior fix (`b7651a4c`, cherry-pick of `5fd1ec3e`) was applied
+serially after rescan18 (not a second full rescan): Super Siika (World)
+(Aftermarket) (Unl) video went 61.731 -> 100.0 while audio stayed 100.0 at 120
+frames, serial-verified on the final binary. The ledger now has 4,317 rows,
+4,299 scored, **4,285 exact video (99.6%)**, **4,279 exact audio over all rows
+(4,277 scored; 99.4%)**, **4,265 both exact (99.2%)**, **14 video rows below
+100 (13 unique contents)**, **22 audio rows below 100 (22 unique contents)**,
+18 unscored and 0 errors. The 4,250 exact-audio target remains met at 29 rows
+above target (all rows).
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:

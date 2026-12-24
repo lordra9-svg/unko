@@ -108,12 +108,13 @@ rescan11, the 2026-12-23 GSU RAM 0xFF power-on fix (`3449af71`) full
 rescan12, the 2026-12-24 rescan18 full scan on `9bcbb703` after the
 EVENT-CC92 competition-cart fix `8f24289a` (intermediate rescans 13-17 were
 superseded by rescan18), the 2026-12-24 serial Derby Stallion 96 update
-after the BSC-1A5M-02 3 MiB mapping fix `f704cd45`, and the 2026-12-24 serial
-PowerFest 94 update after the EVENT-PF94 board model `680f9acf` (neither a
-second full rescan):
-current ledger 4,299 scored, **4,284 exact video**, **4,277 audio exact over
-scored rows (4,279 over all rows)**, **4,264 both exact**, **15 video rows
-below 100 (14 unique contents)**, **22 audio rows below 100 (22 unique
+after the BSC-1A5M-02 3 MiB mapping fix `f704cd45`, the 2026-12-24 serial
+PowerFest 94 update after the EVENT-PF94 board model `680f9acf`, and the
+2026-12-24 serial Super Siika update after the ares-performance CGRAM latch fix
+`b7651a4c` (none a second full rescan):
+current ledger 4,299 scored, **4,285 exact video**, **4,277 audio exact over
+scored rows (4,279 over all rows)**, **4,265 both exact**, **14 video rows
+below 100 (13 unique contents)**, **22 audio rows below 100 (22 unique
 contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -198,9 +199,9 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, **4,284 exact video (99.6%)**,
-**4,279 audio exact over all rows (4,277 scored; 99.4%)**, **4,264 both exact
-(99.1%)**, **15 video rows below 100 (14 unique contents)**, **22 audio rows
+Current ledger state: 4,317 rows, 4,299 scored, **4,285 exact video (99.6%)**,
+**4,279 audio exact over all rows (4,277 scored; 99.4%)**, **4,265 both exact
+(99.2%)**, **14 video rows below 100 (13 unique contents)**, **22 audio rows
 below 100 (22 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
@@ -386,6 +387,15 @@ exact video is now 4,284, audio exact is 4,279 over all rows (4,277 scored),
 both exact is 4,264 and below-100 rows are 15 video (14 unique contents) and
 22 audio (22 unique contents); the 4,250 exact-audio target is met at 29 rows
 above target (all rows).
+The 2026-12-24 ares-performance CGRAM latch behavior fix (`b7651a4c`,
+cherry-pick of `5fd1ec3e`) was applied serially after rescan18 (not a second
+full rescan): Super Siika (World) (Aftermarket) (Unl) video went 61.731 ->
+100.0 while audio stayed 100.0 at 120 frames, serial-verified on the final
+binary. That is +1 exact video and +1 both exact with audio unchanged: exact
+video is now 4,285, audio exact is 4,279 over all rows (4,277 scored), both
+exact is 4,265 and below-100 rows are 14 video (13 unique contents) and 22
+audio (22 unique contents); the 4,250 exact-audio target remains met at 29
+rows above target (all rows).
 The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
