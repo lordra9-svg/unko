@@ -18,6 +18,10 @@ material used to implement it. No GPL emulator source is translated or copied.
   Mapping](https://wiki.superfamicom.org/memory-mapping).
 - ares board manifests (`ares/System/Super Famicom/boards.bml`) were used to
   confirm the LoROM and HiROM bank ranges.
+- ares `boards.bml` `BSC-1A5M-02` / `BSC-1A7M-(01,10)` and the database entries
+  for Derby Stallion '96 and Sound Novel Tsukuuru (3 MiB, `B1Z` extended
+  header) document the four 1 MiB ROM windows, the `$70-$7D,$F0-$FF` save-RAM
+  window and the unattached BSMemory slot window.
 - Header-detection scoring is an original heuristic informed by the public
   behaviour of ares and bsnes: checksum/complement consistency, reset-vector
   range, map-mode match and title plausibility.

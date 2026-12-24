@@ -30,6 +30,14 @@ const EVENT_CC92_ROM_SIZE: usize = 0x1c_0000;
 /// `$70-$7D,$F0-$FF:0000-$7FFF`.
 const EVENT_CC92_SRAM_SIZE: usize = 0x2000;
 
+/// File size of the 3 MiB `BSC-1A5M-02` / `BSC-1A7M-(01,10)` images
+/// (Derby Stallion '96 and Sound Novel Tsukuuru).
+const BSC_1A5M_ROM_SIZE: usize = 0x30_0000;
+
+/// Start of the extended header used by the `BSC-1A5M-02` / `BSC-1A7M` images
+/// (the `B1Z...` serial block just before the standard `$7FC0` header).
+const BSC_EXTENDED_HEADER: usize = 0x7FB0;
+
 /// Lowest header score accepted during layout detection.
 const MIN_HEADER_SCORE: u8 = 5;
 
@@ -307,6 +315,7 @@ pub struct Cartridge {
     sram: Vec<u8>,
     has_copier_header: bool,
     competition: Option<Competition>,
+    bsc_1a5m: bool,
 }
 
 impl Cartridge {
@@ -337,6 +346,7 @@ impl Cartridge {
             sram_size = crate::obc1::OBC1_RAM_SIZE;
         }
         let is_competition = is_event_cc92(rom, &header);
+        let is_bsc = is_bsc_1a5m(rom, &header);
         if is_competition {
             // ares matches the Campus Challenge '92 / Nintendo Challenge
             // competition carts by SHA-256 and uses the EVENT-CC92 board, which
@@ -351,6 +361,7 @@ impl Cartridge {
             sram: vec![0xFF; sram_size],
             has_copier_header,
             competition: is_competition.then(Competition::new),
+            bsc_1a5m: is_bsc,
         })
     }
 
@@ -423,6 +434,7 @@ impl Cartridge {
         };
 
         let is_competition = is_event_cc92(rom, &header);
+        let is_bsc = is_bsc_1a5m(rom, &header);
         Ok(Self {
             rom: rom.to_vec(),
             header,
@@ -433,6 +445,7 @@ impl Cartridge {
             },
             has_copier_header,
             competition: is_competition.then(Competition::new),
+            bsc_1a5m: is_bsc,
         })
     }
 
@@ -513,6 +526,9 @@ impl Cartridge {
             if let Some(offset) = competition.mcu_rom_offset(address, self.rom.len()) {
                 return Some(BusTarget::Rom(offset));
             }
+        }
+        if self.bsc_1a5m {
+            return bsc_map(address, self.rom.len(), self.sram.len());
         }
         // SuperFX boards expose the ROM linearly across `$40-$5F` and
         // `$C0-$DF` (ares' board map `40-5f,c0-df:0000-ffff`, which carries no
@@ -865,6 +881,49 @@ fn is_event_cc92(rom: &[u8], header: &RomHeader) -> bool {
         && !title_is_plausible(&rom[header.header_offset..header.header_offset + HEADER_SIZE])
 }
 
+/// Whether this is one of the 3 MiB `BSC-1A5M-02` / `BSC-1A7M-(01,10)`
+/// cartridges.
+///
+/// ares identifies Derby Stallion '96 and Sound Novel Tsukuuru by SHA-256 in
+/// its database and gives them those boards; without a database, the 3 MiB
+/// size plus the `B1Z` extended-header serial block is unique to them.
+fn is_bsc_1a5m(rom: &[u8], header: &RomHeader) -> bool {
+    rom.len() == BSC_1A5M_ROM_SIZE
+        && header.mapping == Mapping::LoRom
+        && rom.get(BSC_EXTENDED_HEADER..BSC_EXTENDED_HEADER + 3) == Some(b"B1Z")
+}
+
+/// ares `BSC-1A5M-02` / `BSC-1A7M-(01,10)` board mapping.
+///
+/// The board maps 3 MiB of ROM in four 1 MiB windows rather than the plain
+/// LoROM mirror: `00-1f:8000-ffff` -> 0x000000, `20-3f:8000-ffff` ->
+/// 0x100000, `80-9f:8000-ffff` -> 0x200000, `a0-bf:8000-ffff` -> 0x100000;
+/// save RAM stays at `70-7d,f0-ff:0000-7fff` and the `c0-ef` BSMemory slot is
+/// unmapped when no slot cartridge is attached (open bus).
+fn bsc_map(address: u32, rom_len: usize, sram_len: usize) -> Option<BusTarget> {
+    let bank = ((address >> 16) & 0xFF) as u8;
+    let offset = (address & 0xFFFF) as usize;
+    if offset >= 0x8000 {
+        let rom_offset = match bank {
+            0x00..=0x1F => (usize::from(bank) << 15) | (offset & 0x7FFF),
+            0x20..=0x3F => 0x10_0000 | (usize::from(bank - 0x20) << 15) | (offset & 0x7FFF),
+            0x80..=0x9F => 0x20_0000 | (usize::from(bank - 0x80) << 15) | (offset & 0x7FFF),
+            0xA0..=0xBF => 0x10_0000 | (usize::from(bank - 0xA0) << 15) | (offset & 0x7FFF),
+            _ => return None,
+        };
+        return (rom_offset < rom_len).then_some(BusTarget::Rom(rom_offset));
+    }
+    if (0x70..=0x7D).contains(&bank) || (0xF0..=0xFF).contains(&bank) {
+        if sram_len == 0 {
+            return None;
+        }
+        let bank7 = usize::from(bank & 0x7F);
+        let sram_offset = (((bank7 - 0x70) << 15) | offset) % sram_len;
+        return Some(BusTarget::Sram(sram_offset));
+    }
+    None
+}
+
 fn raw_map(mapping: Mapping, address: u32) -> Option<RawTarget> {
     let bank = ((address >> 16) & 0xFF) as u8;
     let offset = (address & 0xFFFF) as usize;
@@ -1196,6 +1255,46 @@ mod tests {
         let other = Cartridge::from_bytes(&other).expect("valid LoROM");
         assert!(other.sram().is_empty());
         assert!(other.competition().is_none());
+    }
+
+    #[test]
+    fn maps_bsc_1a5m_3mib_flash_windows() {
+        // Derby Stallion '96 / Sound Novel Tsukuuru: ares BSC-1A5M-02 /
+        // BSC-1A7M mapping puts banks $80-$9F at ROM offset 0x200000 instead
+        // of mirroring banks $00-$1F, and leaves the $40-$7D/$C0-$FF ROM
+        // windows (and the unattached BSMemory slot) unmapped.
+        let mut rom = build_rom(
+            Mapping::LoRom,
+            BSC_1A5M_ROM_SIZE,
+            "DERBY STALLION 96",
+            5,
+            0x30,
+        );
+        rom[BSC_EXTENDED_HEADER..BSC_EXTENDED_HEADER + 6].copy_from_slice(b"B1ZDBJ");
+        rom[0x0_054D] = 0x11;
+        rom[0x20_054D] = 0x22;
+        rom[0x10_0000] = 0x33;
+        rom[0x2F_FFFF] = 0x44;
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid BSC LoROM");
+        assert_eq!(cartridge.read(0x00_854D), Some(0x11));
+        assert_eq!(cartridge.read(0x80_854D), Some(0x22));
+        assert_eq!(cartridge.read(0x20_8000), Some(0x33));
+        assert_eq!(cartridge.read(0xA0_8000), Some(0x33));
+        assert_eq!(cartridge.read(0x9F_FFFF), Some(0x44));
+        assert_eq!(cartridge.read(0x40_8000), None);
+        assert_eq!(cartridge.read(0xC0_0000), None);
+        assert_eq!(cartridge.read(0x70_1234), Some(0xFF));
+        assert!(cartridge.write(0x70_1234, 0x5A));
+        assert_eq!(cartridge.read(0x71_1234), Some(0x5A));
+        assert_eq!(cartridge.read(0xF0_1234), Some(0x5A));
+
+        // A 3 MiB LoROM without the B1Z extended header keeps plain LoROM.
+        let plain = build_rom(Mapping::LoRom, BSC_1A5M_ROM_SIZE, "PLAIN 3MIB", 5, 0x30);
+        let plain_cartridge = Cartridge::from_bytes(&plain).expect("valid LoROM");
+        assert_eq!(
+            plain_cartridge.read(0x80_854D),
+            plain_cartridge.read(0x00_854D)
+        );
     }
 
     #[test]
