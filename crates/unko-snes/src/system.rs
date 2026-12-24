@@ -6355,6 +6355,7 @@ mod tests {
     fn dma_writes_vram() {
         let mut system = Snes::new(cartridge(&[0xDB]));
         system.reset();
+        system.ppu.write(0x2100, 0x80); // force blank for VRAM DMA
         system.wram_mut()[0x0100] = 0x12;
         system.wram_mut()[0x0101] = 0x34;
         system.wram_mut()[0x0102] = 0x56;

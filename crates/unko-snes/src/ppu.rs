@@ -218,8 +218,11 @@ impl Ppu {
             frame_ready: false,
             debug_frame: 0,
             display_brightness: 0,
-            // ares `PPU::power`: the PPU powers up force-blanked.
-            display_disable: true,
+            // ares `ppu-performance/ppu.cpp` `PPU::power`: `io = {}` leaves
+            // displayDisable clear (ares's pixel-accurate ppu/ implementation
+            // powers force-blanked, but the oracle capture uses the default
+            // ppu-performance core).
+            display_disable: false,
             obsel: 0,
             oam_base: 0,
             oam_address: 0,
@@ -2545,6 +2548,25 @@ mod tests {
     }
 
     #[test]
+    fn power_up_display_enabled_drops_active_vram_writes_like_ares() {
+        // ares `ppu-performance` `PPU::power` does `io = {}`, so
+        // displayDisable starts clear and active-display VRAM accesses are
+        // dropped until the game force-blanks or enters vblank.
+        let mut ppu = Ppu::new();
+        assert!(!ppu.display_disable());
+        ppu.line = 100;
+        ppu.write(0x2116, 0x00);
+        ppu.write(0x2117, 0x00);
+        ppu.write(0x2118, 0x34);
+        assert_eq!(ppu.vram[0], 0x0000);
+        ppu.write(0x2100, 0x80); // force blank
+        ppu.write(0x2116, 0x00);
+        ppu.write(0x2117, 0x00);
+        ppu.write(0x2118, 0x34);
+        assert_eq!(ppu.vram[0] & 0x00FF, 0x0034);
+    }
+
+    #[test]
     fn mosaic_repeats_background_pixels() {
         fn setup() -> Ppu {
             let mut ppu = Ppu::new();
@@ -2610,6 +2632,7 @@ mod tests {
     #[test]
     fn lowest_oam_index_wins_a_sprite_overlap() {
         let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x80); // force blank for OAM access
         ppu.write(0x2101, 0x03); // OBSEL: 8x8 base size, tiles at $6000
         ppu.write(0x212C, 0x10); // objects on the main screen
         ppu.write(0x2102, 0x00);
@@ -3250,6 +3273,7 @@ mod tests {
     #[test]
     fn obj1_objects_never_receive_colour_math() {
         let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x80); // force blank for OAM access
         ppu.write(0x2105, 0x00); // mode 0
         ppu.write(0x212C, 0x10); // objects on the main screen
         ppu.write(0x2101, 0x03); // OBSEL character base $6000
@@ -3289,6 +3313,7 @@ mod tests {
     #[test]
     fn object_x_wraps_modulo_512_like_ares() {
         let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x80); // force blank for OAM access
         ppu.write(0x2105, 0x00); // mode 0
         ppu.write(0x212C, 0x10); // objects on the main screen
         ppu.write(0x2101, 0x03); // OBSEL character base $6000
