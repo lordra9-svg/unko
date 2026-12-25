@@ -1446,6 +1446,21 @@ fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
     }
 }
 
+fn verify_existing_sidecar_writable(path: &Path, policy: &ExistingSidecarPolicy) -> io::Result<()> {
+    if !policy.regular {
+        return Ok(());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(OPEN_READ_SAFE_FLAGS);
+    }
+    let _file = options.open(path)?;
+    Ok(())
+}
+
 fn sidecar_atomic_fallback_allowed(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -1585,6 +1600,7 @@ fn write_slot_sidecar_with_hooks(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let policy = ExistingSidecarPolicy::capture(path);
+    verify_existing_sidecar_writable(path, &policy)?;
     let hash = raw_basename_hash(path);
     let mut last_error = None;
     for attempt in 0..64u32 {
@@ -3377,7 +3393,9 @@ impl SlotStore {
     ///
     /// An untrusted entry over an absent, unreadable or current-format state
     /// is left untouched and reported as not pending. A non-regular directory
-    /// entry is also left untouched.
+    /// entry is also left untouched. A `PermissionDenied` marker unlink (for
+    /// example a read-only or sticky directory) leaves the ignored marker in
+    /// place and reports not pending instead of blocking rename or save.
     fn discard_untrusted_marker_over_legacy_state<F>(
         &self,
         slot: u8,
@@ -3429,7 +3447,14 @@ impl SlotStore {
         }
         match fs::remove_file(marker) {
             Ok(()) => Ok(true),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(false)
+            }
             Err(err) => Err(err),
         }
     }

@@ -5689,6 +5689,180 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn read_only_sidecar_in_writable_dir_is_not_replaced_and_rename_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("readonly-sidecar-writable-dir");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"readonly thumb").expect("readonly thumb");
+        fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o444))
+            .expect("chmod read-only thumb");
+        fs::write(
+            &meta_path,
+            b"# Unko save-state metadata\nname=Old\nframe=1\nsaved=2\n",
+        )
+        .expect("old meta");
+
+        player.frames = 33;
+        assert!(
+            player.save_state(0),
+            "state save must succeed while thumbnail rejects: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("sidecar update failed: thumbnail:"),
+            "save message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&thumb_path).expect("thumb"),
+            b"readonly thumb",
+            "read-only sidecar bytes must remain unchanged"
+        );
+        assert_eq!(
+            fs::metadata(&thumb_path)
+                .expect("thumb metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444,
+            "read-only sidecar mode must remain unchanged"
+        );
+        let meta_text = fs::read_to_string(&meta_path).expect("updated meta");
+        assert!(meta_text.contains("frame=33"), "meta: {meta_text}");
+
+        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o444))
+            .expect("chmod read-only meta");
+        let meta_before = fs::read(&meta_path).expect("meta before rename");
+        player.message.clear();
+        player.rename_slot(0, "Blocked");
+        assert!(
+            player.message.contains("slot rename:"),
+            "rename must fail when metadata is read-only: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&meta_path).expect("meta after rename"),
+            meta_before,
+            "read-only metadata must remain unchanged"
+        );
+        assert_eq!(
+            fs::metadata(&meta_path)
+                .expect("meta metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444,
+            "read-only metadata mode must remain unchanged"
+        );
+        assert_eq!(store.read_meta(0).name, "Old");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_marker_unlink_denied_in_read_only_dir_allows_rename() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("untrusted-marker-ro-rename");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        fs::write(&state_path, b"UNKOST24 legacy").expect("legacy state");
+        fs::write(
+            store.meta_path(0),
+            b"# Unko save-state metadata\nname=Old\nframe=1\nsaved=2\n",
+        )
+        .expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))
+            .expect("make marker untrusted");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.message.clear();
+        player.rename_slot(0, "Renewed");
+        let message = player.message.clone();
+        let marker_exists = marker.exists();
+        let state = fs::read(&state_path).expect("legacy state");
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            message.contains("Renamed slot 0 to Renewed"),
+            "rename must proceed after denied marker unlink: {message}"
+        );
+        assert!(marker_exists, "untrusted marker must remain in place");
+        assert_eq!(state, b"UNKOST24 legacy");
+        assert_eq!(store.read_meta(0).name, "Renewed");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Without an existing writable metadata file, the read-only directory
+        // still fails the metadata write after denied marker removal.
+        let (dir, mut player) = debug_player("untrusted-marker-ro-no-meta");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        fs::write(&state_path, b"UNKOST24 legacy").expect("legacy state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))
+            .expect("make marker untrusted");
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.message.clear();
+        player.rename_slot(0, "Blocked");
+        let message = player.message.clone();
+        let marker_exists = marker.exists();
+        let state = fs::read(&state_path).expect("legacy state");
+        let meta_exists = store.meta_path(0).exists();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            message.contains("slot rename:"),
+            "missing metadata must still fail in read-only dir: {message}"
+        );
+        assert!(!meta_exists, "metadata must not be created");
+        assert!(marker_exists, "untrusted marker must remain in place");
+        assert_eq!(state, b"UNKOST24 legacy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn named_save_preserves_sidecar_warning_and_requested_name() {
         use std::os::unix::fs::PermissionsExt;
 

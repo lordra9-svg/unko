@@ -289,8 +289,12 @@ Windows DACL; it does not copy Unix ACL entries or extended attributes. On
 Unix the temp file is created under the directory's default ACL, and applying
 the saved mode changes the ACL mask, so a named user granted access by that
 default ACL may gain read access to the replacement sidecar that the previous
-sidecar did not grant. New sidecars are created owner-only. A hard-linked
-legacy backup is never modified through the live sidecar name. If the save
+sidecar did not grant. New sidecars are created owner-only. An existing
+sidecar must also be writable by the current process before replacement is
+staged: directory rename permission alone does not replace a read-only
+sidecar, and the check opens the old file without truncating it and leaves it
+unchanged on failure. A hard-linked legacy backup is never modified through
+the live sidecar name. If the save
 directory refuses temp creation or rename (or a Unix `fchown` to the existing
 owner/group is denied) and the existing sidecar is a regular single-link file,
 the sidecar is rewritten in place preserving its owner/group/mode or DACL;
@@ -588,16 +592,19 @@ is a confirmed pre-publication or untrusted marker over a readable legacy state
 (its header is not `UNKOST25`) or an absent state with a matching identity,
 where only the marker entry is removed without any directory sync and without
 touching sidecars or the legacy state; current-format or unreadable state
-keeps the marker. An unreadable or truncated
-state header is an error: reconciliation keeps the marker and retries later. A
-malformed marker (older eight-byte markers, short markers or any other
-incomplete content) never deletes sidecars: with a readable legacy or absent
-state header the marker is discarded while sidecars stay (through the tombstone
-retirement); an incomplete marker over a current-format `UNKOST25` state is
-always ignored (`Ok(false)`) with the marker and sidecars left untouched,
-regardless of whether any backup-looking sibling name exists, so ordinary
-saves and shutdown still proceed and no marker retirement is attempted from a
-name-only backup check; an unreadable state header keeps the marker. When reconciliation finds neither a marker nor a tombstone it
+keeps the marker. For a trusted well-formed marker, an I/O-unreadable state
+header is an error and keeps the marker for a later retry, while a short or
+truncated state header (an interrupted ordinary save) returns `Ok(false)` and
+retains the marker and sidecars so a subsequent save can repair the state and
+later reconciliation can retry. A malformed marker (older eight-byte markers,
+short markers or any other incomplete content) never deletes sidecars: with a
+readable legacy or absent state header the marker is discarded while sidecars
+stay (through the tombstone retirement); an incomplete marker over a
+current-format `UNKOST25` state is always ignored (`Ok(false)`) with the marker
+and sidecars left untouched, regardless of whether any backup-looking sibling
+name exists, so ordinary saves and shutdown still proceed and no marker
+retirement is attempted from a name-only backup check; an unreadable state
+header keeps the marker. When reconciliation finds neither a marker nor a tombstone it
 returns without opening or syncing the slot directory, so ordinary saves and
 renames work in write+execute-only directories with no pending cleanup
 history. If a directory sync during tombstone retirement fails with a
