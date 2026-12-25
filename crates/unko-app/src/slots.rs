@@ -30,6 +30,7 @@ mod linux_acl {
             value: *mut c_void,
             size: usize,
         ) -> isize;
+        fn fgetxattr(fd: i32, name: *const c_char, value: *mut c_void, size: usize) -> isize;
         fn setxattr(
             path: *const c_char,
             name: *const c_char,
@@ -44,20 +45,35 @@ mod linux_acl {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
     }
 
-    pub(super) fn read_access_acl(path: &Path) -> io::Result<Option<Vec<u8>>> {
-        let c_path = c_path(path)?;
-        loop {
-            // SAFETY: c_path and ACL_XATTR_NAME are NUL-terminated live buffers;
-            // a null value pointer with size 0 queries the required size.
+    enum AclTarget<'a> {
+        #[cfg_attr(not(test), allow(dead_code))]
+        Path(&'a CString),
+        Fd(i32),
+    }
+
+    impl AclTarget<'_> {
+        fn getxattr(&self, value: *mut c_void, size: usize) -> isize {
+            // SAFETY: path is NUL-terminated or fd is a live descriptor for
+            // the call, ACL_XATTR_NAME is NUL-terminated, and value is valid
+            // for size bytes (or null when size is 0).
             #[allow(unsafe_code)]
-            let size = unsafe {
-                getxattr(
-                    c_path.as_ptr(),
-                    ACL_XATTR_NAME.as_ptr().cast(),
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
+            unsafe {
+                match self {
+                    Self::Path(path) => {
+                        getxattr(path.as_ptr(), ACL_XATTR_NAME.as_ptr().cast(), value, size)
+                    }
+                    Self::Fd(fd) => fgetxattr(*fd, ACL_XATTR_NAME.as_ptr().cast(), value, size),
+                }
+            }
+        }
+    }
+
+    fn read_access_acl_target(target: AclTarget<'_>) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            // SAFETY: a null value pointer with size 0 queries the required
+            // size through a live path or descriptor.
+            #[allow(unsafe_code)]
+            let size = target.getxattr(std::ptr::null_mut(), 0);
             if size < 0 {
                 let err = io::Error::last_os_error();
                 if matches!(err.raw_os_error(), Some(ENODATA | EOPNOTSUPP)) {
@@ -69,17 +85,7 @@ mod linux_acl {
                 return Ok(None);
             }
             let mut buffer = vec![0u8; size as usize];
-            // SAFETY: buffer is writable for its exact length and all pointers
-            // remain live for the call.
-            #[allow(unsafe_code)]
-            let got = unsafe {
-                getxattr(
-                    c_path.as_ptr(),
-                    ACL_XATTR_NAME.as_ptr().cast(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                )
-            };
+            let got = target.getxattr(buffer.as_mut_ptr().cast(), buffer.len());
             if got >= 0 {
                 buffer.truncate(got as usize);
                 return Ok(Some(buffer));
@@ -90,6 +96,17 @@ mod linux_acl {
             }
             return Err(err);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_access_acl(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        let c_path = c_path(path)?;
+        read_access_acl_target(AclTarget::Path(&c_path))
+    }
+
+    pub(super) fn read_access_acl_fd(file: &std::fs::File) -> io::Result<Option<Vec<u8>>> {
+        use std::os::unix::io::AsRawFd;
+        read_access_acl_target(AclTarget::Fd(file.as_raw_fd()))
     }
 
     pub(super) fn write_access_acl(path: &Path, acl: &[u8]) -> io::Result<()> {
@@ -152,19 +169,23 @@ mod macos_acl {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
     }
 
-    pub(super) fn copy_access_acl(source: &Path, target: &Path) -> io::Result<()> {
-        let source = c_path(source)?;
+    /// Copies the source file's extended ACL onto `target` from the open
+    /// source handle so the ACL belongs to the same inode whose ownership and
+    /// mode were captured.
+    pub(super) fn copy_access_acl_from_fd(source: &std::fs::File, target: &Path) -> io::Result<()> {
         let target = c_path(target)?;
-        // SAFETY: source is NUL-terminated and acl_get_file returns either null
-        // or an acl_t owned by us.
+        let fd = source.as_raw_fd();
+        // SAFETY: fd is a live descriptor owned by the caller for the duration
+        // of this call and acl_get_fd_np returns either null or an acl_t owned
+        // by us.
         #[allow(unsafe_code)]
-        let acl = unsafe { acl_get_file(source.as_ptr(), ACL_TYPE_EXTENDED) };
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
         if acl.is_null() {
             let err = io::Error::last_os_error();
             if matches!(
                 err.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::Unsupported
-            ) || matches!(err.raw_os_error(), Some(ENOENT | ENOTSUP | EOPNOTSUPP))
+            ) || matches!(err.raw_os_error(), Some(0 | ENOENT | ENOTSUP | EOPNOTSUPP))
             {
                 return Ok(());
             }
@@ -179,7 +200,7 @@ mod macos_acl {
         } else {
             Ok(())
         };
-        // SAFETY: acl was returned by acl_get_file above and has not been freed.
+        // SAFETY: acl was returned by acl_get_fd_np above and has not been freed.
         #[allow(unsafe_code)]
         let _ = unsafe { acl_free(acl) };
         result
@@ -1296,6 +1317,46 @@ fn is_deferred_directory_sync_error(err: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<DirectorySyncPermissionFailure>())
 }
 
+/// Internal marker for a directory-entry cleanup failure caused by a
+/// permission limitation, such as unlinking a sidecar, marker, tombstone or
+/// pending record or creating a retirement entry in a directory that denies
+/// writes or is mounted read-only.
+///
+/// Reconciliation treats this like a permission-limited directory sync
+/// failure and returns `Ok(false)` so ordinary saves and renames can proceed
+/// while the retained cleanup record and any unremoved entries stay for a
+/// later retry. Other cleanup failures remain blocking errors.
+#[derive(Debug)]
+struct CleanupEntryPermissionFailure(io::Error);
+
+impl std::fmt::Display for CleanupEntryPermissionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for CleanupEntryPermissionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn wrap_cleanup_entry_error(err: io::Error) -> io::Error {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        io::Error::new(err.kind(), CleanupEntryPermissionFailure(err))
+    } else {
+        err
+    }
+}
+
+fn is_deferred_cleanup_entry_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<CleanupEntryPermissionFailure>())
+}
+
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -1580,15 +1641,28 @@ struct ExistingSidecarPolicy {
     unix_policy: Option<(u32, u32, fs::Permissions)>,
     #[cfg(not(unix))]
     permissions: Option<fs::Permissions>,
-    #[cfg(windows)]
-    dacl_source: Option<PathBuf>,
+    /// Open handle to the captured source (existing sidecar or new-file
+    /// probe). It stays alive until the replacement's ACL/DACL has been
+    /// applied so every policy attribute comes from the same opened inode.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    source: Option<fs::File>,
 }
 
 impl ExistingSidecarPolicy {
-    fn capture(path: &Path) -> Self {
+    fn capture(path: &Path) -> io::Result<Self> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_file() => {
-                let link_count = sidecar_link_count(path, &metadata);
+                // Open the source once with the write verification and derive
+                // every captured attribute (existence, regular type, owner,
+                // group, mode, link count and the ACL/DACL source handle) from
+                // that same opened file so a path replacement cannot mix one
+                // file's ownership/mode with another file's access policy.
+                let source = open_existing_sidecar(path)?;
+                let metadata = source.metadata()?;
+                if !metadata.file_type().is_file() {
+                    return Ok(Self::absent_policy(true));
+                }
+                let link_count = sidecar_link_count_from_open_file(&source, &metadata);
                 #[cfg(unix)]
                 let unix_policy = {
                     use std::os::unix::fs::MetadataExt;
@@ -1596,9 +1670,9 @@ impl ExistingSidecarPolicy {
                 };
                 #[cfg(not(unix))]
                 let permissions = Some(metadata.permissions());
-                #[cfg(windows)]
-                let dacl_source = Some(path.to_path_buf());
-                Self {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                let source = Some(source);
+                Ok(Self {
                     exists: true,
                     regular: true,
                     link_count,
@@ -1606,37 +1680,31 @@ impl ExistingSidecarPolicy {
                     unix_policy,
                     #[cfg(not(unix))]
                     permissions,
-                    #[cfg(windows)]
-                    dacl_source,
-                }
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    source,
+                })
             }
-            Ok(_) => Self {
-                exists: true,
-                regular: false,
-                link_count: None,
-                #[cfg(unix)]
-                unix_policy: None,
-                #[cfg(not(unix))]
-                permissions: None,
-                #[cfg(windows)]
-                dacl_source: None,
-            },
-            Err(_) => Self {
-                exists: false,
-                regular: false,
-                link_count: None,
-                #[cfg(unix)]
-                unix_policy: None,
-                #[cfg(not(unix))]
-                permissions: None,
-                #[cfg(windows)]
-                dacl_source: None,
-            },
+            Ok(_) => Ok(Self::absent_policy(true)),
+            Err(_) => Ok(Self::absent_policy(false)),
         }
     }
 
-    fn capture_new_file_probe(path: &Path) -> io::Result<Self> {
-        let metadata = fs::symlink_metadata(path)?;
+    fn absent_policy(exists: bool) -> Self {
+        Self {
+            exists,
+            regular: false,
+            link_count: None,
+            #[cfg(unix)]
+            unix_policy: None,
+            #[cfg(not(unix))]
+            permissions: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            source: None,
+        }
+    }
+
+    fn capture_new_file_probe(source: fs::File) -> io::Result<Self> {
+        let metadata = source.metadata()?;
         #[cfg(unix)]
         let unix_policy = {
             use std::os::unix::fs::MetadataExt;
@@ -1644,8 +1712,8 @@ impl ExistingSidecarPolicy {
         };
         #[cfg(not(unix))]
         let permissions = Some(metadata.permissions());
-        #[cfg(windows)]
-        let dacl_source = Some(path.to_path_buf());
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let source = Some(source);
         Ok(Self {
             exists: false,
             regular: false,
@@ -1654,8 +1722,8 @@ impl ExistingSidecarPolicy {
             unix_policy,
             #[cfg(not(unix))]
             permissions,
-            #[cfg(windows)]
-            dacl_source,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            source,
         })
     }
 
@@ -1686,18 +1754,15 @@ impl Drop for TempPathGuard {
     }
 }
 
-fn create_sidecar_policy_probe(parent: &Path, hash: u64) -> io::Result<(PathBuf, TempPathGuard)> {
+fn create_sidecar_policy_probe(parent: &Path, hash: u64) -> io::Result<(TempPathGuard, fs::File)> {
     for attempt in 0..64u32 {
         let path = parent.join(format!(".unko-sidecar-{hash:016x}.probe{attempt}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => {
-                drop(file);
-                return Ok((path.clone(), TempPathGuard::new(path)));
-            }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
+        windows_sidecar_write_access(&mut options);
+        match options.open(&path) {
+            Ok(file) => return Ok((TempPathGuard::new(path), file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
@@ -1771,26 +1836,6 @@ pub(crate) fn windows_file_info(file: &fs::File) -> io::Result<(WindowsFileIdent
         },
         info.number_of_links,
     ))
-}
-
-#[cfg(unix)]
-fn sidecar_link_count(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
-    let _ = path;
-    use std::os::unix::fs::MetadataExt;
-    Some(metadata.nlink())
-}
-
-#[cfg(windows)]
-fn sidecar_link_count(path: &Path, _metadata: &fs::Metadata) -> Option<u64> {
-    let file = open_regular_file(path).ok().flatten()?;
-    windows_file_info(&file)
-        .ok()
-        .map(|(_, links)| u64::from(links))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn sidecar_link_count(_path: &Path, _metadata: &fs::Metadata) -> Option<u64> {
-    None
 }
 
 #[cfg(unix)]
@@ -1915,10 +1960,11 @@ fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
     }
 }
 
-fn verify_existing_sidecar_writable(path: &Path, policy: &ExistingSidecarPolicy) -> io::Result<()> {
-    if !policy.regular {
-        return Ok(());
-    }
+/// Opens an existing sidecar once for the write-permission check and policy
+/// capture. On Unix the open uses the same no-follow, non-blocking flags as
+/// the former verification open; on Windows it requests `READ_CONTROL` in
+/// addition to write access so the same handle can supply the source DACL.
+fn open_existing_sidecar(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true);
     #[cfg(unix)]
@@ -1926,8 +1972,17 @@ fn verify_existing_sidecar_writable(path: &Path, policy: &ExistingSidecarPolicy)
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(OPEN_READ_SAFE_FLAGS);
     }
-    let _file = options.open(path)?;
-    Ok(())
+    #[cfg(windows)]
+    windows_sidecar_write_access(&mut options);
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn windows_sidecar_write_access(options: &mut fs::OpenOptions) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    options.access_mode(GENERIC_WRITE | READ_CONTROL);
 }
 
 fn sidecar_atomic_fallback_allowed(err: &io::Error) -> bool {
@@ -2061,7 +2116,7 @@ fn write_slot_sidecar_with_observer(
     write_slot_sidecar_with_hooks(path, bytes, observe_temp, None)
 }
 
-type SidecarAclReadHook<'a> = &'a dyn Fn(&Path) -> io::Result<Option<Vec<u8>>>;
+type SidecarAclReadHook<'a> = &'a dyn Fn(&fs::File) -> io::Result<Option<Vec<u8>>>;
 type SidecarAclWriteHook<'a> = &'a dyn Fn(&Path, &[u8]) -> io::Result<()>;
 
 fn write_slot_sidecar_with_hooks(
@@ -2088,13 +2143,12 @@ fn write_slot_sidecar_with_hooks_and_acl(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let hash = raw_basename_hash(path);
-    let mut policy = ExistingSidecarPolicy::capture(path);
-    verify_existing_sidecar_writable(path, &policy)?;
+    let mut policy = ExistingSidecarPolicy::capture(path)?;
     #[cfg(target_os = "linux")]
-    let mut existing_access_acl = if policy.regular {
+    let mut existing_access_acl = if let Some(source) = policy.source.as_ref() {
         let read = match acl_read_hook {
-            Some(hook) => hook(path),
-            None => linux_acl::read_access_acl(path),
+            Some(hook) => hook(source),
+            None => linux_acl::read_access_acl_fd(source),
         };
         match read {
             Ok(acl) => acl,
@@ -2109,25 +2163,19 @@ fn write_slot_sidecar_with_hooks_and_acl(
     } else {
         None
     };
-    #[cfg(target_os = "macos")]
-    let mut acl_source: Option<PathBuf> = policy.regular.then(|| path.to_path_buf());
     #[cfg(any(windows, target_os = "macos"))]
     let mut probe_guard: Option<TempPathGuard> = None;
     if !policy.exists {
-        let (probe_path, guard) = create_sidecar_policy_probe(parent, hash)?;
-        policy = ExistingSidecarPolicy::capture_new_file_probe(&probe_path)?;
+        let (guard, probe_file) = create_sidecar_policy_probe(parent, hash)?;
         #[cfg(target_os = "linux")]
         {
             let read = match acl_read_hook {
-                Some(hook) => hook(&probe_path),
-                None => linux_acl::read_access_acl(&probe_path),
+                Some(hook) => hook(&probe_file),
+                None => linux_acl::read_access_acl_fd(&probe_file),
             };
             existing_access_acl = read.map_err(wrap_sidecar_acl_error)?;
         }
-        #[cfg(target_os = "macos")]
-        {
-            acl_source = Some(probe_path.clone());
-        }
+        policy = ExistingSidecarPolicy::capture_new_file_probe(probe_file)?;
         #[cfg(any(windows, target_os = "macos"))]
         {
             probe_guard = Some(guard);
@@ -2183,8 +2231,9 @@ fn write_slot_sidecar_with_hooks_and_acl(
                 write_acl.map_err(wrap_sidecar_acl_error)?;
             }
             #[cfg(target_os = "macos")]
-            if let Some(source) = acl_source.as_deref() {
-                macos_acl::copy_access_acl(source, &temp).map_err(wrap_sidecar_acl_error)?;
+            if let Some(source) = policy.source.as_ref() {
+                macos_acl::copy_access_acl_from_fd(source, &temp)
+                    .map_err(wrap_sidecar_acl_error)?;
             }
             #[cfg(unix)]
             if let Some((_, _, permissions)) = policy.unix_policy.as_ref() {
@@ -2206,8 +2255,8 @@ fn write_slot_sidecar_with_hooks_and_acl(
             return Err(err);
         }
         #[cfg(windows)]
-        if let Some(source) = policy.dacl_source.as_deref() {
-            if let Err(err) = crate::player::copy_windows_dacl(source, &temp) {
+        if let Some(source) = policy.source.as_ref() {
+            if let Err(err) = crate::player::copy_windows_dacl_from_handle(source, &temp) {
                 let _ = fs::remove_file(&temp);
                 return Err(err);
             }
@@ -3620,7 +3669,12 @@ impl SlotStore {
             ownership_verifiable,
             dir_sync_supported,
         ) {
-            Err(err) if is_deferred_directory_sync_error(&err) => Ok(false),
+            Err(err)
+                if is_deferred_directory_sync_error(&err)
+                    || is_deferred_cleanup_entry_error(&err) =>
+            {
+                Ok(false)
+            }
             result => result,
         }
     }
@@ -3875,7 +3929,7 @@ impl SlotStore {
                 match fs::remove_file(&sidecar) {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(wrap_cleanup_entry_error(err)),
                 }
             }
             // Make the sidecar removals durable before retiring the marker.
@@ -4032,7 +4086,7 @@ impl SlotStore {
                     match fs::remove_file(&marker) {
                         Ok(()) => reconciled = true,
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(wrap_cleanup_entry_error(err)),
                     }
                 }
                 continue;
@@ -4084,7 +4138,7 @@ impl SlotStore {
                 match fs::remove_file(&marker) {
                     Ok(()) => reconciled = true,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(wrap_cleanup_entry_error(err)),
                 }
             }
         }
@@ -4210,7 +4264,7 @@ impl SlotStore {
         let removed = match fs::remove_file(tombstone) {
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err),
+            Err(err) => return Err(wrap_cleanup_entry_error(err)),
         };
         if let Err(err) = sync(tombstone) {
             if removed {
@@ -4354,7 +4408,7 @@ impl SlotStore {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 return Ok(FallbackRetirementOutcome::PendingRecordOccupied);
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(wrap_cleanup_entry_error(err)),
         };
         if let Err(err) = record_file
             .write_all(&record_bytes)
@@ -4373,7 +4427,7 @@ impl SlotStore {
                 Err(err) => {
                     let _ = fs::remove_file(tombstone);
                     let _ = fs::remove_file(pending_record);
-                    return Err(err);
+                    return Err(wrap_cleanup_entry_error(err));
                 }
             },
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -4389,7 +4443,7 @@ impl SlotStore {
                     }
                     Err(err) => {
                         let _ = fs::remove_file(pending_record);
-                        return Err(err);
+                        return Err(wrap_cleanup_entry_error(err));
                     }
                 };
                 if let Err(err) = file.write_all(&marker_bytes).and_then(|()| file.sync_all()) {
@@ -4403,7 +4457,7 @@ impl SlotStore {
                     if err.kind() != io::ErrorKind::NotFound {
                         let _ = fs::remove_file(tombstone);
                         let _ = fs::remove_file(pending_record);
-                        return Err(err);
+                        return Err(wrap_cleanup_entry_error(err));
                     }
                 }
             }
@@ -4416,7 +4470,7 @@ impl SlotStore {
         let removed = match fs::remove_file(tombstone) {
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err),
+            Err(err) => return Err(wrap_cleanup_entry_error(err)),
         };
         if let Err(err) = sync(tombstone) {
             if removed {
@@ -4427,7 +4481,7 @@ impl SlotStore {
         let record_removed = match fs::remove_file(pending_record) {
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err),
+            Err(err) => return Err(wrap_cleanup_entry_error(err)),
         };
         if let Err(err) = sync(pending_record) {
             if record_removed {
@@ -4478,7 +4532,7 @@ impl SlotStore {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => {
                     let _ = fs::remove_file(tombstone);
-                    return Err(err);
+                    return Err(wrap_cleanup_entry_error(err));
                 }
             },
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
@@ -4492,7 +4546,7 @@ impl SlotStore {
                 let mut file = match Self::create_marker_file_new(tombstone) {
                     Ok(file) => file,
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(wrap_cleanup_entry_error(err)),
                 };
                 if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
                     drop(file);
@@ -4503,7 +4557,7 @@ impl SlotStore {
                 if let Err(err) = fs::remove_file(marker) {
                     if err.kind() != io::ErrorKind::NotFound {
                         let _ = fs::remove_file(tombstone);
-                        return Err(err);
+                        return Err(wrap_cleanup_entry_error(err));
                     }
                 }
             }
@@ -4516,7 +4570,7 @@ impl SlotStore {
         let removed = match fs::remove_file(tombstone) {
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err),
+            Err(err) => return Err(wrap_cleanup_entry_error(err)),
         };
         if let Err(err) = sync(tombstone) {
             if removed {
@@ -5318,6 +5372,81 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn sidecar_acl_read_uses_captured_source_handle_after_path_swap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-acl-source-handle");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("mode 0640");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&meta)
+            .status();
+        let source_acl = matches!(status, Ok(status) if status.success())
+            .then(|| linux_acl::read_access_acl(&meta).expect("read source ACL"))
+            .flatten();
+
+        let replacement = dir.join("replacement-meta");
+        fs::write(&replacement, b"substituted meta").expect("replacement meta");
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600))
+            .expect("replacement mode 0600");
+        if source_acl.is_some() {
+            let status = std::process::Command::new("setfacl")
+                .arg("-m")
+                .arg("u:12346:r--")
+                .arg(&replacement)
+                .status();
+            assert!(
+                matches!(status, Ok(status) if status.success()),
+                "setfacl must work on the replacement fixture"
+            );
+        }
+
+        let swapped = std::cell::Cell::new(false);
+        let read_hook = |file: &fs::File| -> io::Result<Option<Vec<u8>>> {
+            if !swapped.replace(true) {
+                // Atomically replace the sidecar path with a different inode
+                // after the source handle has been captured. The ACL read must
+                // still come from the captured handle, not this new path.
+                fs::rename(&replacement, &meta)?;
+            }
+            linux_acl::read_access_acl_fd(file)
+        };
+
+        write_slot_sidecar_with_hooks_and_acl(
+            &meta,
+            b"new meta",
+            &|_| {},
+            None,
+            Some(&read_hook),
+            None,
+        )
+        .expect("sidecar write with swapped source path");
+        assert!(swapped.get(), "read hook must have swapped the path");
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let after_mode = fs::metadata(&meta)
+            .expect("replacement metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            after_mode, 0o640,
+            "captured source mode must survive a path swap"
+        );
+        if let Some(source_acl) = source_acl {
+            assert_eq!(
+                linux_acl::read_access_acl(&meta).expect("read replacement ACL"),
+                Some(source_acl),
+                "captured source ACL must come from the opened handle, not the swapped path"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sidecar_acl_read_failure_falls_back_in_place_and_preserves_acl() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -5337,7 +5466,7 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        let read_hook = |_: &Path| -> io::Result<Option<Vec<u8>>> {
+        let read_hook = |_: &fs::File| -> io::Result<Option<Vec<u8>>> {
             Err(io::Error::other("injected ACL read failure"))
         };
         let write_hook = |_: &Path, _: &[u8]| -> io::Result<()> {
@@ -5422,7 +5551,8 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        let read_hook = |_: &Path| -> io::Result<Option<Vec<u8>>> { Ok(Some(vec![1, 2, 3, 4])) };
+        let read_hook =
+            |_: &fs::File| -> io::Result<Option<Vec<u8>>> { Ok(Some(vec![1, 2, 3, 4])) };
         let write_hook = |_: &Path, _: &[u8]| -> io::Result<()> {
             Err(io::Error::other("injected ACL apply failure"))
         };
@@ -8851,6 +8981,205 @@ mod tests {
         );
         assert!(!store.has_pending_cleanup_work(0));
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Returns true when the directory actually denies entry creation for the
+    /// current process, or false when root/CAP_DAC_OVERRIDE still allows it.
+    #[cfg(unix)]
+    fn directory_denies_creation(dir: &Path) -> bool {
+        let probe = dir.join(".unko-write-probe");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                false
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => true,
+            Err(err) => panic!("unexpected directory creation probe error: {err}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_limited_sidecar_cleanup_defers_and_retains_marker_and_sidecars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("cleanup-entry-permission-sidecar");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        let original_mode = fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+        if !directory_denies_creation(&dir) {
+            // Root or CAP_DAC_OVERRIDE bypasses the permission denial.
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+
+        let outcome = store.reconcile_cleanup_marker(0);
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+        assert!(
+            !outcome.expect("permission-limited sidecar cleanup must defer"),
+            "deferred cleanup must report no reconciliation"
+        );
+        assert!(marker.exists(), "trusted marker must remain for retry");
+        assert!(
+            store.thumb_path(0).exists(),
+            "unremoved legacy thumbnail must remain"
+        );
+        assert!(
+            store.meta_path(0).exists(),
+            "unremoved legacy metadata must remain"
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST25 checkpoint"
+        );
+
+        // Once directory writes are permitted again, reconciliation completes
+        // the retained cleanup.
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile after restoring directory permissions"));
+        assert!(!marker.exists(), "marker must retire after retry");
+        assert!(!store.thumb_path(0).exists(), "thumbnail must be removed");
+        assert!(!store.meta_path(0).exists(), "metadata must be removed");
+        assert!(!store.has_pending_cleanup_work(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_limited_marker_retirement_defers_and_retains_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("cleanup-entry-permission-retire");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        let original_mode = fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+        if !directory_denies_creation(&dir) {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+
+        let outcome = store.reconcile_cleanup_marker(0);
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+        assert!(
+            !outcome.expect("permission-limited marker retirement must defer"),
+            "deferred retirement must report no reconciliation"
+        );
+        assert!(marker.exists(), "trusted marker must remain for retry");
+        assert!(
+            !store.has_retirement_tombstone(0),
+            "no retirement tombstone may be created"
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST25 checkpoint"
+        );
+
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile after restoring directory permissions"));
+        assert!(!marker.exists(), "marker must retire after retry");
+        assert!(!store.has_pending_cleanup_work(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_limited_tombstone_removal_defers_and_retains_tombstone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("cleanup-entry-permission-tombstone");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        // Fail the retirement sync so a trusted tombstone is left in place.
+        store
+            .retire_cleanup_marker_with_link(
+                0,
+                &marker,
+                &|_| Err(io::Error::other("retirement sync failed")),
+                &|from, to| fs::hard_link(from, to),
+            )
+            .expect_err("failing retirement sync must be reported");
+        assert!(store.has_retirement_tombstone(0));
+        let tombstone = retirement_tombstone_candidates_for_marker(&marker)
+            .into_iter()
+            .find(|candidate| marker_entry_trusted(candidate).unwrap_or(false))
+            .expect("trusted retirement tombstone");
+
+        let original_mode = fs::metadata(&dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+        if !directory_denies_creation(&dir) {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+
+        let outcome = store.reconcile_cleanup_marker(0);
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+        assert!(
+            !outcome.expect("permission-limited tombstone removal must defer"),
+            "deferred tombstone clearing must report no reconciliation"
+        );
+        assert!(
+            tombstone.exists(),
+            "trusted tombstone must remain for retry"
+        );
+        assert!(store.has_pending_cleanup_work(0));
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST25 checkpoint"
+        );
+
+        assert!(!store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("reconcile clears tombstone after restoring permissions"));
+        assert!(!tombstone.exists(), "tombstone must clear after retry");
+        assert!(!store.has_retirement_tombstone(0));
+        assert!(!store.has_pending_cleanup_work(0));
         let _ = fs::remove_dir_all(dir);
     }
 

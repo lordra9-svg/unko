@@ -307,7 +307,13 @@ inherited parent DACL), matching normal file creation behavior. An existing
 sidecar must also be writable by the current process before replacement is
 staged: directory rename permission alone does not replace a read-only
 sidecar, and the check opens the old file without truncating it and leaves it
-unchanged on failure. A hard-linked legacy backup is never modified through
+unchanged on failure. The existing sidecar is opened once for that writability
+check, and its owner, group, mode, link count and Linux access ACL, macOS
+extended ACL or Windows DACL are captured through that same opened source
+handle rather than re-opened by path, so a shared-directory path replacement
+between capture and replacement cannot donate another file's access policy;
+the handle stays open until the replacement's policy has been applied. A
+hard-linked legacy backup is never modified through
 the live sidecar name. If the save
 directory refuses temp creation or rename (or a Unix `fchown` to the existing
 owner/group is denied) and the existing sidecar is a regular single-link file,
@@ -397,6 +403,10 @@ legacy state; an older writer whose write completes after takeover's final
 identity check can then rename its result over the new checkpoint even though
 takeover reported success. Code cannot enforce cooperation from an older
 build, so do not mix versions on the same save directory during takeover.
+After an aborted takeover the retained `.legacy` backups are hard links to the
+live legacy files; an older mixed-version writer saving into the slot rewrites
+the shared inode in place, so rollback from those backups after such a save is
+unsupported; stop older writers before takeover.
 Shared-directory mixed-permission limitation: do not share a save directory
 across Unix principals with different permissions (for example one principal
 able to update an existing sidecar but persistently unable to create the
@@ -412,7 +422,11 @@ rules could risk data loss; keep save directories single-principal (or give
 all writers the same permissions, including lock creation) instead.
 Recovery requires opening the existing legacy
 state read+write; a read-only legacy state is reported as not writable and
-left untouched. Recovery writes the new `UNKOST25` checkpoint to a unique temp
+left untouched. When every slot is occupied and the only legacy checkpoint is
+owned by a different Unix uid, exit-save takeover refuses before creating
+backups or publishing; the checkpoint owner must perform the transition, or
+the player must free a slot and verify a new save. Recovery writes the new
+`UNKOST25` checkpoint to a unique temp
 file (created owner-only `0o600` on Unix; on Unix a legacy state owned by a
 different uid is refused before backups or publication because the staged
 temp cannot preserve another owner's access, then the temp is given the
@@ -546,7 +560,13 @@ then the marker removed and the directory synced again. On platforms without
 directory fsync (Windows), the sidecars and marker are kept and the result
 reports that sidecar cleanup is deferred. A sidecar removal
 failure or a sidecar-cleanup directory sync failure keeps the marker for the
-next-start reconciliation. If marker retirement fails, the published checkpoint stays saved, the
+next-start reconciliation. During reconciliation, a permission or read-only
+filesystem failure on a cleanup directory entry (sidecar removal, marker
+unlink, retirement tombstone or pending-record creation or removal, or clearing
+an existing tombstone) is deferred with `Ok(false)`, retaining the trusted
+marker, tombstone or pending record and any unremoved sidecars for a later
+retry while saves and renames proceed; all other cleanup I/O errors still
+block. If marker retirement fails, the published checkpoint stays saved, the
 already-synced sidecar removals remain, the diagnostic is recorded and the
 cleanup record stays for a later retry: a failure before the marker is
 unlinked leaves the marker (and removes any staged tombstone), while a failure
@@ -608,8 +628,13 @@ syncs again; if either sync fails the tombstone is kept (or restored) and
 reconciliation returns an error so no save proceeds until retirement is
 durable, except when the failure is a permission error opening the Unix save
 directory for synchronization (for example a write+execute-only save
-directory), which reconciliation converts to `Ok(false)`: the retained
-tombstone or cleanup record then does not block a subsequent save or rename.
+directory) or a permission or read-only filesystem error while performing a
+directory-entry cleanup operation: removing a sidecar, unlinking a marker,
+creating or removing a retirement tombstone or pending record, or clearing an
+existing tombstone. Reconciliation converts those failures to `Ok(false)`,
+retains the trusted marker, tombstone or pending record and any unremoved
+sidecars for a later retry, and leaves saves and renames unblocked. All other
+cleanup I/O errors still block.
 The marker is therefore retired before the caller can write fresh
 sidecars, so a power loss cannot restore the marker over later saves; on Unix
 the parent-directory syncs make retirement durable. On platforms without
@@ -647,8 +672,10 @@ non-permission error, reconciliation leaves or restores the tombstone and
 returns an error, so a later reconciliation retries retirement and the next
 save/rename is refused rather than allowing fresh sidecars to be written under
 a restored marker. A permission failure opening a Unix save directory for
-synchronization is the exception: reconciliation converts it to `Ok(false)`, so
-a retained tombstone or cleanup record does not block a subsequent save or
+synchronization, or a permission or read-only filesystem failure removing or
+creating cleanup directory entries (sidecars, markers, tombstones or pending
+records), is the exception: reconciliation converts it to `Ok(false)`, so a
+retained tombstone or cleanup record does not block a subsequent save or
 rename. While a
 trusted well-formed marker's recorded header magic matches the live state's
 readable header under the same canonical basename identity (or the state header

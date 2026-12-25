@@ -1054,14 +1054,34 @@ fn windows_null_dacl_copy_error(dacl_is_null: bool) -> Option<&'static str> {
         .then_some("source file has a null DACL; refusing to replace it with a restricted DACL")
 }
 
-/// Copies the source file's Windows DACL onto `target` before any contents
-/// are written so a restrictive legacy state's access control is not replaced
-/// by the save directory's inheritable DACL.
+#[cfg(windows)]
+fn windows_wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains an interior NUL",
+        ));
+    }
+    let mut wide = crate::slots::normalize_windows_extended_wide(&wide);
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Applies a captured Windows security descriptor's DACL to `target_wide`.
+///
+/// The descriptor stays owned by the caller, which frees it after this
+/// returns.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
+fn apply_windows_dacl_descriptor(
+    descriptor: *mut std::ffi::c_void,
+    dacl: *mut std::ffi::c_void,
+    target_wide: &mut [u16],
+) -> std::io::Result<()> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
 
     type Dword = u32;
     const SE_FILE_OBJECT: Dword = 1;
@@ -1071,16 +1091,6 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
 
     #[link(name = "advapi32")]
     extern "system" {
-        fn GetNamedSecurityInfoW(
-            object_name: *const u16,
-            object_type: Dword,
-            security_info: Dword,
-            owner: *mut *mut c_void,
-            group: *mut *mut c_void,
-            dacl: *mut *mut c_void,
-            sacl: *mut *mut c_void,
-            descriptor: *mut *mut c_void,
-        ) -> Dword;
         fn SetNamedSecurityInfoW(
             object_name: *mut u16,
             object_type: Dword,
@@ -1096,30 +1106,82 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
             revision: *mut Dword,
         ) -> i32;
     }
+
+    if let Some(message) = windows_null_dacl_copy_error(dacl.is_null()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            message,
+        ));
+    }
+    let mut control: u16 = 0;
+    let mut revision: Dword = 0;
+    // SAFETY: descriptor is a valid security descriptor owned by the caller
+    // and the output pointers refer to valid local storage.
+    let got_control =
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    if got_control == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = if control & SE_DACL_PROTECTED != 0 {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: target_wide is NUL terminated and dacl points into the valid
+    // descriptor, which stays alive until the caller frees it.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            target_wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            info,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+/// Copies the source file's Windows DACL onto `target` before any contents
+/// are written so a restrictive legacy state's access control is not replaced
+/// by the save directory's inheritable DACL.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
-    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "path contains an interior NUL",
-            ));
-        }
-        let mut wide = crate::slots::normalize_windows_extended_wide(&wide);
-        wide.push(0);
-        Ok(wide)
-    }
-
-    let source_wide = wide(source)?;
-    let mut target_wide = wide(target)?;
+    let source_wide = windows_wide_path(source)?;
+    let mut target_wide = windows_wide_path(target)?;
     let mut dacl: *mut c_void = std::ptr::null_mut();
     let mut descriptor: *mut c_void = std::ptr::null_mut();
-    // SAFETY: both wide paths are NUL terminated and outlive the call; the
-    // output pointers refer to valid local storage.
+    // SAFETY: source_wide is NUL terminated and outlives the call; the output
+    // pointers refer to valid local storage.
     let status = unsafe {
         GetNamedSecurityInfoW(
             source_wide.as_ptr(),
@@ -1135,47 +1197,77 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
-    let result = (|| -> std::io::Result<()> {
-        if let Some(message) = windows_null_dacl_copy_error(dacl.is_null()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                message,
-            ));
-        }
-        let mut control: u16 = 0;
-        let mut revision: Dword = 0;
-        // SAFETY: descriptor is a valid security descriptor returned above and
-        // the output pointers refer to valid local storage.
-        let got_control =
-            unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
-        if got_control == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let info = if control & SE_DACL_PROTECTED != 0 {
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
-        } else {
-            DACL_SECURITY_INFORMATION
-        };
-        // SAFETY: target_wide is NUL terminated and dacl points into the valid
-        // descriptor, which stays alive until LocalFree below.
-        let status = unsafe {
-            SetNamedSecurityInfoW(
-                target_wide.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                info,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                dacl,
-                std::ptr::null_mut(),
-            )
-        };
-        if status != 0 {
-            return Err(std::io::Error::from_raw_os_error(status as i32));
-        }
-        Ok(())
-    })();
+    let result = apply_windows_dacl_descriptor(descriptor, dacl, &mut target_wide);
     // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
     // been freed yet.
+    if !descriptor.is_null() {
+        unsafe {
+            LocalFree(descriptor);
+        }
+    }
+    result
+}
+
+/// Copies the DACL captured from an open source handle onto `target` before
+/// any contents are written.
+///
+/// Using the handle keeps the DACL on the same inode whose ownership and mode
+/// were captured instead of re-opening the path, so a path replacement cannot
+/// donate another file's access control.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn copy_windows_dacl_from_handle(
+    source: &fs::File,
+    target: &Path,
+) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    let mut target_wide = windows_wide_path(target)?;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: source handle is live for the call and the output pointers refer
+    // to valid local storage.
+    let status = unsafe {
+        GetSecurityInfo(
+            source.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let result = apply_windows_dacl_descriptor(descriptor, dacl, &mut target_wide);
+    // SAFETY: descriptor was allocated by GetSecurityInfo and has not been
+    // freed yet.
     if !descriptor.is_null() {
         unsafe {
             LocalFree(descriptor);
