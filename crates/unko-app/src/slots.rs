@@ -113,6 +113,63 @@ mod linux_acl {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ENOENT: i32 = 2;
+    const ENOTSUP: i32 = 45;
+    const EOPNOTSUPP: i32 = 102;
+
+    extern "C" {
+        fn acl_get_file(path: *const c_char, acl_type: c_int) -> *mut c_void;
+        fn acl_set_file(path: *const c_char, acl_type: c_int, acl: *mut c_void) -> c_int;
+        fn acl_free(obj: *mut c_void) -> c_int;
+    }
+
+    fn c_path(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
+    }
+
+    pub(super) fn copy_access_acl(source: &Path, target: &Path) -> io::Result<()> {
+        let source = c_path(source)?;
+        let target = c_path(target)?;
+        // SAFETY: source is NUL-terminated and acl_get_file returns either null
+        // or an acl_t owned by us.
+        #[allow(unsafe_code)]
+        let acl = unsafe { acl_get_file(source.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) || matches!(err.raw_os_error(), Some(ENOENT | ENOTSUP | EOPNOTSUPP))
+            {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        // SAFETY: target is NUL-terminated and acl is a valid acl_t until freed
+        // below.
+        #[allow(unsafe_code)]
+        let rc = unsafe { acl_set_file(target.as_ptr(), ACL_TYPE_EXTENDED, acl) };
+        let result = if rc == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        // SAFETY: acl was returned by acl_get_file above and has not been freed.
+        #[allow(unsafe_code)]
+        let _ = unsafe { acl_free(acl) };
+        result
+    }
+}
+
 /// Number of slots offered by the frontend (0-9).
 pub const SLOT_COUNT: u8 = 10;
 /// Longest accepted slot name, in characters.
@@ -1554,6 +1611,35 @@ fn sidecar_link_count_from_open_file(_file: &fs::File, _metadata: &fs::Metadata)
     None
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+struct SidecarAclPolicyFailure(io::Error);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl std::fmt::Display for SidecarAclPolicyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl std::error::Error for SidecarAclPolicyFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wrap_sidecar_acl_error(err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), SidecarAclPolicyFailure(err))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_sidecar_acl_policy_failure(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<SidecarAclPolicyFailure>())
+}
+
 #[cfg(unix)]
 #[derive(Debug)]
 struct SidecarOwnershipPolicyFailure(io::Error);
@@ -1780,12 +1866,28 @@ fn write_slot_sidecar_with_observer(
     write_slot_sidecar_with_hooks(path, bytes, observe_temp, None)
 }
 
+type SidecarAclReadHook<'a> = &'a dyn Fn(&Path) -> io::Result<Option<Vec<u8>>>;
+type SidecarAclWriteHook<'a> = &'a dyn Fn(&Path, &[u8]) -> io::Result<()>;
+
 fn write_slot_sidecar_with_hooks(
     path: &Path,
     bytes: &[u8],
     observe_temp: &dyn Fn(&Path),
     policy_hook: Option<SidecarPolicyHook<'_>>,
 ) -> io::Result<()> {
+    write_slot_sidecar_with_hooks_and_acl(path, bytes, observe_temp, policy_hook, None, None)
+}
+
+fn write_slot_sidecar_with_hooks_and_acl(
+    path: &Path,
+    bytes: &[u8],
+    observe_temp: &dyn Fn(&Path),
+    policy_hook: Option<SidecarPolicyHook<'_>>,
+    acl_read_hook: Option<SidecarAclReadHook<'_>>,
+    acl_write_hook: Option<SidecarAclWriteHook<'_>>,
+) -> io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (acl_read_hook, acl_write_hook);
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -1795,24 +1897,47 @@ fn write_slot_sidecar_with_hooks(
     verify_existing_sidecar_writable(path, &policy)?;
     #[cfg(target_os = "linux")]
     let mut existing_access_acl = if policy.regular {
-        linux_acl::read_access_acl(path)?
+        let read = match acl_read_hook {
+            Some(hook) => hook(path),
+            None => linux_acl::read_access_acl(path),
+        };
+        match read {
+            Ok(acl) => acl,
+            Err(err) => {
+                let err = wrap_sidecar_acl_error(err);
+                if policy.can_write_in_place() {
+                    return write_slot_sidecar_in_place(path, bytes);
+                }
+                return Err(err);
+            }
+        }
     } else {
         None
     };
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    let mut acl_source: Option<PathBuf> = policy.regular.then(|| path.to_path_buf());
+    #[cfg(any(windows, target_os = "macos"))]
     let mut probe_guard: Option<TempPathGuard> = None;
     if !policy.exists {
         let (probe_path, guard) = create_sidecar_policy_probe(parent, hash)?;
         policy = ExistingSidecarPolicy::capture_new_file_probe(&probe_path)?;
         #[cfg(target_os = "linux")]
         {
-            existing_access_acl = linux_acl::read_access_acl(&probe_path)?;
+            let read = match acl_read_hook {
+                Some(hook) => hook(&probe_path),
+                None => linux_acl::read_access_acl(&probe_path),
+            };
+            existing_access_acl = read.map_err(wrap_sidecar_acl_error)?;
         }
-        #[cfg(windows)]
+        #[cfg(target_os = "macos")]
+        {
+            acl_source = Some(probe_path.clone());
+        }
+        #[cfg(any(windows, target_os = "macos"))]
         {
             probe_guard = Some(guard);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let mut guard = guard;
             guard.remove();
@@ -1850,7 +1975,15 @@ fn write_slot_sidecar_with_hooks(
             }
             #[cfg(target_os = "linux")]
             if let Some(acl) = existing_access_acl.as_deref() {
-                linux_acl::write_access_acl(&temp, acl)?;
+                let write_acl = match acl_write_hook {
+                    Some(hook) => hook(&temp, acl),
+                    None => linux_acl::write_access_acl(&temp, acl),
+                };
+                write_acl.map_err(wrap_sidecar_acl_error)?;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(source) = acl_source.as_deref() {
+                macos_acl::copy_access_acl(source, &temp).map_err(wrap_sidecar_acl_error)?;
             }
             Ok(())
         })();
@@ -1861,19 +1994,22 @@ fn write_slot_sidecar_with_hooks(
             if is_sidecar_ownership_policy_failure(&err) && policy.can_write_in_place() {
                 return write_slot_sidecar_in_place(path, bytes);
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if is_sidecar_acl_policy_failure(&err) && policy.can_write_in_place() {
+                return write_slot_sidecar_in_place(path, bytes);
+            }
             return Err(err);
         }
         #[cfg(windows)]
-        {
-            if let Some(source) = policy.dacl_source.as_deref() {
-                if let Err(err) = crate::player::copy_windows_dacl(source, &temp) {
-                    let _ = fs::remove_file(&temp);
-                    return Err(err);
-                }
+        if let Some(source) = policy.dacl_source.as_deref() {
+            if let Err(err) = crate::player::copy_windows_dacl(source, &temp) {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
             }
-            if let Some(mut guard) = probe_guard.take() {
-                guard.remove();
-            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(mut guard) = probe_guard.take() {
+            guard.remove();
         }
         match fs::rename(&temp, path) {
             Ok(()) => return Ok(()),
@@ -4768,6 +4904,174 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(after_mode, before_mode, "ACL mask/mode must be preserved");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_acl_read_failure_falls_back_in_place_and_preserves_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-acl-read-fallback");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&meta)
+            .status();
+        let before_acl = matches!(status, Ok(status) if status.success())
+            .then(|| linux_acl::read_access_acl(&meta).expect("read source ACL"))
+            .flatten();
+        let before_mode = fs::metadata(&meta)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let read_hook = |_: &Path| -> io::Result<Option<Vec<u8>>> {
+            Err(io::Error::other("injected ACL read failure"))
+        };
+        let write_hook = |_: &Path, _: &[u8]| -> io::Result<()> {
+            panic!("ACL write hook must not run on read failure")
+        };
+
+        write_slot_sidecar_with_hooks_and_acl(
+            &meta,
+            b"new meta",
+            &|_| {},
+            None,
+            Some(&read_hook),
+            Some(&write_hook),
+        )
+        .expect("ACL read failure must fall back in place");
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let after_mode = fs::metadata(&meta)
+            .expect("new metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            after_mode, before_mode,
+            "in-place fallback must preserve mode"
+        );
+        if let Some(before) = before_acl {
+            assert_eq!(
+                linux_acl::read_access_acl(&meta).expect("read new ACL"),
+                Some(before),
+                "in-place fallback must preserve ACL"
+            );
+        }
+        let linked = store.meta_path(1);
+        fs::write(&linked, b"linked old").expect("linked old");
+        let backup = dir.join("linked.backup");
+        fs::hard_link(&linked, &backup).expect("hard link backup");
+        let err = write_slot_sidecar_with_hooks_and_acl(
+            &linked,
+            b"new linked",
+            &|_| {},
+            None,
+            Some(&read_hook),
+            Some(&write_hook),
+        )
+        .expect_err("hard-linked sidecar must refuse ACL read fallback");
+        assert!(err.to_string().contains("injected ACL read failure"));
+        assert_eq!(fs::read(&linked).expect("linked live"), b"linked old");
+        assert_eq!(fs::read(&backup).expect("linked backup"), b"linked old");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "temp files must be cleaned up"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_acl_apply_failure_falls_back_in_place_and_preserves_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-acl-apply-fallback");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&meta)
+            .status();
+        let before_acl = matches!(status, Ok(status) if status.success())
+            .then(|| linux_acl::read_access_acl(&meta).expect("read source ACL"))
+            .flatten();
+        let before_mode = fs::metadata(&meta)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let read_hook = |_: &Path| -> io::Result<Option<Vec<u8>>> { Ok(Some(vec![1, 2, 3, 4])) };
+        let write_hook = |_: &Path, _: &[u8]| -> io::Result<()> {
+            Err(io::Error::other("injected ACL apply failure"))
+        };
+
+        write_slot_sidecar_with_hooks_and_acl(
+            &meta,
+            b"new meta",
+            &|_| {},
+            None,
+            Some(&read_hook),
+            Some(&write_hook),
+        )
+        .expect("ACL apply failure must fall back in place");
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let after_mode = fs::metadata(&meta)
+            .expect("new metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            after_mode, before_mode,
+            "in-place fallback must preserve mode"
+        );
+        if let Some(before) = before_acl {
+            assert_eq!(
+                linux_acl::read_access_acl(&meta).expect("read new ACL"),
+                Some(before),
+                "in-place fallback must preserve ACL"
+            );
+        }
+        let linked = store.meta_path(1);
+        fs::write(&linked, b"linked old").expect("linked old");
+        let backup = dir.join("linked.backup");
+        fs::hard_link(&linked, &backup).expect("hard link backup");
+        let err = write_slot_sidecar_with_hooks_and_acl(
+            &linked,
+            b"new linked",
+            &|_| {},
+            None,
+            Some(&read_hook),
+            Some(&write_hook),
+        )
+        .expect_err("hard-linked sidecar must refuse ACL apply fallback");
+        assert!(err.to_string().contains("injected ACL apply failure"));
+        assert_eq!(fs::read(&linked).expect("linked live"), b"linked old");
+        assert_eq!(fs::read(&backup).expect("linked backup"), b"linked old");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "temp files must be cleaned up"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
