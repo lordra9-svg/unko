@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "linux")]
 mod linux_acl {
-    use std::ffi::{c_void, CString};
+    use std::ffi::{c_char, c_void, CString};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -24,10 +24,15 @@ mod linux_acl {
     const ERANGE: i32 = 34;
 
     extern "C" {
-        fn getxattr(path: *const i8, name: *const i8, value: *mut c_void, size: usize) -> isize;
+        fn getxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+        ) -> isize;
         fn setxattr(
-            path: *const i8,
-            name: *const i8,
+            path: *const c_char,
+            name: *const c_char,
             value: *const c_void,
             size: usize,
             flags: i32,
@@ -3420,19 +3425,11 @@ impl SlotStore {
                 let prepublication = match open_state_regular_file(&state_path)? {
                     Some(mut state) => {
                         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
-                        state.read_exact(&mut live).map_err(|err| {
-                            if err.kind() == io::ErrorKind::UnexpectedEof {
-                                io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    format!(
-                                        "state header unreadable for pending cleanup: {}",
-                                        state_path.display()
-                                    ),
-                                )
-                            } else {
-                                err
-                            }
-                        })?;
+                        match state.read_exact(&mut live) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => continue,
+                            Err(err) => return Err(err),
+                        }
                         &live[..] != CURRENT_STATE_MAGIC
                     }
                     None => true,
@@ -3959,19 +3956,16 @@ impl SlotStore {
         let state_path = self.state_path(slot);
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
         if let Some(mut file) = open_state_regular_file(&state_path)? {
-            file.read_exact(&mut live).map_err(|err| {
-                if err.kind() == io::ErrorKind::UnexpectedEof {
-                    io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "state header unreadable for pending cleanup: {}",
-                            state_path.display()
-                        ),
-                    )
-                } else {
-                    err
+            match file.read_exact(&mut live) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    // A short/truncated state header is an interrupted ordinary
+                    // save; defer with the trusted malformed marker retained so
+                    // the writer can rewrite the header and retry later.
+                    return Ok(false);
                 }
-            })?;
+                Err(err) => return Err(err),
+            }
             if &live[..] == CURRENT_STATE_MAGIC {
                 // A malformed marker over a current-format state cannot
                 // safely authorize anything and does not describe a pending
@@ -5735,6 +5729,32 @@ mod tests {
         assert!(
             !has_marker_temp(&dir),
             "staging temp must be removed on refusal"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_marker_truncated_state_defers_without_dir_sync() {
+        let (dir, store) = temp_store("malformed-marker-short-state");
+        fs::write(store.state_path(0), b"UNK").expect("truncated state");
+        store
+            .write_cleanup_marker(0, b"UNK", b"UNKOST25 partial")
+            .expect("malformed marker");
+        let marker = store.cleanup_marker_path(0);
+
+        assert!(!store
+            .reconcile_cleanup_marker_with_sync_and_open_and_ownership(
+                0,
+                |_| Ok(()),
+                open_regular_file,
+                cleanup_marker_ownership_verifiable(),
+                false,
+            )
+            .expect("malformed marker with truncated state must defer"));
+        assert!(marker.exists(), "malformed marker must remain");
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("truncated state"),
+            b"UNK"
         );
         let _ = fs::remove_dir_all(dir);
     }

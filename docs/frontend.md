@@ -285,7 +285,9 @@ Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
 file (Unix created `0o600`, Windows owner-only restricted DACL) and rename.
 For an existing sidecar the replacement copies Unix owner, group and mode
 (`fchown`/mode may be denied and then use the in-place fallback below) or the
-Windows DACL, and on Linux it copies the source `system.posix_acl_access` ACL
+Windows DACL (a Windows source with a null DACL is rejected rather than
+silently replaced with a restricted temp DACL, leaving the old sidecar
+unchanged), and on Linux it copies the source `system.posix_acl_access` ACL
 xattr before rename; failure to copy an existing POSIX access ACL fails the
 replacement rather than silently revoking access. Other Unix ACL mechanisms
 and extended attributes are not copied. When the source has no Linux access

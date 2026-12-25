@@ -1005,6 +1005,15 @@ fn fchown_group(file: &fs::File, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Returns an error message when a source file has a null DACL and therefore
+/// cannot be copied onto a restricted replacement without changing effective
+/// access.
+#[cfg(any(windows, test))]
+fn windows_null_dacl_copy_error(dacl_is_null: bool) -> Option<&'static str> {
+    dacl_is_null
+        .then_some("source file has a null DACL; refusing to replace it with a restricted DACL")
+}
+
 /// Copies the source file's Windows DACL onto `target` before any contents
 /// are written so a restrictive legacy state's access control is not replaced
 /// by the save directory's inheritable DACL.
@@ -1087,8 +1096,11 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
     let result = (|| -> std::io::Result<()> {
-        if dacl.is_null() {
-            return Ok(());
+        if let Some(message) = windows_null_dacl_copy_error(dacl.is_null()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                message,
+            ));
         }
         let mut control: u16 = 0;
         let mut revision: Dword = 0;
@@ -4736,6 +4748,12 @@ mod tests {
     }
 
     #[test]
+    fn windows_null_dacl_copy_decision_rejects_null_dacl() {
+        assert!(windows_null_dacl_copy_error(true).is_some());
+        assert!(windows_null_dacl_copy_error(false).is_none());
+    }
+
+    #[test]
     fn pacer_runs_one_frame_per_interval() {
         let start = Instant::now();
         let mut pacer = pacer_at(start);
@@ -7640,6 +7658,56 @@ mod tests {
                 .expect("unsupported sync defers marker"));
             assert!(marker.exists());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_marker_with_truncated_state_allows_save_repair() {
+        let (dir, mut player) = debug_player("malformed-marker-truncated-state");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNK", &state)
+            .expect("malformed trusted marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::write(store.state_path(0), b"UNK").expect("truncated state header");
+
+        assert!(
+            player.save_state(0),
+            "save must repair a truncated state with a malformed marker: {}",
+            player.message
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("repaired state")
+            .starts_with(b"UNKOST25"));
+        assert!(marker.exists(), "malformed marker must remain untouched");
+        player.message.clear();
+        player.rename_slot(0, "Renamed After Repair");
+        assert!(
+            player
+                .message
+                .contains("Renamed slot 0 to Renamed After Repair"),
+            "rename message: {}",
+            player.message
+        );
+        assert_eq!(store.read_meta(0).name, "Renamed After Repair");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Other state-read I/O errors still propagate with a malformed marker.
+        let (dir, mut player) = debug_player("malformed-marker-io-error");
+        let store = player.slots();
+        fs::create_dir(store.state_path(0)).expect("non-regular state path");
+        store
+            .write_cleanup_marker(0, b"UNK", b"UNKOST25 partial")
+            .expect("malformed trusted marker");
+        assert!(!player.save_state(0), "I/O state read error must fail save");
+        assert!(
+            player.message.contains("cleanup reconciliation"),
+            "message: {}",
+            player.message
+        );
+        assert!(store.state_path(0).is_dir());
         let _ = fs::remove_dir_all(&dir);
     }
 
