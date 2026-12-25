@@ -283,8 +283,11 @@ permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
 Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
 file (Unix created `0o600`, Windows owner-only restricted DACL) and rename.
-On macOS inherited extended ACLs are cleared from the open temp file before
-its contents are written. For an existing sidecar the replacement applies
+On macOS the temp is created through `openx_np` with mode `0o600` and an
+empty ACL carrying `ACL_FLAG_NO_INHERIT`, so the parent directory's
+inheritable ACL entries are never applied and no descriptor can be opened
+before the file is restricted; the later ACL clear remains a no-op safeguard.
+For an existing sidecar the replacement applies
 Unix owner and group first while the temp remains owner-only (`fchown` may be
 denied and then use the in-place fallback below), then copies the Linux
 `system.posix_acl_access` ACL xattr or macOS extended access ACL through the
@@ -497,9 +500,10 @@ marker), falling back to the ASCII-case-folded basename hash when the state
 cannot be canonicalized. The marker contents are written
 and synced in an exclusive temporary file in the same directory, created
 owner-only (`0o600`) on Unix and on Windows with a protected DACL granting
-access only to the creating user SID, with inherited extended ACLs cleared on
-macOS (markers, tombstones, pending records and temp markers all use this
-restricted creation), then installed at the final marker path with a
+access only to the creating user SID, created on macOS with the same `openx_np`
+mode `0o600` non-inheriting empty ACL creation (markers, tombstones, pending
+records and temp markers all use this restricted creation), then installed at
+the final marker path with a
 hard link and the temp removed; a hard link atomically refuses to overwrite any
 existing entry, so a marker path never exposes a zero-byte or partial marker
 and an existing file or symlink (including a dangling symlink) is never opened,

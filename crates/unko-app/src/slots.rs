@@ -132,20 +132,30 @@ mod linux_acl {
 
 #[cfg(target_os = "macos")]
 mod macos_acl {
-    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::ffi::{c_char, c_int, c_uint, c_void, CString};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::Path;
 
     const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
     const ACL_FIRST_ENTRY: c_int = 0;
     const ACL_NEXT_ENTRY: c_int = -1;
     const ACL_EXTENDED_ALLOW: c_int = 1;
+    /// Darwin `sys/acl.h`: the ACL is not inherited by child entries.
+    const ACL_FLAG_NO_INHERIT: c_uint = 1 << 17;
     const ENOENT: i32 = 2;
     const EINVAL: i32 = 22;
     const ENOTSUP: i32 = 45;
     const EOPNOTSUPP: i32 = 102;
+    /// Darwin `fcntl.h` open flags for exclusive owner-only creation.
+    const O_WRONLY: c_int = 0x0001;
+    const O_CREAT: c_int = 0x0200;
+    const O_EXCL: c_int = 0x0800;
+    const O_CLOEXEC: c_int = 0x0100_0000;
+    /// Darwin `sys/filesec.h` filesec property selectors.
+    const FILESEC_MODE: c_int = 4;
+    const FILESEC_ACL: c_int = 5;
     /// Darwin `sys/acl.h` write-class permissions: write data, delete,
     /// append data, delete child, write attributes, write extended
     /// attributes, write security, and change owner.
@@ -161,12 +171,121 @@ mod macos_acl {
         fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int;
         fn acl_get_tag_type(entry: *mut c_void, tag_type_p: *mut c_int) -> c_int;
         fn acl_get_permset_mask_np(entry: *mut c_void, mask_p: *mut u64) -> c_int;
+        fn acl_get_flagset_np(obj: *mut c_void, flagset: *mut *mut c_void) -> c_int;
+        fn acl_add_flag_np(flagset: *mut c_void, flag: c_uint) -> c_int;
         fn acl_free(obj: *mut c_void) -> c_int;
+        fn filesec_init() -> *mut c_void;
+        fn filesec_free(security: *mut c_void);
+        fn filesec_set_property(
+            security: *mut c_void,
+            property: c_int,
+            value: *const c_void,
+        ) -> c_int;
+        fn openx_np(path: *const c_char, oflags: c_int, sec: *mut c_void) -> c_int;
     }
 
     fn c_path(path: &Path) -> io::Result<CString> {
         CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
+    }
+
+    /// Exclusively creates `path` with mode `0o600` and an empty extended ACL
+    /// carrying `ACL_FLAG_NO_INHERIT`, atomically at open time.
+    ///
+    /// The initial filesec is applied by `openx_np` while the inode is
+    /// created. Because the initial ACL carries `ACL_FLAG_NO_INHERIT`, XNU's
+    /// ACL inheritance (kauth_acl_inherit) does not fetch the parent
+    /// directory's inheritable entries, so no descriptor can be opened under
+    /// inherited read access before the file is restricted.
+    pub(super) fn create_restricted_new(path: &Path) -> io::Result<std::fs::File> {
+        let path = c_path(path)?;
+        // SAFETY: acl_init returns either null or an empty acl_t owned by us.
+        #[allow(unsafe_code)]
+        let acl = unsafe { acl_init(0) };
+        if acl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut flagset: *mut c_void = std::ptr::null_mut();
+        // SAFETY: acl is a valid acl_t until freed below and flagset points to
+        // a live stack slot written by acl_get_flagset_np.
+        #[allow(unsafe_code)]
+        let flagset_rc = unsafe { acl_get_flagset_np(acl, &mut flagset) };
+        if flagset_rc != 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: acl was returned by acl_init above and has not been freed.
+            #[allow(unsafe_code)]
+            let _ = unsafe { acl_free(acl) };
+            return Err(err);
+        }
+        // SAFETY: flagset is the acl_flagset_t of acl, valid until acl is freed.
+        #[allow(unsafe_code)]
+        let flag_rc = unsafe { acl_add_flag_np(flagset, ACL_FLAG_NO_INHERIT) };
+        if flag_rc != 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: acl was returned by acl_init above and has not been freed.
+            #[allow(unsafe_code)]
+            let _ = unsafe { acl_free(acl) };
+            return Err(err);
+        }
+        // SAFETY: filesec_init returns either null or a filesec_t owned by us.
+        #[allow(unsafe_code)]
+        let security = unsafe { filesec_init() };
+        if security.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: acl was returned by acl_init above and has not been freed.
+            #[allow(unsafe_code)]
+            let _ = unsafe { acl_free(acl) };
+            return Err(err);
+        }
+        // Darwin mode_t is u16.
+        let mode: u16 = 0o600;
+        // SAFETY: security is a valid filesec_t until freed below and mode is a
+        // live Darwin mode_t read by filesec_set_property.
+        #[allow(unsafe_code)]
+        let mode_rc = unsafe {
+            filesec_set_property(security, FILESEC_MODE, std::ptr::from_ref(&mode).cast())
+        };
+        let outcome = if mode_rc != 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: security is a valid filesec_t until freed below and acl is
+            // a valid acl_t until freed below; filesec_set_property copies the
+            // ACL from the pointer to the acl_t.
+            #[allow(unsafe_code)]
+            let acl_rc = unsafe {
+                filesec_set_property(security, FILESEC_ACL, std::ptr::from_ref(&acl).cast())
+            };
+            if acl_rc != 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                // SAFETY: path is NUL-terminated, security is a valid filesec_t
+                // until freed below, and openx_np does not take ownership.
+                #[allow(unsafe_code)]
+                let fd = unsafe {
+                    openx_np(
+                        path.as_ptr(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                        security,
+                    )
+                };
+                if fd < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    // SAFETY: fd is a newly opened descriptor owned by us and
+                    // File::from_raw_fd takes ownership of it.
+                    #[allow(unsafe_code)]
+                    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+                }
+            }
+        };
+        // SAFETY: security was returned by filesec_init above and has not been
+        // freed.
+        #[allow(unsafe_code)]
+        let _ = unsafe { filesec_free(security) };
+        // SAFETY: acl was returned by acl_init above and has not been freed.
+        #[allow(unsafe_code)]
+        let _ = unsafe { acl_free(acl) };
+        outcome
     }
 
     /// Copies the source file's extended ACL onto `target` from the open
@@ -1947,7 +2066,11 @@ fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
     {
         windows_marker_security::create_restricted_new(path)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_acl::create_restricted_new(path)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -2300,6 +2423,32 @@ fn reader_fingerprint(mut reader: impl Read) -> io::Result<SidecarFingerprint> {
     Ok(SidecarFingerprint { len, hash })
 }
 
+/// Whether a reader's content matches `expected`, reading at most
+/// `expected.len + 1` bytes.
+///
+/// The bound means a file that grows concurrently cannot force an unbounded
+/// read: any extra byte proves the length differs and the result is `false`.
+fn reader_fingerprint_matches(
+    mut reader: impl Read,
+    expected: SidecarFingerprint,
+) -> io::Result<bool> {
+    let limit = expected.len.saturating_add(1);
+    let mut hash = FNV1A_OFFSET;
+    let mut len = 0u64;
+    let mut buf = [0u8; 8192];
+    while len < limit {
+        let remaining = usize::try_from(limit - len).unwrap_or(usize::MAX);
+        let want = remaining.min(buf.len());
+        let read = reader.read(&mut buf[..want])?;
+        if read == 0 {
+            break;
+        }
+        len += read as u64;
+        hash = fnv1a_update(hash, &buf[..read]);
+    }
+    Ok(len == expected.len && hash == expected.hash)
+}
+
 /// Continues fingerprinting an open file after a prefix already consumed
 /// from the front (used for the state header followed by its body).
 fn fingerprint_after_prefix(file: &mut fs::File, prefix: &[u8]) -> io::Result<SidecarFingerprint> {
@@ -2334,6 +2483,21 @@ fn sidecar_fingerprint(path: &Path) -> io::Result<Option<SidecarFingerprint>> {
         return Ok(None);
     };
     Ok(Some(reader_fingerprint(file)?))
+}
+
+/// Whether the sidecar at `path` still matches `expected`.
+///
+/// The file length is checked before any content is hashed, so a mismatched
+/// or grown file is rejected without reading its contents. A missing or
+/// non-regular entry is reported as `false`.
+fn sidecar_fingerprint_matches(path: &Path, expected: SidecarFingerprint) -> io::Result<bool> {
+    let Some(file) = open_regular_file(path)? else {
+        return Ok(false);
+    };
+    if file.metadata()?.len() != expected.len {
+        return Ok(false);
+    }
+    reader_fingerprint_matches(file, expected)
 }
 
 fn encode_cleanup_marker(
@@ -2737,7 +2901,7 @@ fn sidecar_matches_marker(
     let Some(expected) = expected else {
         return Ok(false);
     };
-    if sidecar_fingerprint(path)? != Some(expected) {
+    if !sidecar_fingerprint_matches(path, expected)? {
         return Ok(false);
     }
     if let Some(marker_modified) = marker_modified {
@@ -3109,17 +3273,22 @@ impl SlotStore {
     /// Exclusively creates a new cleanup-marker, tombstone or staging file
     /// with owner-only write authority.
     ///
-    /// On Unix the new file is created `0o600`; on macOS any inherited
-    /// extended ACLs are cleared before the handle is returned (a clearing
-    /// failure removes the new file and returns the error). On Windows it is
-    /// created with a protected DACL granting access only to the current user
-    /// SID so no other principal can modify a marker record it does not own.
+    /// On Unix the new file is created `0o600`; on macOS it is created via
+    /// `openx_np` with mode `0o600` and an empty non-inheriting ACL
+    /// (`ACL_FLAG_NO_INHERIT`) so parent inheritable ACL entries are never
+    /// applied at open time. On Windows it is created with a protected DACL
+    /// granting access only to the current user SID so no other principal can
+    /// modify a marker record it does not own.
     pub(crate) fn create_marker_file_new(path: &Path) -> io::Result<fs::File> {
         #[cfg(windows)]
         {
             windows_marker_security::create_restricted_new(path)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            macos_acl::create_restricted_new(path)
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -3128,16 +3297,7 @@ impl SlotStore {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let file = options.open(path)?;
-            #[cfg(target_os = "macos")]
-            {
-                if let Err(err) = macos_acl::clear_extended_acl(&file) {
-                    drop(file);
-                    let _ = fs::remove_file(path);
-                    return Err(err);
-                }
-            }
-            Ok(file)
+            options.open(path)
         }
     }
 
@@ -5719,6 +5879,79 @@ mod tests {
             "probe and temp files must be cleaned up"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sidecar_fingerprint_matches_checks_length_before_content() {
+        let (dir, _store) = temp_store("sidecar-fingerprint-match");
+        let path = dir.join("sidecar");
+        fs::write(&path, b"good").expect("write sidecar");
+        let expected = SidecarFingerprint {
+            len: 4,
+            hash: fnv1a_hash(b"good"),
+        };
+        assert!(sidecar_fingerprint_matches(&path, expected).expect("matching sidecar"));
+
+        let short = dir.join("short");
+        fs::write(&short, b"goo").expect("write short");
+        assert!(!sidecar_fingerprint_matches(&short, expected).expect("short mismatch"));
+        assert_eq!(
+            fs::read(&short).expect("short bytes"),
+            b"goo",
+            "mismatched sidecar bytes must remain untouched"
+        );
+
+        let other = dir.join("other");
+        fs::write(&other, b"evil").expect("write other");
+        assert!(!sidecar_fingerprint_matches(&other, expected).expect("content mismatch"));
+        assert_eq!(fs::read(&other).expect("other bytes"), b"evil");
+
+        assert!(
+            !sidecar_fingerprint_matches(&dir.join("absent"), expected).expect("absent sidecar"),
+            "a missing sidecar does not match"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    struct CountingReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        bytes_read: std::cell::Cell<usize>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = self.inner.read(buf)?;
+            self.bytes_read.set(self.bytes_read.get() + read);
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn reader_fingerprint_matches_bounds_reads_after_expected_length() {
+        let expected = SidecarFingerprint {
+            len: 4,
+            hash: fnv1a_hash(b"good"),
+        };
+        let mut grown = CountingReader {
+            inner: std::io::Cursor::new(b"goodXYZ12345678".to_vec()),
+            bytes_read: std::cell::Cell::new(0),
+        };
+        assert!(
+            !reader_fingerprint_matches(&mut grown, expected).expect("grown mismatch"),
+            "a grown sidecar must not match"
+        );
+        assert_eq!(
+            grown.bytes_read.get(),
+            5,
+            "must read at most expected.len + 1 bytes"
+        );
+
+        let mut exact = CountingReader {
+            inner: std::io::Cursor::new(b"good".to_vec()),
+            bytes_read: std::cell::Cell::new(0),
+        };
+        assert!(reader_fingerprint_matches(&mut exact, expected).expect("exact match"));
+        assert_eq!(exact.bytes_read.get(), 4);
     }
 
     #[cfg(unix)]
