@@ -972,6 +972,31 @@ The SNES oracle is the calibrated ares capture pipeline in
 > exact (99.3%), 11 video rows below 100 (10 unique contents), 21 audio rows
 > below 100 (21 unique contents), 18 unscored, 0 errors**. The 4,250
 > exact-audio target remains met at 30 rows above target (all rows).
+>
+> **2026-12-24 (rescan19 full scan on `aab158a8`).** The full rescan19 on
+> `aab158a8` (timer-2 reset on `$F1` writes) re-measured all 4,317 rows and
+> was merged into the ledger. Audio gained 100 on 10 rows (Air Cavalry (Europe)
+> 99.2194 -> 100, Air Cavalry (USA) 98.5543 -> 100, Bishoujo Senshi Sailor
+> Moon - Another Story (Japan) 65.5647 -> 100, Daibakushou Jinsei Gekijou -
+> Dokidoki Seishun Hen (Japan) 95.7126 -> 100, Doom (USA) 92.5262 -> 100,
+> Isozuri - Ritou Hen (Japan) 82.2353 -> 100, NFL Football Game (USA) (Proto)
+> 95.0774 -> 100, Super Off Road (Europe) 67.4353 -> 100, Super Off Road
+> (Japan) (En) 81.5877 -> 100, Taikyoku Igo - Goliath (Japan) 68.2277 -> 100);
+> video was unchanged. Non-exact audio shift was Pipe Dream (Japan) 70.9999 ->
+> 70.6953. Four rows whose parallel rescan scores were transient
+> capture/timing artifacts were serially re-verified and restored: Hat Trick
+> Hero (Japan) (En) and Heiwa Pachinko World 3 (Japan) at 100/100 @120 frames,
+> Super Famista 4 (Japan) at 400 frames first-both-rendered and Tecmo Super NBA
+> Basketball (USA) (SNS-XM) at 400 frames, all 100/100. The 4 stale pass-B
+> method rows (Hayazashi Nidan Morita Shougi, Mega Man X2 (USA), Mega Man X3
+> (USA), Power Rangers Zeo - Battle Racers (USA)) were skipped, retaining their
+> existing 120/last rows; the 11 enhancement-chip rows were kept and Aladdin
+> 2000's capture failure left its already-unscored row unscored. Current counts
+> are **4,299 scored, 4,288 exact video (99.7%), 4,290 audio exact over all
+> rows (4,288 scored; 99.7%), 4,279 both exact (99.5%), 11 video rows below 100
+> (10 unique contents), 11 audio rows below 100 (11 unique contents), 18
+> unscored, 0 errors**. The 4,250 exact-audio target remains met at 40 rows
+> above target (all rows).
 
 The 36 errors are 15 unsupported 512x448 interlaced images, 11 archives with
 no SNES member, 2 headerless/invalid images, 2 too-small images, 3 missing

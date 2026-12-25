@@ -112,12 +112,14 @@ after the BSC-1A5M-02 3 MiB mapping fix `f704cd45`, the 2026-12-24 serial
 PowerFest 94 update after the EVENT-PF94 board model `680f9acf`, the
 2026-12-24 serial Super Siika update after the ares-performance CGRAM latch fix
 `b7651a4c`, the 2026-12-24 serial Best of the Best update after the PPU
-write-only register open-bus/MDR read fix `2d3d8f06`, and the 2026-12-24
+write-only register open-bus/MDR read fix `2d3d8f06`, the 2026-12-24
 serial Pagemaster update after the HTIME=0 H-IRQ poll alignment fix
-`73f39740` (none a second full rescan):
-current ledger 4,299 scored, **4,288 exact video**, **4,278 audio exact over
-scored rows (4,280 over all rows)**, **4,269 both exact**, **11 video rows
-below 100 (10 unique contents)**, **21 audio rows below 100 (21 unique
+`73f39740` (none a second full rescan), and the 2026-12-24 rescan19 full scan
+on `aab158a8` (timer-2 reset on `$F1` writes) that re-measured all 4,317
+rows after those serial updates:
+current ledger 4,299 scored, **4,288 exact video**, **4,288 audio exact over
+scored rows (4,290 over all rows)**, **4,279 both exact**, **11 video rows
+below 100 (10 unique contents)**, **11 audio rows below 100 (11 unique
 contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -202,10 +204,10 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, **4,288 exact video (99.6%)**,
-**4,280 audio exact over all rows (4,278 scored; 99.5%)**, **4,269 both exact
-(99.3%)**, **11 video rows below 100 (10 unique contents)**, **21 audio rows
-below 100 (21 unique contents)**, 18 unscored, 0 errors and 0
+Current ledger state: 4,317 rows, 4,299 scored, **4,288 exact video (99.7%)**,
+**4,290 audio exact over all rows (4,288 scored; 99.7%)**, **4,279 both exact
+(99.5%)**, **11 video rows below 100 (10 unique contents)**, **11 audio rows
+below 100 (11 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -419,6 +421,27 @@ audio exact is 4,280 over all rows (4,278 scored), both exact is 4,269 and
 below-100 rows are 11 video (10 unique contents) and 21 audio (21 unique
 contents); the 4,250 exact-audio target remains met at 30 rows above target
 (all rows).
+The 2026-12-24 rescan19 full scan on `aab158a8` (timer-2 reset on `$F1`
+writes) re-measured all 4,317 rows. Audio gained 100 on 10 rows (Air Cavalry
+(Europe) 99.2194 -> 100, Air Cavalry (USA) 98.5543 -> 100, Bishoujo Senshi
+Sailor Moon - Another Story (Japan) 65.5647 -> 100, Daibakushou Jinsei Gekijou
+- Dokidoki Seishun Hen (Japan) 95.7126 -> 100, Doom (USA) 92.5262 -> 100,
+Isozuri - Ritou Hen (Japan) 82.2353 -> 100, NFL Football Game (USA) (Proto)
+95.0774 -> 100, Super Off Road (Europe) 67.4353 -> 100, Super Off Road (Japan)
+(En) 81.5877 -> 100, Taikyoku Igo - Goliath (Japan) 68.2277 -> 100); video was
+unchanged. Non-exact audio shift was Pipe Dream (Japan) 70.9999 -> 70.6953.
+Four rows whose parallel rescan scores were transient capture/timing artifacts
+were serially re-verified and restored: Hat Trick Hero (Japan) (En) and Heiwa
+Pachinko World 3 (Japan) at 100/100 @120 frames, Super Famista 4 (Japan) at
+400 frames first-both-rendered and Tecmo Super NBA Basketball (USA) (SNS-XM) at
+400 frames, all 100/100. The 4 stale pass-B method rows (Hayazashi Nidan
+Morita Shougi, Mega Man X2 (USA), Mega Man X3 (USA), Power Rangers Zeo - Battle
+Racers (USA)) were skipped, retaining their existing 120/last rows; the 11
+enhancement-chip rows were kept and Aladdin 2000's capture failure left its
+already-unscored row unscored. At rescan19 exact video is 4,288, audio exact is
+4,290 over all rows (4,288 scored), both exact is 4,279 and below-100 rows are
+11 video (10 unique contents) and 11 audio (11 unique contents); the 4,250
+exact-audio target is met at 40 rows above target (all rows).
 The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,
