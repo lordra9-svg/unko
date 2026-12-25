@@ -294,7 +294,10 @@ and extended attributes are not copied. When the source has no Linux access
 ACL, the temp file is created under the directory's default ACL, and applying
 the saved mode changes the ACL mask, so a named user granted access by that
 default ACL may gain read access to the replacement sidecar that the previous
-sidecar did not grant. New sidecars are created owner-only. An existing
+sidecar did not grant. New sidecars stay owner-only while staged, then before
+rename receive the policy a normal new file would receive from directory and
+process creation defaults (Unix umask and any parent default ACL; Windows
+inherited parent DACL), matching normal file creation behavior. An existing
 sidecar must also be writable by the current process before replacement is
 staged: directory rename permission alone does not replace a read-only
 sidecar, and the check opens the old file without truncating it and leaves it

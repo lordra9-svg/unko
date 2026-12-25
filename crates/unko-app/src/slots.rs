@@ -1316,6 +1316,7 @@ fn read_cleanup_marker_for_retirement(path: &Path) -> io::Result<Option<Vec<u8>>
 /// Captured access policy and link information for an existing sidecar before
 /// a replacement or in-place fallback.
 struct ExistingSidecarPolicy {
+    exists: bool,
     regular: bool,
     link_count: Option<u64>,
     #[cfg(unix)]
@@ -1341,6 +1342,7 @@ impl ExistingSidecarPolicy {
                 #[cfg(windows)]
                 let dacl_source = Some(path.to_path_buf());
                 Self {
+                    exists: true,
                     regular: true,
                     link_count,
                     #[cfg(unix)]
@@ -1351,7 +1353,19 @@ impl ExistingSidecarPolicy {
                     dacl_source,
                 }
             }
-            _ => Self {
+            Ok(_) => Self {
+                exists: true,
+                regular: false,
+                link_count: None,
+                #[cfg(unix)]
+                unix_policy: None,
+                #[cfg(not(unix))]
+                permissions: None,
+                #[cfg(windows)]
+                dacl_source: None,
+            },
+            Err(_) => Self {
+                exists: false,
                 regular: false,
                 link_count: None,
                 #[cfg(unix)]
@@ -1364,9 +1378,80 @@ impl ExistingSidecarPolicy {
         }
     }
 
+    fn capture_new_file_probe(path: &Path) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        let unix_policy = {
+            use std::os::unix::fs::MetadataExt;
+            Some((metadata.uid(), metadata.gid(), metadata.permissions()))
+        };
+        #[cfg(not(unix))]
+        let permissions = Some(metadata.permissions());
+        #[cfg(windows)]
+        let dacl_source = Some(path.to_path_buf());
+        Ok(Self {
+            exists: false,
+            regular: false,
+            link_count: None,
+            #[cfg(unix)]
+            unix_policy,
+            #[cfg(not(unix))]
+            permissions,
+            #[cfg(windows)]
+            dacl_source,
+        })
+    }
+
     fn can_write_in_place(&self) -> bool {
         self.regular && self.link_count == Some(1)
     }
+}
+
+struct TempPathGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn remove(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn create_sidecar_policy_probe(parent: &Path, hash: u64) -> io::Result<(PathBuf, TempPathGuard)> {
+    for attempt in 0..64u32 {
+        let path = parent.join(format!(".unko-sidecar-{hash:016x}.probe{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                drop(file);
+                return Ok((path.clone(), TempPathGuard::new(path)));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not create sidecar policy probe in {}",
+            parent.display()
+        ),
+    ))
 }
 
 #[cfg(windows)]
@@ -1673,7 +1758,10 @@ where
 ///
 /// The temp is created owner-only before any contents are written, then the
 /// existing sidecar's access policy (Unix owner/group/mode or Windows DACL) is
-/// applied before rename. The temp file is removed on any failure. When the
+/// applied before rename. For a new sidecar, an empty probe created with
+/// ordinary default creation captures the directory/process creation policy
+/// (umask/default ACL or inherited DACL) that is then applied before rename.
+/// The temp and probe files are removed on any failure. When the
 /// directory refuses temp creation or rename and the existing sidecar is a
 /// regular single-link file, an in-place rewrite preserves an existing
 /// writable sidecar in a read-only directory without touching backups.
@@ -1702,15 +1790,34 @@ fn write_slot_sidecar_with_hooks(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let policy = ExistingSidecarPolicy::capture(path);
+    let hash = raw_basename_hash(path);
+    let mut policy = ExistingSidecarPolicy::capture(path);
     verify_existing_sidecar_writable(path, &policy)?;
     #[cfg(target_os = "linux")]
-    let existing_access_acl = if policy.regular {
+    let mut existing_access_acl = if policy.regular {
         linux_acl::read_access_acl(path)?
     } else {
         None
     };
-    let hash = raw_basename_hash(path);
+    #[cfg(windows)]
+    let mut probe_guard: Option<TempPathGuard> = None;
+    if !policy.exists {
+        let (probe_path, guard) = create_sidecar_policy_probe(parent, hash)?;
+        policy = ExistingSidecarPolicy::capture_new_file_probe(&probe_path)?;
+        #[cfg(target_os = "linux")]
+        {
+            existing_access_acl = linux_acl::read_access_acl(&probe_path)?;
+        }
+        #[cfg(windows)]
+        {
+            probe_guard = Some(guard);
+        }
+        #[cfg(not(windows))]
+        {
+            let mut guard = guard;
+            guard.remove();
+        }
+    }
     let mut last_error = None;
     for attempt in 0..64u32 {
         let temp = parent.join(format!(".unko-sidecar-{hash:016x}.tmp{attempt}"));
@@ -1757,10 +1864,15 @@ fn write_slot_sidecar_with_hooks(
             return Err(err);
         }
         #[cfg(windows)]
-        if let Some(source) = policy.dacl_source.as_deref() {
-            if let Err(err) = crate::player::copy_windows_dacl(source, &temp) {
-                let _ = fs::remove_file(&temp);
-                return Err(err);
+        {
+            if let Some(source) = policy.dacl_source.as_deref() {
+                if let Err(err) = crate::player::copy_windows_dacl(source, &temp) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(err);
+                }
+            }
+            if let Some(mut guard) = probe_guard.take() {
+                guard.remove();
             }
         }
         match fs::rename(&temp, path) {
@@ -4656,6 +4768,113 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(after_mode, before_mode, "ACL mask/mode must be preserved");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_sidecar_matches_ordinary_new_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-new-policy");
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let ordinary_mode = fs::metadata(&probe)
+            .expect("ordinary metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = fs::remove_file(&probe);
+        let meta = store.meta_path(0);
+        write_slot_sidecar(&meta, b"new meta").expect("write new sidecar");
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("new sidecar metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        if ordinary_mode != 0o600 {
+            assert_eq!(
+                mode, ordinary_mode,
+                "new sidecar must use ordinary new-file creation mode"
+            );
+        } else {
+            // Process umask is already owner-only; policy match is trivially safe.
+            assert_eq!(mode, 0o600);
+        }
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "probe and temp files must be cleaned up"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_sidecar_inherits_directory_default_acl_policy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-new-default-acl");
+        let status = std::process::Command::new("setfacl")
+            .arg("-d")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&dir)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let Some(ordinary_acl) = linux_acl::read_access_acl(&probe).expect("read probe ACL") else {
+            let _ = fs::remove_file(&probe);
+            let _ = fs::remove_dir_all(dir);
+            return;
+        };
+        let ordinary_mode = fs::metadata(&probe)
+            .expect("probe metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = fs::remove_file(&probe);
+
+        let meta = store.meta_path(0);
+        write_slot_sidecar(&meta, b"new meta").expect("write new sidecar");
+        let mode = fs::metadata(&meta)
+            .expect("new metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, ordinary_mode,
+            "new sidecar mode must match ordinary new-file default-ACL mode"
+        );
+        assert_eq!(
+            linux_acl::read_access_acl(&meta).expect("read new sidecar ACL"),
+            Some(ordinary_acl),
+            "new sidecar must inherit directory default ACL policy"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "probe and temp files must be cleaned up"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
