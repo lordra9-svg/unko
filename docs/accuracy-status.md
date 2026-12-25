@@ -910,6 +910,19 @@ frames, serial-verified on the final binary. The ledger now has 4,317 rows,
 18 unscored and 0 errors. The 4,250 exact-audio target remains met at 29 rows
 above target (all rows).
 
+**2026-12-24 (serial post-rescan18 Best of the Best update).** The PPU
+write-only register open-bus/MDR read fix (`2d3d8f06`, cherry-pick of exp
+`377f99e3`, matching ares `PPU::readIO`) was applied serially after rescan18
+(not a second full rescan): Best of the Best - Championship Karate (Europe),
+(Europe) (Beta 1) and (Europe) (Beta 2) video all went 42.259 -> 100.0 while
+audio stayed 100.0 at 120 frames, serial-verified on the final binary; the USA
+variant was already 100/100. The ledger now has 4,317 rows, 4,299 scored,
+**4,288 exact video (99.6%)**, **4,279 exact audio over all rows (4,277 scored;
+99.4%)**, **4,268 both exact (99.2%)**, **11 video rows below 100 (10 unique
+contents)**, **22 audio rows below 100 (22 unique contents)**, 18 unscored and
+0 errors. The 4,250 exact-audio target remains met at 29 rows above target
+(all rows).
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:
