@@ -367,6 +367,12 @@ pub struct Snes {
     hdma_pending_cost: u32,
     hdma_pending_line: u16,
     hdma_phase: u32,
+    /// Whether HDMA `$2140-$2143` writes are buffered for the step's APU
+    /// actor (the real APU lives in the peer while `Snes::step` runs).
+    hdma_apu_peer: bool,
+    /// Buffered HDMA `$2140-$2143` writes: (master clock, port 0..=3, value).
+    /// Transient: cleared at every step exit and not part of `SnesState`.
+    hdma_apu_writes: std::collections::VecDeque<(u64, u8, u8)>,
     /// IRQ line state latched by the H/V comparator, applied at the next
     /// instruction boundary.
     irq_line: bool,
@@ -735,6 +741,8 @@ impl Snes {
             hdma_pending_cost: 0,
             hdma_pending_line: 0,
             hdma_phase: 0,
+            hdma_apu_peer: false,
+            hdma_apu_writes: std::collections::VecDeque::new(),
             smw_calibrated,
             irq_line: false,
             irq_assert_clock: 0,
@@ -971,6 +979,8 @@ impl Snes {
         self.hdma_pending_cost = state.hdma_pending_cost;
         self.hdma_pending_line = state.hdma_pending_line;
         self.hdma_phase = state.hdma_phase;
+        self.hdma_apu_peer = false;
+        self.hdma_apu_writes.clear();
         self.irq_line = state.irq_line;
         self.irq_assert_clock = state.irq_assert_clock;
         self.nmi_line = state.nmi_line;
@@ -1297,6 +1307,8 @@ impl Snes {
         self.hdma_pending_cost = 0;
         self.hdma_pending_line = 0;
         self.hdma_phase = 0;
+        self.hdma_apu_peer = false;
+        self.hdma_apu_writes.clear();
         self.irq_assert_clock = 0;
         self.nmi_hold = 0;
         self.nmi_line_clock = 0;
@@ -1488,6 +1500,11 @@ impl Snes {
         // The actor owns the S-SMP for this step; `advance_peripherals` must
         // not tick it a second time.
         self.apu_actor_driven = true;
+        // The real APU lives in `peer` for this step, so HDMA `$2140-$2143`
+        // writes are buffered with their trigger clock and applied by the
+        // peer instead of hitting the `self.apu` placeholder.
+        self.hdma_apu_peer = true;
+        self.hdma_apu_writes.clear();
         let rate = self.region.master_clock();
         let mut cycles = 0u32;
         let mut dma_cpu_cycles = paused.as_ref().map_or(0, |pause| pause.dma_cpu_cycles);
@@ -1545,6 +1562,12 @@ impl Snes {
                     cpu.cycles = cpu.cycles.saturating_add(u64::from(dma_cpu_cycles));
                     self.cpu = cpu;
                 }
+                let drain_clock = self.clock;
+                self.advance_peer_with_hdma_writes(&mut peer, 0, drain_clock, rate);
+                while let Some((_, port, value)) = self.hdma_apu_writes.pop_front() {
+                    peer.port_write(port, value);
+                }
+                self.hdma_apu_peer = false;
                 let apu = *peer.apu.take().expect("APU actor not idle");
                 self.apu = apu;
                 self.apu_actor_driven = false;
@@ -1619,10 +1642,10 @@ impl Snes {
                             _ => unreachable!(),
                         };
                         if extra != 0 {
-                            if crate::apu::instr_sync() {
+                            if crate::apu::instr_sync() && self.hdma_apu_writes.is_empty() {
                                 peer.defer(extra);
                             } else {
-                                peer.advance(extra, clock, rate);
+                                self.advance_peer_with_hdma_writes(&mut peer, extra, clock, rate);
                             }
                         }
                         BusResponse::Clocks(extra)
@@ -1641,21 +1664,40 @@ impl Snes {
                             let a = apu_last_access;
                             a & 0x40_FF00 == 0x2100 && (0x2140..=0x2143).contains(&(a & 0xFFFF))
                         };
-                        if crate::apu::instr_sync() && !port_access {
+                        if crate::apu::instr_sync()
+                            && !port_access
+                            && self.hdma_apu_writes.is_empty()
+                        {
                             peer.defer(clocks);
                             if extra != 0 {
                                 peer.defer(extra);
                             }
                         } else {
-                            peer.advance(clocks, clock, rate);
+                            self.advance_peer_with_hdma_writes(&mut peer, clocks, clock, rate);
                             if extra != 0 {
-                                peer.advance(extra, clock + u64::from(clocks), rate);
+                                self.advance_peer_with_hdma_writes(
+                                    &mut peer,
+                                    extra,
+                                    clock + u64::from(clocks),
+                                    rate,
+                                );
                             }
                         }
                         BusResponse::Clocks(extra)
                     }
                     other => self.handle_cpu_request(other),
                 };
+                // Safety net: an HDMA trigger can land on the exact end clock
+                // of the advance window. Flush anything still buffered at or
+                // before the current S-CPU clock so the buffer stays empty
+                // between requests.
+                if !self.hdma_apu_writes.is_empty() {
+                    let now = self.clock;
+                    self.advance_peer_with_hdma_writes(&mut peer, 0, now, rate);
+                    while let Some((_, port, value)) = self.hdma_apu_writes.pop_front() {
+                        peer.port_write(port, value);
+                    }
+                }
                 // Concurrent driver (`SNES_MUTUAL`): resume a parked
                 // `$F4-$F7` sample as soon as the S-CPU has reached its
                 // clock, at S-CPU *access* granularity rather than waiting
@@ -1820,6 +1862,12 @@ impl Snes {
         if crate::cx4::instr_logging() {
             crate::cx4::DEBUG_INSTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let drain_clock = self.clock;
+        self.advance_peer_with_hdma_writes(&mut peer, 0, drain_clock, rate);
+        while let Some((_, port, value)) = self.hdma_apu_writes.pop_front() {
+            peer.port_write(port, value);
+        }
+        self.hdma_apu_peer = false;
         let apu = *peer.apu.take().expect("APU actor not idle");
         drop(peer);
         self.apu = apu;
@@ -2404,7 +2452,22 @@ impl Snes {
     /// Run one DMA edge, keeping the APU actor synchronized with its clocks.
     fn dma_edge_run_with_peer(&mut self, peer: &mut ApuPeer<'_>, rate: u64) -> u32 {
         let clock = self.clock;
-        if peer.waiting.is_some() {
+        // Flush any HDMA writes buffered for the actor: the DMA edge swaps the
+        // real APU into `self.apu`, so HDMA triggered inside the edge writes
+        // directly to the bus APU and must not queue for the peer.
+        if !self.hdma_apu_writes.is_empty() {
+            self.advance_peer_with_hdma_writes(peer, 0, clock, rate);
+            while let Some((_, port, value)) = self.hdma_apu_writes.pop_front() {
+                peer.port_write(port, value);
+            }
+        }
+        debug_assert!(
+            self.hdma_apu_writes.is_empty(),
+            "HDMA APU writes must be drained before a DMA edge"
+        );
+        let hdma_apu_peer = self.hdma_apu_peer;
+        self.hdma_apu_peer = false;
+        let cost = if peer.waiting.is_some() {
             // The S-SMP is parked at a port read, so `peer.apu` still holds the
             // real APU and the surrounding step owns the actor. Hand that APU
             // to the bus for the DMA slice and drive it directly, keeping
@@ -2439,7 +2502,9 @@ impl Snes {
             self.apu_actor_driven = true;
             peer.apu = Some(Box::new(std::mem::take(&mut self.apu)));
             cost
-        }
+        };
+        self.hdma_apu_peer = hdma_apu_peer;
+        cost
     }
 
     /// Run a general-purpose DMA through to its last byte.
@@ -2743,6 +2808,39 @@ impl Snes {
         }
     }
 
+    /// Advance the S-SMP actor by `clocks` master clocks starting at `clock`,
+    /// applying buffered HDMA `$2140-$2143` writes at their trigger clocks.
+    ///
+    /// With no buffered writes this is exactly `peer.advance(clocks, clock,
+    /// rate)`. ares `CPU::writeAPU` synchronizes the S-SMP then latches the
+    /// port (`ares/sfc/cpu/io.cpp:158`, `ares/sfc/smp/io.cpp:20`); HDMA runs
+    /// the same path from `CPU::hdmaRun`/`Channel::hdmaTransfer`
+    /// (`ares/sfc/cpu/dma.cpp:30-41,199-221`).
+    fn advance_peer_with_hdma_writes(
+        &mut self,
+        peer: &mut ApuPeer<'_>,
+        clocks: u32,
+        clock: u64,
+        rate: u64,
+    ) {
+        let end = clock.saturating_add(u64::from(clocks));
+        let mut cursor = clock;
+        while let Some(&(write_clock, port, value)) = self.hdma_apu_writes.front() {
+            if write_clock >= end {
+                break;
+            }
+            let target = write_clock.max(cursor);
+            let delta = u32::try_from(target.saturating_sub(cursor)).unwrap_or(u32::MAX);
+            peer.advance(delta, cursor, rate);
+            self.hdma_apu_writes.pop_front();
+            peer.port_write(port, value);
+            cursor = target;
+        }
+        let remaining = end.saturating_sub(cursor);
+        let delta = u32::try_from(remaining).unwrap_or(u32::MAX);
+        peer.advance(delta, cursor, rate);
+    }
+
     /// Advance the APU, PPU, HDMA and IRQ comparators by `clocks` master
     /// clocks. NMI/IRQ edges are latched for the next instruction boundary.
     ///
@@ -3043,6 +3141,12 @@ impl Snes {
                     wram: &mut self.wram,
                     cart: &mut self.cart,
                     apu: &mut self.apu,
+                    clock: tick_clock,
+                    apu_peer_writes: if self.hdma_apu_peer {
+                        Some(&mut self.hdma_apu_writes)
+                    } else {
+                        None
+                    },
                     ppu: &mut self.ppu,
                     sa1: &mut self.sa1,
                     sdd1: &mut self.sdd1,
@@ -3119,6 +3223,12 @@ impl Snes {
                         wram: &mut self.wram,
                         cart: &mut self.cart,
                         apu: &mut self.apu,
+                        clock: event_clock,
+                        apu_peer_writes: if self.hdma_apu_peer {
+                            Some(&mut self.hdma_apu_writes)
+                        } else {
+                            None
+                        },
                         ppu: &mut self.ppu,
                         sa1: &mut self.sa1,
                         sdd1: &mut self.sdd1,
@@ -3147,6 +3257,13 @@ impl Snes {
                         wram: &mut self.wram,
                         cart: &mut self.cart,
                         apu: &mut self.apu,
+                        clock: (self.clock - u64::from(clocks))
+                            + u64::from(self.hdma_setup_position - hc_before),
+                        apu_peer_writes: if self.hdma_apu_peer {
+                            Some(&mut self.hdma_apu_writes)
+                        } else {
+                            None
+                        },
                         ppu: &mut self.ppu,
                         sa1: &mut self.sa1,
                         sdd1: &mut self.sdd1,
@@ -4609,6 +4726,10 @@ struct HdmaBus<'a> {
     wram: &'a mut [u8],
     cart: &'a mut Cartridge,
     apu: &'a mut Apu,
+    /// Master clock at which this HDMA operation's writes happen.
+    clock: u64,
+    /// Buffered `$2140-$2143` writes for the step's APU actor, when active.
+    apu_peer_writes: Option<&'a mut std::collections::VecDeque<(u64, u8, u8)>>,
     ppu: &'a mut Ppu,
     /// The SA-1 remaps the cartridge ROM, so HDMA A-bus reads have to go
     /// through it too (ares' HDMA reads use the full CPU bus).
@@ -4726,7 +4847,11 @@ impl HdmaBus<'_> {
                 if (0x2100..=0x213F).contains(&offset) {
                     self.ppu.write(offset as u16, value);
                 } else if (0x2140..=0x2143).contains(&offset) {
-                    self.apu.cpu_write(offset - 0x2140, value);
+                    if let Some(writes) = self.apu_peer_writes.as_deref_mut() {
+                        writes.push_back((self.clock, (offset - 0x2140) as u8, value));
+                    } else {
+                        self.apu.cpu_write(offset - 0x2140, value);
+                    }
                 } else if (0x2180..=0x2183).contains(&offset) {
                     // HDMA can target WMDATA: the write goes through the same
                     // pointer the CPU uses, so the trail lands at WMADD.
@@ -6866,6 +6991,88 @@ mod tests {
             with_hdma > baseline_units,
             "IdleEdge HDMA clocks must advance the APU peer (baseline {baseline_units}, with HDMA {with_hdma})"
         );
+    }
+
+    #[test]
+    fn hdma_apu_port_writes_reach_the_step_apu_actor() {
+        // N-Warp Daisakusen's SPC polls port 0 for 0xF7, delivered by HDMA
+        // channel 7 (DMAP $04, BBAD $40, A1T $5148, A1B $7E) writing
+        // F7 00 00 7F to $2140-$2143 every visible line. The real APU lives
+        // in the step's actor peer, so HDMA writes must reach it instead of
+        // the placeholder left in `self.apu`.
+        let mut system = Snes::new(cartridge(&[0x80, 0xFE])); // BRA -2
+        system.reset();
+        system.dma.write(0x4370, 0x04); // A->B, direct, mode 4 (4 bytes/line)
+        system.dma.write(0x4371, 0x40); // B-bus $2140
+        system.dma.write(0x4372, 0x48);
+        system.dma.write(0x4373, 0x51); // A-bus $7E:5148
+        system.dma.write(0x4374, 0x7E);
+        system.dma.set_hdma_enable(0x80);
+        // One-line block: F7 00 00 7F, then a zero count ends the table.
+        system.wram[0x5148] = 0x01;
+        system.wram[0x5149..0x514D].copy_from_slice(&[0xF7, 0x00, 0x00, 0x7F]);
+        system.wram[0x514D] = 0x00;
+        // Position just before the hcounter-0 wrap so line 0 runs HDMA setup
+        // and then the visible-line run trigger at dot 276.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        system.hdma_pending_cost = 0;
+        system.hdma_pending_line = 0;
+        let mut guard = 0;
+        while system.ppu_hcounter_line != 1 && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.ppu_hcounter_line, 1,
+            "fixture must step across line 0's HDMA trigger"
+        );
+        assert_eq!(system.apu.apu_port(0), 0xF7);
+        assert_eq!(system.apu.apu_port(1), 0x00);
+        assert_eq!(system.apu.apu_port(2), 0x00);
+        assert_eq!(system.apu.apu_port(3), 0x7F);
+    }
+
+    #[test]
+    fn hdma_peer_writes_apply_in_clock_order_while_parked() {
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.reset();
+        let mut actor_coro = crate::apu::new_apu_coroutine();
+        let apu = std::mem::take(&mut system.apu);
+        let mut peer = ApuPeer {
+            coro: &mut actor_coro,
+            apu: Some(Box::new(apu)),
+            waiting: Some(u64::MAX),
+            parked_clocks: 0,
+        };
+        system.hdma_apu_writes.push_back((10, 0, 0x11));
+        system.hdma_apu_writes.push_back((20, 1, 0x22));
+        system.hdma_apu_writes.push_back((25, 0, 0x33));
+        system.hdma_apu_writes.push_back((30, 2, 0x44));
+        let rate = system.region.master_clock();
+        system.advance_peer_with_hdma_writes(&mut peer, 30, 0, rate);
+        assert_eq!(peer.parked_clocks, 30, "every sub-window must accumulate");
+        assert_eq!(peer.apu.as_ref().expect("APU idle").apu_port(0), 0x33);
+        assert_eq!(peer.apu.as_ref().expect("APU idle").apu_port(1), 0x22);
+        assert_eq!(
+            system.hdma_apu_writes.len(),
+            1,
+            "a write at the window end stays buffered for the next window"
+        );
+        assert_eq!(peer.apu.as_ref().expect("APU idle").apu_port(2), 0);
+        system.advance_peer_with_hdma_writes(&mut peer, 10, 30, rate);
+        assert_eq!(peer.parked_clocks, 40);
+        assert_eq!(peer.apu.as_ref().expect("APU idle").apu_port(2), 0x44);
+        assert!(system.hdma_apu_writes.is_empty());
+        system.apu = *peer.apu.take().expect("APU idle");
+        system.apu_actor.0 = Some(actor_coro);
     }
 
     #[test]
