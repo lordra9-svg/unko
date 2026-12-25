@@ -959,6 +959,21 @@ unique contents)**, **11 audio rows below 100 (11 unique contents)**, 18
 unscored and 0 errors. The 4,250 exact-audio target remains met at 40 rows
 above target (all rows).
 
+**2026-12-25 (serial Pipe Dream update after HDMA direction-bit fix).** The
+HDMA transfer direction-bit fix (`30135095`, cherry-pick of exp `c6a9ce27`,
+matching ares `Channel::transfer` where DMAP bit 7 selects B->A) was applied
+after rescan19: the power-on channel 6 state has DMAP=$FF, so Pipe Dream
+(Japan) enabling channel 6 via $420C=0x40 without configuring it read the B bus
+and wrote the A bus instead of writing its wrapped target $2100 (INIDISP); the
+old A->B path clobbered INIDISP with 0 every scanline. Pipe Dream (Japan) was
+serial-verified at 120 frames on the final binary: video went 0.0 -> 100.0
+(matches the ares blue field) and audio went 70.6953 -> 68.5198 (still
+non-exact). The ledger now has 4,317 rows, 4,299 scored, **4,289 exact video
+(99.8%)**, **4,290 exact audio over all rows (4,288 scored; 99.7%)**, **4,279
+both exact (99.5%)**, **10 video rows below 100 (9 unique contents)**, **11
+audio rows below 100 (11 unique contents)**, 18 unscored and 0 errors. The
+4,250 exact-audio target remains met at 40 rows above target (all rows).
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:
