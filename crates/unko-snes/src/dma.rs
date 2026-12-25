@@ -412,9 +412,25 @@ impl Dma {
                             );
                         }
                     }
-                    HDMA_WRITE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-                    bus.write_b(target, value);
-                    HDMA_WRITE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    // ares `Channel::transfer`: a set direction bit makes
+                    // the transfer B->A (read the B-bus register, write the
+                    // A-bus address) instead of A->B. The power-on channel
+                    // state has `direction=1` (DMAP=$FF), so an unconfigured
+                    // HDMA channel must not write its wrapped B-bus target.
+                    if channel.control & 0x80 != 0 {
+                        let valid_target = !(target == 0x80
+                            && ((address & 0xFE_0000) == 0x7E_0000 || (address & 0x40_E000) == 0));
+                        let value = if valid_target { bus.read_b(target) } else { 0 };
+                        if valid_a(address) {
+                            bus.write_a(address, value);
+                        }
+                        // ares `Channel::readB` steps 4+4 clocks; `writeA` is free.
+                        cost += 8;
+                    } else {
+                        HDMA_WRITE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        bus.write_b(target, value);
+                        HDMA_WRITE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
                     cost += 8;
                     if indirect {
                         state.indirect_address = state.indirect_address.wrapping_add(1);
@@ -656,6 +672,32 @@ mod tests {
         }
     }
 
+    struct DirectionBus {
+        ram: Vec<u8>,
+        reads_b: Vec<u8>,
+        writes_a: Vec<(u32, u8)>,
+        writes_b: Vec<(u8, u8)>,
+    }
+
+    impl DmaBus for DirectionBus {
+        fn read_a(&mut self, address: u32) -> u8 {
+            self.ram[(address & 0xFFFF) as usize]
+        }
+
+        fn write_a(&mut self, address: u32, value: u8) {
+            self.writes_a.push((address, value));
+        }
+
+        fn read_b(&mut self, address: u8) -> u8 {
+            self.reads_b.push(address);
+            0x5A
+        }
+
+        fn write_b(&mut self, address: u8, value: u8) {
+            self.writes_b.push((address, value));
+        }
+    }
+
     struct CountBus {
         ram: Vec<u8>,
         reads: u32,
@@ -771,6 +813,42 @@ mod tests {
         assert_eq!(bus.reads - reads_after_setup, 3);
         assert_eq!(cost, 32);
         assert_eq!(dma.hdma[0].indirect_address, 0x3400);
+    }
+
+    #[test]
+    fn hdma_poweron_channel_direction_bit_reads_b_and_writes_a() {
+        // ares `Channel::transfer`: direction (DMAP bit 7) selects B->A.
+        // The power-on channel state is DMAP=$FF (direction=1, mode=7,
+        // indirect) with BBAD=$FF and A1T=$FFFF. Pipe Dream (Japan) enables
+        // channel 6 via $420C=0x40 without configuring it; because the
+        // transfer is B->A, the wrapped B-bus target $2100 (INIDISP) must
+        // never be written. Treating it as A->B clobbered INIDISP with 0
+        // every scanline from frame 4 and rendered the game dark.
+        let mut dma = Dma::new();
+        dma.set_hdma_enable(0x40);
+        let mut bus = DirectionBus {
+            ram: vec![0; 0x10000],
+            reads_b: Vec::new(),
+            writes_a: Vec::new(),
+            writes_b: Vec::new(),
+        };
+        bus.ram[0xFFFF] = 0xFF; // LoROM fill byte: line counter $FF, active
+        dma.hdma_setup(&mut bus);
+        dma.hdma_line(&mut bus);
+        // No B-bus write, so $2100 (INIDISP) is untouched.
+        assert!(bus.writes_b.is_empty());
+        // Mode 7 wraps the target: $FF, $FF, $00, $00; all are B-bus reads.
+        assert_eq!(bus.reads_b, vec![0xFF, 0xFF, 0x00, 0x00]);
+        // Values read from the B bus go to the A-bus indirect address.
+        assert_eq!(
+            bus.writes_a,
+            vec![
+                (0xFF_0000, 0x5A),
+                (0xFF_0001, 0x5A),
+                (0xFF_0002, 0x5A),
+                (0xFF_0003, 0x5A),
+            ]
+        );
     }
 
     #[test]
