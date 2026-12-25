@@ -992,6 +992,25 @@ audio over all rows (4,288 scored; 99.7%)**, **4,279 both exact (99.5%)**,
 (11 unique contents)**, 18 unscored and 0 errors. The 4,250 exact-audio target
 remains met at 40 rows above target (all rows).
 
+**2026-12-25 (HDMA APU port writes through the step APU actor).** The
+HDMA-to-APU peer-routing fix (`a7a5c16d`, cherry-picked from `80612e46`)
+routes HDMA $2140-$2143 writes to the peer-owned APU: during `Snes::step` the
+real APU lives in the `ApuPeer` while `self.apu` is a placeholder, so HDMA
+channel writes to $2140-$2143 were lost. Writes are now buffered with the HDMA
+trigger clock and applied to the peer in FIFO order while synchronizing the
+S-SMP (ares `CPU::writeAPU` ares/sfc/cpu/io.cpp:158, `SMP::portWrite`
+ares/sfc/smp/io.cpp:20, `CPU::hdmaRun`/`Channel::hdmaTransfer`
+ares/sfc/cpu/dma.cpp:30-41,199-221). Serial verification at 120 frames on the
+final binary: N-Warp Daisakusen (World) (Aftermarket) (Unl) audio 24.3536 ->
+100.0 (exact) and (World) (v1.1) (Aftermarket) (Unl) audio 22.6873 -> 100.0
+(exact), video stays 100.0. Residual 113 exact is 102/113 -> 104/113, no exact
+losses; both N-Warp rows gained and no other residual row changed; controls
+are 17/17. The ledger now has 4,317 rows, 4,299 scored, **4,289 exact video
+(99.8%)**, **4,292 exact audio over all rows (4,290 scored; 99.8%)**, **4,281
+both exact (99.6%)**, **10 video rows below 100 (9 unique contents)**, **9
+audio rows below 100 (9 unique contents)**, 18 unscored and 0 errors. The
+4,250 exact-audio target remains met at 42 rows above target (all rows).
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:
