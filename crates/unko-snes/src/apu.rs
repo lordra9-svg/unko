@@ -1383,13 +1383,21 @@ impl Apu {
             0xF1 => {
                 for (index, timer) in self.timers.iter_mut().enumerate() {
                     let enable = value & (1 << index) != 0;
-                    let rising = enable && !timer.enable;
+                    let old_enable = timer.enable;
+                    let rising = enable && !old_enable;
                     timer.enable = enable;
-                    // The divider and the 4-bit output reset on the 0->1
-                    // enable edge only. Disabling must not clear the count:
-                    // a driver reads TnOUT right after disabling the timer
-                    // (AccuracySNES E8.02).
-                    if rising {
+                    // ares SMP::writeIO 0xf1: timers 0 and 1 use
+                    // if(timer.enable.raise(bit)), so only a 0->1 enable edge
+                    // resets their divider and output. Timer 2 instead uses
+                    // if(!timer2.enable.raise(bit2)), so a write that keeps
+                    // bit 2 high (old enable already set) also resets it.
+                    // A bit-2=0 write must not clear the count: a driver reads
+                    // TnOUT right after disabling the timer (AccuracySNES
+                    // E8.02). Every bit-2=1 write therefore resets timer 2,
+                    // which also keeps the post disable->enable end state ares
+                    // reaches by resetting on the disable write.
+                    let reset = if index == 2 { enable } else { rising };
+                    if reset {
                         timer.stage2 = 0;
                         timer.stage3 = 0;
                     }
@@ -2945,13 +2953,21 @@ impl SpcBus for ApuBus<'_> {
             0xF1 => {
                 for (index, timer) in self.timers.iter_mut().enumerate() {
                     let enable = value & (1 << index) != 0;
-                    let rising = enable && !timer.enable;
+                    let old_enable = timer.enable;
+                    let rising = enable && !old_enable;
                     timer.enable = enable;
-                    // The divider and the 4-bit output reset on the 0->1
-                    // enable edge only. Disabling must not clear the count:
-                    // a driver reads TnOUT right after disabling the timer
-                    // (AccuracySNES E8.02).
-                    if rising {
+                    // ares SMP::writeIO 0xf1: timers 0 and 1 use
+                    // if(timer.enable.raise(bit)), so only a 0->1 enable edge
+                    // resets their divider and output. Timer 2 instead uses
+                    // if(!timer2.enable.raise(bit2)), so a write that keeps
+                    // bit 2 high (old enable already set) also resets it.
+                    // A bit-2=0 write must not clear the count: a driver reads
+                    // TnOUT right after disabling the timer (AccuracySNES
+                    // E8.02). Every bit-2=1 write therefore resets timer 2,
+                    // which also keeps the post disable->enable end state ares
+                    // reaches by resetting on the disable write.
+                    let reset = if index == 2 { enable } else { rising };
+                    if reset {
                         timer.stage2 = 0;
                         timer.stage3 = 0;
                     }
@@ -3758,8 +3774,7 @@ mod timer_tests {
     fn timer_output_survives_disable() {
         // A driver clears T2OUT, enables timer 2, polls, then disables the
         // timer and reads T2OUT for the elapsed count (AccuracySNES E8.02).
-        // The divider and the 4-bit output reset on the 0->1 enable edge only;
-        // the disable write must not clear the count before the read.
+        // The disable write must not clear the count before the read.
         let mut apu = Apu::new();
         let mut bus = ApuBus {
             ram: &mut apu.ram[..],
@@ -3795,8 +3810,60 @@ mod timer_tests {
         for _ in 0..16 {
             SpcBus::advance(&mut bus, 2); // 16 timer-2 clocks, one output tick
         }
-        SpcBus::write(&mut bus, 0x00F1, 0x84); // IPL ROM on, timer 2 off
+        SpcBus::write(&mut bus, 0x00F1, 0x80); // IPL ROM on, timer 2 off (bit 2 clear)
         assert_eq!(SpcBus::read(&mut bus, 0x00FF), 1);
+    }
+
+    #[test]
+    fn timer2_steady_enable_write_resets_count() {
+        // ares SMP::writeIO 0xf1 uses if(!timer2.enable.raise(bit2)):
+        // a write that keeps timer 2 enabled (old enable already set) also
+        // resets its divider and output. Timers 0/1 only reset on the 0->1
+        // edge. This is the NFL Football Game (Proto) and PowerFest '94
+        // driver pattern: they rewrite $F1 with timer 2 still enabled and
+        // expect T2OUT cleared.
+        let mut apu = Apu::new();
+        let mut bus = ApuBus {
+            ram: &mut apu.ram[..],
+            ipl: &apu.ipl,
+            ipl_loaded: apu.ipl_loaded,
+            iplrom_enable: &mut apu.iplrom_enable,
+            ram_writable: &mut apu.ram_writable,
+            ram_disable: &mut apu.ram_disable,
+            timers_enable: &mut apu.timers_enable,
+            timers_disable: &mut apu.timers_disable,
+            internal_wait: &mut apu.internal_wait,
+            external_wait: &mut apu.external_wait,
+            timers: &mut apu.timers,
+            dsp_address: &mut apu.dsp_address,
+            dsp: &mut apu.dsp,
+            smp_clock: &mut apu.smp_clock,
+            dsp_clock: &mut apu.dsp_clock,
+            samples: &mut apu.samples,
+            apu_ports: &mut apu.apu_ports,
+            dsp_target: None,
+            cx4_schedule: false,
+            cpu_ports: &mut apu.cpu_ports,
+            aux4: &mut apu.aux4,
+            aux5: &mut apu.aux5,
+            timer_targets: &mut apu.timer_targets,
+            page_flag: false,
+            spc_pc: 0,
+            debug: None,
+        };
+        SpcBus::write(&mut bus, 0x00FC, 1); // timer 2 target = 1
+        SpcBus::write(&mut bus, 0x00F1, 0x04); // enable on the rising edge
+        for _ in 0..16 {
+            SpcBus::advance(&mut bus, 2); // one timer-2 clock; target=1
+        }
+        // Clear T2OUT, then let it count again and write F1 while bit 2 is
+        // still high: ares resets the divider/output in that case.
+        SpcBus::read(&mut bus, 0x00FF);
+        for _ in 0..16 {
+            SpcBus::advance(&mut bus, 2);
+        }
+        SpcBus::write(&mut bus, 0x00F1, 0x87); // steady enable write
+        assert_eq!(SpcBus::read(&mut bus, 0x00FF), 0);
     }
 }
 

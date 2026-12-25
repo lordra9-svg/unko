@@ -3323,6 +3323,15 @@ delay plus the poll). The suite reference implementation resets on the 0->1 edge
 timers, and the conformance test requires the count to survive, so the handler now does that. This
 diverges from the ares/fullsnes wording ("set TnOUT=0 on disable") and is recorded here as such.
 
+2026-12-24 refinement (NFL Football Game (USA) (Proto) audio 95.0774 -> 100.0000): ares `SMP::writeIO`
+0xf1 uses `if(!timer2.enable.raise(bit2))`, so a write that *keeps* timer 2 enabled (old enable
+already set, e.g. the driver's repeated `$F1 = $87`) also resets timer 2's divider and output, while a
+true 0->1 edge does not. The unified 0->1 reset skipped that, left T2OUT nonzero where ares read 0, and
+sent the driver down the wrong branch, shifting the sound effect by 83 DSP micro-ticks. Timers 0/1 keep
+the 0->1 reset; timer 2 now resets on a steady-enable write, keeping the disable edge non-resetting for
+E8.02. The `timer_output_survives_disable` unit test now writes `$F1 = $80` (bit 2 clear) to actually
+disable timer 2.
+
 The conformance battery is clean on both regions. The cart ships an NTSC and a PAL build; running the
 same oracle against `accuracysnes-pal.sfc` exposed one PAL-only failure that the NTSC run cannot see.
 
