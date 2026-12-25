@@ -1009,6 +1009,64 @@ fn marker_entry_trusted(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Whether an untrusted marker entry cannot be unlinked from its parent
+/// directory without changing its ownership or permissions.
+///
+/// A directory entry is never removed by the marker unlink path. On Unix a
+/// non-sticky parent directory must allow write and execute access for the
+/// current process, and a sticky parent directory also requires the process
+/// to own the entry or the directory. The check is conservative: anything
+/// that cannot be shown unremovable returns `false` so callers keep the
+/// existing refusal behavior.
+fn marker_entry_unremovable(path: &Path, metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_dir() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let Ok(parent_metadata) = fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if !parent_metadata.file_type().is_dir() {
+            return false;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let euid = current_euid();
+        if euid == 0 {
+            return false;
+        }
+        let sticky = parent_metadata.mode() & 0o1000 != 0;
+        if sticky && metadata.uid() != euid && parent_metadata.uid() != euid {
+            return true;
+        }
+        !unix_directory_writable_executable(parent)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn unix_directory_writable_executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // W_OK | X_OK
+    #[allow(unsafe_code)]
+    let rc = unsafe { access(path.as_ptr(), 0o3) };
+    rc == 0
+}
+
 /// Whether cleanup-marker ownership and mode can be verified.
 ///
 /// On Unix the marker must be an owner-only regular file owned by the current
@@ -1674,18 +1732,13 @@ fn is_sidecar_ownership_policy_failure(err: &io::Error) -> bool {
 }
 
 #[cfg(unix)]
-fn apply_unix_sidecar_policy(
-    file: &fs::File,
-    uid: u32,
-    gid: u32,
-    permissions: &fs::Permissions,
-) -> io::Result<()> {
+fn apply_unix_sidecar_ownership(file: &fs::File, uid: u32, gid: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let current = file.metadata()?;
     if current.uid() != uid || current.gid() != gid {
         fchown_sidecar(file, uid, gid).map_err(wrap_sidecar_ownership_error)?;
     }
-    file.set_permissions(permissions.clone())
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1960,11 +2013,15 @@ fn write_slot_sidecar_with_hooks_and_acl(
         observe_temp(&temp);
         let write_result = (|| -> io::Result<()> {
             file.write_all(bytes)?;
+            // Keep the staged temp owner-only while applying ownership, then
+            // copy the source ACL, and restore the source mode last. Applying
+            // the source mode before the ACL copy would briefly grant the
+            // owning group access that the copied ACL then removes.
             #[cfg(unix)]
             if let Some(hook) = policy_hook {
                 hook(&file)?;
-            } else if let Some((uid, gid, permissions)) = policy.unix_policy.as_ref() {
-                apply_unix_sidecar_policy(&file, *uid, *gid, permissions)?;
+            } else if let Some((uid, gid, _)) = policy.unix_policy.as_ref() {
+                apply_unix_sidecar_ownership(&file, *uid, *gid)?;
             }
             #[cfg(not(unix))]
             {
@@ -1984,6 +2041,10 @@ fn write_slot_sidecar_with_hooks_and_acl(
             #[cfg(target_os = "macos")]
             if let Some(source) = acl_source.as_deref() {
                 macos_acl::copy_access_acl(source, &temp).map_err(wrap_sidecar_acl_error)?;
+            }
+            #[cfg(unix)]
+            if let Some((_, _, permissions)) = policy.unix_policy.as_ref() {
+                file.set_permissions(permissions.clone())?;
             }
             Ok(())
         })();
@@ -2673,6 +2734,57 @@ impl SlotStore {
         candidates
     }
 
+    /// Alternate cleanup-marker candidates derived from the stable raw and
+    /// folded caller-spelling basename identities.
+    ///
+    /// The canonical existing-state identity is excluded because a
+    /// case-changing publish rename can change it; only paths that remain in
+    /// the candidate list after publication are safe alternate installs.
+    fn cleanup_marker_alternate_candidates(&self, slot: u8) -> Vec<PathBuf> {
+        let primary = self.cleanup_marker_path(slot);
+        let state = self.state_path(slot);
+        let stable = [
+            self.cleanup_marker_path_for_identity(slot, raw_basename_hash(&state)),
+            self.cleanup_marker_path_for_identity(slot, path_name_hash(&state)),
+        ];
+        let mut alternates = Vec::new();
+        for candidate in self.cleanup_marker_candidates(slot) {
+            if candidate != primary
+                && stable.contains(&candidate)
+                && !alternates.contains(&candidate)
+            {
+                alternates.push(candidate);
+            }
+        }
+        alternates
+    }
+
+    /// Whether the primary marker path is occupied by an untrusted entry that
+    /// cannot be unlinked while the live state is still a readable legacy
+    /// checkpoint.
+    fn untrusted_marker_unremovable_over_legacy_state(&self, slot: u8, marker: &Path) -> bool {
+        let state_path = self.state_path(slot);
+        let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
+        match open_state_regular_file(&state_path) {
+            Ok(Some(mut file)) => {
+                if file.read_exact(&mut live).is_err() {
+                    return false;
+                }
+            }
+            Ok(None) | Err(_) => return false,
+        }
+        if &live[..] == CURRENT_STATE_MAGIC {
+            return false;
+        }
+        let Ok(metadata) = fs::symlink_metadata(marker) else {
+            return false;
+        };
+        if marker_metadata_trusted(marker, &metadata) {
+            return false;
+        }
+        marker_entry_unremovable(marker, &metadata)
+    }
+
     /// Bounded retirement tombstone path beside the cleanup marker.
     ///
     /// Reconciliation renames a trusted marker here before unlinking it so an
@@ -2705,7 +2817,28 @@ impl SlotStore {
     /// different owner or group/other permission bits) are ignored.
     #[must_use]
     pub fn has_cleanup_marker(&self, slot: u8) -> bool {
-        marker_entry_trusted(&self.cleanup_marker_path(slot)).unwrap_or(false)
+        let primary = self.cleanup_marker_path(slot);
+        if marker_entry_trusted(&primary).unwrap_or(false) {
+            return true;
+        }
+        // Only a blocked primary path can carry an owned alternate marker.
+        // When the primary is absent, a marker left at another spelling is
+        // found by reconciliation's candidate scan, not reported here.
+        if fs::symlink_metadata(&primary).is_err() {
+            return false;
+        }
+        for candidate in self.cleanup_marker_alternate_candidates(slot) {
+            if marker_entry_trusted(&candidate).unwrap_or(false)
+                && matches!(
+                    self.read_cleanup_entry(&candidate),
+                    Ok(CleanupEntryState::Parsed(parsed))
+                        if self.cleanup_marker_owned_by_slot(slot, &parsed)
+                )
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether any cleanup marker or retirement tombstone candidate for `slot`
@@ -2844,12 +2977,27 @@ impl SlotStore {
     /// marker cannot be staged, written, synced or installed. Temporary files
     /// created here are removed on both success and failure, and an installed
     /// marker is removed if the final directory sync fails.
+    #[cfg(test)]
     pub fn write_cleanup_marker(
         &self,
         slot: u8,
         magic: &[u8],
         published_state: &[u8],
     ) -> io::Result<()> {
+        self.write_cleanup_marker_path(slot, magic, published_state)
+            .map(|_| ())
+    }
+
+    /// Writes the pending-cleanup marker and returns the path it was installed
+    /// at. Normally this is the primary marker path; when the primary path is
+    /// an unremovable untrusted entry over readable legacy state, the marker is
+    /// installed at a free owned alternate candidate path instead.
+    pub(crate) fn write_cleanup_marker_path(
+        &self,
+        slot: u8,
+        magic: &[u8],
+        published_state: &[u8],
+    ) -> io::Result<PathBuf> {
         self.write_cleanup_marker_with_installer(slot, magic, published_state, |temp, path| {
             fs::hard_link(temp, path)
         })
@@ -2862,12 +3010,12 @@ impl SlotStore {
         slot: u8,
         magic: &[u8],
         published_state: &[u8],
-        hard_link: F,
-    ) -> io::Result<()>
+        mut hard_link: F,
+    ) -> io::Result<PathBuf>
     where
-        F: FnOnce(&Path, &Path) -> io::Result<()>,
+        F: FnMut(&Path, &Path) -> io::Result<()>,
     {
-        let path = self.cleanup_marker_path(slot);
+        let primary = self.cleanup_marker_path(slot);
         let thumb = sidecar_fingerprint(&self.thumb_path(slot))?;
         let meta = sidecar_fingerprint(&self.meta_path(slot))?;
         let (state_identity, folded_identity) = marker_state_identity_hash(&self.state_path(slot));
@@ -2880,16 +3028,64 @@ impl SlotStore {
             thumb,
             meta,
         );
-        self.install_cleanup_marker_payload(slot, &path, &payload, hard_link)?;
-        let trusted = match marker_entry_trusted(&path) {
+        let path =
+            match self.install_cleanup_marker_verified(slot, &primary, &payload, &mut hard_link) {
+                Ok(()) => primary,
+                Err(err)
+                    if err.kind() == io::ErrorKind::AlreadyExists
+                        && self.untrusted_marker_unremovable_over_legacy_state(slot, &primary) =>
+                {
+                    let mut installed = None;
+                    for candidate in self.cleanup_marker_alternate_candidates(slot) {
+                        match self.install_cleanup_marker_verified(
+                            slot,
+                            &candidate,
+                            &payload,
+                            &mut hard_link,
+                        ) {
+                            Ok(()) => {
+                                installed = Some(candidate);
+                                break;
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    match installed {
+                        Some(candidate) => candidate,
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+        if let Err(err) = sync_parent_dir(&path) {
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
+        Ok(path)
+    }
+
+    /// Installs and verifies a trusted marker at one target path.
+    fn install_cleanup_marker_verified<F>(
+        &self,
+        slot: u8,
+        path: &Path,
+        payload: &[u8],
+        hard_link: &mut F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(&Path, &Path) -> io::Result<()>,
+    {
+        self.install_cleanup_marker_payload(slot, path, payload, hard_link)?;
+        let trusted = match marker_entry_trusted(path) {
             Ok(trusted) => trusted,
             Err(err) => {
-                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(path);
                 return Err(err);
             }
         };
         if !trusted {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -2897,10 +3093,6 @@ impl SlotStore {
                     path.display()
                 ),
             ));
-        }
-        if let Err(err) = sync_parent_dir(&path) {
-            let _ = fs::remove_file(&path);
-            return Err(err);
         }
         Ok(())
     }
@@ -2914,10 +3106,10 @@ impl SlotStore {
         slot: u8,
         path: &Path,
         payload: &[u8],
-        hard_link: F,
+        hard_link: &mut F,
     ) -> io::Result<()>
     where
-        F: FnOnce(&Path, &Path) -> io::Result<()>,
+        F: FnMut(&Path, &Path) -> io::Result<()>,
     {
         let mut staged: Option<(PathBuf, fs::File)> = None;
         for attempt in 0..64u32 {
@@ -2965,9 +3157,8 @@ impl SlotStore {
     /// failed so a later reconciliation retries retirement. An entry already
     /// present is left alone.
     fn restore_cleanup_marker(&self, slot: u8, path: &Path, payload: &[u8]) -> io::Result<()> {
-        match self.install_cleanup_marker_payload(slot, path, payload, |temp, target| {
-            fs::hard_link(temp, target)
-        }) {
+        let mut hard_link = |temp: &Path, target: &Path| fs::hard_link(temp, target);
+        match self.install_cleanup_marker_payload(slot, path, payload, &mut hard_link) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(err) => Err(err),
@@ -4534,11 +4725,7 @@ impl SlotStore {
         // the marker left under its canonical creation path. Keep the resolved
         // paths and use them after the state disappears.
         let state = self.state_path(slot);
-        let mut candidate_markers = vec![self.cleanup_marker_path(slot)];
-        let raw_marker = self.cleanup_marker_path_for_identity(slot, raw_basename_hash(&state));
-        if !candidate_markers.contains(&raw_marker) {
-            candidate_markers.push(raw_marker);
-        }
+        let candidate_markers = self.cleanup_marker_candidates(slot);
         let mut owned_markers = Vec::new();
         let mut owned_tombstones = Vec::new();
         for candidate in &candidate_markers {
@@ -4904,6 +5091,73 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(after_mode, before_mode, "ACL mask/mode must be preserved");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_acl_copy_keeps_temp_restrictive_until_source_mode_is_restored() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-acl-order");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("mode 0640");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("g::---,m::r--")
+            .arg(&meta)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let Some(source_acl) = linux_acl::read_access_acl(&meta).expect("read source ACL") else {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        };
+        let source_mode = fs::metadata(&meta)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(source_mode, 0o640, "fixture mode must be 0640");
+
+        let observed_temp_mode = std::cell::Cell::new(None);
+        let write_hook = |path: &Path, acl: &[u8]| -> io::Result<()> {
+            let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+            observed_temp_mode.set(Some(mode));
+            linux_acl::write_access_acl(path, acl)
+        };
+        write_slot_sidecar_with_hooks_and_acl(
+            &meta,
+            b"new meta",
+            &|_| {},
+            None,
+            None,
+            Some(&write_hook),
+        )
+        .expect("replace sidecar with restrictive temp before ACL copy");
+        assert_eq!(
+            observed_temp_mode.get(),
+            Some(0o600),
+            "temp must stay owner-only until the ACL copy and final mode restore"
+        );
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let after_mode = fs::metadata(&meta)
+            .expect("replacement metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            after_mode, source_mode,
+            "final source mode must be restored last"
+        );
+        assert_eq!(
+            linux_acl::read_access_acl(&meta).expect("read replacement ACL"),
+            Some(source_acl),
+            "source ACL must be preserved after mode restore"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -7262,6 +7516,84 @@ mod tests {
             b"victim bytes that must survive",
             "symlink target must not be touched"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_marker_uses_owned_alternate_past_unremovable_untrusted_primary_over_legacy_state() {
+        let (dir, store) = temp_store("marker-alternate-untrusted-legacy");
+        fs::write(store.state_path(0), b"UNKOST24 legacy").expect("legacy state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Legacy name".into(),
+                    frame: 44,
+                    saved_unix: 123,
+                },
+            )
+            .expect("meta");
+        let primary = store.cleanup_marker_path(0);
+        fs::create_dir(&primary).expect("unremovable untrusted primary marker");
+        let alternates = store.cleanup_marker_alternate_candidates(0);
+        assert!(
+            !alternates.is_empty(),
+            "mixed-case store must have a free alternate candidate"
+        );
+
+        let installed = store
+            .write_cleanup_marker_path(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("alternate marker must install past unremovable untrusted primary");
+        assert_ne!(installed, primary);
+        assert!(alternates.contains(&installed));
+        assert!(marker_entry_trusted(&installed).unwrap_or(false));
+        assert!(primary.is_dir(), "untrusted primary must stay untouched");
+        assert!(
+            store.has_cleanup_marker(0),
+            "owned alternate marker must be reported"
+        );
+        assert!(!store.pending_cleanup_hides_thumb(0));
+        assert!(!store.pending_cleanup_hides_meta(0));
+        assert_eq!(store.read_meta(0).name, "Legacy name");
+
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("publish");
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+        assert!(store
+            .reconcile_cleanup_marker_in_test(0)
+            .expect("owned alternate marker must reconcile"));
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(!installed.exists());
+        assert!(primary.is_dir(), "untrusted primary must stay untouched");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("state"),
+            b"UNKOST25 checkpoint"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_marker_refuses_when_untrusted_primary_blocks_the_only_candidate() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-marker-only-candidate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let store = SlotStore::new(&dir, "game.nes", "core");
+        fs::write(store.state_path(0), b"UNKOST24 legacy").expect("legacy state");
+        let primary = store.cleanup_marker_path(0);
+        fs::create_dir(&primary).expect("unremovable untrusted primary marker");
+        assert!(store.cleanup_marker_alternate_candidates(0).is_empty());
+        let err = store
+            .write_cleanup_marker_path(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect_err("no free alternate candidate must keep the safe refusal");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(primary.is_dir(), "untrusted primary must stay untouched");
+        assert!(!store.has_cleanup_marker(0));
         let _ = fs::remove_dir_all(dir);
     }
 

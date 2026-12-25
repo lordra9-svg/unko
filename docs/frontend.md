@@ -283,13 +283,15 @@ permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
 Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
 file (Unix created `0o600`, Windows owner-only restricted DACL) and rename.
-For an existing sidecar the replacement copies Unix owner, group and mode
-(`fchown`/mode may be denied and then use the in-place fallback below) or the
-Windows DACL (a Windows source with a null DACL is rejected rather than
+For an existing sidecar the replacement applies Unix owner and group first
+while the temp remains owner-only (`fchown` may be denied and then use the
+in-place fallback below), then copies the Linux `system.posix_acl_access` ACL
+xattr or macOS extended access ACL through the libSystem ACL APIs, and
+restores the source mode last before rename, so the staged temp never briefly
+regains owning-group access that the copied ACL removes. On Windows it copies
+the source DACL (a Windows source with a null DACL is rejected rather than
 silently replaced with a restricted temp DACL, leaving the old sidecar
-unchanged); on Linux it copies the source `system.posix_acl_access` ACL xattr
-before rename, and on macOS it copies the extended access ACL through the
-libSystem ACL APIs before rename. Failure to copy an existing Unix access ACL
+unchanged). Failure to copy an existing Unix access ACL
 fails the replacement (or selects the safe in-place fallback below) rather
 than silently revoking access; other Unix ACL mechanisms and extended
 attributes are not copied. When the source has no Linux access ACL, the temp
@@ -481,11 +483,22 @@ to creating the final marker path directly with exclusive create (still
 refusing an existing file or symlink and never truncating or following), also
 with an owner-only protected DACL on Windows; that
 fallback can expose a partial trusted marker on a mid-write crash, which the
-incomplete-marker reconciliation path handles. If the marker path already
-exists the takeover aborts before publishing, leaves the legacy state, sidecars
-and backups intact, removes its staged temp file and reports that the pending
-cleanup marker already exists. The parent directory is synced where supported
-after installing the marker.
+incomplete-marker reconciliation path handles. If the primary marker path
+already exists the takeover aborts before publishing, leaves the legacy state,
+sidecars and backups intact, removes its staged temp file and reports that the
+pending cleanup marker already exists, with one bounded exception: when the
+primary path is an unremovable untrusted entry (for example a directory, or on
+Unix a foreign-owned entry in a sticky parent or a parent directory that denies
+unlink access) over a readable legacy state, the takeover installs the owned
+marker at a free alternate candidate path derived from the stable raw or
+folded caller-spelling basename identity in `cleanup_marker_candidates`
+(canonical-only candidates are not used because a case-changing publish rename
+can change them). Untrusted primary entries are never obeyed, never hide
+sidecars and never authorize cleanup or eviction; `has_cleanup_marker`,
+trusted-marker lookup, reconciliation and slot deletion recognize a trusted
+owned alternate candidate with the same ownership checks, and if no free
+alternate candidate exists the takeover still refuses safely. The parent
+directory is synced where supported after installing the marker.
 Marker provenance is authenticated before it is trusted: on Unix the marker
 must be a regular file (checked without following symlinks) owned by the current
 effective uid with owner read/write bits and no group or other permission
@@ -737,7 +750,14 @@ change after this session flushes or publishes, so no checkpoint that
 displaced a legacy live slot could be guaranteed independently loadable. The
 refusal leaves the legacy state, sidecars, backups and temp files untouched
 and reports that the legacy state was kept because the FDS checkpoint depends
-on the shared disk image. Normal same-format saves and empty-slot saves are
+on the shared disk image. Consequence for a full slot set with an active
+`UNKOST24` FDS checkpoint: exit auto-checkpoint is refused (no empty slot is
+available and legacy eviction is refused), so the player must move a slot
+aside (preserve or remove one slot's files) and verify a manual save before
+exiting; an independent `flush_persistent` disk-image write is not a
+checkpoint substitute because the shared disk image can be invalidated by
+another session and no automatic disk-image backup is kept with the
+checkpoint. Normal same-format saves and empty-slot saves are
 unaffected. Older
 input movies that embed a legacy NES start state (including the old
 `UNKOST24` format) are not playable on the updated Player regardless of any

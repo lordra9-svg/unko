@@ -4104,15 +4104,18 @@ impl Player {
         // process stops after the publish and before sidecar cleanup, the next
         // start matches this magic against the live state and removes the
         // legacy sidecars.
-        let mut marker_path = store.cleanup_marker_path(self.slot);
-        if let Err(err) = store.write_cleanup_marker(self.slot, new_magic, &state) {
-            let _ = fs::remove_file(&temp_path);
-            self.message = format!(
-                "legacy cleanup marker: {err}; backup preserved at {}",
-                backups[0].display()
-            );
-            return false;
-        }
+        let primary_marker_path = store.cleanup_marker_path(self.slot);
+        let mut marker_path = match store.write_cleanup_marker_path(self.slot, new_magic, &state) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                self.message = format!(
+                    "legacy cleanup marker: {err}; backup preserved at {}",
+                    backups[0].display()
+                );
+                return false;
+            }
+        };
         if let Err(err) = sync_parent_dir(&state_path) {
             let _ = store.retire_cleanup_marker_durable(self.slot, &marker_path);
             let _ = fs::remove_file(&temp_path);
@@ -4133,7 +4136,11 @@ impl Player {
                 // so lookup and later reconciliation still find it.
                 let post_publish_marker_path = store.cleanup_marker_path(self.slot);
                 let mut marker_diagnostic: Option<String> = None;
-                if post_publish_marker_path != marker_path {
+                // An alternate marker was installed because the primary path is
+                // blocked by an unremovable untrusted entry; keep it at its
+                // stable alternate candidate path instead of retargeting onto
+                // that blocked primary path.
+                if marker_path == primary_marker_path && post_publish_marker_path != marker_path {
                     match retarget_cleanup_marker(
                         &marker_path,
                         &post_publish_marker_path,
@@ -8012,6 +8019,51 @@ mod tests {
         assert!(
             !exit_temp_path(&state_path, 0).exists(),
             "staged temp must be removed on marker refusal"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_uses_owned_alternate_marker_past_unremovable_untrusted_primary() {
+        let (dir, mut player) = debug_player("exit-evict-untrusted-alternate");
+        // Ensure the state basename has uppercase letters so the folded
+        // caller-spelling alternate marker candidate differs from the primary.
+        player.stem = format!("Debug-{}", player.stem);
+        let (_legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let primary = store.cleanup_marker_path(0);
+        fs::create_dir(&primary).expect("unremovable untrusted primary marker");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Legacy");
+        assert!(
+            store.info(0).has_thumb,
+            "untrusted marker must not hide legacy sidecars"
+        );
+
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "takeover must succeed through an owned alternate marker: {}",
+            player.message
+        );
+        assert!(fs::read(&state_path)
+            .expect("state")
+            .starts_with(b"UNKOST25"));
+        assert!(
+            primary.is_dir(),
+            "untrusted primary marker entry must stay untouched"
+        );
+        assert!(
+            !store.has_cleanup_marker(0),
+            "owned alternate marker must be retired after sidecar cleanup"
+        );
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(
+            player.message.contains("Saved exit state slot"),
+            "message: {}",
+            player.message
         );
         let _ = fs::remove_dir_all(&dir);
     }
