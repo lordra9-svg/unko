@@ -982,7 +982,12 @@ impl CpuIo {
     pub fn poll_irq(&mut self, line: u16, hcounter: u32) -> bool {
         let v_match = !self.v_irq || line == self.vtime;
         let target = (u32::from(self.htime) + 1) * 4;
-        let h_match = !self.h_irq || hcounter.saturating_sub(10) == target;
+        // ares `CPU::irqPoll`: H=0 is held for two polls, so HTIME=0 (ares'
+        // stored value 4) compares the hcounter six clocks back rather than
+        // ten and fires one poll earlier than HTIME>=1. Unko stores the raw
+        // dot register, so that case is `htime == 0`.
+        let delay = if self.htime == 0 { 6 } else { 10 };
+        let h_match = !self.h_irq || hcounter.saturating_sub(delay) == target;
         let condition = (self.h_irq || self.v_irq) && v_match && h_match;
         if condition && !self.irq_condition {
             self.irq_flag = true;
@@ -1180,6 +1185,32 @@ mod tests {
         // Acknowledged; the same line no longer asserts until the next frame.
         assert!(!io.poll_irq(100, 1));
         assert!(!io.poll_irq(101, 0));
+    }
+
+    #[test]
+    fn h_irq_at_dot_zero_matches_one_poll_earlier() {
+        // ares `CPU::irqPoll`: `io.htime == 4` (raw HTIME=0) samples
+        // `hcounter(6)` instead of `hcounter(10)` because H=0 is held for two
+        // polls. Target is 4, so the match lands at hcounter 10, not 14.
+        let mut io = CpuIo::new();
+        io.write(0x4208, 0);
+        io.write(0x4207, 0);
+        io.write(0x420A, 0);
+        io.write(0x4209, 120);
+        io.write(0x4200, 0x30);
+        assert!(!io.poll_irq(120, 6));
+        assert!(io.poll_irq(120, 10));
+        assert!(io.read(0x4211).unwrap() & 0x80 != 0);
+
+        // A non-zero HTIME keeps the ten-clock delay: target 8 at hcounter 18.
+        let mut io = CpuIo::new();
+        io.write(0x4208, 0);
+        io.write(0x4207, 1);
+        io.write(0x420A, 0);
+        io.write(0x4209, 120);
+        io.write(0x4200, 0x30);
+        assert!(!io.poll_irq(120, 14));
+        assert!(io.poll_irq(120, 18));
     }
 
     #[test]
