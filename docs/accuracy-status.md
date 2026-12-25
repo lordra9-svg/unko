@@ -974,6 +974,24 @@ both exact (99.5%)**, **10 video rows below 100 (9 unique contents)**, **11
 audio rows below 100 (11 unique contents)**, 18 unscored and 0 errors. The
 4,250 exact-audio target remains met at 40 rows above target (all rows).
 
+**2026-12-25 (HDMA reload read + inline HDMA-during-DMA timing).** The
+ares-faithful HDMA timing fix (`e39a37c5`) makes `Channel::hdmaReload`
+perform its unconditional first table-counter read on every line, even while
+the low seven bits of `lineCounter` still count down the current block, and
+services pending HDMA inside general-purpose DMA at ares `CPU::dmaEdge`
+points: align the transfer to the DMA clock, consume the raw queued HDMA cost
+under the `dmaTransferring` age gate, and pause a same-channel DMA with the
+trailing stall rounding. Both changes have regression tests. Serial
+verification at 120 frames on the final binary: Pipe Dream (Japan) audio
+68.5198 -> 70.6753 (video stays 100.0) and Hercules (USA) (Pirate) audio
+71.1156 -> 71.1187; both remain non-exact. Residual 113 exact is 102/113
+unchanged (no exact losses or gains) and controls are 17/17. The ledger now
+has 4,317 rows, 4,299 scored, **4,289 exact video (99.8%)**, **4,290 exact
+audio over all rows (4,288 scored; 99.7%)**, **4,279 both exact (99.5%)**,
+**10 video rows below 100 (9 unique contents)**, **11 audio rows below 100
+(11 unique contents)**, 18 unscored and 0 errors. The 4,250 exact-audio target
+remains met at 40 rows above target (all rows).
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:
