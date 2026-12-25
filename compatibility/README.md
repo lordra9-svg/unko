@@ -111,11 +111,13 @@ superseded by rescan18), the 2026-12-24 serial Derby Stallion 96 update
 after the BSC-1A5M-02 3 MiB mapping fix `f704cd45`, the 2026-12-24 serial
 PowerFest 94 update after the EVENT-PF94 board model `680f9acf`, the
 2026-12-24 serial Super Siika update after the ares-performance CGRAM latch fix
-`b7651a4c`, and the 2026-12-24 serial Best of the Best update after the PPU
-write-only register open-bus/MDR read fix `2d3d8f06` (none a second full rescan):
-current ledger 4,299 scored, **4,288 exact video**, **4,277 audio exact over
-scored rows (4,279 over all rows)**, **4,268 both exact**, **11 video rows
-below 100 (10 unique contents)**, **22 audio rows below 100 (22 unique
+`b7651a4c`, the 2026-12-24 serial Best of the Best update after the PPU
+write-only register open-bus/MDR read fix `2d3d8f06`, and the 2026-12-24
+serial Pagemaster update after the HTIME=0 H-IRQ poll alignment fix
+`73f39740` (none a second full rescan):
+current ledger 4,299 scored, **4,288 exact video**, **4,278 audio exact over
+scored rows (4,280 over all rows)**, **4,269 both exact**, **11 video rows
+below 100 (10 unique contents)**, **21 audio rows below 100 (21 unique
 contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
@@ -201,9 +203,9 @@ rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
 Current ledger state: 4,317 rows, 4,299 scored, **4,288 exact video (99.6%)**,
-**4,279 audio exact over all rows (4,277 scored; 99.4%)**, **4,268 both exact
-(99.2%)**, **11 video rows below 100 (10 unique contents)**, **22 audio rows
-below 100 (22 unique contents)**, 18 unscored, 0 errors and 0
+**4,280 audio exact over all rows (4,278 scored; 99.5%)**, **4,269 both exact
+(99.3%)**, **11 video rows below 100 (10 unique contents)**, **21 audio rows
+below 100 (21 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
@@ -407,6 +409,16 @@ final binary; the USA variant was already 100/100. That is +3 exact video and
 4,279 over all rows (4,277 scored), both exact is 4,268 and below-100 rows are
 11 video (10 unique contents) and 22 audio (22 unique contents); the 4,250
 exact-audio target remains met at 29 rows above target (all rows).
+The 2026-12-24 HTIME=0 horizontal IRQ poll alignment fix (`73f39740`,
+cherry-pick of exp `2fd18abf`, matching ares `CPU::irqPoll` hcounter-6) was
+applied serially after rescan18 (not a second full rescan): Pagemaster, The
+(USA) audio went 96.9201 -> 100.0 while video stayed 100.0 at 400 frames,
+serial-verified on the final binary. That is +1 exact audio over all rows (+1
+scored audio) and +1 both exact with video unchanged: exact video is 4,288,
+audio exact is 4,280 over all rows (4,278 scored), both exact is 4,269 and
+below-100 rows are 11 video (10 unique contents) and 21 audio (21 unique
+contents); the 4,250 exact-audio target remains met at 30 rows above target
+(all rows).
 The complete triage of the original 69
 video below-100 rows is there. The 18 unscored rows are 15 non-game/unloadable images
 (11 enhancement-chip/BIOS images: CX4, DSP1, DSP1 B, DSP2, DSP3, DSP4, ST010,

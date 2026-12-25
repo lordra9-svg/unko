@@ -923,6 +923,17 @@ contents)**, **22 audio rows below 100 (22 unique contents)**, 18 unscored and
 0 errors. The 4,250 exact-audio target remains met at 29 rows above target
 (all rows).
 
+**2026-12-24 (serial post-rescan18 Pagemaster update).** The HTIME=0
+horizontal IRQ poll alignment fix (`73f39740`, cherry-pick of exp `2fd18abf`,
+matching ares `CPU::irqPoll` hcounter-6) was applied serially after rescan18
+(not a second full rescan): Pagemaster, The (USA) audio went 96.9201 -> 100.0
+while video stayed 100.0 at 400 frames, serial-verified on the final binary.
+The ledger now has 4,317 rows, 4,299 scored, **4,288 exact video (99.6%)**,
+**4,280 exact audio over all rows (4,278 scored; 99.5%)**, **4,269 both exact
+(99.3%)**, **11 video rows below 100 (10 unique contents)**, **21 audio rows
+below 100 (21 unique contents)**, 18 unscored and 0 errors. The 4,250
+exact-audio target remains met at 30 rows above target (all rows).
+
 ### SNES definition of done (recorded 2026-11-19)
 
 The SNES accuracy track counts as finished when all five hold at once:

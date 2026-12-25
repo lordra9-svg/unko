@@ -128,12 +128,13 @@ fix `f704cd45`, plus the serial PowerFest 94 competition-cart update after the
 EVENT-PF94 board model `680f9acf`, plus the serial Super Siika update after the
 ares-performance CGRAM latch fix `b7651a4c`, plus the serial Best of the Best
 Championship Karate update after the PPU write-only register open-bus/MDR read
-fix `2d3d8f06`):
+fix `2d3d8f06`, plus the serial Pagemaster update after the HTIME=0 H-IRQ poll
+alignment fix `73f39740`):
 **4,299 scored, no
-harness errors**, **99.6%** exact video on the row own metric (4,288), **99.4%**
-raw-audio exact over scored rows (4,277; 4,279 over all rows), **99.2%** both
-exact (4,268), **11** rows below 100 (10 unique contents), **22** audio rows
-below 100 (22 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
+harness errors**, **99.6%** exact video on the row own metric (4,288), **99.5%**
+raw-audio exact over scored rows (4,278; 4,280 over all rows), **99.3%** both
+exact (4,269), **11** rows below 100 (10 unique contents), **21** audio rows
+below 100 (21 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
 enhancement-chip/BIOS images, a headerless Satellaview program with two
 Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
 plus 3 real game rows with no score (Aladdin 2000 ares capture failed, Natsume
@@ -262,6 +263,16 @@ final binary; the USA variant was already 100/100. That is +3 exact video and
 4,279 over all rows (4,277 scored), both exact is 4,268 and below-100 rows are
 11 video (10 unique contents) and 22 audio (22 unique contents); the 4,250
 exact-audio target remains met at 29 rows above target (all rows).
+The 2026-12-24 HTIME=0 horizontal IRQ poll alignment fix (`73f39740`,
+cherry-pick of exp `2fd18abf`, matching ares `CPU::irqPoll` hcounter-6) was
+applied serially after rescan18 (not a second full rescan): Pagemaster, The
+(USA) audio went 96.9201 -> 100.0 while video stayed 100.0 at 400 frames,
+serial-verified on the final binary. That is +1 exact audio over all rows (+1
+scored audio) and +1 both exact with video unchanged: exact video is 4,288,
+audio exact is 4,280 over all rows (4,278 scored), both exact is 4,269 and
+below-100 rows are 11 video (10 unique contents) and 21 audio (21 unique
+contents); the 4,250 exact-audio target remains met at 30 rows above target
+(all rows).
 The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
 history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
