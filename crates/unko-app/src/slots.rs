@@ -5,10 +5,108 @@
 //! user-visible name, the emulated frame and the save time, and keeps the
 //! three files of a slot in sync.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "linux")]
+mod linux_acl {
+    use std::ffi::{c_void, CString};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const ACL_XATTR_NAME: &[u8] = b"system.posix_acl_access\0";
+    const ENODATA: i32 = 61;
+    const EOPNOTSUPP: i32 = 95;
+    const ERANGE: i32 = 34;
+
+    extern "C" {
+        fn getxattr(path: *const i8, name: *const i8, value: *mut c_void, size: usize) -> isize;
+        fn setxattr(
+            path: *const i8,
+            name: *const i8,
+            value: *const c_void,
+            size: usize,
+            flags: i32,
+        ) -> i32;
+    }
+
+    fn c_path(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
+    }
+
+    pub(super) fn read_access_acl(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        let c_path = c_path(path)?;
+        loop {
+            // SAFETY: c_path and ACL_XATTR_NAME are NUL-terminated live buffers;
+            // a null value pointer with size 0 queries the required size.
+            #[allow(unsafe_code)]
+            let size = unsafe {
+                getxattr(
+                    c_path.as_ptr(),
+                    ACL_XATTR_NAME.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if size < 0 {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(ENODATA | EOPNOTSUPP)) {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            if size == 0 {
+                return Ok(None);
+            }
+            let mut buffer = vec![0u8; size as usize];
+            // SAFETY: buffer is writable for its exact length and all pointers
+            // remain live for the call.
+            #[allow(unsafe_code)]
+            let got = unsafe {
+                getxattr(
+                    c_path.as_ptr(),
+                    ACL_XATTR_NAME.as_ptr().cast(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+            if got >= 0 {
+                buffer.truncate(got as usize);
+                return Ok(Some(buffer));
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERANGE) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    pub(super) fn write_access_acl(path: &Path, acl: &[u8]) -> io::Result<()> {
+        let c_path = c_path(path)?;
+        // SAFETY: c_path and ACL_XATTR_NAME are NUL-terminated live buffers and
+        // acl is readable for its length.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            setxattr(
+                c_path.as_ptr(),
+                ACL_XATTR_NAME.as_ptr().cast(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        if rc == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
 
 /// Number of slots offered by the frontend (0-9).
 pub const SLOT_COUNT: u8 = 10;
@@ -1601,6 +1699,12 @@ fn write_slot_sidecar_with_hooks(
         .unwrap_or_else(|| Path::new("."));
     let policy = ExistingSidecarPolicy::capture(path);
     verify_existing_sidecar_writable(path, &policy)?;
+    #[cfg(target_os = "linux")]
+    let existing_access_acl = if policy.regular {
+        linux_acl::read_access_acl(path)?
+    } else {
+        None
+    };
     let hash = raw_basename_hash(path);
     let mut last_error = None;
     for attempt in 0..64u32 {
@@ -1631,6 +1735,10 @@ fn write_slot_sidecar_with_hooks(
                 if let Some(permissions) = policy.permissions.as_ref() {
                     file.set_permissions(permissions.clone())?;
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(acl) = existing_access_acl.as_deref() {
+                linux_acl::write_access_acl(&temp, acl)?;
             }
             Ok(())
         })();
@@ -1992,6 +2100,7 @@ impl DirectoryEntrySnapshot {
 
 fn push_retirement_candidate_name(
     candidates: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
     parent: &Path,
     prefix: &str,
     entry_name: &str,
@@ -2013,7 +2122,7 @@ fn push_retirement_candidate_name(
         return;
     }
     let path = parent.join(entry_name);
-    if !candidates.contains(&path) {
+    if seen.insert(path.clone()) {
         candidates.push(path);
     }
 }
@@ -2039,6 +2148,7 @@ fn retirement_tombstone_candidates_for_marker_with_snapshot(
     let mut candidates: Vec<PathBuf> = (0..RETIREMENT_TOMBSTONE_ATTEMPTS)
         .map(|attempt| retirement_tombstone_path_for_marker(marker, attempt))
         .collect();
+    let mut seen: HashSet<PathBuf> = candidates.iter().cloned().collect();
     let Some(name) = marker.file_name().and_then(|name| name.to_str()) else {
         return candidates;
     };
@@ -2067,7 +2177,13 @@ fn retirement_tombstone_candidates_for_marker_with_snapshot(
     match snapshot_names {
         Some(Some(names)) => {
             for entry_name in names {
-                push_retirement_candidate_name(&mut candidates, parent, &prefix, entry_name);
+                push_retirement_candidate_name(
+                    &mut candidates,
+                    &mut seen,
+                    parent,
+                    &prefix,
+                    entry_name,
+                );
             }
         }
         Some(None) => {}
@@ -2077,18 +2193,24 @@ fn retirement_tombstone_candidates_for_marker_with_snapshot(
                     let Ok(entry_name) = entry.file_name().into_string() else {
                         continue;
                     };
-                    push_retirement_candidate_name(&mut candidates, parent, &prefix, &entry_name);
+                    push_retirement_candidate_name(
+                        &mut candidates,
+                        &mut seen,
+                        parent,
+                        &prefix,
+                        &entry_name,
+                    );
                 }
             }
         }
     }
     for target in pending_targets {
-        if !candidates.contains(&target) {
+        if seen.insert(target.clone()) {
             candidates.push(target);
         }
     }
     for pending_record in pending_records {
-        if !candidates.contains(&pending_record) {
+        if seen.insert(pending_record.clone()) {
             candidates.push(pending_record);
         }
     }
@@ -4497,6 +4619,49 @@ mod tests {
                 }),
             "temp file must be removed after rename"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_slot_sidecar_preserves_posix_access_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-acl-copy");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&meta)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let Some(before_acl) = linux_acl::read_access_acl(&meta).expect("read source ACL") else {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        };
+        let before_mode = fs::metadata(&meta)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        write_slot_sidecar(&meta, b"new meta").expect("replace sidecar with ACL copy");
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        assert_eq!(
+            linux_acl::read_access_acl(&meta).expect("read replacement ACL"),
+            Some(before_acl),
+            "POSIX access ACL xattr must be preserved on the replacement inode"
+        );
+        let after_mode = fs::metadata(&meta)
+            .expect("replacement metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(after_mode, before_mode, "ACL mask/mode must be preserved");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -7418,6 +7583,59 @@ mod tests {
         assert!(store.has_pending_cleanup_work(0));
 
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn retirement_candidates_handle_large_entry_set_and_keep_order() {
+        let (dir, store) = temp_store("tombstone-large-candidates");
+        let marker = store.cleanup_marker_path(0);
+        let marker_name = marker
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("marker name");
+        let parent = marker.parent().expect("marker parent").to_path_buf();
+        let names: Vec<String> = (0..2500u32)
+            .map(|index| format!("{marker_name}.retiring.r{index:016x}"))
+            .collect();
+        let snapshot = DirectoryEntrySnapshot {
+            directory: parent.clone(),
+            names: Some(names.clone()),
+        };
+
+        let candidates =
+            retirement_tombstone_candidates_for_marker_with_snapshot(&marker, Some(&snapshot));
+        let unique: HashSet<&PathBuf> = candidates.iter().collect();
+        assert_eq!(
+            unique.len(),
+            candidates.len(),
+            "large candidate scan must not duplicate entries"
+        );
+        assert_eq!(
+            candidates.len(),
+            RETIREMENT_TOMBSTONE_ATTEMPTS as usize
+                + names.len()
+                + RETIREMENT_PENDING_RECORD_ATTEMPTS as usize
+        );
+        let first_dynamic = parent.join(&names[0]);
+        let last_dynamic = parent.join(names.last().expect("last dynamic name"));
+        let pending = retirement_pending_record_path_for_marker_attempt(&marker, 0);
+        let first_pos = candidates
+            .iter()
+            .position(|path| path == &first_dynamic)
+            .expect("first dynamic candidate present");
+        let last_pos = candidates
+            .iter()
+            .position(|path| path == &last_dynamic)
+            .expect("last dynamic candidate present");
+        let pending_pos = candidates
+            .iter()
+            .position(|path| path == &pending)
+            .expect("primary pending record present");
+        assert!(
+            first_pos < last_pos && last_pos < pending_pos,
+            "discovered fallback tombstones must precede pending records"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

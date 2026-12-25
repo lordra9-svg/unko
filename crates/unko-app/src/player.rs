@@ -95,6 +95,17 @@ pub(crate) enum NewSlotOutcome {
 /// slot. New files are created exclusively; existing files are validated and
 /// rewritten through the same opened handle.
 fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
+    write_slot_state_with_writer(path, state, |file, state| file.write_all(state))
+}
+
+fn write_slot_state_with_writer<W>(
+    path: &Path,
+    state: &[u8],
+    mut writer: W,
+) -> Result<(), SlotWriteError>
+where
+    W: FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+{
     let Some(new_magic) = unko_magic(state) else {
         // Non-UNKOST formats (e.g. SNES states) keep merge-base write-only
         // behavior so targets writable but not readable still succeed.
@@ -107,7 +118,9 @@ fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
         .open(path)
     {
         Ok(mut file) => {
-            if let Err(err) = file.write_all(state) {
+            if let Err(err) = writer(&mut file, state) {
+                remove_created_file_if_same(&file, path);
+                drop(file);
                 return Err(SlotWriteError::Io(err));
             }
             return Ok(());
@@ -122,7 +135,14 @@ fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
                         .create_new(true)
                         .open(path)
                     {
-                        Ok(mut file) => file.write_all(state).map_err(SlotWriteError::Io),
+                        Ok(mut file) => match writer(&mut file, state) {
+                            Ok(()) => Ok(()),
+                            Err(err) => {
+                                remove_created_file_if_same(&file, path);
+                                drop(file);
+                                Err(SlotWriteError::Io(err))
+                            }
+                        },
                         Err(err) => Err(SlotWriteError::Io(err)),
                     };
                 }
@@ -151,7 +171,7 @@ fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
     file.seek(std::io::SeekFrom::Start(0))
         .map_err(SlotWriteError::Io)?;
     file.set_len(0).map_err(SlotWriteError::Io)?;
-    file.write_all(state).map_err(SlotWriteError::Io)
+    writer(&mut file, state).map_err(SlotWriteError::Io)
 }
 
 enum CreateSlotError {
@@ -5700,6 +5720,12 @@ mod tests {
         fs::write(&thumb_path, b"readonly thumb").expect("readonly thumb");
         fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o444))
             .expect("chmod read-only thumb");
+        if fs::OpenOptions::new().write(true).open(&thumb_path).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still write the read-only fixture.
+            let _ = fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
         fs::write(
             &meta_path,
             b"# Unko save-state metadata\nname=Old\nframe=1\nsaved=2\n",
@@ -5736,6 +5762,13 @@ mod tests {
 
         fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o444))
             .expect("chmod read-only meta");
+        if fs::OpenOptions::new().write(true).open(&meta_path).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still write the read-only fixture.
+            let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
         let meta_before = fs::read(&meta_path).expect("meta before rename");
         player.message.clear();
         player.rename_slot(0, "Blocked");
@@ -7069,6 +7102,60 @@ mod tests {
         );
 
         // A genuinely occupied set still permits the legacy takeover fallback.
+        player.slot = 0;
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(fs::read(store.state_path(0))
+            .expect("published state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_normal_save_residue_does_not_authorize_takeover() {
+        let (dir, mut player) = debug_player("failed-normal-save-residue");
+        let (legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let empty = store.state_path(1);
+        fs::remove_file(&empty).expect("free slot 1");
+
+        let err =
+            match write_slot_state_with_writer(&empty, b"UNKOST25 partial state", |file, bytes| {
+                file.write_all(&bytes[..8]).expect("write partial state");
+                Err(std::io::Error::other("injected ordinary save failure"))
+            }) {
+                Ok(()) => panic!("injected ordinary save failure must fail"),
+                Err(err) => err,
+            };
+        match err {
+            SlotWriteError::Io(err) => assert!(
+                err.to_string().contains("injected ordinary save failure"),
+                "err: {err}"
+            ),
+            SlotWriteError::Conflict => panic!("expected IO failure, not Conflict"),
+        }
+        assert!(
+            !empty.exists(),
+            "failed ordinary NES save must remove its created partial artifact"
+        );
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("another slot is available"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::Saved(1)
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("legacy state after free-slot save"),
+            legacy
+        );
+
+        // Genuinely occupied slots still permit the legacy takeover fallback.
         player.slot = 0;
         assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
         assert!(fs::read(store.state_path(0))
