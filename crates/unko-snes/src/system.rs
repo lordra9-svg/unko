@@ -11,7 +11,7 @@ use crate::bsx::{Bsx, BsxBus};
 use crate::competition::Competition;
 use crate::cpu::{Cpu, CpuBus};
 use crate::cx4::{Cx4, Cx4Error};
-use crate::dma::{Dma, DmaBus};
+use crate::dma::{Dma, DmaBus, DmaTransfer};
 use crate::gsu::Gsu;
 use crate::hdma_calibration;
 use crate::io::CpuIo;
@@ -2471,6 +2471,70 @@ impl Snes {
         cycles
     }
 
+    /// Service a pending HDMA transfer at an ares `CPU::dmaEdge` point
+    /// inside a general-purpose DMA.
+    ///
+    /// `dma_transferring` mirrors `status.dmaTransferring` (false before the
+    /// channel loop, true during it). `enabled_at_edge` is the set of channels
+    /// whose `dmaEnable` is still set at this edge. Returns the HDMA raw cost
+    /// and the total master clocks advanced (alignment, HDMA, refresh and any
+    /// trailing rounding).
+    fn inline_hdma_edge(
+        &mut self,
+        dma_transferring: bool,
+        transfer: &mut DmaTransfer,
+        enabled_at_edge: u8,
+    ) -> Option<(u32, u32)> {
+        if self.hdma_pending_cost == 0 {
+            return None;
+        }
+        let setup = self.hdma_pending_line & HDMA_PENDING_SETUP != 0;
+        let position = if setup {
+            self.hdma_setup_position
+        } else {
+            HDMA_RUN_POSITION
+        };
+        let age = self.ppu_hcounter.wrapping_sub(position);
+        let requested = if dma_transferring {
+            age >= 16
+        } else {
+            age != 0
+        };
+        if !requested {
+            return None;
+        }
+        let raw = std::mem::take(&mut self.hdma_pending_cost);
+        self.hdma_pending_line = 0;
+        if self.dma.hdma_enable == 0 {
+            // ares clears `hdmaPending` even when HDMA was disabled before
+            // the edge; the active general DMA continues unchanged.
+            return None;
+        }
+        // ares `Channel::hdmaSetup` clears `dmaEnable` on every HDMA-enabled
+        // channel; `hdmaTransfer` clears it only on channels still active.
+        let pause_mask = if setup {
+            self.dma.hdma_enable
+        } else {
+            self.dma.hdma_active_mask()
+        };
+        let align = 8 - (self.counter_cpu as u32 & 7);
+        let mut advanced = align + raw;
+        let extra = self.advance_peripherals(align + raw);
+        advanced += extra;
+        if enabled_at_edge & pause_mask != 0 {
+            transfer.pause_channels(pause_mask);
+            if enabled_at_edge & !pause_mask == 0 {
+                // ares `CPU::dmaEdge`: when HDMA paused the last enabled DMA
+                // channel, round the stall to `status.clockCount` here.
+                let denom = self.dma.trigger_cycles.max(1);
+                let trailing = denom - (transfer.accum + raw) % denom;
+                let extra = self.advance_peripherals(trailing);
+                advanced += trailing + extra;
+            }
+        }
+        Some((raw, advanced))
+    }
+
     /// Run the pending DMA/HDMA-transfer tail of an instruction.
     fn run_dma(&mut self, mut cycles: u32) -> u32 {
         let mut dma_clocks = 0u32;
@@ -2504,6 +2568,9 @@ impl Snes {
                     cycles += 4 + extra;
                     dma_clocks += 4 + extra;
                 }
+                let was_whole = !transfer.whole_charged;
+                let was_setup = transfer.whole_charged && transfer.in_setup();
+                let channel_before = transfer.current_channel();
                 let clocks = {
                     let vblank = self.ppu.in_vblank();
                     let hblank = self.ppu.in_hblank();
@@ -2555,6 +2622,24 @@ impl Snes {
                 // based on `cpu.cycles` is short by the DMA/stall time.
                 dma_clocks += advance_clocks + extra;
                 transfer.accum += clocks;
+                // ares calls `dmaEdge()` after each DMA step; service any HDMA
+                // request inline so the general DMA's clock accounting matches
+                // ares instead of deferring the cost to the next CPU access.
+                let enabled_at_edge = if !was_whole && !was_setup && transfer.in_setup() {
+                    // A byte step that finished the channel: ares keeps that
+                    // channel's `dmaEnable` set until the loop condition runs
+                    // after `edge()`, so it is still enabled here.
+                    transfer.remaining_mask() | (1 << channel_before)
+                } else {
+                    transfer.remaining_mask()
+                };
+                if let Some((raw, advanced)) =
+                    self.inline_hdma_edge(!was_whole, &mut transfer, enabled_at_edge)
+                {
+                    cycles += advanced;
+                    dma_clocks += advanced;
+                    transfer.accum += raw;
+                }
             }
             // Every channel has drained: ares ran the transfer on the channel
             // register file, so `A1T`/`DAS` now hold the end of the transfer.
@@ -6636,6 +6721,66 @@ mod tests {
         assert_eq!(system.take_hdma_pending(6), 0, "first edge arms only");
         assert_eq!(system.hdma_pending_line, 1 | HDMA_PENDING_ARMED);
         assert_eq!(system.take_hdma_pending(6), 36, "second edge runs");
+        assert_eq!(system.hdma_pending_cost, 0);
+        assert_eq!(system.hdma_pending_line, 0);
+    }
+
+    fn inline_hdma_dma_fixture(size: u16, hdma_enable: u8) -> Snes {
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.reset();
+        system.counter_cpu = 0;
+        system.clock = 0;
+        // Start 16 clocks before the run trigger so the whole-cycle edge sees
+        // age 0, the channel setup edge age 8, and the first byte edge age 16.
+        system.ppu_hcounter = HDMA_RUN_POSITION - 16;
+        system.ppu_hcounter_line = 100;
+        system.refresh_done = true;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        system.dma.trigger_cycles = 8;
+        system.dma.write(0x4300, 0x00); // A->B, increment, one byte per transfer
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // WRAM $7E:0000
+        system.dma.write(0x4305, size as u8);
+        system.dma.write(0x4306, (size >> 8) as u8);
+        system.dma.start(0x01);
+        system.dma.set_hdma_enable(hdma_enable);
+        system.dma_transfer = system.dma.begin_transfer();
+        system.hdma_pending_cost = 16;
+        system.hdma_pending_line = 5;
+        system
+    }
+
+    #[test]
+    fn inline_hdma_waits_for_the_dma_transferring_age_gate() {
+        // ares `CPU::dmaEdge`: before the channel loop (`dmaTransferring=0`) a
+        // pending HDMA request needs age != 0, but inside the loop it needs
+        // age >= 16. The inline path consumes the raw queued cost without the
+        // calibrated single-line replacement.
+        let mut system = inline_hdma_dma_fixture(1, 0x40);
+        let cycles = system.run_dma(0);
+        // whole 16 + setup 8 + byte 8 + inline (align 8 + raw 16) + post 8.
+        assert_eq!(cycles, 64);
+        assert_eq!(system.hdma_pending_cost, 0);
+        assert_eq!(system.hdma_pending_line, 0);
+        assert_eq!(system.ppu_hcounter, HDMA_RUN_POSITION + 48);
+    }
+
+    #[test]
+    fn inline_hdma_pauses_a_same_channel_dma_and_rounds_the_stall() {
+        // When HDMA runs inline, ares `Channel::hdmaTransfer` clears
+        // `dmaEnable` on HDMA-active channels, pausing a general-purpose DMA on
+        // the same channel. Clearing the last enabled channel rounds the stall
+        // inside `dmaEdge`, and the outer DMA post step rounds it again.
+        let mut system = inline_hdma_dma_fixture(4, 0x01);
+        let cycles = system.run_dma(0);
+        // whole 16 + setup 8 + byte 8 + inline (align 8 + raw 16 + trailing 8)
+        // + post 8. Only the first byte is transferred before the pause.
+        assert_eq!(cycles, 72);
+        assert_eq!(system.dma.channel(0).size, 3);
+        assert_eq!(system.dma.channel(0).source, 0x0001);
         assert_eq!(system.hdma_pending_cost, 0);
         assert_eq!(system.hdma_pending_line, 0);
     }

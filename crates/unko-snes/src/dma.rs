@@ -238,6 +238,18 @@ impl Dma {
         self.hdma_enable = mask;
     }
 
+    /// Channels that are HDMA-active (ares `Channel::hdmaActive`): enabled by
+    /// `$420C` and not marked completed by the last table reload.
+    pub fn hdma_active_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (index, state) in self.hdma.iter().enumerate() {
+            if self.hdma_enable & (1 << index) != 0 && !state.completed {
+                mask |= 1 << index;
+            }
+        }
+        mask
+    }
+
     /// Reset every HDMA table cursor to the channel's table address.
     ///
     /// The HDMA table lives at `A1T`/`A1B` (`$4302-$4304`), not at `A2A`
@@ -268,12 +280,16 @@ impl Dma {
         let later_active =
             (index + 1..8).any(|j| self.hdma_enable & (1 << j) != 0 && !self.hdma[j].completed);
         let state = &mut self.hdma[index];
+        let mut reads = 0;
+        let address = (u32::from(channel.bank) << 16) | u32::from(state.address);
+        // ares `Channel::hdmaReload`: the counter byte at the current table
+        // cursor is read on every reload, even while the low seven bits of
+        // `lineCounter` are still counting down the current block. Only a
+        // zero low field advances the cursor and loads a new block.
+        let count = bus.read_a(address);
         if state.line_counter & 0x7F != 0 {
             return 0;
         }
-        let mut reads = 0;
-        let address = (u32::from(channel.bank) << 16) | u32::from(state.address);
-        let count = bus.read_a(address);
         state.address = state.address.wrapping_add(1);
         state.line_counter = count;
         state.completed = count == 0;
@@ -517,6 +533,35 @@ impl DmaTransfer {
     /// therefore be split around the read like ares `Channel::readA/readB`).
     pub const fn next_is_read(&self) -> bool {
         self.mask != 0 && self.whole_charged && !self.setup
+    }
+
+    /// Channels still waiting to run or mid-transfer.
+    pub(crate) const fn remaining_mask(&self) -> u8 {
+        self.mask
+    }
+
+    /// Whether the next step sets up a channel (or the current one finished).
+    pub(crate) const fn in_setup(&self) -> bool {
+        self.setup
+    }
+
+    /// Channel currently being transferred.
+    pub(crate) const fn current_channel(&self) -> usize {
+        self.channel
+    }
+
+    /// ares `Channel::hdmaTransfer`/`hdmaSetup` clears `dmaEnable` on the
+    /// channels HDMA takes over, pausing an in-progress general-purpose
+    /// transfer. Drop those channels from the remaining mask; if another
+    /// channel is still enabled the transfer continues with it.
+    pub(crate) fn pause_channels(&mut self, mask: u8) {
+        let before = self.mask;
+        self.mask &= !mask;
+        // Only pausing the channel that is mid-transfer interrupts it; a
+        // paused future channel is simply skipped when the loop reaches it.
+        if !self.setup && self.mask != before && mask & (1 << self.channel) != 0 {
+            self.setup = true;
+        }
     }
 
     /// Execute one DMA step and return the master clocks it consumed.
@@ -813,6 +858,48 @@ mod tests {
         assert_eq!(bus.reads - reads_after_setup, 3);
         assert_eq!(cost, 32);
         assert_eq!(dma.hdma[0].indirect_address, 0x3400);
+    }
+
+    #[test]
+    fn hdma_reload_reads_the_counter_within_a_block() {
+        // ares `Channel::hdmaReload` performs the first `readA` at the current
+        // table cursor on every line, even while the low seven bits of
+        // `lineCounter` still count down the current block; only a zero low
+        // field advances the cursor and loads the next block.
+        let mut dma = Dma::new();
+        dma.write(0x4300, 0x00); // direct, one byte per line
+        dma.write(0x4301, 0x00);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x10);
+        dma.set_hdma_enable(0x01);
+        let mut bus = CountBus {
+            ram: vec![0; 0x10000],
+            reads: 0,
+        };
+        bus.ram[0x1000] = 0x83; // three-line block, repeat every line
+        bus.ram[0x1001] = 0x11;
+        bus.ram[0x1002] = 0x22;
+        bus.ram[0x1003] = 0x33;
+        bus.ram[0x1004] = 0x00;
+        dma.hdma_setup(&mut bus);
+        assert_eq!(dma.hdma[0].address, 0x1001);
+        assert_eq!(dma.hdma[0].line_counter, 0x83);
+
+        // Line 1: one transfer read, then the reload reads the counter at the
+        // next data byte (low7 = 2) without advancing the cursor or reloading.
+        let reads_after_setup = bus.reads;
+        dma.hdma_line(&mut bus);
+        assert_eq!(bus.reads - reads_after_setup, 2);
+        assert_eq!(dma.hdma[0].address, 0x1002);
+        assert_eq!(dma.hdma[0].line_counter, 0x82);
+
+        // Line 2: same, low7 = 1 is still non-zero so the cursor stays put.
+        let reads_after_line1 = bus.reads;
+        dma.hdma_line(&mut bus);
+        assert_eq!(bus.reads - reads_after_line1, 2);
+        assert_eq!(dma.hdma[0].address, 0x1003);
+        assert_eq!(dma.hdma[0].line_counter, 0x81);
     }
 
     #[test]
