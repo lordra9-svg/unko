@@ -283,12 +283,14 @@ permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
 Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
 file (Unix created `0o600`, Windows owner-only restricted DACL) and rename.
-For an existing sidecar the replacement applies Unix owner and group first
-while the temp remains owner-only (`fchown` may be denied and then use the
-in-place fallback below), then copies the Linux `system.posix_acl_access` ACL
-xattr or macOS extended access ACL through the libSystem ACL APIs, and
-restores the source mode last before rename, so the staged temp never briefly
-regains owning-group access that the copied ACL removes. On Windows it copies
+On macOS inherited extended ACLs are cleared from the open temp file before
+its contents are written. For an existing sidecar the replacement applies
+Unix owner and group first while the temp remains owner-only (`fchown` may be
+denied and then use the in-place fallback below), then copies the Linux
+`system.posix_acl_access` ACL xattr or macOS extended access ACL through the
+libSystem ACL APIs, and restores the source mode last before rename, so the
+staged temp never briefly regains owning-group access that the copied ACL
+removes. On Windows it copies
 the source DACL (a Windows source with a null DACL is rejected rather than
 silently replaced with a restricted temp DACL, leaving the old sidecar
 unchanged). Failure to copy an existing Unix access ACL
@@ -367,9 +369,11 @@ retries short lock contention for a bounded period so a metadata-only
 operation such as pruning can release the lock. Persistent contention or lock
 errors fail the candidate slot so it does not report
 `Saved`; however, in the documented unlocked fallback when an absent lock
-path cannot be created because the directory or filesystem restricts it, the
-checkpoint may still be created and the result reported as `Saved` without a
-lock. Pruning takes the
+path cannot be created because directory or filesystem permissions or a
+read-only filesystem persistently restrict lock creation, the checkpoint may
+still be created and the result reported as `Saved` without a lock. Transient
+or unexpected lock-creation errors fail closed and refuse the slot rather
+than run unlocked. Pruning takes the
 per-slot writer locks for every slot in fixed slot order and holds them across
 orphan removal; on contention or any lock error it reports the message and
 prunes nothing. If the lock path exists but
@@ -378,9 +382,10 @@ opened read-only and still locked exclusively when free; if another owner
 holds it, contention is reported. If the lock path cannot be opened or
 acquired at all (or is not a regular file), routine slot saves and legacy
 recovery refuse rather than bypass it; routine slot saves proceed unlocked
-only when the lock path does not exist and cannot be created because the
-directory or filesystem restricts it, while legacy recovery still refuses
-rather than run without the lock. During app exit shutdown retries short
+only when the lock path does not exist and cannot be created because directory
+or filesystem permissions or a read-only filesystem persistently restrict
+lock creation, while legacy recovery still refuses rather than run without
+the lock. During app exit shutdown retries short
 writer-lock contention for a few seconds so a metadata-only rename can finish
 and the matching-format checkpoint is written normally, while other slot
 operations remain non-blocking apart from the bounded empty-slot candidate
@@ -394,8 +399,9 @@ takeover reported success. Code cannot enforce cooperation from an older
 build, so do not mix versions on the same save directory during takeover.
 Shared-directory mixed-permission limitation: do not share a save directory
 across Unix principals with different permissions (for example one principal
-able to update an existing sidecar but unable to create the per-slot lock
-file, while another can create and acquire the lock). A lockless collaborator
+able to update an existing sidecar but persistently unable to create the
+per-slot lock file because of directory or filesystem permissions, while
+another can create and acquire the lock). A lockless collaborator
 can update a sidecar after takeover's pre-publish identity check and before
 the post-publish cleanup check; the post-publish check preserves the changed
 sidecar, but the new checkpoint has already been promoted with the old slot's
@@ -407,12 +413,15 @@ all writers the same permissions, including lock creation) instead.
 Recovery requires opening the existing legacy
 state read+write; a read-only legacy state is reported as not writable and
 left untouched. Recovery writes the new `UNKOST25` checkpoint to a unique temp
-file (created owner-only `0o600` on Unix, then given the verified legacy
-state's group and mode where permitted (adopting the source group with
-`fchown` when it differs; if the group cannot be preserved the temp file is
-removed and recovery refuses rather than silently dropping collaborator group
-access; permissions are applied before the write is flushed and synced); on
-Windows the temp file copies the verified legacy state's DACL before any
+file (created owner-only `0o600` on Unix; on Unix a legacy state owned by a
+different uid is refused before backups or publication because the staged
+temp cannot preserve another owner's access, then the temp is given the
+verified legacy state's group and mode where permitted (adopting the source
+group with `fchown` when it differs; if the group cannot be preserved the temp
+file is removed and recovery refuses rather than silently dropping
+collaborator group access; permissions are applied before the write is
+flushed and synced); on Windows the temp file copies the verified legacy
+state's DACL before any
 contents are written) (`.tmp`, `.tmp.1`, ... if taken), creates exclusive
 backups of the legacy
 state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
@@ -474,7 +483,9 @@ marker), falling back to the ASCII-case-folded basename hash when the state
 cannot be canonicalized. The marker contents are written
 and synced in an exclusive temporary file in the same directory, created
 owner-only (`0o600`) on Unix and on Windows with a protected DACL granting
-access only to the creating user SID, then installed at the final marker path with a
+access only to the creating user SID, with inherited extended ACLs cleared on
+macOS (markers, tombstones, pending records and temp markers all use this
+restricted creation), then installed at the final marker path with a
 hard link and the temp removed; a hard link atomically refuses to overwrite any
 existing entry, so a marker path never exposes a zero-byte or partial marker
 and an existing file or symlink (including a dangling symlink) is never opened,
@@ -502,7 +513,8 @@ directory is synced where supported after installing the marker.
 Marker provenance is authenticated before it is trusted: on Unix the marker
 must be a regular file (checked without following symlinks) owned by the current
 effective uid with owner read/write bits and no group or other permission
-bits. On Windows the marker must be a regular file owned by the current
+bits; on macOS its extended ACL must also grant no write-class allow entry
+(any ACL read error is untrusted). On Windows the marker must be a regular file owned by the current
 process token's user SID whose DACL grants no write-class access to any other
 principal (no non-owner allow ACE carrying write, delete, `WRITE_DAC`,
 `WRITE_OWNER`, generic write or generic all; a null DACL or any token, owner,

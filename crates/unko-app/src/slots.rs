@@ -118,16 +118,32 @@ mod macos_acl {
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
     use std::path::Path;
 
     const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_ALLOW: c_int = 1;
     const ENOENT: i32 = 2;
+    const EINVAL: i32 = 22;
     const ENOTSUP: i32 = 45;
     const EOPNOTSUPP: i32 = 102;
+    /// Darwin `sys/acl.h` write-class permissions: write data, delete,
+    /// append data, delete child, write attributes, write extended
+    /// attributes, write security, and change owner.
+    const WRITE_PERM_MASK: u64 =
+        (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12) | (1 << 13);
 
     extern "C" {
         fn acl_get_file(path: *const c_char, acl_type: c_int) -> *mut c_void;
         fn acl_set_file(path: *const c_char, acl_type: c_int, acl: *mut c_void) -> c_int;
+        fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
+        fn acl_set_fd_np(fd: c_int, acl: *mut c_void, acl_type: c_int) -> c_int;
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag_type_p: *mut c_int) -> c_int;
+        fn acl_get_permset_mask_np(entry: *mut c_void, mask_p: *mut u64) -> c_int;
         fn acl_free(obj: *mut c_void) -> c_int;
     }
 
@@ -167,6 +183,123 @@ mod macos_acl {
         #[allow(unsafe_code)]
         let _ = unsafe { acl_free(acl) };
         result
+    }
+
+    /// Clears a file's extended ACL through its open file descriptor.
+    ///
+    /// Darwin's `acl_get_fd_np` returns null when the file has no extended
+    /// ACL (with errno 0 or ENOENT/ENOTSUP/EOPNOTSUPP), which is already the
+    /// desired state. When an ACL exists it is replaced with an empty ACL,
+    /// which APFS treats as removing the extended ACL.
+    pub(super) fn clear_extended_acl(file: &std::fs::File) -> io::Result<()> {
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a live descriptor owned by the caller for the
+        // duration of this call and acl_get_fd_np returns either null or an
+        // acl_t owned by us.
+        #[allow(unsafe_code)]
+        let existing = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if existing.is_null() {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(0) | Some(ENOENT) | Some(ENOTSUP) | Some(EOPNOTSUPP) => Ok(()),
+                _ => Err(err),
+            };
+        }
+        // SAFETY: existing was returned by acl_get_fd_np above and has not
+        // been freed yet.
+        #[allow(unsafe_code)]
+        let _ = unsafe { acl_free(existing) };
+        // SAFETY: acl_init returns either null or an empty acl_t owned by us.
+        #[allow(unsafe_code)]
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is live, empty is a valid empty acl_t until freed below,
+        // and acl_set_fd_np does not take ownership.
+        #[allow(unsafe_code)]
+        let rc = unsafe { acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) };
+        let result = if rc == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(ENOENT | ENOTSUP | EOPNOTSUPP)) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        };
+        // SAFETY: empty was returned by acl_init above and has not been freed.
+        #[allow(unsafe_code)]
+        let _ = unsafe { acl_free(empty) };
+        result
+    }
+
+    /// Whether the extended ACL at `path` has any allow entry granting a
+    /// write-class permission.
+    ///
+    /// A missing extended ACL (including unsupported filesystems) has no
+    /// write-granting entry and returns `Ok(false)`. Any ACL read or parse
+    /// error is returned so callers can fail closed.
+    pub(super) fn path_extended_acl_has_write_allow(path: &Path) -> io::Result<bool> {
+        let path = c_path(path)?;
+        // SAFETY: path is NUL-terminated and acl_get_file returns either null
+        // or an acl_t owned by us.
+        #[allow(unsafe_code)]
+        let acl = unsafe { acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(0) | Some(ENOENT) | Some(ENOTSUP) | Some(EOPNOTSUPP) => Ok(false),
+                _ => Err(err),
+            };
+        }
+        let outcome = (|| -> io::Result<bool> {
+            let mut entry_id = ACL_FIRST_ENTRY;
+            loop {
+                let mut entry: *mut c_void = std::ptr::null_mut();
+                // SAFETY: acl is a valid acl_t for the loop and entry points to
+                // a live stack slot written by acl_get_entry.
+                #[allow(unsafe_code)]
+                let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+                if rc != 0 {
+                    // Darwin returns 0 on success and -1 with errno EINVAL
+                    // when the ACL has no more entries.
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(EINVAL) {
+                        return Ok(false);
+                    }
+                    return Err(err);
+                }
+                entry_id = ACL_NEXT_ENTRY;
+                let mut tag: c_int = 0;
+                // SAFETY: entry is a valid acl_entry_t owned by acl and tag
+                // points to a live stack slot.
+                #[allow(unsafe_code)]
+                let tag_rc = unsafe { acl_get_tag_type(entry, &mut tag) };
+                if tag_rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if tag != ACL_EXTENDED_ALLOW {
+                    continue;
+                }
+                let mut mask: u64 = 0;
+                // SAFETY: entry is a valid acl_entry_t owned by acl and mask
+                // points to a live stack slot.
+                #[allow(unsafe_code)]
+                let mask_rc = unsafe { acl_get_permset_mask_np(entry, &mut mask) };
+                if mask_rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if mask & WRITE_PERM_MASK != 0 {
+                    return Ok(true);
+                }
+            }
+        })();
+        // SAFETY: acl was returned by acl_get_file above and has not been freed.
+        #[allow(unsafe_code)]
+        let _ = unsafe { acl_free(acl) };
+        outcome
     }
 }
 
@@ -962,11 +1095,12 @@ mod windows_marker_security {
 /// Whether marker metadata names a trusted regular file owned by this user
 /// with exclusive write authority.
 ///
-/// On Windows ownership is verified against the current process token's user
-/// SID and the file DACL must grant no write-class access to any other
-/// principal. On platforms where ownership cannot be verified at all, an
-/// entry is treated as untrusted so another principal cannot hide sidecars
-/// with an unverifiable marker.
+/// On macOS the file's extended ACL must also grant no write-class allow
+/// entry; any ACL read error is untrusted. On Windows ownership is verified
+/// against the current process token's user SID and the file DACL must grant
+/// no write-class access to any other principal. On platforms where ownership
+/// cannot be verified at all, an entry is treated as untrusted so another
+/// principal cannot hide sidecars with an unverifiable marker.
 fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     let _ = path;
@@ -976,11 +1110,17 @@ fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != current_euid() {
-            return false;
-        }
         let mode = metadata.mode() & 0o777;
-        !(mode & 0o077 != 0 || mode & 0o600 != 0o600)
+        let mode_trusted =
+            metadata.uid() == current_euid() && mode & 0o077 == 0 && mode & 0o600 == 0o600;
+        #[cfg(target_os = "macos")]
+        {
+            mode_trusted && !macos_acl::path_extended_acl_has_write_allow(path).unwrap_or(true)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            mode_trusted
+        }
     }
     #[cfg(windows)]
     {
@@ -997,7 +1137,9 @@ fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
 ///
 /// On Unix this requires a regular file (checked without following symlinks),
 /// owned by the current effective uid with owner read/write bits and no group
-/// or other permission bits. On Windows it requires a regular file owned by
+/// or other permission bits; on macOS its extended ACL must also grant no
+/// write-class allow entry (any ACL read error is untrusted). On Windows it
+/// requires a regular file owned by
 /// the current process token's user SID whose DACL grants no write-class
 /// access to any other principal. On other platforms ownership cannot be
 /// verified, so entries are untrusted.
@@ -2012,6 +2154,8 @@ fn write_slot_sidecar_with_hooks_and_acl(
         };
         observe_temp(&temp);
         let write_result = (|| -> io::Result<()> {
+            #[cfg(target_os = "macos")]
+            macos_acl::clear_extended_acl(&file).map_err(wrap_sidecar_acl_error)?;
             file.write_all(bytes)?;
             // Keep the staged temp owner-only while applying ownership, then
             // copy the source ACL, and restore the source mode last. Applying
@@ -2916,9 +3060,11 @@ impl SlotStore {
     /// Exclusively creates a new cleanup-marker, tombstone or staging file
     /// with owner-only write authority.
     ///
-    /// On Unix the new file is created `0o600`; on Windows it is created with
-    /// a protected DACL granting access only to the current user SID so no
-    /// other principal can modify a marker record it does not own.
+    /// On Unix the new file is created `0o600`; on macOS any inherited
+    /// extended ACLs are cleared before the handle is returned (a clearing
+    /// failure removes the new file and returns the error). On Windows it is
+    /// created with a protected DACL granting access only to the current user
+    /// SID so no other principal can modify a marker record it does not own.
     pub(crate) fn create_marker_file_new(path: &Path) -> io::Result<fs::File> {
         #[cfg(windows)]
         {
@@ -2933,7 +3079,16 @@ impl SlotStore {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            options.open(path)
+            let file = options.open(path)?;
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(err) = macos_acl::clear_extended_acl(&file) {
+                    drop(file);
+                    let _ = fs::remove_file(path);
+                    return Err(err);
+                }
+            }
+            Ok(file)
         }
     }
 

@@ -316,6 +316,7 @@ struct EntryIdentity {
     ino: u64,
     len: u64,
     modified: Option<std::time::SystemTime>,
+    uid: u32,
     gid: u32,
     permissions: fs::Permissions,
 }
@@ -338,6 +339,7 @@ impl EntryIdentity {
             ino: metadata.ino(),
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            uid: metadata.uid(),
             gid: metadata.gid(),
             permissions: metadata.permissions(),
         }
@@ -691,6 +693,21 @@ impl RecoveryLock {
         }
     }
 
+    fn lock_creation_persistently_restricted(err: &std::io::Error) -> bool {
+        let kind_restricted = matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        );
+        #[cfg(windows)]
+        {
+            kind_restricted || matches!(err.raw_os_error(), Some(5) | Some(19))
+        }
+        #[cfg(not(windows))]
+        {
+            kind_restricted
+        }
+    }
+
     fn acquire_writer_once_at(
         path: &Path,
         naming: LockNaming,
@@ -705,7 +722,16 @@ impl RecoveryLock {
                 .open(path)
             {
                 Ok(file) => file,
-                Err(_) if !Self::lock_path_exists(path, naming)? => return Ok(None),
+                Err(err) if !Self::lock_path_exists(path, naming)? => {
+                    if Self::lock_creation_persistently_restricted(&err) {
+                        return Ok(None);
+                    }
+                    return Err(WriterLockError::unavailable(format!(
+                        "{} create (lock {}): {err}",
+                        naming.prefix,
+                        path.display()
+                    )));
+                }
                 Err(rw_err) => {
                     // An existing lock file that cannot be opened read-write
                     // may still be lockable read-only (flock works on a
@@ -754,9 +780,16 @@ impl RecoveryLock {
                 Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
                     return Err(Self::contention_error(path, naming));
                 }
-                Err(_rw_err) => {
+                Err(err) => {
                     if !Self::lock_path_exists(path, naming)? {
-                        return Ok(None);
+                        if Self::lock_creation_persistently_restricted(&err) {
+                            return Ok(None);
+                        }
+                        return Err(WriterLockError::unavailable(format!(
+                            "{} create (lock {}): {err}",
+                            naming.prefix,
+                            path.display()
+                        )));
                     }
                     // Existing lock file that cannot be opened read-write:
                     // open it read-only without create/write and hold an
@@ -790,7 +823,14 @@ impl RecoveryLock {
                     if Self::lock_path_exists(path, naming)? {
                         return Err(Self::inaccessible_lock_error(path, &err, naming));
                     }
-                    return Ok(None);
+                    if Self::lock_creation_persistently_restricted(&err) {
+                        return Ok(None);
+                    }
+                    return Err(WriterLockError::unavailable(format!(
+                        "{} create (lock {}): {err}",
+                        naming.prefix,
+                        path.display()
+                    )));
                 }
             };
             Ok(Some(Self { _file: file }))
@@ -1293,19 +1333,34 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
     result
 }
 
-/// Applies the legacy state's group and permissions to the staged temp
+/// Applies the legacy state's owner, group and permissions to the staged temp
 /// checkpoint.
 ///
-/// On Unix the temp file starts at 0o600, adopts the source file's group when
-/// it differs (so collaborator group access is preserved), and then takes the
-/// source mode. If the group cannot be adopted the error propagates so the
-/// temp file is removed and recovery refuses rather than silently narrowing
-/// access.
+/// On Unix the temp file starts at 0o600. If its owner uid differs from the
+/// verified legacy state's owner uid the staged temp is refused (an
+/// unprivileged process cannot preserve another owner's access, and applying
+/// another owner's group/mode would publish a checkpoint the current user
+/// cannot reopen), so the error propagates and recovery refuses. Otherwise the
+/// temp adopts the source file's group when it differs (so collaborator group
+/// access is preserved), and then takes the source mode. If the group cannot
+/// be adopted the error propagates so the temp file is removed and recovery
+/// refuses rather than silently narrowing access.
 fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if file.metadata()?.gid() != source.gid {
+        let metadata = file.metadata()?;
+        let temp_uid = metadata.uid();
+        if temp_uid != source.uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "preserving legacy state owner uid {}: staged temp owner uid {} differs",
+                    source.uid, temp_uid
+                ),
+            ));
+        }
+        if metadata.gid() != source.gid {
             fchown_group(file, source.gid).map_err(|err| {
                 std::io::Error::new(
                     err.kind(),
@@ -1326,9 +1381,10 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 
 /// Writes the replacement checkpoint into a uniquely created temp file.
 ///
-/// On Unix the temp file is created owner-only (0o600), then adopts the
-/// verified legacy state's group and permissions (refusing if the group cannot
-/// be preserved) before the contents are flushed and synced. On Windows the
+/// On Unix the temp file is created owner-only (0o600), then refuses a
+/// legacy state owned by a different uid and adopts the verified legacy
+/// state's group and permissions (refusing if the owner or group cannot be
+/// preserved) before the contents are flushed and synced. On Windows the
 /// temp file is created with the verified legacy state's DACL applied at
 /// creation, before any contents are written (and the DACL copy is repeated
 /// after creation as a belt-and-braces check).
@@ -5403,6 +5459,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn exit_temp_state_refuses_foreign_owner_uid_and_removes_temp() {
+        let dir = std::env::temp_dir().join(format!("unko-exit-temp-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        let mut identity = capture_entry(&state_path).expect("capture identity");
+        identity.uid = identity.uid.wrapping_add(1);
+
+        let err = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
+            .expect_err("legacy state owned by another uid must be refused");
+        assert!(
+            err.contains("owner") && err.contains("uid"),
+            "error must mention the owner uid mismatch: {err}"
+        );
+        assert!(
+            !exit_temp_path(&state_path, 0).exists(),
+            "refused temp checkpoint must be removed"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().contains(".tmp")),
+            "no temp file may remain in the slot directory"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn exit_checkpoint_preserves_legacy_state_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -6721,6 +6808,48 @@ mod tests {
         drop(held);
         let _ = fs::remove_file(&lock_path);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_creation_restriction_classification_fails_closed_on_transient_errors() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(RecoveryLock::lock_creation_persistently_restricted(
+            &Error::new(ErrorKind::PermissionDenied, "denied")
+        ));
+        assert!(RecoveryLock::lock_creation_persistently_restricted(
+            &Error::new(ErrorKind::ReadOnlyFilesystem, "read-only")
+        ));
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+            ErrorKind::WouldBlock,
+        ] {
+            assert!(
+                !RecoveryLock::lock_creation_persistently_restricted(&Error::new(
+                    kind,
+                    "transient"
+                )),
+                "{kind:?} must fail closed instead of allowing lockless fallback"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(RecoveryLock::lock_creation_persistently_restricted(
+                &Error::from_raw_os_error(5)
+            ));
+            assert!(RecoveryLock::lock_creation_persistently_restricted(
+                &Error::from_raw_os_error(19)
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            // On Unix raw error 5 is EIO, a transient I/O failure, not denial.
+            assert!(!RecoveryLock::lock_creation_persistently_restricted(
+                &Error::from_raw_os_error(5)
+            ));
+        }
     }
 
     #[cfg(unix)]
