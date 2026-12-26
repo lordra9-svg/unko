@@ -322,12 +322,25 @@ struct EntryIdentity {
     modified: Option<std::time::SystemTime>,
     uid: u32,
     gid: u32,
+    mode: u32,
+    ctime: i64,
+    ctime_nsec: i64,
     permissions: fs::Permissions,
-    /// Linux POSIX access ACL captured from the opened legacy-state source
-    /// handle, or `None` when the source has no access ACL or the identity
-    /// was captured without ACL capture.
-    #[cfg(target_os = "linux")]
+    /// Captured access ACL from the opened legacy-state source handle: Linux
+    /// POSIX access ACL bytes or macOS extended ACL text bytes, or `None` when
+    /// the source has no access ACL or the identity was captured without ACL
+    /// capture.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     access_acl: Option<Vec<u8>>,
+    /// macOS opened legacy-state source handle, kept alive so its extended
+    /// ACL can be copied onto the staged temp inode descriptor.
+    #[cfg(target_os = "macos")]
+    source_acl: Option<std::sync::Arc<fs::File>>,
+    /// Whether the source ACL was captured from the opened legacy-state
+    /// handle. Sidecar identities captured by `capture_entry` do not capture
+    /// an ACL and skip ACL revalidation during the post-backup refresh.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    acl_captured: bool,
 }
 
 #[derive(Clone)]
@@ -350,27 +363,85 @@ impl EntryIdentity {
             modified: metadata.modified().ok(),
             uid: metadata.uid(),
             gid: metadata.gid(),
+            mode: metadata.mode(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
             permissions: metadata.permissions(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             access_acl: None,
+            #[cfg(target_os = "macos")]
+            source_acl: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            acl_captured: false,
         }
     }
 
     fn matches_path(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
         let Ok(metadata) = fs::metadata(path) else {
             return false;
         };
-        if !metadata.is_file() {
+        metadata.is_file()
+            && self.dev == metadata.dev()
+            && self.ino == metadata.ino()
+            && self.len == metadata.len()
+            && self.modified == metadata.modified().ok()
+            && self.uid == metadata.uid()
+            && self.gid == metadata.gid()
+            && self.mode == metadata.mode()
+            && self.ctime == metadata.ctime()
+            && self.ctime_nsec == metadata.ctime_nsec()
+    }
+
+    /// Re-reads the live path's metadata after the backup hard links bumped
+    /// the source inode's link count, and therefore its ctime. The new ctime
+    /// is adopted only when every other captured field still matches, so a
+    /// concurrent permission, ACL, ownership or content change is still
+    /// detected before publication.
+    fn refresh_ctime_after_backup(&mut self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(file) = fs::File::open(path) else {
+            return false;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        if !metadata.is_file()
+            || self.dev != metadata.dev()
+            || self.ino != metadata.ino()
+            || self.len != metadata.len()
+            || self.modified != metadata.modified().ok()
+            || self.uid != metadata.uid()
+            || self.gid != metadata.gid()
+            || self.mode != metadata.mode()
+        {
             return false;
         }
-        self.dev == {
-            use std::os::unix::fs::MetadataExt;
-            metadata.dev()
-        } && self.ino == {
-            use std::os::unix::fs::MetadataExt;
-            metadata.ino()
-        } && self.len == metadata.len()
-            && self.modified == metadata.modified().ok()
+        #[cfg(target_os = "linux")]
+        if self.acl_captured {
+            // A setfacl changes ctime without changing mode or mtime; re-check
+            // the live access ACL on the same opened inode so the own hard-link
+            // ctime bump cannot mask an external ACL change.
+            match read_linux_access_acl_fd(&file) {
+                Ok(current) if current == self.access_acl => {}
+                _ => return false,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.acl_captured {
+            // Compare the live extended ACL with the bytes captured from the
+            // opened legacy-state handle. The opened source handle points at
+            // the same inode as this freshly opened file, so comparing it to
+            // itself would always match; the captured bytes detect an ACL
+            // change that only bumped ctime.
+            match crate::slots::macos_acl::extended_acl_bytes_fd(&file) {
+                Ok(current) if current == self.access_acl => {}
+                _ => return false,
+            }
+        }
+        self.ctime = metadata.ctime();
+        self.ctime_nsec = metadata.ctime_nsec();
+        true
     }
 }
 
@@ -381,6 +452,10 @@ const MAX_ENTRY_IDENTITY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(not(unix))]
 impl EntryIdentity {
+    fn refresh_ctime_after_backup(&mut self, _path: &Path) -> bool {
+        true
+    }
+
     fn matches_path(&self, path: &Path) -> bool {
         let Ok(metadata) = fs::metadata(path) else {
             return false;
@@ -462,9 +537,10 @@ enum LegacyStateReadError {
     /// The file starts with a Unko magic but is shorter than the 16-byte
     /// magic plus cartridge fingerprint header.
     Incomplete,
-    /// The Linux access ACL of the legacy state could not be read from the
-    /// opened source handle; recovery refuses rather than widen access.
-    #[cfg(target_os = "linux")]
+    /// The Linux access ACL or macOS extended ACL of the legacy state could
+    /// not be read from the opened source handle; recovery refuses rather than
+    /// widen access.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     AccessAclUnreadable,
 }
 
@@ -504,13 +580,23 @@ fn read_unko_state(path: &Path) -> Result<([u8; 16], EntryIdentity), LegacyState
     #[cfg(target_os = "linux")]
     let access_acl =
         read_linux_access_acl_fd(&file).map_err(|_| LegacyStateReadError::AccessAclUnreadable)?;
+    #[cfg(target_os = "macos")]
+    let access_acl = crate::slots::macos_acl::extended_acl_bytes_fd(&file)
+        .map_err(|_| LegacyStateReadError::AccessAclUnreadable)?;
     #[cfg(unix)]
     {
         let identity = EntryIdentity::from_metadata(&metadata);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let identity = {
             let mut identity = identity;
             identity.access_acl = access_acl;
+            identity.acl_captured = true;
+            identity
+        };
+        #[cfg(target_os = "macos")]
+        let identity = {
+            let mut identity = identity;
+            identity.source_acl = Some(std::sync::Arc::new(file));
             identity
         };
         Ok((header, identity))
@@ -1274,18 +1360,18 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
     result
 }
 
-/// Copies the DACL captured from an open source handle onto `target` before
-/// any contents are written. The target's DACL protection state is set to
-/// match the source.
+/// Copies the DACL captured from an open source handle onto the open
+/// `target` handle. The target's DACL protection state is set to match the
+/// source.
 ///
-/// Using the handle keeps the DACL on the same inode whose ownership and mode
-/// were captured instead of re-opening the path, so a path replacement cannot
-/// donate another file's access control.
+/// Applying through the open target handle keeps the DACL bound to the same
+/// inode whose ownership and mode were captured, even if the temp path name is
+/// swapped, and avoids a path-based security call after the handle is closed.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(crate) fn copy_windows_dacl_from_handle(
+pub(crate) fn copy_windows_dacl_between_handles(
     source: &fs::File,
-    target: &Path,
+    target: &fs::File,
 ) -> std::io::Result<()> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -1293,6 +1379,7 @@ pub(crate) fn copy_windows_dacl_from_handle(
     type Dword = u32;
     const SE_FILE_OBJECT: Dword = 1;
     const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -1306,13 +1393,26 @@ pub(crate) fn copy_windows_dacl_from_handle(
             sacl: *mut *mut c_void,
             descriptor: *mut *mut c_void,
         ) -> Dword;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> Dword;
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control: *mut u16,
+            revision: *mut Dword,
+        ) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
-    let mut target_wide = windows_wide_path(target)?;
     let mut dacl: *mut c_void = std::ptr::null_mut();
     let mut descriptor: *mut c_void = std::ptr::null_mut();
     // SAFETY: source handle is live for the call and the output pointers refer
@@ -1332,7 +1432,39 @@ pub(crate) fn copy_windows_dacl_from_handle(
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
-    let result = apply_windows_dacl_descriptor(descriptor, dacl, &mut target_wide);
+    let result = (|| -> std::io::Result<()> {
+        if let Some(message) = windows_null_dacl_copy_error(dacl.is_null()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                message,
+            ));
+        }
+        let mut control: u16 = 0;
+        let mut revision: Dword = 0;
+        // SAFETY: descriptor is a valid security descriptor owned here and
+        // the output pointers refer to valid local storage.
+        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let info = windows_dacl_copy_info(control & SE_DACL_PROTECTED != 0);
+        // SAFETY: target handle is live for the call and dacl points into the
+        // valid descriptor, which stays alive until freed below.
+        let status = unsafe {
+            SetSecurityInfo(
+                target.as_raw_handle().cast(),
+                SE_FILE_OBJECT,
+                info,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    })();
     // SAFETY: descriptor was allocated by GetSecurityInfo and has not been
     // freed yet.
     if !descriptor.is_null() {
@@ -1503,10 +1635,13 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
 /// temp adopts the source file's group when it differs (so collaborator group
 /// access is preserved). On Linux the source access ACL captured from the
 /// opened legacy-state handle is then copied through the temp descriptor, or
-/// any inherited temp access ACL is removed when the source has none, before
-/// the source mode is restored. If the group, ACL or mode cannot be preserved
-/// the error propagates so the temp file is removed and recovery refuses
-/// rather than silently narrowing or widening access.
+/// any inherited temp access ACL is removed when the source has none; on macOS
+/// the source extended ACL is copied from the opened legacy-state source
+/// handle through the temp descriptor (an unavailable source handle or a
+/// failed ACL read/write refuses recovery), before the source mode is
+/// restored. If the group, ACL or mode cannot be preserved the error
+/// propagates so the temp file is removed and recovery refuses rather than
+/// silently narrowing or widening access.
 fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -1539,6 +1674,16 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
         } else {
             remove_linux_access_acl_fd(file)?;
         }
+        #[cfg(target_os = "macos")]
+        {
+            let source_acl = source.source_acl.as_deref().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "preserving legacy state ACL: opened source handle unavailable",
+                )
+            })?;
+            crate::slots::macos_acl::copy_access_acl_from_fd(source_acl, file)?;
+        }
         file.set_permissions(source.permissions.clone())
     }
     #[cfg(not(unix))]
@@ -1553,11 +1698,13 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 /// non-inheriting extended ACL so parent inheritable ACL entries are not
 /// applied at open time, then refuses a legacy state owned by a different uid
 /// and adopts the verified legacy state's group and permissions (refusing if
-/// the owner, group or Linux access ACL cannot be preserved) before the
-/// contents are flushed and synced. On Linux the verified legacy state's
-/// access ACL is copied through the temp descriptor, or any inherited temp
-/// access ACL is removed when the source has none, before the source mode is
-/// restored. On Windows the temp file is created with the verified legacy
+/// the owner, group, Linux access ACL or macOS extended ACL cannot be
+/// preserved) before the contents are flushed and synced. On Linux the
+/// verified legacy state's access ACL is copied through the temp descriptor,
+/// or any inherited temp access ACL is removed when the source has none; on
+/// macOS the source extended ACL is copied from the opened legacy-state source
+/// handle through the temp descriptor, before the source mode is restored. On
+/// Windows the temp file is created with the verified legacy
 /// state's DACL applied at creation, before any contents are written (and
 /// the DACL copy is repeated after creation as a belt-and-braces check).
 fn create_exit_temp_state(
@@ -4234,7 +4381,7 @@ impl Player {
                 return false;
             }
         }
-        let (header, original_identity) = match read_unko_state(&state_path) {
+        let (header, mut original_identity) = match read_unko_state(&state_path) {
             Ok(read) => read,
             Err(LegacyStateReadError::NotWritable) => {
                 self.message = format!("slot {} legacy state is not writable", self.slot);
@@ -4251,7 +4398,7 @@ impl Player {
                 );
                 return false;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Err(LegacyStateReadError::AccessAclUnreadable) => {
                 self.message = format!(
                     "slot {} legacy state access ACL could not be read",
@@ -4315,6 +4462,31 @@ impl Player {
                 unreachable!("create_backup_group retries collisions with a new suffix")
             }
         };
+
+        // Hard-link backups bump the legacy inodes' link counts, and therefore
+        // their ctime. Adopt that own ctime change only when every other
+        // captured field still matches, so a concurrent permission, ACL,
+        // ownership or content change still aborts before publication.
+        if !original_identity.refresh_ctime_after_backup(&state_path) {
+            self.message = format!(
+                "slot {} changed before publish; kept current file, legacy backup {}, new checkpoint {}",
+                self.slot,
+                backups[0].display(),
+                temp_path.display()
+            );
+            return false;
+        }
+        for (sidecar, identity) in &mut sidecars {
+            if !identity.refresh_ctime_after_backup(sidecar) {
+                self.message = format!(
+                    "legacy sidecar changed before cleanup: {}; backup preserved at {}; new checkpoint {}",
+                    sidecar.display(),
+                    backups[0].display(),
+                    temp_path.display()
+                );
+                return false;
+            }
+        }
 
         if let Err(err) = sync_parent_dir(&state_path) {
             let _ = fs::remove_file(&temp_path);
@@ -5823,6 +5995,115 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_metadata_change_before_publish_preserves_live_policy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-evict-policy-change");
+        let (legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod legacy state");
+        let hook = {
+            let state_path = state_path.clone();
+            move |live: &Path| {
+                assert_eq!(live, state_path.as_path());
+                // Tighten the live policy without touching its bytes or mtime.
+                fs::set_permissions(live, fs::Permissions::from_mode(0o600))
+                    .expect("tighten live state mode");
+            }
+        };
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook));
+        assert!(
+            player.message.contains("changed before publish"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(&state_path).expect("live legacy state"), legacy);
+        let live_mode = fs::metadata(&state_path)
+            .expect("live state metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(live_mode, 0o600, "tightened live policy must be preserved");
+        assert!(
+            exit_temp_path(&state_path, 0).exists(),
+            "staged checkpoint must be preserved when publish is refused"
+        );
+        assert!(
+            legacy_backup_path(&state_path, 0).exists(),
+            "legacy backup must be preserved"
+        );
+        assert!(
+            !store.has_cleanup_marker(0),
+            "refused publish must remove its cleanup marker"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_checkpoint_succeeds_with_linux_access_acl_on_legacy_sidecar() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-evict-sidecar-acl");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod legacy thumb");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&thumb_path)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let Some(thumb_acl) = read_linux_acl(&thumb_path) else {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "sidecar access ACL must not abort takeover: {}",
+            player.message
+        );
+        assert!(fs::read(&state_path)
+            .expect("published state")
+            .starts_with(b"UNKOST25"));
+        assert_eq!(
+            read_linux_acl(&legacy_backup_path(&thumb_path, 0)),
+            Some(thumb_acl),
+            "hard-link backup must preserve the sidecar access ACL"
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&state_path, 0)).expect("state backup"),
+            legacy
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&thumb_path, 0)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&meta_path, 0)).expect("meta backup"),
+            meta
+        );
+        if sync_parent_dir_supported() {
+            assert!(!thumb_path.exists(), "legacy thumb cleaned up");
+            assert!(!meta_path.exists(), "legacy meta cleaned up");
+            assert!(!store.has_cleanup_marker(0), "marker retired");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

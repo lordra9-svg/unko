@@ -174,11 +174,12 @@ between machines; see `docs/platforms.md` for the resolution order and the
   current machine state and writes `<save dir>/recordings/<stem>.movie`
   (`UNKOMOV1`: stem, full start state, one 4x u16 input word per frame).
   Playback reloads the start state first, so a movie can be captured or
-  resumed mid-game. Movies embed the current `UNKOST25` state; movies with an
-  embedded legacy `UNKOST24` NES start state still load because the core reads
-  that format, while older embedded states (`UNKOST23` and earlier) are
-  refused and require a compatible older build (see the state-format notes
-  below). The status bar shows `MOVIE REC n` while recording
+  resumed mid-game. NES movies embed the current `UNKOST25` NES state; legacy
+  `UNKOST24` NES start states still load because the core reads that format,
+  while older NES states (`UNKOST23` and earlier) are refused and require a
+  compatible older build (see the state-format notes below). SNES movies embed
+  the SNES core's own (bincode) state format, not `UNKOST25`. The status bar
+  shows `MOVIE REC n` while recording
   and `MOVIE n/total` during playback; playback stops and pauses at the end.
 - Pacing: a `Duration`-based accumulator targets 60.0988 Hz and runs at most
   four catch-up frames per repaint; vsync is left to the windowing backend.
@@ -301,11 +302,12 @@ denied and then use the in-place fallback below), then copies the Linux
 access ACL through the libSystem ACL APIs, and restores the source mode last
 before rename, so the staged temp never briefly regains owning-group access
 that the copied ACL removes. On Windows it copies
-the source DACL and sets the replacement's DACL protection state to match the
-source (so an unprotected source clears the creation-time protection and
-inherits later parent updates like the source; a Windows source with a null
-DACL is rejected rather than silently replaced with a restricted temp DACL,
-leaving the old sidecar unchanged). Failure to copy an existing Unix access ACL
+the source DACL through the open temp handle before it is closed, and sets the
+replacement's DACL protection state to match the source (so an unprotected
+source clears the creation-time protection and inherits later parent updates
+like the source; a Windows source with a null DACL is rejected rather than
+silently replaced with a restricted temp DACL, leaving the old sidecar
+unchanged). Failure to copy an existing Unix access ACL
 fails the replacement (or selects the safe in-place fallback below) rather
 than silently revoking access; other Unix ACL mechanisms and extended
 attributes are not copied. When an existing source sidecar has no Linux access
@@ -448,15 +450,20 @@ owned by a different uid is refused before backups or publication because the st
 temp cannot preserve another owner's access, then on Linux the temp is given
 the verified legacy state's access ACL copied from the opened legacy-state
 handle through the temp descriptor, or any inherited temp access ACL is
-removed when the legacy state has none, before the source mode is restored (a
-source ACL read failure refuses recovery rather than silently widening
-access), and the temp is given the verified legacy state's group and mode
+removed when the legacy state has none, and on macOS the verified legacy
+state's extended ACL is copied from the opened legacy-state source handle
+through the temp descriptor, before the source mode is restored (a source ACL
+read or copy failure, or an unavailable macOS source handle, refuses recovery
+rather than silently widening access), and the temp is given the verified
+legacy state's group and mode
 where permitted (adopting the source group with `fchown` when it differs; if
 the group cannot be preserved the temp file is removed and recovery refuses
 rather than silently dropping collaborator group access; permissions are
-applied before the write is flushed and synced); on Windows the temp file
-copies the verified legacy state's DACL before any
-contents are written) (`.tmp`, `.tmp.1`, ... if taken), creates exclusive
+applied before the write is flushed and synced); on Windows the temp file is
+created with the verified legacy state's DACL applied through the creation
+security attributes before any contents are written, and the DACL copy is
+repeated after creation as a belt-and-braces check) (`.tmp`, `.tmp.1`, ... if
+taken), creates exclusive
 backups of the legacy
 state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
 (`.legacy.1`, ... when any backup path is taken) without overwriting
@@ -711,10 +718,15 @@ readable header under the same canonical basename identity (or the state header
 or body cannot be read under that identity),
 `SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy sidecar only
 while the current file still matches the marker-recorded legacy fingerprint and
-length and was not modified after the marker was created; a successor-authored
-sidecar that differs, was written after the marker (even when its bytes happen
-to equal the legacy fingerprint), or a state with a different magic or identity
-is shown instead. Visibility checks the live state header magic without
+length and its recorded modification time is not strictly later than the
+marker's; a successor-authored sidecar that differs, whose recorded modification
+time is strictly later than the marker's (even when its bytes happen to equal
+the legacy fingerprint), or a state with a different magic or identity is shown
+instead. A successor-authored sidecar with bytes equal to the legacy fingerprint
+and the same recorded modification time as the marker is still treated as
+legacy and hidden (including on Windows, where a published marker may remain),
+and becomes visible only when its recorded modification time is strictly later.
+Visibility checks the live state header magic without
 comparing the full state fingerprint, so a successor checkpoint with the same
 magic but a different state fingerprint may still leave marker-matching legacy
 sidecars hidden until reconciliation removes them or the successor changes
@@ -728,12 +740,19 @@ success it reports the backup location on stderr; other slots are
 untouched. If the active slot is unreadable, not writable, foreign or
 current-format, or lock, backup, backup sync, sidecar identity check or I/O
 publish fails, no existing file is overwritten: the prior legacy state stays
-live with its sidecars. If publication returns `Occupied` because another
-writer replaced or removed the active state before publication, the current
-path is preserved (possibly that successor or absence), the legacy state is
-preserved in its exclusive backup rather than guaranteed live, and the
-temp/backup locations are reported. An exclusive backup group
-remains intact for failures after the group was created; a failure while
+live with its sidecars. Publication requires the live state's captured
+identity unchanged since capture: on Unix device, inode, length, mtime, owner,
+group, mode and metadata change time; on non-Unix platforms the captured bytes,
+length and mtime. This operation's own hard-link backup bumps the source
+inode's metadata change time; that ctime bump is accounted for by re-verifying
+every other captured field (including Linux access ACL or macOS extended ACL
+bytes) before adopting only the ctime change. If publication returns `Occupied`
+because another writer replaced or removed the active state, or (on Unix) an
+external permission, ACL or ownership change altered that identity before
+publication, the current path is preserved (possibly that successor or
+absence), the legacy state is preserved in its exclusive backup rather than
+guaranteed live, and the temp/backup locations are reported. An exclusive backup
+group remains intact for failures after the group was created; a failure while
 creating the backup group attempts best-effort removal of any partial group
 (see the exclusive backup step above), but cleanup ignores removal errors, so
 a partial group can remain. A failed operation does not report a leftover

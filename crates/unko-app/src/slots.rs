@@ -166,7 +166,7 @@ pub(crate) fn remove_linux_access_acl_fd(file: &fs::File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-mod macos_acl {
+pub(crate) mod macos_acl {
     use std::ffi::{c_char, c_int, c_uint, c_void, CString};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
@@ -201,6 +201,7 @@ mod macos_acl {
         fn acl_get_file(path: *const c_char, acl_type: c_int) -> *mut c_void;
         fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
         fn acl_set_fd_np(fd: c_int, acl: *mut c_void, acl_type: c_int) -> c_int;
+        fn acl_to_text(acl: *mut c_void, len_p: *mut isize) -> *mut c_char;
         fn acl_init(count: c_int) -> *mut c_void;
         fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int;
         fn acl_get_tag_type(entry: *mut c_void, tag_type_p: *mut c_int) -> c_int;
@@ -329,7 +330,7 @@ mod macos_acl {
     /// Applying through the target descriptor rather than its path keeps the
     /// ACL bound to the exclusively created temp inode even if the path name
     /// is swapped in a shared directory.
-    pub(super) fn copy_access_acl_from_fd(
+    pub(crate) fn copy_access_acl_from_fd(
         source: &std::fs::File,
         target: &std::fs::File,
     ) -> io::Result<()> {
@@ -364,6 +365,74 @@ mod macos_acl {
         #[allow(unsafe_code)]
         let _ = unsafe { acl_free(acl) };
         result
+    }
+
+    /// Fetches the extended ACL on an open descriptor, treating a missing ACL
+    /// or unsupported filesystem as `None`. Other read errors are returned so
+    /// callers fail closed.
+    fn fd_extended_acl(fd: c_int) -> io::Result<Option<*mut c_void>> {
+        // SAFETY: fd is a live descriptor owned by the caller for the
+        // duration of this call and acl_get_fd_np returns either null or an
+        // acl_t owned by us.
+        #[allow(unsafe_code)]
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) || matches!(err.raw_os_error(), Some(0 | ENOENT | ENOTSUP | EOPNOTSUPP))
+            {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        Ok(Some(acl))
+    }
+
+    /// Returns the Darwin canonical text bytes for an ACL.
+    fn acl_text_bytes(acl: *mut c_void) -> io::Result<Vec<u8>> {
+        let mut len: isize = 0;
+        // SAFETY: acl is a valid acl_t owned by the caller for the duration of
+        // this call and acl_to_text returns either null or an acl_free-able
+        // string.
+        #[allow(unsafe_code)]
+        let text = unsafe { acl_to_text(acl, &mut len) };
+        if text.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let result = if len < 0 {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "negative ACL text length",
+            ))
+        } else {
+            // SAFETY: acl_to_text wrote len bytes at text, valid until freed.
+            #[allow(unsafe_code)]
+            let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len as usize) };
+            Ok(bytes.to_vec())
+        };
+        // SAFETY: text was returned by acl_to_text and has not been freed.
+        #[allow(unsafe_code)]
+        let _ = unsafe { acl_free(text.cast()) };
+        result
+    }
+
+    /// Reads the extended ACL bytes for an open file descriptor.
+    ///
+    /// Returns `Ok(None)` when the file has no extended ACL (including
+    /// unsupported filesystems); other ACL read or text-conversion errors are
+    /// returned so callers fail closed.
+    pub(crate) fn extended_acl_bytes_fd(file: &std::fs::File) -> io::Result<Option<Vec<u8>>> {
+        let Some(acl) = fd_extended_acl(file.as_raw_fd())? else {
+            return Ok(None);
+        };
+        let result = acl_text_bytes(acl);
+        // SAFETY: acl was returned by acl_get_fd_np above and has not been
+        // freed yet.
+        #[allow(unsafe_code)]
+        let _ = unsafe { acl_free(acl) };
+        result.map(Some)
     }
 
     /// Clears a file's extended ACL through its open file descriptor.
@@ -934,6 +1003,8 @@ mod windows_marker_security {
     const SECURITY_DESCRIPTOR_REVISION: Dword = 1;
     const SE_DACL_PROTECTED: u16 = 0x1000;
     const GENERIC_WRITE: Dword = 0x4000_0000;
+    const READ_CONTROL: Dword = 0x0002_0000;
+    const WRITE_DAC: Dword = 0x0004_0000;
     const CREATE_NEW: Dword = 1;
     const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
     const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
@@ -1258,7 +1329,7 @@ mod windows_marker_security {
             };
             let handle = CreateFileW(
                 wide.as_ptr(),
-                GENERIC_WRITE,
+                GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
                 0,
                 &attributes,
                 CREATE_NEW,
@@ -2433,6 +2504,10 @@ fn write_slot_sidecar_with_hooks_and_acl(
             if let Some((_, _, permissions)) = policy.unix_policy.as_ref() {
                 file.set_permissions(permissions.clone())?;
             }
+            #[cfg(windows)]
+            if let Some(source) = policy.source.as_ref() {
+                crate::player::copy_windows_dacl_between_handles(source, &file)?;
+            }
             Ok(())
         })();
         drop(file);
@@ -2447,13 +2522,6 @@ fn write_slot_sidecar_with_hooks_and_acl(
                 return write_slot_sidecar_in_place(path, bytes);
             }
             return Err(err);
-        }
-        #[cfg(windows)]
-        if let Some(source) = policy.source.as_ref() {
-            if let Err(err) = crate::player::copy_windows_dacl_from_handle(source, &temp) {
-                let _ = fs::remove_file(&temp);
-                return Err(err);
-            }
         }
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(mut guard) = probe_guard.take() {
