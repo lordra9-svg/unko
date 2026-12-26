@@ -20,16 +20,84 @@ IPL=os.environ.get('UNKO_SNES_IPL','/var/home/Lordra/ai/refs/ares/ares/System/Su
 # rendering regression (Deae Tonosama and both Indy Car Challenge images hang on
 # the DSP handshake and present black frames when it is missing).
 DSP1_ROM=os.environ.get('UNKO_DSP1_ROM','/var/home/Lordra/ai/refs/ares/mia/Firmware/Super Famicom/dsp1.rom')
+DSP_FIRMWARE_DIR=os.path.dirname(DSP1_ROM)
+DSP2_ROM=os.environ.get('UNKO_DSP2_ROM',os.path.join(DSP_FIRMWARE_DIR,'dsp2.rom'))
+DSP3_ROM=os.environ.get('UNKO_DSP3_ROM',os.path.join(DSP_FIRMWARE_DIR,'dsp3.rom'))
+DSP4_ROM=os.environ.get('UNKO_DSP4_ROM',os.path.join(DSP_FIRMWARE_DIR,'dsp4.rom'))
 CX4_ROM=os.environ.get('UNKO_CX4_ROM','/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/cx4.rom')
 ST018_ROM=os.environ.get('UNKO_ST018_ROM','/var/home/Lordra/ai/refs/ares/ares/System/Super Famicom/st018.rom')
 
+# The header cartridge type $03/$04/$05 only says "NEC DSP family"; the chip
+# revision is a board property. ares' game database selects DSP2/DSP3/DSP4 for
+# these documented titles; the runner mirrors that deterministically by
+# SHA-256/content identity instead of probing or score-matching against ares.
+DSP_CHIP_BY_SHA={
+    'e68eaed4eae2b1236264c0307b14bb2872e57471a166294e96ae56b7ba1a5e57':'DSP2',  # Dungeon Master (Europe)
+    '5c5e49edd42f3f9d1dac0f6dd484b6bdc27c2d2b012d1ce798371861a3744703':'DSP2',  # Dungeon Master (Japan)
+    '35ff99319ecc7ce1216c5096f46fcc11659254d570614d683f0f8ef773ed75b8':'DSP2',  # Dungeon Master (Japan) (Rev 1)
+    '2dfc2e037679a62a960dab9682bca6d1b2737f603edd336c8b2fdf05db10cc07':'DSP2',  # Dungeon Master (USA)
+    '0cfea1ceee12d8276fedaf08f64e9413dccbd71ab83ae404b10276b893d46f6d':'DSP3',  # SD Gundam GX (Japan)
+    '7611e662666a33a9fca7569f26f85faeb687470b0d64ae853de411c0885000f7':'DSP4',  # Planet's Champ TG 3000 (Japan)
+    '4d7c81b0bad57a4c1c410fae4e58cd95fe25c29d7fb922778530cd457b5502e7':'DSP4',  # Top Gear 3000 (Europe)
+    '6be49983976564f1fd9eff2f14f5bb41d3a0ff48573e39318088ecce286aca62':'DSP4',  # Top Gear 3000 (USA)
+}
+DSP_CHIP_BY_TITLE=(
+    ('dungeon master','DSP2'),
+    ('sd gundam gx','DSP3'),
+    ('top gear 3000','DSP4'),
+    ("planet's champ tg 3000",'DSP4'),
+)
+
+def dsp_chip_for(sha256, title):
+    """Concrete NEC DSP chip for a cartridge, from its documented identity."""
+    if sha256 in DSP_CHIP_BY_SHA:
+        return DSP_CHIP_BY_SHA[sha256]
+    folded=(title or '').casefold()
+    for prefix, chip in DSP_CHIP_BY_TITLE:
+        if folded.startswith(prefix):
+            return chip
+    return 'DSP1'
+
+def dsp_firmware_for(sha256, title):
+    """Path of the firmware image for a DSP-family cartridge, or None."""
+    chip=dsp_chip_for(sha256, title)
+    if chip=='DSP1':
+        return DSP1_ROM
+    # Explicit operator overrides win: the legacy UNKO_DSP1_ROM overrides all
+    # NEC DSP carts (backwards compatible), and per-chip UNKO_DSPn_ROM overrides
+    # a single chip when set.
+    explicit={'DSP2':os.environ.get('UNKO_DSP2_ROM'),
+              'DSP3':os.environ.get('UNKO_DSP3_ROM'),
+              'DSP4':os.environ.get('UNKO_DSP4_ROM')}.get(chip)
+    if explicit:
+        return explicit
+    if os.environ.get('UNKO_DSP1_ROM'):
+        return DSP1_ROM
+    return {'DSP2':DSP2_ROM,'DSP3':DSP3_ROM,'DSP4':DSP4_ROM}[chip]
+
+def dsp_firmware_env(sha256, title):
+    """Environment for the selected DSP firmware, only when the file exists."""
+    path=dsp_firmware_for(sha256, title)
+    if path and os.path.exists(path):
+        return {'DSP1_ROM':path}
+    return {}
+
 def firmware_env():
-    """Firmware images for the cores that need one, when they are available."""
+    """Firmware images for the non-DSP cores, when they are available."""
     env={}
-    for key, path in (('DSP1_ROM', DSP1_ROM), ('CX4_ROM', CX4_ROM), ('ST018_ROM', ST018_ROM)):
+    for key, path in (('CX4_ROM', CX4_ROM), ('ST018_ROM', ST018_ROM)):
         if path and os.path.exists(path):
             env[key]=path
     return env
+
+def coprocessor_warning(title, stdout, env):
+    """Warning for a firmware cart measured without its image, else None."""
+    m=re.search(r'^coprocessor:\s+(\S+)', stdout, re.M)
+    if not m: return None
+    name=m.group(1)
+    if env.get(f'{name}_ROM'): return None
+    return (f'warning: {title}: cartridge declares the {name} coprocessor but no firmware image was '
+            'resolved, so the frames measure a hung core, not a rendering difference')
 LEDGER=os.environ.get('UNKO_ACC_LEDGER',os.path.join(ROOT,'compatibility/accuracy-snes.jsonl'))
 FRAMES=int(os.environ.get('UNKO_ACC_FRAMES','120'))
 
@@ -190,17 +258,18 @@ def main(limit=None, frame_rule='last'):
                 processed-=1
                 continue
             rec['sha256']=sha
+            row_env=dict(extra_env); row_env.update(dsp_firmware_env(sha,r['title']))
             work=os.path.join(TMP,'run'); os.makedirs(work,exist_ok=True)
             ours_frame=os.path.join(work,'ours.raw'); ours_audio=os.path.join(work,'ours.f32')
             ours_idxseq=os.path.join(work,'ours.idxseq')
-            env=os.environ.copy(); env.update({'FRAMES':str(FRAMES),'FRAME_OUT':ours_frame,'AUDIO_OUT':ours_audio,'TMPDIR':TMP,'IDXSEQ_OUT':ours_idxseq})
-            env.update(extra_env)
+            env=os.environ.copy(); env.pop('DSP1_ROM',None)
+            env.update({'FRAMES':str(FRAMES),'FRAME_OUT':ours_frame,'AUDIO_OUT':ours_audio,'TMPDIR':TMP,'IDXSEQ_OUT':ours_idxseq})
+            env.update(row_env)
             p=subprocess.run([INFO,rom,IPL],capture_output=True,text=True,env=env)
             if p.returncode!=0: raise RuntimeError('ours: '+(p.stderr or p.stdout).strip()[:250])
-            if 'coprocessor' in p.stdout and not (env.get('DSP1_ROM') or env.get('CX4_ROM')):
-                print(f'warning: {r["title"]}: cartridge declares a coprocessor but no firmware image was '
-                      'resolved, so the frames measure a hung core, not a rendering difference',
-                      flush=True)
+            warning=coprocessor_warning(r['title'],p.stdout,env)
+            if warning:
+                print(warning,flush=True)
             m=re.search(r'region:\s+(.+)', p.stdout)
             country=m.group(1).strip() if m else ''
             region=region_for_country(country)
@@ -213,7 +282,7 @@ def main(limit=None, frame_rule='last'):
             # homebrew and can then pick PAL for an NTSC header. That mismatch
             # used to be scored as if the capture were 242 lines.
             env['ARES_REGION']=region
-            env.update(extra_env)
+            env.update(row_env)
             # Capture the SAME frame index from ares, without skipping its first
             # present. ares' first present matches unko frame 0 (verified
             # 2026-12-15: Gokinjo Boukentai at FRAMES=1 matches ares capture 1 at

@@ -168,8 +168,10 @@ impl Default for Gsu {
 impl Gsu {
     /// Create a powered-on GSU with a mask for the supplied ROM size.
     pub fn new() -> Self {
+        // ares `WritableMemory::allocate` fills GSU RAM with 0xFF on power-up
+        // (`SuperFX::load` allocates `superfx.ram` through `WritableMemory`).
         let mut gsu = Self {
-            ram: vec![0; 0x8000],
+            ram: vec![0xFF; 0x8000],
             ..Self::default()
         };
         gsu.power();
@@ -1310,6 +1312,16 @@ mod tests {
         }
         assert!(!gsu.running(), "GSU program did not stop");
         gsu
+    }
+
+    #[test]
+    fn power_on_ram_is_filled_with_ff() {
+        // ares `WritableMemory::allocate` fills `superfx.ram` with 0xFF when
+        // the SuperFX card is loaded; Yoshi's Island relies on this initial
+        // fill before it writes the OAM shadow buffer at GSU RAM $0A00.
+        let gsu = Gsu::new();
+        assert_eq!(gsu.ram.len(), 0x8000);
+        assert!(gsu.ram.iter().all(|&byte| byte == 0xFF));
     }
 
     #[test]

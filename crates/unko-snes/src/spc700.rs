@@ -85,6 +85,128 @@ pub enum Pending {
         /// Direct-page operand (the page is taken from the P flag).
         address: u8,
     },
+    /// A direct-page compare between two direct operands (`CMP dp,dp`) whose
+    /// first (source) operand is an I/O read. The source value is sampled at
+    /// its own access clock, then the target byte is fetched and read.
+    DirectDirectCompareSource {
+        /// Direct-page address of the source operand (the page is taken from
+        /// the P flag).
+        source: u8,
+    },
+    /// A direct-page compare between two direct operands (`CMP dp,dp`) whose
+    /// source operand has been read and whose second (target) operand is an
+    /// I/O read.
+    DirectDirectCompareTarget {
+        /// Value read from the source operand.
+        right: u8,
+        /// Direct-page address of the target operand (the page is taken from
+        /// the P flag).
+        target: u8,
+    },
+    /// A direct-page word read (`MOVW/ADDW/SUBW`) whose low operand is an I/O
+    /// read. The low byte is sampled at its own access clock before the idle
+    /// and the high-byte fetch.
+    DirectReadWordLow {
+        /// Opcode whose word ALU step is still pending.
+        opcode: u8,
+        /// Direct-page address of the low byte (the page is taken from the P
+        /// flag).
+        address: u8,
+    },
+    /// A direct-page word read whose low byte has been read and whose high
+    /// operand is an I/O read.
+    DirectReadWordHigh {
+        /// Opcode whose word ALU step is still pending.
+        opcode: u8,
+        /// Low byte read from the first operand.
+        low: u8,
+        /// Direct-page address of the high byte (the page is taken from the P
+        /// flag).
+        address: u8,
+    },
+    /// A direct-page word compare (CMPW YA,dp) whose low operand is an I/O
+    /// read.
+    DirectCompareWordLow {
+        /// Direct-page address of the low byte (the page is taken from the P
+        /// flag).
+        address: u8,
+    },
+    /// A direct-page word compare whose low byte has been read and whose high
+    /// operand is an I/O read.
+    DirectCompareWordHigh {
+        /// Low byte read from the first operand.
+        low: u8,
+        /// Direct-page address of the high byte (the page is taken from the P
+        /// flag).
+        address: u8,
+    },
+    /// A direct-page move between two direct operands (MOV dp,dp) whose
+    /// source operand is an I/O read.
+    DirectDirectWriteSource {
+        /// Direct-page address of the source operand (the page is taken from
+        /// the P flag).
+        source: u8,
+    },
+    /// A direct-page read-modify-write whose target is an I/O read. Covers
+    /// direct, direct-indexed, absolute and immediate modify instructions; the
+    /// effective address is carried in full.
+    Modify {
+        /// Opcode whose modify step is still pending.
+        opcode: u8,
+        /// Effective address of the operand.
+        address: u16,
+    },
+    /// A direct-page modify against an immediate (op dp,#imm) whose
+    /// operand is an I/O read.
+    DirectImmediateModify {
+        /// Opcode whose ALU step is still pending.
+        opcode: u8,
+        /// Immediate byte from the instruction.
+        immediate: u8,
+        /// Direct-page address of the operand (the page is taken from the P
+        /// flag).
+        address: u8,
+    },
+    /// A conditional branch that tests a direct-page operand
+    /// (CBNE dp,rel) whose operand is an I/O read.
+    BranchNotDirect {
+        /// Direct-page address of the operand (the page is taken from the P
+        /// flag).
+        address: u8,
+    },
+    /// A conditional branch that decrements a direct-page operand
+    /// (DBNZ dp,rel) whose operand is an I/O read.
+    BranchNotDirectDecrement {
+        /// Direct-page address of the operand (the page is taken from the P
+        /// flag).
+        address: u8,
+    },
+    /// A conditional branch that tests an indexed direct-page operand
+    /// (CBNE dp+X,rel) whose operand is an I/O read.
+    BranchNotDirectIndexed {
+        /// Effective address of the operand.
+        address: u16,
+    },
+    /// A bit-test branch (BBS/BBC dp.bit,rel) whose operand is an I/O read.
+    BranchBit {
+        /// Direct-page address of the operand (the page is taken from the P
+        /// flag).
+        address: u8,
+        /// Bit index tested.
+        bit: u8,
+        /// Whether the branch is taken when the bit is set.
+        match_value: bool,
+    },
+    /// An absolute bit modify (TSET1/TCLR1/AND1/OR1/EOR1/MOV1/NOT1 addr:bit)
+    /// whose operand is an I/O read.
+    AbsoluteBitModify {
+        /// Mode selector from the instruction.
+        mode: u8,
+        /// Effective (masked) address of the operand.
+        address: u16,
+        /// Bit index tested.
+        bit: u8,
+    },
 }
 
 /// SPC700 processor status flags.
@@ -255,6 +377,127 @@ impl Spc700 {
                 // The instruction's trailing idle cycle: the read was deferred,
                 // so the recorder never executed it.
                 self.idle(bus);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectDirectCompareSource { source }) => {
+                let right = self.load(bus, source);
+                // ares fetches the target byte only after loading the source.
+                let target = self.fetch(bus);
+                let effective = (u16::from(self.flags.page) << 8) | u16::from(target);
+                if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+                    self.pending = Some(Pending::DirectDirectCompareTarget { right, target });
+                    return (self.cycles - start) as u32;
+                }
+                let left = self.load(bus, target);
+                let _ = self.apply_binary(0x69, left, right);
+                self.idle(bus);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectDirectCompareTarget { right, target }) => {
+                let left = self.load(bus, target);
+                let _ = self.apply_binary(0x69, left, right);
+                self.idle(bus);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectReadWordLow { opcode, address }) => {
+                let low = self.load(bus, address);
+                // ares fetches/reads the high byte only after the idle.
+                self.idle(bus);
+                let high_address = address.wrapping_add(1);
+                let effective = (u16::from(self.flags.page) << 8) | u16::from(high_address);
+                if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+                    self.pending = Some(Pending::DirectReadWordHigh {
+                        opcode,
+                        low,
+                        address: high_address,
+                    });
+                    return (self.cycles - start) as u32;
+                }
+                let high = self.load(bus, high_address);
+                self.apply_word_read(opcode, low, high);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectReadWordHigh {
+                opcode,
+                low,
+                address,
+            }) => {
+                let high = self.load(bus, address);
+                self.apply_word_read(opcode, low, high);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectCompareWordLow { address }) => {
+                let low = self.load(bus, address);
+                let high_address = address.wrapping_add(1);
+                let effective = (u16::from(self.flags.page) << 8) | u16::from(high_address);
+                if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+                    self.pending = Some(Pending::DirectCompareWordHigh {
+                        low,
+                        address: high_address,
+                    });
+                    return (self.cycles - start) as u32;
+                }
+                let high = self.load(bus, high_address);
+                self.apply_word_compare(low, high);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectCompareWordHigh { low, address }) => {
+                let high = self.load(bus, address);
+                self.apply_word_compare(low, high);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectDirectWriteSource { source }) => {
+                let value = self.load(bus, source);
+                // ares fetches the target byte only after loading the source,
+                // then stores to it (a port write goes through the plan).
+                let target = self.fetch(bus);
+                self.store(bus, target, value);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::Modify { opcode, address }) => {
+                let value = self.read(bus, address);
+                let result = self.apply_modify(opcode, value);
+                self.write(bus, address, result);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::DirectImmediateModify {
+                opcode,
+                immediate,
+                address,
+            }) => {
+                let value = self.load(bus, address);
+                let result = self.apply_binary(opcode, value, immediate);
+                self.store(bus, address, result);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::BranchNotDirect { address }) => {
+                let value = self.load(bus, address);
+                self.finish_branch_not_direct(bus, value);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::BranchNotDirectDecrement { address }) => {
+                let value = self.load(bus, address).wrapping_sub(1);
+                self.store(bus, address, value);
+                self.finish_branch_not_direct_decrement(bus, value);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::BranchNotDirectIndexed { address }) => {
+                let value = self.read(bus, address);
+                self.finish_branch_not_direct_indexed(bus, value);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::BranchBit {
+                address,
+                bit,
+                match_value,
+            }) => {
+                let value = self.load(bus, address);
+                self.finish_branch_bit(bus, value, bit, match_value);
+                return (self.cycles - start) as u32;
+            }
+            Some(Pending::AbsoluteBitModify { mode, address, bit }) => {
+                let data = self.read(bus, address);
+                self.finish_absolute_bit_modify(bus, mode, address, bit, data);
                 return (self.cycles - start) as u32;
             }
             None => {}
@@ -804,7 +1047,18 @@ impl Spc700 {
     fn direct_indexed_read(&mut self, bus: &mut impl SpcBus, opcode: u8, register: Register) {
         let address = self.fetch(bus);
         self.idle(bus);
-        let value = self.load(bus, address.wrapping_add(self.register(register)));
+        let target = address.wrapping_add(self.register(register));
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(target);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            // Sample the indexed operand at its own access clock like the
+            // other I/O reads.
+            self.pending = Some(Pending::AbsoluteRead {
+                opcode,
+                address: effective,
+            });
+            return;
+        }
+        let value = self.load(bus, target);
         self.apply_read(bus, opcode, value);
     }
 
@@ -954,6 +1208,14 @@ impl Spc700 {
     // Remaining instruction helpers are defined below.
     fn direct_modify(&mut self, bus: &mut impl SpcBus, opcode: u8) {
         let address = self.fetch(bus);
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(address);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::Modify {
+                opcode,
+                address: effective,
+            });
+            return;
+        }
         let value = self.load(bus, address);
         let result = self.apply_modify(opcode, value);
         self.store(bus, address, result);
@@ -963,6 +1225,14 @@ impl Spc700 {
         let address = self.fetch(bus);
         self.idle(bus);
         let target = address.wrapping_add(self.register(register));
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(target);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::Modify {
+                opcode,
+                address: effective,
+            });
+            return;
+        }
         let value = self.load(bus, target);
         let result = self.apply_modify(opcode, value);
         self.store(bus, target, result);
@@ -970,6 +1240,10 @@ impl Spc700 {
 
     fn absolute_modify(&mut self, bus: &mut impl SpcBus, opcode: u8) {
         let address = self.fetch16(bus);
+        if bus.defer_io_reads() && address & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::Modify { opcode, address });
+            return;
+        }
         let value = self.read(bus, address);
         let result = self.apply_modify(opcode, value);
         self.write(bus, address, result);
@@ -1006,6 +1280,15 @@ impl Spc700 {
     fn direct_immediate_modify(&mut self, bus: &mut impl SpcBus, opcode: u8) {
         let immediate = self.fetch(bus);
         let address = self.fetch(bus);
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(address);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::DirectImmediateModify {
+                opcode,
+                immediate,
+                address,
+            });
+            return;
+        }
         let value = self.load(bus, address);
         let result = self.apply_binary(opcode, value, immediate);
         self.store(bus, address, result);
@@ -1013,8 +1296,20 @@ impl Spc700 {
 
     fn direct_direct_compare(&mut self, bus: &mut impl SpcBus, opcode: u8) {
         let source = self.fetch(bus);
+        let source_effective = (u16::from(self.flags.page) << 8) | u16::from(source);
+        if bus.defer_io_reads() && source_effective & 0xFFF0 == 0x00F0 {
+            // Sample the source operand at its own access clock; a target that
+            // is also I/O is deferred after the target-byte fetch.
+            self.pending = Some(Pending::DirectDirectCompareSource { source });
+            return;
+        }
         let right = self.load(bus, source);
         let target = self.fetch(bus);
+        let target_effective = (u16::from(self.flags.page) << 8) | u16::from(target);
+        if bus.defer_io_reads() && target_effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::DirectDirectCompareTarget { right, target });
+            return;
+        }
         let left = self.load(bus, target);
         let _ = self.apply_binary(opcode, left, right);
         self.idle(bus);
@@ -1062,6 +1357,13 @@ impl Spc700 {
 
     fn direct_direct_write(&mut self, bus: &mut impl SpcBus) {
         let source = self.fetch(bus);
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(source);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            // Sample the source at its own access clock; the target fetch and
+            // store follow in the continuation.
+            self.pending = Some(Pending::DirectDirectWriteSource { source });
+            return;
+        }
         let value = self.load(bus, source);
         let target = self.fetch(bus);
         self.store(bus, target, value);
@@ -1153,9 +1455,30 @@ impl Spc700 {
 
     fn direct_read_word(&mut self, bus: &mut impl SpcBus, opcode: u8) {
         let address = self.fetch(bus);
+        let low_effective = (u16::from(self.flags.page) << 8) | u16::from(address);
+        if bus.defer_io_reads() && low_effective & 0xFFF0 == 0x00F0 {
+            // Sample the low byte at its own access clock; the high byte is
+            // read after the idle.
+            self.pending = Some(Pending::DirectReadWordLow { opcode, address });
+            return;
+        }
         let low = self.load(bus, address);
         self.idle(bus);
-        let high = self.load(bus, address.wrapping_add(1));
+        let high_address = address.wrapping_add(1);
+        let high_effective = (u16::from(self.flags.page) << 8) | u16::from(high_address);
+        if bus.defer_io_reads() && high_effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::DirectReadWordHigh {
+                opcode,
+                low,
+                address: high_address,
+            });
+            return;
+        }
+        let high = self.load(bus, high_address);
+        self.apply_word_read(opcode, low, high);
+    }
+
+    fn apply_word_read(&mut self, opcode: u8, low: u8, high: u8) {
         let value = u16::from_le_bytes([low, high]);
         let result = match opcode {
             0x7A => self.adw(self.ya(), value),
@@ -1166,12 +1489,30 @@ impl Spc700 {
         self.set_ya(result);
     }
 
-    fn direct_compare_word(&mut self, bus: &mut impl SpcBus) {
-        let address = self.fetch(bus);
-        let low = self.load(bus, address);
-        let high = self.load(bus, address.wrapping_add(1));
+    fn apply_word_compare(&mut self, low: u8, high: u8) {
         let value = u16::from_le_bytes([low, high]);
         let _ = self.cpaw(self.ya(), value);
+    }
+
+    fn direct_compare_word(&mut self, bus: &mut impl SpcBus) {
+        let address = self.fetch(bus);
+        let low_effective = (u16::from(self.flags.page) << 8) | u16::from(address);
+        if bus.defer_io_reads() && low_effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::DirectCompareWordLow { address });
+            return;
+        }
+        let low = self.load(bus, address);
+        let high_address = address.wrapping_add(1);
+        let high_effective = (u16::from(self.flags.page) << 8) | u16::from(high_address);
+        if bus.defer_io_reads() && high_effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::DirectCompareWordHigh {
+                low,
+                address: high_address,
+            });
+            return;
+        }
+        let high = self.load(bus, high_address);
+        self.apply_word_compare(low, high);
     }
 
     fn cpaw(&mut self, left: u16, right: u16) -> u16 {
@@ -1417,7 +1758,20 @@ impl Spc700 {
 
     fn branch_bit(&mut self, bus: &mut impl SpcBus, bit: u8, match_value: bool) {
         let address = self.fetch(bus);
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(address);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::BranchBit {
+                address,
+                bit,
+                match_value,
+            });
+            return;
+        }
         let value = self.load(bus, address);
+        self.finish_branch_bit(bus, value, bit, match_value);
+    }
+
+    fn finish_branch_bit(&mut self, bus: &mut impl SpcBus, value: u8, bit: u8, match_value: bool) {
         self.idle(bus);
         let displacement = self.fetch(bus) as i8;
         if ((value >> bit) & 1 != 0) != match_value {
@@ -1443,7 +1797,22 @@ impl Spc700 {
         let address = self.fetch16(bus);
         let bit = (address >> 13) as u8;
         let address = address & 0x1FFF;
-        let mut data = self.read(bus, address);
+        if bus.defer_io_reads() && address & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::AbsoluteBitModify { mode, address, bit });
+            return;
+        }
+        let data = self.read(bus, address);
+        self.finish_absolute_bit_modify(bus, mode, address, bit, data);
+    }
+
+    fn finish_absolute_bit_modify(
+        &mut self,
+        bus: &mut impl SpcBus,
+        mode: u8,
+        address: u16,
+        bit: u8,
+        mut data: u8,
+    ) {
         match mode {
             0 => {
                 self.idle(bus);
@@ -1489,7 +1858,16 @@ impl Spc700 {
 
     fn branch_not_direct(&mut self, bus: &mut impl SpcBus) {
         let address = self.fetch(bus);
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(address);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::BranchNotDirect { address });
+            return;
+        }
         let value = self.load(bus, address);
+        self.finish_branch_not_direct(bus, value);
+    }
+
+    fn finish_branch_not_direct(&mut self, bus: &mut impl SpcBus, value: u8) {
         self.idle(bus);
         let displacement = self.fetch(bus) as i8;
         if self.a == value {
@@ -1502,8 +1880,17 @@ impl Spc700 {
 
     fn branch_not_direct_decrement(&mut self, bus: &mut impl SpcBus) {
         let address = self.fetch(bus);
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(address);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::BranchNotDirectDecrement { address });
+            return;
+        }
         let value = self.load(bus, address).wrapping_sub(1);
         self.store(bus, address, value);
+        self.finish_branch_not_direct_decrement(bus, value);
+    }
+
+    fn finish_branch_not_direct_decrement(&mut self, bus: &mut impl SpcBus, value: u8) {
         let displacement = self.fetch(bus) as i8;
         if value == 0 {
             return;
@@ -1516,7 +1903,17 @@ impl Spc700 {
     fn branch_not_direct_indexed(&mut self, bus: &mut impl SpcBus, register: Register) {
         let address = self.fetch(bus);
         self.idle(bus);
-        let value = self.load(bus, address.wrapping_add(self.register(register)));
+        let target = address.wrapping_add(self.register(register));
+        let effective = (u16::from(self.flags.page) << 8) | u16::from(target);
+        if bus.defer_io_reads() && effective & 0xFFF0 == 0x00F0 {
+            self.pending = Some(Pending::BranchNotDirectIndexed { address: effective });
+            return;
+        }
+        let value = self.load(bus, target);
+        self.finish_branch_not_direct_indexed(bus, value);
+    }
+
+    fn finish_branch_not_direct_indexed(&mut self, bus: &mut impl SpcBus, value: u8) {
         self.idle(bus);
         let displacement = self.fetch(bus) as i8;
         if self.a == value {

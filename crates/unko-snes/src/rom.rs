@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::competition::{Board, Competition};
+
 /// Size of the optional copier header prepended by old `.smc` dumps.
 pub const COPIER_HEADER_SIZE: usize = 512;
 
@@ -19,6 +21,25 @@ const EXHIROM_HEADER: usize = 0x0040_FFC0;
 
 /// Largest SRAM image accepted from an untrusted header (1 MiB).
 const MAX_SRAM_SIZE: usize = 0x10_0000;
+
+/// File size of an ares `EVENT-CC92` competition cartridge image (256 KiB
+/// Program ROM plus three 512 KiB level ROMs).
+const EVENT_CC92_ROM_SIZE: usize = 0x1c_0000;
+
+/// Volatile save RAM size the `EVENT-CC92` / `EVENT-PF94` boards map.
+const EVENT_SRAM_SIZE: usize = 0x2000;
+
+/// File size of an ares `EVENT-PF94` competition cartridge image (256 KiB
+/// Program ROM, two 512 KiB level ROMs and one 1 MiB Level-3 ROM).
+const EVENT_PF94_ROM_SIZE: usize = 0x24_0000;
+
+/// File size of the 3 MiB `BSC-1A5M-02` / `BSC-1A7M-(01,10)` images
+/// (Derby Stallion '96 and Sound Novel Tsukuuru).
+const BSC_1A5M_ROM_SIZE: usize = 0x30_0000;
+
+/// Start of the extended header used by the `BSC-1A5M-02` / `BSC-1A7M` images
+/// (the `B1Z...` serial block just before the standard `$7FC0` header).
+const BSC_EXTENDED_HEADER: usize = 0x7FB0;
 
 /// Lowest header score accepted during layout detection.
 const MIN_HEADER_SCORE: u8 = 5;
@@ -296,6 +317,8 @@ pub struct Cartridge {
     header: RomHeader,
     sram: Vec<u8>,
     has_copier_header: bool,
+    competition: Option<Competition>,
+    bsc_1a5m: bool,
 }
 
 impl Cartridge {
@@ -306,20 +329,10 @@ impl Cartridge {
             return Err(RomError::TooSmall { size: rom.len() });
         }
 
-        let mut best: Option<(u8, Mapping)> = None;
+        let mut best: Option<(i32, Mapping)> = None;
         for mapping in Mapping::ALL {
-            let offset = mapping.header_offset();
-            let Some(header) = rom.get(offset..offset + HEADER_SIZE) else {
-                continue;
-            };
-            let score = score_header(header, mapping);
-            if score < MIN_HEADER_SCORE {
-                continue;
-            }
-            let checksum = u16::from_le_bytes([header[0x1E], header[0x1F]]);
-            let complement = u16::from_le_bytes([header[0x1C], header[0x1D]]);
-            let reset_vector = u16::from_le_bytes([header[0x3C], header[0x3D]]);
-            if checksum ^ complement != 0xFFFF && reset_vector < 0x8000 {
+            let score = score_header(rom, mapping);
+            if score < i32::from(MIN_HEADER_SCORE) {
                 continue;
             }
             if best.is_none_or(|(best_score, _)| score > best_score) {
@@ -328,12 +341,20 @@ impl Cartridge {
         }
 
         let (header_score, mapping) = best.ok_or(RomError::NoValidHeader)?;
-        let header = parse_header(rom, mapping, header_score);
+        let header = parse_header(rom, mapping, header_score.clamp(0, 255) as u8);
         let mut sram_size = header.declared_sram_size.unwrap_or(0).min(MAX_SRAM_SIZE);
         if header.has_obc1() {
             // The OBC1's 8 KiB work RAM is the board's battery-backed save
             // memory, independent of the (often zero) header SRAM code.
             sram_size = crate::obc1::OBC1_RAM_SIZE;
+        }
+        let competition = competition_board(rom, &header).map(Competition::new);
+        let is_bsc = is_bsc_1a5m(rom, &header);
+        if competition.is_some() {
+            // ares matches the competition carts by SHA-256 and uses the
+            // EVENT-CC92 / EVENT-PF94 boards, which both map 8 KiB of volatile
+            // save RAM. The images' headers do not reliably declare the board.
+            sram_size = EVENT_SRAM_SIZE;
         }
 
         Ok(Self {
@@ -341,6 +362,8 @@ impl Cartridge {
             header,
             sram: vec![0xFF; sram_size],
             has_copier_header,
+            competition,
+            bsc_1a5m: is_bsc,
         })
     }
 
@@ -412,11 +435,19 @@ impl Cartridge {
             header_score: 0,
         };
 
+        let competition = competition_board(rom, &header).map(Competition::new);
+        let is_bsc = is_bsc_1a5m(rom, &header);
         Ok(Self {
             rom: rom.to_vec(),
             header,
-            sram: Vec::new(),
+            sram: if competition.is_some() {
+                vec![0xFF; EVENT_SRAM_SIZE]
+            } else {
+                Vec::new()
+            },
             has_copier_header,
+            competition,
+            bsc_1a5m: is_bsc,
         })
     }
 
@@ -437,6 +468,21 @@ impl Cartridge {
     /// Decoded cartridge header.
     pub fn header(&self) -> &RomHeader {
         &self.header
+    }
+
+    /// Competition Cart board state, when this is an `EVENT-CC92` image.
+    pub fn competition(&self) -> Option<&Competition> {
+        self.competition.as_ref()
+    }
+
+    /// Mutable Competition Cart board state.
+    pub fn competition_mut(&mut self) -> Option<&mut Competition> {
+        self.competition.as_mut()
+    }
+
+    /// Replace the Competition Cart board state (save-state restore).
+    pub fn set_competition(&mut self, state: Option<Competition>) {
+        self.competition = state;
     }
 
     /// Battery-backed save RAM.
@@ -475,6 +521,25 @@ impl Cartridge {
     /// Offsets are folded into the actual image size, matching the mirroring
     /// used by the hardware for smaller-than-bank ROMs and SRAM.
     pub fn map(&self, address: u32) -> Option<BusTarget> {
+        if let Some(competition) = &self.competition {
+            if competition.is_register(address) {
+                return None;
+            }
+            if let Some(offset) = competition.mcu_rom_offset(address, self.rom.len()) {
+                return Some(BusTarget::Rom(offset));
+            }
+            if let Some(offset) = competition.save_ram_offset(address, self.sram.len()) {
+                return Some(BusTarget::Sram(offset));
+            }
+            if competition.board() == Board::PowerFest94 {
+                // EVENT-PF94 has no generic LoROM mirror; outside its save-RAM
+                // and MCU windows the cartridge bus is open.
+                return None;
+            }
+        }
+        if self.bsc_1a5m {
+            return bsc_map(address, self.rom.len(), self.sram.len());
+        }
         // SuperFX boards expose the ROM linearly across `$40-$5F` and
         // `$C0-$DF` (ares' board map `40-5f,c0-df:0000-ffff`, which carries no
         // address mask), so the LoROM 32 KiB stride is wrong there. Fold the
@@ -500,6 +565,11 @@ impl Cartridge {
 
     /// Read a mapped cartridge byte.
     pub fn read(&self, address: u32) -> Option<u8> {
+        if let Some(competition) = &self.competition {
+            if competition.is_register(address) {
+                return competition.read(address);
+            }
+        }
         match self.map(address)? {
             BusTarget::Rom(offset) => self.rom.get(offset).copied(),
             BusTarget::Sram(offset) => self.sram.get(offset).copied(),
@@ -509,6 +579,11 @@ impl Cartridge {
     /// Write a mapped cartridge byte. ROM writes are ignored and return
     /// `false`; SRAM writes return `true`.
     pub fn write(&mut self, address: u32, value: u8) -> bool {
+        if let Some(competition) = self.competition.as_mut() {
+            if competition.is_register(address) && competition.write(address, value) {
+                return true;
+            }
+        }
         match self.map(address) {
             Some(BusTarget::Sram(offset)) => {
                 if let Some(byte) = self.sram.get_mut(offset) {
@@ -556,19 +631,30 @@ fn strip_copier_header(bytes: &[u8]) -> (&[u8], bool) {
     }
 }
 
-fn score_header(header: &[u8], mapping: Mapping) -> u8 {
+fn score_header(rom: &[u8], mapping: Mapping) -> i32 {
+    let offset = mapping.header_offset();
+    let Some(header) = rom.get(offset..offset + HEADER_SIZE) else {
+        return i32::MIN;
+    };
     let checksum = u16::from_le_bytes([header[0x1E], header[0x1F]]);
     let complement = u16::from_le_bytes([header[0x1C], header[0x1D]]);
     let reset_vector = u16::from_le_bytes([header[0x3C], header[0x3D]]);
     let map_mode = header[0x15];
 
-    let mut score = 0;
+    // A reset vector below $8000 would enter work RAM or I/O, never ROM: on
+    // the SNES the CPU reads $00:FFFC, and the low half of bank $00 is not
+    // cartridge space. Header fields of blank prototypes (for example an
+    // all-$FF table with complement/checksum $FF00/$00FF) can still satisfy
+    // the complement relation, so the range check cannot be waived for them.
+    if reset_vector < 0x8000 {
+        return i32::MIN;
+    }
+
+    let mut score: i32 = 0;
     if checksum ^ complement == 0xFFFF {
         score += 8;
     }
-    if reset_vector >= 0x8000 {
-        score += 2;
-    }
+    score += 2;
     if map_mode & 0x0F == mapping.map_mode_low() {
         score += 4;
     }
@@ -581,7 +667,41 @@ fn score_header(header: &[u8], mapping: Mapping) -> u8 {
     if checksum != 0 && checksum != 0xFFFF {
         score += 1;
     }
+
+    // The byte the reset vector points at must be an instruction the CPU could
+    // plausibly start on. This follows the public header heuristic in ares
+    // (mia/medium/super-famicom.cpp: scoreHeader) so prototypes and demos with
+    // a stale or blank header on the other side of the image select the layout
+    // whose reset target is actual boot code rather than data.
+    let opcode_offset = reset_target_offset(mapping, reset_vector);
+    if let Some(&opcode) = rom.get(opcode_offset) {
+        score += match opcode {
+            // sei; clc; sec; stz $nnnn; jmp $nnnn; jml $nnnnnn
+            0x78 | 0x18 | 0x38 | 0x9C | 0x4C | 0x5C => 8,
+            // rep; sep; lda/ldx/ldy; jsr; jsl
+            0xC2 | 0xE2 | 0xAD | 0xAE | 0xAC | 0xAF | 0xA9 | 0xA2 | 0xA0 | 0x20 | 0x22 => 4,
+            // rti; rts; rtl; cmp/cpx/cpy abs
+            0x40 | 0x60 | 0x6B | 0xCD | 0xEC | 0xCC => -4,
+            // brk; cop; stp; wdm; sbc long,X
+            0x00 | 0x02 | 0xDB | 0x42 | 0xFF => -8,
+            _ => 0,
+        };
+    }
     score
+}
+
+/// File offset addressed by the CPU reset vector ($00:FFFC value) under a
+/// layout. This mirrors the cartridge bus map, not the header's own file
+/// offset: ExLoROM's header sits at 0x407FC0, but bank $00:$8000 still maps
+/// to the start of the image (0), while HiROM and ExHiROM map it to 0x8000
+/// and 0x408000 respectively.
+const fn reset_target_offset(mapping: Mapping, reset_vector: u16) -> usize {
+    let low = (reset_vector & 0x7FFF) as usize;
+    match mapping {
+        Mapping::LoRom | Mapping::ExLoRom => low,
+        Mapping::HiRom => 0x8000 | low,
+        Mapping::ExHiRom => 0x40_8000 | low,
+    }
 }
 
 fn title_is_plausible(header: &[u8]) -> bool {
@@ -593,7 +713,7 @@ fn title_is_plausible(header: &[u8]) -> bool {
     end > 0
         && title[..end]
             .iter()
-            .all(|&byte| byte >= 0x20 && byte != 0x7F)
+            .all(|&byte| (0x20..0x7F).contains(&byte))
 }
 
 fn parse_header(rom: &[u8], mapping: Mapping, header_score: u8) -> RomHeader {
@@ -759,6 +879,73 @@ pub const fn cartridge_type_name(code: u8) -> &'static str {
     }
 }
 
+/// Competition board for this image, if any.
+///
+/// Campus Challenge '92 / Nintendo Challenge are 7 Mbit headerless LoROM dumps
+/// whose header title is blank or binary garbage. PowerFest '94's two images
+/// are 18 Mbit LoROM images; the 1m-points image carries a leftover
+/// `PREHISTORIK MAN` header with an invalid checksum, while the 10k-points
+/// header is garbage. Their board metadata lives in ares' database (by
+/// SHA-256), so without a database the unique 7 Mbit / 18 Mbit sizes plus the
+/// LoROM layout and reset vector identify them.
+fn competition_board(rom: &[u8], header: &RomHeader) -> Option<Board> {
+    if header.mapping != Mapping::LoRom || header.reset_vector != 0x8000 {
+        return None;
+    }
+    if rom.len() == EVENT_CC92_ROM_SIZE
+        && !title_is_plausible(&rom[header.header_offset..header.header_offset + HEADER_SIZE])
+    {
+        return Some(Board::CampusChallenge92);
+    }
+    if rom.len() == EVENT_PF94_ROM_SIZE {
+        return Some(Board::PowerFest94);
+    }
+    None
+}
+
+/// Whether this is one of the 3 MiB `BSC-1A5M-02` / `BSC-1A7M-(01,10)`
+/// cartridges.
+///
+/// ares identifies Derby Stallion '96 and Sound Novel Tsukuuru by SHA-256 in
+/// its database and gives them those boards; without a database, the 3 MiB
+/// size plus the `B1Z` extended-header serial block is unique to them.
+fn is_bsc_1a5m(rom: &[u8], header: &RomHeader) -> bool {
+    rom.len() == BSC_1A5M_ROM_SIZE
+        && header.mapping == Mapping::LoRom
+        && rom.get(BSC_EXTENDED_HEADER..BSC_EXTENDED_HEADER + 3) == Some(b"B1Z")
+}
+
+/// ares `BSC-1A5M-02` / `BSC-1A7M-(01,10)` board mapping.
+///
+/// The board maps 3 MiB of ROM in four 1 MiB windows rather than the plain
+/// LoROM mirror: `00-1f:8000-ffff` -> 0x000000, `20-3f:8000-ffff` ->
+/// 0x100000, `80-9f:8000-ffff` -> 0x200000, `a0-bf:8000-ffff` -> 0x100000;
+/// save RAM stays at `70-7d,f0-ff:0000-7fff` and the `c0-ef` BSMemory slot is
+/// unmapped when no slot cartridge is attached (open bus).
+fn bsc_map(address: u32, rom_len: usize, sram_len: usize) -> Option<BusTarget> {
+    let bank = ((address >> 16) & 0xFF) as u8;
+    let offset = (address & 0xFFFF) as usize;
+    if offset >= 0x8000 {
+        let rom_offset = match bank {
+            0x00..=0x1F => (usize::from(bank) << 15) | (offset & 0x7FFF),
+            0x20..=0x3F => 0x10_0000 | (usize::from(bank - 0x20) << 15) | (offset & 0x7FFF),
+            0x80..=0x9F => 0x20_0000 | (usize::from(bank - 0x80) << 15) | (offset & 0x7FFF),
+            0xA0..=0xBF => 0x10_0000 | (usize::from(bank - 0xA0) << 15) | (offset & 0x7FFF),
+            _ => return None,
+        };
+        return (rom_offset < rom_len).then_some(BusTarget::Rom(rom_offset));
+    }
+    if (0x70..=0x7D).contains(&bank) || (0xF0..=0xFF).contains(&bank) {
+        if sram_len == 0 {
+            return None;
+        }
+        let bank7 = usize::from(bank & 0x7F);
+        let sram_offset = (((bank7 - 0x70) << 15) | offset) % sram_len;
+        return Some(BusTarget::Sram(sram_offset));
+    }
+    None
+}
+
 fn raw_map(mapping: Mapping, address: u32) -> Option<RawTarget> {
     let bank = ((address >> 16) & 0xFF) as u8;
     let offset = (address & 0xFFFF) as usize;
@@ -771,8 +958,12 @@ fn raw_map(mapping: Mapping, address: u32) -> Option<RawTarget> {
             let bank7 = usize::from(bank & 0x7F);
             if offset >= 0x8000 {
                 Some(RawTarget::Rom((bank7 << 15) | (offset & 0x7FFF)))
-            } else if (0x70..=0x7D).contains(&bank7) {
-                Some(RawTarget::Sram(offset))
+            } else if (0x70..=0x7F).contains(&bank7) {
+                // ares LOROM-RAM maps save RAM at 70-7d,f0-ff:0000-7fff
+                // mask=0x8000: the bank's low bit supplies address bit 15, so
+                // a 64 KiB SRAM is contiguous across banks $70/$71 instead of
+                // aliasing both on the same 32 KiB window.
+                Some(RawTarget::Sram(((bank7 - 0x70) << 15) | offset))
             } else if (0x40..=0x7D).contains(&bank7) {
                 Some(RawTarget::Rom((bank7 << 15) | offset))
             } else {
@@ -802,8 +993,8 @@ fn raw_map(mapping: Mapping, address: u32) -> Option<RawTarget> {
             let upper = if bank & 0x80 != 0 { 0x40_0000 } else { 0 };
             if offset >= 0x8000 {
                 Some(RawTarget::Rom(upper | (bank7 << 15) | (offset & 0x7FFF)))
-            } else if (0x70..=0x7D).contains(&bank7) {
-                Some(RawTarget::Sram(offset))
+            } else if (0x70..=0x7F).contains(&bank7) {
+                Some(RawTarget::Sram(((bank7 - 0x70) << 15) | offset))
             } else if (0x40..=0x7D).contains(&bank7) {
                 Some(RawTarget::Rom(upper | (bank7 << 15) | offset))
             } else {
@@ -871,6 +1062,9 @@ mod tests {
         rom[offset + 0x1A] = 0x01;
         rom[offset + 0x1B] = 0;
         rom[offset + 0x3C..offset + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        // Boot code at the reset target, as every real programme ROM has. The
+        // reset vector is $00:8000; use the same bus mapping as the core.
+        rom[reset_target_offset(mapping, 0x8000)] = 0x78; // sei
 
         let mut checksum_source = rom.clone();
         checksum_source[offset + 0x1C..offset + 0x20].fill(0);
@@ -1042,6 +1236,165 @@ mod tests {
     }
 
     #[test]
+    fn maps_event_cc92_competition_cart_save_ram_and_mcu_ports() {
+        // Campus Challenge '92 / Nintendo Challenge are 7 Mbit headerless
+        // images. ares' EVENT-CC92 board maps 8 KiB of save RAM at
+        // $70-$7D,$F0-$FF, a status/select port at $C0/$E0:0000 and the MCU ROM
+        // window over banks $00-$1F,$80-$9F.
+        let rom = build_rom(Mapping::LoRom, EVENT_CC92_ROM_SIZE, "", 0, 0x20);
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid competition cart");
+        assert_eq!(cartridge.sram().len(), EVENT_SRAM_SIZE);
+        assert!(cartridge.competition().is_some());
+
+        // Save RAM starts at 0xFF and is writable/readable with 8 KiB mirroring.
+        assert_eq!(cartridge.read(0x70_0420), Some(0xFF));
+        assert!(cartridge.write(0x70_0420, 0x00));
+        assert_eq!(cartridge.read(0x70_0420), Some(0x00));
+        assert_eq!(cartridge.read(0xF0_0420), Some(0x00));
+        assert_eq!(cartridge.read(0x71_0420), Some(0x00));
+
+        // Status port reads 0 rather than the ROM mirror at $C0:0000; writes to
+        // $E0:0000 latch the ROM bank select.
+        assert_eq!(cartridge.read(0xC0_0000), Some(0));
+        assert_eq!(cartridge.read(0xE0_0000), None);
+        assert!(cartridge.write(0xE0_0000, 0x09));
+        assert_eq!(cartridge.read(0x00_8000), Some(rom[0x4_0000]));
+
+        // A same-sized LoROM with a real title is not an EVENT-CC92 board.
+        let titled = build_rom(
+            Mapping::LoRom,
+            EVENT_CC92_ROM_SIZE,
+            "NOT A COMP CART",
+            0,
+            0x20,
+        );
+        let titled = Cartridge::from_bytes(&titled).expect("valid LoROM");
+        assert!(titled.sram().is_empty());
+        assert!(titled.competition().is_none());
+
+        // Nor is a differently sized headerless image.
+        let other = build_rom(Mapping::LoRom, 0x18_0000, "", 0, 0x20);
+        let other = Cartridge::from_bytes(&other).expect("valid LoROM");
+        assert!(other.sram().is_empty());
+        assert!(other.competition().is_none());
+    }
+
+    #[test]
+    fn maps_event_pf94_powerfest_windows_ports_and_save_ram() {
+        // PowerFest '94 is an 18 Mbit image whose ares database entry uses
+        // EVENT-PF94: Program $40000, Level-1 $80000, Level-2 $80000,
+        // Level-3 $100000; save RAM at $30-$3F,$B0-$BF:6000-$7FFF; ports at
+        // $10/$20:6000; and MCU ROM windows over $00-$3F,$80-$BF:8000-$FFFF
+        // plus $C0-$FF:0000-$FFFF.
+        let mut rom = build_rom(
+            Mapping::LoRom,
+            EVENT_PF94_ROM_SIZE,
+            "PREHISTORIK MAN",
+            0,
+            0x30,
+        );
+        rom[0x0_0000] = 0x11;
+        rom[0x4_0000] = 0x21; // Level-1 start
+        rom[0xC_0000] = 0x31; // Level-2 start
+        rom[0xC_8000] = 0x32; // Level-2 bank $00:$8000
+        rom[0x14_0000] = 0x41; // Level-3 start
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid PowerFest LoROM");
+        let competition = cartridge.competition().expect("EVENT-PF94 board");
+        assert_eq!(competition.board(), Board::PowerFest94);
+        assert_eq!(cartridge.sram().len(), EVENT_SRAM_SIZE);
+
+        // Default select 0 maps Program ROM; banks $08-$1F mirror it.
+        assert_eq!(cartridge.read(0x00_8000), Some(0x11));
+        assert_eq!(cartridge.read(0x08_8000), Some(0x11));
+        assert_eq!(cartridge.read(0x20_8000), Some(0x11));
+        // Ports: status at $10:6000, select at $20:6000.
+        assert_eq!(cartridge.read(0x10_6000), Some(0));
+        assert_eq!(cartridge.read(0x20_6000), None);
+        assert!(cartridge.write(0x10_6000, 0x09));
+        assert_eq!(cartridge.read(0x10_6000), Some(0));
+        assert!(cartridge.write(0x20_6000, 0x09));
+        assert_eq!(cartridge.read(0x00_8000), Some(0x21));
+        assert_eq!(cartridge.read(0xC0_0000), Some(0x21));
+        assert!(cartridge.write(0x20_6000, 0x0C));
+        assert_eq!(cartridge.read(0x00_8000), Some(0x32));
+        assert_eq!(cartridge.read(0xC0_0000), Some(0x31));
+        assert!(cartridge.write(0x20_6000, 0x0A));
+        assert_eq!(cartridge.read(0x00_8000), Some(0x41));
+        assert_eq!(cartridge.read(0xC0_0000), Some(0x41));
+
+        // Save RAM occupies the lower half of $30-$3F,$B0-$BF; other lower
+        // windows are open bus on this board.
+        assert_eq!(cartridge.read(0x30_6000), Some(0xFF));
+        assert!(cartridge.write(0x30_6000, 0x5A));
+        assert_eq!(cartridge.read(0x30_6000), Some(0x5A));
+        assert_eq!(cartridge.read(0xBF_7FFF), Some(0xFF));
+        assert_eq!(cartridge.read(0x40_8000), None);
+        assert_eq!(cartridge.read(0x40_6000), None);
+    }
+
+    #[test]
+    fn maps_bsc_1a5m_3mib_flash_windows() {
+        // Derby Stallion '96 / Sound Novel Tsukuuru: ares BSC-1A5M-02 /
+        // BSC-1A7M mapping puts banks $80-$9F at ROM offset 0x200000 instead
+        // of mirroring banks $00-$1F, and leaves the $40-$7D/$C0-$FF ROM
+        // windows (and the unattached BSMemory slot) unmapped.
+        let mut rom = build_rom(
+            Mapping::LoRom,
+            BSC_1A5M_ROM_SIZE,
+            "DERBY STALLION 96",
+            5,
+            0x30,
+        );
+        rom[BSC_EXTENDED_HEADER..BSC_EXTENDED_HEADER + 6].copy_from_slice(b"B1ZDBJ");
+        rom[0x0_054D] = 0x11;
+        rom[0x20_054D] = 0x22;
+        rom[0x10_0000] = 0x33;
+        rom[0x2F_FFFF] = 0x44;
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid BSC LoROM");
+        assert_eq!(cartridge.read(0x00_854D), Some(0x11));
+        assert_eq!(cartridge.read(0x80_854D), Some(0x22));
+        assert_eq!(cartridge.read(0x20_8000), Some(0x33));
+        assert_eq!(cartridge.read(0xA0_8000), Some(0x33));
+        assert_eq!(cartridge.read(0x9F_FFFF), Some(0x44));
+        assert_eq!(cartridge.read(0x40_8000), None);
+        assert_eq!(cartridge.read(0xC0_0000), None);
+        assert_eq!(cartridge.read(0x70_1234), Some(0xFF));
+        assert!(cartridge.write(0x70_1234, 0x5A));
+        assert_eq!(cartridge.read(0x71_1234), Some(0x5A));
+        assert_eq!(cartridge.read(0xF0_1234), Some(0x5A));
+
+        // A 3 MiB LoROM without the B1Z extended header keeps plain LoROM.
+        let plain = build_rom(Mapping::LoRom, BSC_1A5M_ROM_SIZE, "PLAIN 3MIB", 5, 0x30);
+        let plain_cartridge = Cartridge::from_bytes(&plain).expect("valid LoROM");
+        assert_eq!(
+            plain_cartridge.read(0x80_854D),
+            plain_cartridge.read(0x00_854D)
+        );
+    }
+
+    #[test]
+    fn maps_lorom_sram_banks_across_64k_sram() {
+        // ares LOROM-RAM wires bank bit 0 to SRAM address bit 15, so banks
+        // $70/$71 occupy distinct 32 KiB halves of a 64 KiB save RAM. The
+        // fixed-bank fold used to alias both halves onto offset 0x1fff, which
+        // made Thoroughbred Breeder III's 512Kbit SRAM probe fail and print
+        // "NEED 512RAM!" on screen.
+        let rom = build_rom(Mapping::LoRom, 0x4_0000, "LOROM 64K SRAM", 6, 0x20);
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid LoROM");
+        assert_eq!(cartridge.sram().len(), 0x1_0000);
+        assert!(cartridge.write(0x70_1FFF, 0x42));
+        assert!(cartridge.write(0x71_1FFF, 0x65));
+        assert_eq!(cartridge.read(0x70_1FFF), Some(0x42));
+        assert_eq!(cartridge.read(0x71_1FFF), Some(0x65));
+        // $F0-$FF mirror the same SRAM banks; $72/$73 alias $70/$71 in a 64 KiB
+        // image because only bank bit 0 reaches A15.
+        assert_eq!(cartridge.read(0xF0_1FFF), Some(0x42));
+        assert_eq!(cartridge.read(0xF1_1FFF), Some(0x65));
+        assert_eq!(cartridge.read(0x72_1FFF), Some(0x42));
+        assert_eq!(cartridge.read(0xFE_1FFF), Some(0x42));
+    }
+
+    #[test]
     fn maps_superfx_linear_rom_window() {
         // SuperFX boards wire the ROM banks linearly over the whole image; the
         // plain LoROM `bank << 15` stride is wrong for `$40-$5F/$C0-$DF`. ares
@@ -1114,7 +1467,7 @@ mod tests {
         let rom = build_rom(Mapping::HiRom, 0x4_0000, "HIROM BUS", 3, 0x21);
         let mut cartridge = Cartridge::from_bytes(&rom).expect("valid HiROM");
         assert_eq!(cartridge.read(0xC0_0000), Some(rom[0]));
-        assert_eq!(cartridge.read(0x00_8000), Some(rom[0]));
+        assert_eq!(cartridge.read(0x00_8000), Some(rom[0x8000]));
         assert_eq!(cartridge.read(0xC0_FFFF), Some(rom[0xFFFF]));
         assert_eq!(cartridge.read(0x40_0000), Some(rom[0]));
         assert_eq!(cartridge.read(0x7E_8000), None);
@@ -1158,11 +1511,94 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_header_candidate_whose_reset_vector_is_not_rom() {
+        // A blank HiROM-side table can satisfy the complement relation
+        // ($FF00/$00FF) while its reset vector points at $00:00FF. Bank $00
+        // below $8000 is not ROM, so the vector cannot be a boot address; the
+        // real LoROM header and its SEI start must win.
+        let mut rom = build_rom(Mapping::LoRom, 0x4_0000, "LOROM RESET", 0, 0x20);
+        rom[0] = 0x78;
+        let hi = HIROM_HEADER;
+        rom[hi..hi + 0x20].fill(0xFF);
+        rom[hi + 0x15] = 0x00;
+        rom[hi + 0x16] = 0x00;
+        rom[hi + 0x3C..hi + 0x3E].copy_from_slice(&0x00FFu16.to_le_bytes());
+        rom[hi + 0x1C..hi + 0x1E].copy_from_slice(&0x00FFu16.to_le_bytes());
+        rom[hi + 0x1E..hi + 0x20].copy_from_slice(&0xFF00u16.to_le_bytes());
+        let cartridge = Cartridge::from_bytes(&rom).expect("valid LoROM");
+        assert_eq!(cartridge.header().mapping, Mapping::LoRom);
+        assert_eq!(cartridge.header().reset_vector, 0x8000);
+    }
+
+    #[test]
+    fn chooses_the_layout_whose_reset_target_is_boot_code() {
+        // The Batman - Revenge of the Joker prototype carries a valid-looking
+        // HiROM header whose reset target is $CC (CPY abs, an implausible first
+        // instruction) while the LoROM vector enters SEI at offset 0. Layout
+        // detection must follow the code, not the stale header alone.
+        let mut rom = build_rom(Mapping::HiRom, 0x10_0000, "HIROM CODE", 0, 0x31);
+        let hi = HIROM_HEADER;
+        rom[hi + 0x3C..hi + 0x3E].copy_from_slice(&0x8011u16.to_le_bytes());
+        rom[0x8011] = 0xCC;
+        // Empty LoROM header with a valid SEI startup at $00:8000 (offset 0).
+        let lo = LOROM_HEADER;
+        rom[lo..lo + 0x20].fill(0);
+        rom[lo + 0x15] = 0x00;
+        rom[lo + 0x16] = 0x00;
+        rom[lo + 0x3C..lo + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom[0] = 0x78;
+        let cartridge = Cartridge::from_bytes(&rom).expect("code-bearing LoROM");
+        assert_eq!(cartridge.header().mapping, Mapping::LoRom);
+        assert_eq!(cartridge.header().reset_vector, 0x8000);
+    }
+
+    #[test]
+    fn exlorom_reset_target_maps_to_the_image_start() {
+        // ExLoROM's header lives at 0x407FC0, but CPU reset $00:8000 maps to
+        // file offset 0 (maps_exlorom_bus). The startup-opcode lookup must
+        // follow the bus, not the header offset. With the old base formula
+        // (0x407FC0 & !0x7FFF = 0x400000) a decoy LoROM header would win here.
+        let mut rom = build_rom(Mapping::ExLoRom, 0x80_0000, "EXLOROM BOOT", 0, 0x22);
+        rom[0] = 0x78;
+        rom[0x40_0000] = 0x00; // BRK: wrong lookup sees this and penalises -8
+        let lo = LOROM_HEADER;
+        rom[lo..lo + 21].fill(0);
+        rom[lo..lo + 5].copy_from_slice(b"DECOY");
+        rom[lo + 0x15] = 0x20;
+        rom[lo + 0x16] = 0x00;
+        rom[lo + 0x1C..lo + 0x1E].copy_from_slice(&0x0000u16.to_le_bytes());
+        rom[lo + 0x1E..lo + 0x20].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        rom[lo + 0x3C..lo + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let cartridge = Cartridge::from_bytes(&rom).expect("valid ExLoROM");
+        assert_eq!(cartridge.header().mapping, Mapping::ExLoRom);
+        assert_eq!(reset_target_offset(Mapping::LoRom, 0x8000), 0);
+        assert_eq!(reset_target_offset(Mapping::ExLoRom, 0x8000), 0);
+        assert_eq!(reset_target_offset(Mapping::HiRom, 0x8000), 0x8000);
+        assert_eq!(reset_target_offset(Mapping::ExHiRom, 0x8000), 0x40_8000);
+    }
+
+    #[test]
+    fn blank_header_prefers_hirom_when_only_its_vector_boots() {
+        // The Lion King (USA) (Beta 3) image has an all-$FF header table. Its
+        // LoROM vector reads $FFFF (data $FF, SBC long,X), while the HiROM
+        // vector reads $8000 (SEI at the matching HiROM file offset).
+        let mut rom = vec![0xFFu8; 0x30_0000];
+        rom[0x7FFC..0x7FFE].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        rom[0xFFFC..0xFFFE].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom[0x8000] = 0x78;
+        let cartridge = Cartridge::from_bytes(&rom).expect("blank HiROM header");
+        assert_eq!(cartridge.header().mapping, Mapping::HiRom);
+        assert_eq!(cartridge.header().reset_vector, 0x8000);
+    }
+
+    #[test]
     fn lenient_parser_recovers_a_headerless_lorom() {
-        // An empty ($ff) header table with a plausible $7ffc reset vector.
+        // An empty ($ff) header table with a plausible $7ffc reset vector but
+        // no header score: the startup byte is BRK ($00), so from_bytes has no
+        // candidate and the lenient fallback still recovers the arcade reset.
         let mut rom = vec![0xFFu8; 0x2_0000];
         rom[0x7FFC..0x7FFE].copy_from_slice(&0x8000u16.to_le_bytes());
-        rom[0..4].copy_from_slice(&[0x78, 0x18, 0xFB, 0x4C]);
+        rom[0..4].fill(0x00);
         let cartridge = Cartridge::from_bytes_lenient(&rom).expect("lenient LoROM");
         assert_eq!(cartridge.header().mapping, Mapping::LoRom);
         assert_eq!(cartridge.header().reset_vector, 0x8000);

@@ -14,6 +14,7 @@ use unko_nes_api::{
     AudioFilterModel, AudioSource, Cheat, MaskEdges, NesButtons, Overscan, Palette, PortDevice,
     PpuResetBehavior, RamClear, VideoFilter,
 };
+use unko_snes_api::{MouseSensitivity as SnesMouseSensitivity, PortDevice as SnesPortDevice};
 
 use crate::audio::AudioOutput;
 use crate::cheats::{self, CheatEntry};
@@ -4271,6 +4272,14 @@ impl eframe::App for App {
                 .as_ref()
                 .map_or(self.microphone, MicrophoneInput::active);
             player.set_microphone(microphone);
+            if player.is_snes() {
+                player.set_snes_port_devices(
+                    self.settings.snes_port1_device,
+                    self.settings.snes_port2_device,
+                );
+                player.set_snes_mouse_sensitivity(0, self.settings.snes_mouse_sensitivity);
+                player.set_snes_mouse_sensitivity(1, self.settings.snes_mouse_sensitivity);
+            }
             player.step(ctx, audio);
         }
 
@@ -4325,6 +4334,33 @@ impl eframe::App for App {
             } else {
                 None
             };
+            let snes_active = player.is_snes();
+            let snes_mouse_port = if snes_active
+                && enabled[0]
+                && self.settings.snes_port1_device == SnesPortDevice::Mouse
+            {
+                Some(0)
+            } else if snes_active
+                && enabled[1]
+                && self.settings.snes_port2_device == SnesPortDevice::Mouse
+            {
+                Some(1)
+            } else {
+                None
+            };
+            let snes_scope_port = if snes_active
+                && enabled[0]
+                && self.settings.snes_port1_device == SnesPortDevice::SuperScope
+            {
+                Some(0)
+            } else if snes_active
+                && enabled[1]
+                && self.settings.snes_port2_device == SnesPortDevice::SuperScope
+            {
+                Some(1)
+            } else {
+                None
+            };
             let power_pad_port = if enabled[0]
                 && (port1 == PortDevice::PowerPad || port1 == PortDevice::FamilyTrainer)
             {
@@ -4363,6 +4399,8 @@ impl eframe::App for App {
                     zapper_port,
                     paddle_port,
                     mouse_port,
+                    snes_mouse_port,
+                    snes_scope_port,
                     power_pad_port,
                     input: self.input_states,
                     show_input: self.settings.show_input_display,
@@ -4377,6 +4415,23 @@ impl eframe::App for App {
             }
             if let (Some(port), Some((dx, dy, left, right))) = (mouse_port, view.mouse) {
                 player.set_mouse(port, dx, dy, left, right);
+            }
+            if let (Some(port), Some((dx, dy, left, right))) = (snes_mouse_port, view.snes_mouse) {
+                player.set_snes_mouse(port, dx, dy, left, right);
+            }
+            if let (Some(port), Some((x, y, trigger, cursor))) = (snes_scope_port, view.super_scope)
+            {
+                player.set_snes_super_scope(
+                    port,
+                    unko_snes_api::SuperScopeInput {
+                        x,
+                        y,
+                        trigger,
+                        cursor,
+                        turbo: false,
+                        pause: false,
+                    },
+                );
             }
             if let (Some(port), Some(mask)) = (power_pad_port, view.power_pad) {
                 player.set_power_pad(port, mask);
@@ -4950,18 +5005,24 @@ struct ViewportOptions {
     zapper_port: Option<usize>,
     paddle_port: Option<usize>,
     mouse_port: Option<usize>,
+    snes_mouse_port: Option<usize>,
+    snes_scope_port: Option<usize>,
     power_pad_port: Option<usize>,
     input: [unko_core::InputState; 4],
     show_input: bool,
     show_touch: bool,
 }
 
-/// Input the viewport produced this frame (touch, paddle or mat).
+/// Input the viewport produced this frame (touch, paddle, mouse, scope or mat).
 struct ViewportInput {
     touch: unko_core::InputState,
     paddle: Option<(u8, bool)>,
-    /// Mouse movement in mickeys (right/up positive) and its two buttons.
+    /// NES mouse movement in mickeys (right/up positive) and its two buttons.
     mouse: Option<(i32, i32, bool, bool)>,
+    /// SNES mouse movement (right/down positive) and its two buttons.
+    snes_mouse: Option<(i32, i32, bool, bool)>,
+    /// Super Scope crosshair in 256x224 pixels and its trigger/cursor buttons.
+    super_scope: Option<(i16, i16, bool, bool)>,
     power_pad: Option<u16>,
 }
 
@@ -4985,6 +5046,8 @@ fn viewport(
         zapper_port,
         paddle_port,
         mouse_port,
+        snes_mouse_port,
+        snes_scope_port,
         power_pad_port,
         input,
         show_input,
@@ -4995,6 +5058,8 @@ fn viewport(
     let _ = (brightness, sharpness);
     let mut paddle = None;
     let mut mouse = None;
+    let mut snes_mouse = None;
+    let mut super_scope = None;
     let mut power_pad = None;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(Color32::BLACK))
@@ -5045,30 +5110,42 @@ fn viewport(
                     },
                 );
             }
-            if mouse_port.is_some() {
-                // The mouse reports movement since the previous report, so use
-                // egui's per-frame pointer delta rather than an absolute
-                // position. Movement and clicks outside the viewport are
-                // ignored so the surrounding UI stays usable.
-                let inside = ctx
-                    .pointer_latest_pos()
-                    .is_some_and(|position| target.contains(position));
+            if mouse_port.is_some() || snes_mouse_port.is_some() {
+                // Mice report movement since the previous report, so use egui's
+                // per-frame pointer delta rather than an absolute position.
+                // Movement and clicks outside the viewport are ignored so the
+                // surrounding UI stays usable.
+                let pointer = ctx.pointer_latest_pos();
                 let (delta, buttons) = ctx.input(|input| {
                     (
                         input.pointer.delta(),
                         (input.pointer.primary_down(), input.pointer.secondary_down()),
                     )
                 });
-                mouse = Some(if inside {
-                    (
-                        delta.x.round() as i32,
-                        -delta.y.round() as i32,
-                        buttons.0,
-                        buttons.1,
-                    )
-                } else {
-                    (0, 0, false, false)
-                });
+                if mouse_port.is_some() {
+                    let inside = pointer.is_some_and(|position| target.contains(position));
+                    mouse = Some(if inside {
+                        (
+                            delta.x.round() as i32,
+                            -delta.y.round() as i32,
+                            buttons.0,
+                            buttons.1,
+                        )
+                    } else {
+                        (0, 0, false, false)
+                    });
+                }
+                if snes_mouse_port.is_some() {
+                    snes_mouse = Some(snes_mouse_motion(
+                        target, pointer, delta, buttons.0, buttons.1,
+                    ));
+                }
+            }
+            if snes_scope_port.is_some() {
+                let pointer = ctx.pointer_latest_pos();
+                let (primary, secondary) = ctx
+                    .input(|input| (input.pointer.primary_down(), input.pointer.secondary_down()));
+                super_scope = Some(snes_scope_pointer(target, pointer, primary, secondary));
             }
             player.set_texture_options(if linear_filter || supersample > 1 {
                 egui::TextureOptions::LINEAR
@@ -5247,7 +5324,57 @@ fn viewport(
         touch,
         paddle,
         mouse,
+        snes_mouse,
+        super_scope,
         power_pad,
+    }
+}
+
+/// Maps a pointer position within `target` to SNES Super Scope pixels in the
+/// emulated 256x224 display, clamped to the visible range.
+fn snes_scope_position(position: egui::Pos2, target: Rect) -> (i16, i16) {
+    let width = target.width().max(1.0);
+    let height = target.height().max(1.0);
+    let x = ((position.x - target.min.x) / width * 256.0).clamp(0.0, 255.0) as i16;
+    let y = ((position.y - target.min.y) / height * 224.0).clamp(0.0, 223.0) as i16;
+    (x, y)
+}
+
+/// Builds the pointer/button part of one Super Scope report frame.
+fn snes_scope_pointer(
+    target: Rect,
+    pointer: Option<egui::Pos2>,
+    primary: bool,
+    secondary: bool,
+) -> (i16, i16, bool, bool) {
+    match pointer {
+        Some(position) => {
+            let (x, y) = snes_scope_position(position, target);
+            let inside = target.contains(position);
+            (x, y, inside && primary, inside && secondary)
+        }
+        None => (128, 112, false, false),
+    }
+}
+
+/// Reports SNES Mouse motion (`dx` right, `dy` down) while the pointer is
+/// inside `target`; outside motion and clicks are ignored.
+fn snes_mouse_motion(
+    target: Rect,
+    pointer: Option<egui::Pos2>,
+    delta: Vec2,
+    primary: bool,
+    secondary: bool,
+) -> (i32, i32, bool, bool) {
+    if pointer.is_some_and(|position| target.contains(position)) {
+        (
+            delta.x.round() as i32,
+            delta.y.round() as i32,
+            primary,
+            secondary,
+        )
+    } else {
+        (0, 0, false, false)
     }
 }
 
@@ -6074,6 +6201,9 @@ fn controllers_tab(
             settings.port2_input = PortInput::Auto;
             settings.port1_device = PortDevice::Gamepad;
             settings.port2_device = PortDevice::Gamepad;
+            settings.snes_port1_device = SnesPortDevice::Gamepad;
+            settings.snes_port2_device = SnesPortDevice::Gamepad;
+            settings.snes_mouse_sensitivity = SnesMouseSensitivity::Slow;
             settings.port_disabled = [false; 2];
             settings.pad_disabled = [false; 4];
             settings.pad_ports = [0, 1, 2, 3];
@@ -6148,6 +6278,40 @@ fn controllers_tab(
         ),
         _ => ui.label(""),
     };
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(RichText::new("SNES controller ports").strong());
+    ui.horizontal(|ui| {
+        ui.label("SNES port 1");
+        snes_device_combo(ui, "snes-port1-device", &mut settings.snes_port1_device);
+        ui.label("SNES port 2");
+        snes_device_combo(ui, "snes-port2-device", &mut settings.snes_port2_device);
+    });
+    ui.horizontal(|ui| {
+        ui.label("SNES mouse sensitivity");
+        snes_mouse_sensitivity_combo(
+            ui,
+            "snes-mouse-sensitivity",
+            &mut settings.snes_mouse_sensitivity,
+        );
+    });
+    let snes_usage = match (settings.snes_port1_device, settings.snes_port2_device) {
+        (SnesPortDevice::SuperScope, _) | (_, SnesPortDevice::SuperScope) => {
+            "Super Scope: the pointer aims in the viewport; left click fires, right click holds \
+             the cursor button. Enter or gamepad Start pauses, Shift or gamepad Select toggles turbo."
+        }
+        (SnesPortDevice::Mouse, _) | (_, SnesPortDevice::Mouse) => {
+            "SNES Mouse: move and click inside the viewport; motion is relative and follows \
+             the sensitivity setting above."
+        }
+        (SnesPortDevice::SuperMultitap, _) | (_, SnesPortDevice::SuperMultitap) => {
+            "Super Multitap: its four internal pads read logical players 1-4 (keyboard port \
+             selection plus gamepads 1-4)."
+        }
+        _ => "SNES gamepads use the existing keyboard and gamepad mappings.",
+    };
+    ui.label(RichText::new(snes_usage).weak().small());
     ui.add_space(8.0);
     ui.checkbox(&mut settings.gamepad_enabled, "Enable SDL3 gamepads");
     if let Some(gamepads) = gamepads {
@@ -6394,6 +6558,70 @@ fn device_label(device: PortDevice) -> &'static str {
         PortDevice::Tape => "Family BASIC data recorder",
         PortDevice::MiraclePiano => "Miracle Piano (MIDI)",
     }
+}
+
+/// Human label for a SNES controller-port device.
+fn snes_device_label(device: SnesPortDevice) -> &'static str {
+    match device {
+        SnesPortDevice::Gamepad => "Gamepad",
+        SnesPortDevice::SuperMultitap => "Super Multitap",
+        SnesPortDevice::Mouse => "SNES Mouse",
+        SnesPortDevice::SuperScope => "Super Scope",
+    }
+}
+
+/// Device picker for one SNES controller port.
+fn snes_device_combo(ui: &mut egui::Ui, id: &str, device: &mut SnesPortDevice) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(snes_device_label(*device))
+        .show_ui(ui, |ui| {
+            for option in [
+                SnesPortDevice::Gamepad,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Mouse,
+                SnesPortDevice::SuperScope,
+            ] {
+                if ui
+                    .selectable_label(*device == option, snes_device_label(option))
+                    .clicked()
+                {
+                    *device = option;
+                }
+            }
+        });
+}
+
+/// Human label for the SNES Mouse sensitivity setting.
+fn snes_mouse_sensitivity_label(sensitivity: SnesMouseSensitivity) -> &'static str {
+    match sensitivity {
+        SnesMouseSensitivity::Slow => "Slow (1x)",
+        SnesMouseSensitivity::Normal => "Normal (1.5x)",
+        SnesMouseSensitivity::Fast => "Fast (2x)",
+    }
+}
+
+/// SNES Mouse sensitivity picker.
+fn snes_mouse_sensitivity_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    sensitivity: &mut SnesMouseSensitivity,
+) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(snes_mouse_sensitivity_label(*sensitivity))
+        .show_ui(ui, |ui| {
+            for option in [
+                SnesMouseSensitivity::Slow,
+                SnesMouseSensitivity::Normal,
+                SnesMouseSensitivity::Fast,
+            ] {
+                if ui
+                    .selectable_label(*sensitivity == option, snes_mouse_sensitivity_label(option))
+                    .clicked()
+                {
+                    *sensitivity = option;
+                }
+            }
+        });
 }
 
 /// Device picker for one controller port.
@@ -6909,6 +7137,76 @@ mod tests {
         // "@" is row 1, half 0, third key -> bit 1, plus the 2 key and shift.
         assert_eq!(keys[1] & (1 << 1), 1 << 1);
         assert_eq!(keys[7] & (1 << 4), 1 << 4, "LSHIFT is held");
+    }
+
+    #[test]
+    fn super_scope_pointer_maps_to_256x224_and_clamps() {
+        let target = Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(512.0, 448.0));
+        assert_eq!(snes_scope_position(target.min, target), (0, 0));
+        assert_eq!(snes_scope_position(target.center(), target), (128, 112));
+        assert_eq!(snes_scope_position(target.max, target), (255, 223));
+        assert_eq!(
+            snes_scope_position(egui::pos2(-10.0, -20.0), target),
+            (0, 0)
+        );
+        assert_eq!(
+            snes_scope_position(egui::pos2(900.0, 900.0), target),
+            (255, 223)
+        );
+
+        // Aspect/integer-scaled viewport rectangles keep the same relative
+        // mapping from the centre to the middle of the 256x224 display.
+        for target in [
+            Rect::from_min_size(egui::pos2(20.0, 30.0), Vec2::new(320.0, 240.0)),
+            Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 900.0)),
+        ] {
+            assert_eq!(snes_scope_position(target.center(), target), (128, 112));
+        }
+
+        let (x, y, trigger, cursor) =
+            snes_scope_pointer(target, Some(target.center()), true, false);
+        assert_eq!((x, y), (128, 112));
+        assert!(trigger);
+        assert!(!cursor);
+        let (_, _, trigger, cursor) =
+            snes_scope_pointer(target, Some(egui::pos2(-1.0, 10.0)), true, true);
+        assert!(
+            !trigger && !cursor,
+            "clicks outside the viewport are ignored"
+        );
+        assert_eq!(
+            snes_scope_pointer(target, None, true, true),
+            (128, 112, false, false)
+        );
+    }
+
+    #[test]
+    fn snes_mouse_motion_is_relative_inside_the_viewport() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(256.0, 224.0));
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                Some(egui::pos2(10.0, 10.0)),
+                Vec2::new(3.4, -2.6),
+                true,
+                false,
+            ),
+            (3, -3, true, false)
+        );
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                Some(egui::pos2(-1.0, 10.0)),
+                Vec2::new(3.0, 2.0),
+                true,
+                true,
+            ),
+            (0, 0, false, false)
+        );
+        assert_eq!(
+            snes_mouse_motion(target, None, Vec2::new(3.0, 2.0), true, true),
+            (0, 0, false, false)
+        );
     }
 
     #[test]

@@ -18,9 +18,19 @@ material used to implement it. No GPL emulator source is translated or copied.
   Mapping](https://wiki.superfamicom.org/memory-mapping).
 - ares board manifests (`ares/System/Super Famicom/boards.bml`) were used to
   confirm the LoROM and HiROM bank ranges.
+- ares `boards.bml` `BSC-1A5M-02` / `BSC-1A7M-(01,10)` and the database entries
+  for Derby Stallion '96 and Sound Novel Tsukuuru (3 MiB, `B1Z` extended
+  header) document the four 1 MiB ROM windows, the `$70-$7D,$F0-$FF` save-RAM
+  window and the unattached BSMemory slot window.
 - Header-detection scoring is an original heuristic informed by the public
   behaviour of ares and bsnes: checksum/complement consistency, reset-vector
   range, map-mode match and title plausibility.
+- The startup-opcode plausibility weight added to that scoring follows the
+  public layout heuristic in the ISC-licensed ares
+  `mia/medium/super-famicom.cpp` (`SuperFamicom::scoreHeader`): the reset
+  vector must point into ROM and the first executed opcode weights the layout
+  choice. No ares code was copied; the opcode classes are the common 65C816
+  boot instructions (sei/clc/sec/jmp/jml and rep/sep/load/jsr/jsl).
 - RustySNES (<https://github.com/doublegate/RustySNES>, Apache-2.0) is an
   oracle only. No RustySNES code, tables or comments have been copied.
 
@@ -81,6 +91,22 @@ material used to implement it. No GPL emulator source is translated or copied.
 - ISC-licensed ares `ares/sfc/cpu/io.cpp`, `timing.cpp` (`joypadEdge`) and
   `controller/gamepad/gamepad.cpp` for the serial button order, auto-poll
   packing and multiply/divide counters.
+- ISC-licensed ares `ares/sfc/controller/controller.cpp` and `port.cpp` for
+  the per-port device latch/data contract and the port 1/2 iobit bits in
+  `$4201`.
+- ISC-licensed ares `ares/sfc/controller/super-multitap/super-multitap.cpp`
+  for the four internal pad pair mapping, iobit-selected pair and `0b10`
+  detection signature.
+- ISC-licensed ares `ares/sfc/controller/mouse/mouse.cpp` for the 32-bit
+  report layout, latch-edge reload, sensitivity cycling, sign-magnitude
+  direction/magnitude fields and 1x/1.5x/2x scaling with 7-bit clamp.
+- ISC-licensed ares `ares/sfc/controller/super-scope/super-scope.cpp` for the
+  eight report bits and edge rules (turbo toggle, edge/level trigger, level
+  cursor, edge pause), offscreen test and raster-crossing target formula
+  `cy * 1364 + (cx + 24) * 4`. The `system.rs` peripheral slice polls the
+  beam and latches PPU counters through the WRIO bit-7 falling-edge path.
+- The device protocols were reimplemented in Rust from the observed register
+  contract; no ares code is linked or copied.
 - The joypad bit layout is re-exported as `io::button` so hosts never guess it.
 
 ## `src/dsp.rs`
@@ -167,6 +193,36 @@ material used to implement it. No GPL emulator source is translated or copied.
   `$00-$3F/$80-$BF:$6000-$7FFF` and `$70-$71/$F0-$F1` mappings.
 - The implementation is written from the observed register contract; no ares
   code is copied.
+
+## `src/competition.rs`
+
+- ISC-licensed ares `ares/sfc/coprocessor/competition` (`competition.cpp`,
+  `competition.hpp`) for the high-level uPD78214 model: power-on status/select
+  state, `$C0:0000` status and `$E0:0000` select ports, the 1 Hz timer and
+  time-over/score flags, and the `mcuRead` ROM-bank selection and mirroring.
+- ares `ares/System/Super Famicom/boards.bml` (`EVENT-CC92`) for the
+  `$70-$7D,$F0-$FF` save-RAM mapping, `$C0/$E0:0000` MCU port bytes, and the
+  `$00-$1F,$80-$9F:8000-$FFFF` ROM window.
+- ares `mia/Database/Super Famicom.bml` (`Campus Challenge '92`, board
+  `EVENT-CC92`) for the 7 Mbit image split (256 KiB Program plus three 512 KiB
+  level ROMs) and the 8 KiB volatile save RAM size.
+- ISC-licensed ares `ares/sfc/coprocessor/competition` (`competition.cpp`,
+  `competition.hpp`) for the `EVENT-PF94` (PowerFest '94) additions: the
+  `$10/$20:6000` status/select ports, the `select` mapping to Level-1/2/3
+  (`$09`/`$0C`/`$0A`), the Program override on addresses with bits 21 and 15
+  set, the `$C0-$FF` 64 KiB window, the Level-2 linear versus Level-1/3
+  32 KiB-bank folding, and the `bus.mirror` per-ROM folding.
+- ares `ares/System/Super Famicom/boards.bml` (`EVENT-PF94`) for the
+  `$30-$3F,$B0-$BF:6000-$7FFF` save-RAM window, `$10/$20:6000` port bytes and
+  the `$00-$3F,$80-$BF:8000-$FFFF` plus `$C0-$FF:0000-$FFFF` ROM windows.
+- ares `mia/Database/Super Famicom.bml` (`PowerFest '94 (10k pts)` and
+  `PowerFest '94 (1m pts)`, board `EVENT-PF94`) for the 18 Mbit image split
+  (256 KiB Program + 512 KiB Level-1 + 512 KiB Level-2 + 1 MiB Level-3) and
+  the 8 KiB volatile save RAM size.
+- The implementation is original Rust written from the observed register and
+  board contract; no ares code is linked or copied. The board's uPD7725 DSP
+  window is not modelled (the images do not declare an S-CPU DSP chip and the
+  measured boot/game sequence does not access it).
 
 ## `src/msu1.rs`
 

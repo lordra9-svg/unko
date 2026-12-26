@@ -54,13 +54,31 @@ impl Default for DmaChannel {
 }
 
 /// Per-channel HDMA table cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+///
+/// ares stores these live fields in `CPU::Channel` itself, sharing the
+/// `hdmaAddress` and `lineCounter` register fields and the
+/// `transferSize`/`indirectAddress` union. All of them power on as
+/// `0xFF...`, so a channel enabled mid-frame before its first `hdmaSetup`
+/// transfers from the stale indirect address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct HdmaState {
     address: u16,
     indirect_address: u16,
     line_counter: u8,
     completed: bool,
     do_transfer: bool,
+}
+
+impl Default for HdmaState {
+    fn default() -> Self {
+        Self {
+            address: 0xFFFF,
+            indirect_address: 0xFFFF,
+            line_counter: 0xFF,
+            completed: false,
+            do_transfer: false,
+        }
+    }
 }
 
 /// The eight DMA channels and their enable latches.
@@ -160,6 +178,16 @@ impl Dma {
             0xB | 0xF => channel.unknown = value,
             _ => {}
         }
+        // ares shares these register fields with the live HDMA engine state:
+        // $43x5/$43x6 are the transferSize/indirectAddress union, and
+        // $43x8/$43x9/$43xA are hdmaAddress/lineCounter.
+        let live = self.channels[index];
+        match address & 0x0F {
+            0x5 | 0x6 => self.hdma[index].indirect_address = live.size,
+            0x8 | 0x9 => self.hdma[index].address = live.hdma_address,
+            0xA => self.hdma[index].line_counter = live.line_counter,
+            _ => {}
+        }
     }
 
     /// Start any channels whose bit is set and return a copy of the channel
@@ -202,10 +230,24 @@ impl Dma {
         }
     }
 
-    /// Enable HDMA channels and reset their table cursors.
+    /// Latch the HDMA enable mask (ares `$420C`).
+    ///
+    /// ares only updates each channel's `hdmaEnable` bit here; it does not
+    /// reset the HDMA completion/transfer latches or the live cursors.
     pub fn set_hdma_enable(&mut self, mask: u8) {
         self.hdma_enable = mask;
-        self.hdma_reset();
+    }
+
+    /// Channels that are HDMA-active (ares `Channel::hdmaActive`): enabled by
+    /// `$420C` and not marked completed by the last table reload.
+    pub fn hdma_active_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (index, state) in self.hdma.iter().enumerate() {
+            if self.hdma_enable & (1 << index) != 0 && !state.completed {
+                mask |= 1 << index;
+            }
+        }
+        mask
     }
 
     /// Reset every HDMA table cursor to the channel's table address.
@@ -228,19 +270,26 @@ impl Dma {
     /// `lineCounter`), so a CPU read-back shows where the table actually is; this
     /// state struct has to publish it back after every change.
     fn hdma_publish(&mut self, index: usize) {
+        self.channels[index].size = self.hdma[index].indirect_address;
         self.channels[index].hdma_address = self.hdma[index].address;
         self.channels[index].line_counter = self.hdma[index].line_counter;
     }
     /// Read the next HDMA table entry when the current block has run out
     /// (ares `Channel::hdmaReload`).
     fn hdma_reload(&mut self, bus: &mut impl DmaBus, index: usize, channel: DmaChannel) -> u32 {
+        let later_active =
+            (index + 1..8).any(|j| self.hdma_enable & (1 << j) != 0 && !self.hdma[j].completed);
         let state = &mut self.hdma[index];
+        let mut reads = 0;
+        let address = (u32::from(channel.bank) << 16) | u32::from(state.address);
+        // ares `Channel::hdmaReload`: the counter byte at the current table
+        // cursor is read on every reload, even while the low seven bits of
+        // `lineCounter` are still counting down the current block. Only a
+        // zero low field advances the cursor and loads a new block.
+        let count = bus.read_a(address);
         if state.line_counter & 0x7F != 0 {
             return 0;
         }
-        let mut reads = 0;
-        let address = (u32::from(channel.bank) << 16) | u32::from(state.address);
-        let count = bus.read_a(address);
         state.address = state.address.wrapping_add(1);
         state.line_counter = count;
         state.completed = count == 0;
@@ -248,6 +297,16 @@ impl Dma {
         if channel.control & 0x40 != 0 {
             let low = bus.read_a((u32::from(channel.bank) << 16) | u32::from(state.address));
             state.address = state.address.wrapping_add(1);
+            // ares `Channel::hdmaReload`: after a completed block, if no later
+            // channel is still active (`hdmaFinished()`), the second indirect
+            // pointer byte is not read (saving one 8-clock read and leaving
+            // `indirectAddress` with the first byte in the high position).
+            if state.completed && !later_active {
+                state.indirect_address = u16::from(low) << 8;
+                reads += 1;
+                self.hdma_publish(index);
+                return reads;
+            }
             let high = bus.read_a((u32::from(channel.bank) << 16) | u32::from(state.address));
             state.address = state.address.wrapping_add(1);
             state.indirect_address = u16::from_le_bytes([low, high]);
@@ -310,7 +369,10 @@ impl Dma {
     /// while the block still has lines left); the B-bus write itself is free.
     /// The caller adds the DMA-counter alignment when the debt is paid.
     pub fn hdma_line(&mut self, bus: &mut impl DmaBus) -> u32 {
-        if self.hdma_enable == 0 {
+        if self.hdma_enable == 0
+            || (0..8)
+                .all(|index| self.hdma_enable & (1 << index) == 0 || self.hdma[index].completed)
+        {
             return 0;
         }
         let mut cost = 8u32;
@@ -366,9 +428,25 @@ impl Dma {
                             );
                         }
                     }
-                    HDMA_WRITE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-                    bus.write_b(target, value);
-                    HDMA_WRITE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    // ares `Channel::transfer`: a set direction bit makes
+                    // the transfer B->A (read the B-bus register, write the
+                    // A-bus address) instead of A->B. The power-on channel
+                    // state has `direction=1` (DMAP=$FF), so an unconfigured
+                    // HDMA channel must not write its wrapped B-bus target.
+                    if channel.control & 0x80 != 0 {
+                        let valid_target = !(target == 0x80
+                            && ((address & 0xFE_0000) == 0x7E_0000 || (address & 0x40_E000) == 0));
+                        let value = if valid_target { bus.read_b(target) } else { 0 };
+                        if valid_a(address) {
+                            bus.write_a(address, value);
+                        }
+                        // ares `Channel::readB` steps 4+4 clocks; `writeA` is free.
+                        cost += 8;
+                    } else {
+                        HDMA_WRITE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        bus.write_b(target, value);
+                        HDMA_WRITE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
                     cost += 8;
                     if indirect {
                         state.indirect_address = state.indirect_address.wrapping_add(1);
@@ -455,6 +533,35 @@ impl DmaTransfer {
     /// therefore be split around the read like ares `Channel::readA/readB`).
     pub const fn next_is_read(&self) -> bool {
         self.mask != 0 && self.whole_charged && !self.setup
+    }
+
+    /// Channels still waiting to run or mid-transfer.
+    pub(crate) const fn remaining_mask(&self) -> u8 {
+        self.mask
+    }
+
+    /// Whether the next step sets up a channel (or the current one finished).
+    pub(crate) const fn in_setup(&self) -> bool {
+        self.setup
+    }
+
+    /// Channel currently being transferred.
+    pub(crate) const fn current_channel(&self) -> usize {
+        self.channel
+    }
+
+    /// ares `Channel::hdmaTransfer`/`hdmaSetup` clears `dmaEnable` on the
+    /// channels HDMA takes over, pausing an in-progress general-purpose
+    /// transfer. Drop those channels from the remaining mask; if another
+    /// channel is still enabled the transfer continues with it.
+    pub(crate) fn pause_channels(&mut self, mask: u8) {
+        let before = self.mask;
+        self.mask &= !mask;
+        // Only pausing the channel that is mid-transfer interrupts it; a
+        // paused future channel is simply skipped when the loop reaches it.
+        if !self.setup && self.mask != before && mask & (1 << self.channel) != 0 {
+            self.setup = true;
+        }
     }
 
     /// Execute one DMA step and return the master clocks it consumed.
@@ -608,6 +715,227 @@ mod tests {
         fn write_b(&mut self, address: u8, value: u8) {
             self.writes.push((address, value));
         }
+    }
+
+    struct DirectionBus {
+        ram: Vec<u8>,
+        reads_b: Vec<u8>,
+        writes_a: Vec<(u32, u8)>,
+        writes_b: Vec<(u8, u8)>,
+    }
+
+    impl DmaBus for DirectionBus {
+        fn read_a(&mut self, address: u32) -> u8 {
+            self.ram[(address & 0xFFFF) as usize]
+        }
+
+        fn write_a(&mut self, address: u32, value: u8) {
+            self.writes_a.push((address, value));
+        }
+
+        fn read_b(&mut self, address: u8) -> u8 {
+            self.reads_b.push(address);
+            0x5A
+        }
+
+        fn write_b(&mut self, address: u8, value: u8) {
+            self.writes_b.push((address, value));
+        }
+    }
+
+    struct CountBus {
+        ram: Vec<u8>,
+        reads: u32,
+    }
+
+    impl DmaBus for CountBus {
+        fn read_a(&mut self, address: u32) -> u8 {
+            self.reads += 1;
+            self.ram[(address & 0xFFFF) as usize]
+        }
+
+        fn write_a(&mut self, address: u32, value: u8) {
+            self.ram[(address & 0xFFFF) as usize] = value;
+        }
+
+        fn read_b(&mut self, _address: u8) -> u8 {
+            0
+        }
+
+        fn write_b(&mut self, _address: u8, _value: u8) {}
+    }
+
+    #[test]
+    fn hdma_enable_midframe_keeps_live_state_like_ares() {
+        // ares `$420C` only sets hdmaEnable; it does not reset the live
+        // channels. A channel enabled after the line-0 `hdmaSetup` runs from
+        // the power-on 0xFF live state: indirectAddress 0xFFFF, lineCounter
+        // 0xFF, with `hdmaDoTransfer` already set by setup for every channel.
+        let mut dma = Dma::new();
+        // A different channel being enabled makes the line-0 setup run and set
+        // doTransfer on channel 0 too, while leaving channel 0's live state
+        // untouched because its enable bit is clear.
+        dma.write(0x4310, 0x00); // channel 1: direct, one byte
+        dma.write(0x4311, 0x00);
+        dma.write(0x4312, 0x00);
+        dma.write(0x4313, 0x10);
+        dma.write(0x4314, 0x7E);
+        dma.set_hdma_enable(0x02);
+        let mut bus = Bus {
+            ram: vec![0; 0x10000],
+            writes: Vec::new(),
+        };
+        bus.ram[0x1000] = 0x01;
+        dma.hdma_setup(&mut bus);
+
+        // Mid-frame the game configures channel 0 as indirect mode 3 (four
+        // bytes: CGADD, CGADD, CGDATA, CGDATA) and writes A2A = 0x8001.
+        dma.write(0x4300, 0x43);
+        dma.write(0x4301, 0x21);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x80);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4307, 0x7E);
+        dma.write(0x4308, 0x01);
+        dma.write(0x4309, 0x80);
+        dma.set_hdma_enable(0x01);
+        bus.ram[0xFFFF] = 0xE9;
+        bus.ram[0x0000] = 0x00;
+        bus.ram[0x0001] = 0x00;
+        bus.ram[0x0002] = 0xB2;
+
+        let start = bus.writes.len();
+        dma.hdma_line(&mut bus);
+        assert_eq!(
+            &bus.writes[start..],
+            &[(0x21, 0xE9), (0x21, 0x00), (0x22, 0x00), (0x22, 0xB2)]
+        );
+    }
+
+    #[test]
+    fn hdma_line_is_free_when_all_enabled_channels_completed() {
+        let mut dma = Dma::new();
+        dma.write(0x4300, 0x00);
+        dma.write(0x4301, 0x00);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x10);
+        dma.set_hdma_enable(0x01);
+        let mut bus = CountBus {
+            ram: vec![0; 0x10000],
+            reads: 0,
+        };
+        bus.ram[0x1000] = 0x00; // zero-length block completes during setup
+        dma.hdma_setup(&mut bus);
+        assert_eq!(dma.hdma_line(&mut bus), 0);
+    }
+
+    #[test]
+    fn hdma_reload_skips_second_indirect_pointer_byte_after_completion() {
+        let mut dma = Dma::new();
+        dma.write(0x4300, 0x40); // indirect, one byte per line
+        dma.write(0x4301, 0x00);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x10);
+        dma.set_hdma_enable(0x01);
+        let mut bus = CountBus {
+            ram: vec![0; 0x10000],
+            reads: 0,
+        };
+        bus.ram[0x1000] = 0x01; // one-line block
+        bus.ram[0x1001] = 0x00;
+        bus.ram[0x1002] = 0x20; // indirect pointer $2000
+        bus.ram[0x1003] = 0x00; // next block count 0 -> completed
+        bus.ram[0x1004] = 0x34; // first byte of next pointer (second skipped)
+        bus.ram[0x1005] = 0x56;
+        dma.hdma_setup(&mut bus);
+        let reads_after_setup = bus.reads;
+        let cost = dma.hdma_line(&mut bus);
+        // One transfer read, one unconditional reload-count read, and only one
+        // indirect pointer byte because the channel completed and no later
+        // channel is active (ares hdmaFinished).
+        assert_eq!(bus.reads - reads_after_setup, 3);
+        assert_eq!(cost, 32);
+        assert_eq!(dma.hdma[0].indirect_address, 0x3400);
+    }
+
+    #[test]
+    fn hdma_reload_reads_the_counter_within_a_block() {
+        // ares `Channel::hdmaReload` performs the first `readA` at the current
+        // table cursor on every line, even while the low seven bits of
+        // `lineCounter` still count down the current block; only a zero low
+        // field advances the cursor and loads the next block.
+        let mut dma = Dma::new();
+        dma.write(0x4300, 0x00); // direct, one byte per line
+        dma.write(0x4301, 0x00);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x10);
+        dma.set_hdma_enable(0x01);
+        let mut bus = CountBus {
+            ram: vec![0; 0x10000],
+            reads: 0,
+        };
+        bus.ram[0x1000] = 0x83; // three-line block, repeat every line
+        bus.ram[0x1001] = 0x11;
+        bus.ram[0x1002] = 0x22;
+        bus.ram[0x1003] = 0x33;
+        bus.ram[0x1004] = 0x00;
+        dma.hdma_setup(&mut bus);
+        assert_eq!(dma.hdma[0].address, 0x1001);
+        assert_eq!(dma.hdma[0].line_counter, 0x83);
+
+        // Line 1: one transfer read, then the reload reads the counter at the
+        // next data byte (low7 = 2) without advancing the cursor or reloading.
+        let reads_after_setup = bus.reads;
+        dma.hdma_line(&mut bus);
+        assert_eq!(bus.reads - reads_after_setup, 2);
+        assert_eq!(dma.hdma[0].address, 0x1002);
+        assert_eq!(dma.hdma[0].line_counter, 0x82);
+
+        // Line 2: same, low7 = 1 is still non-zero so the cursor stays put.
+        let reads_after_line1 = bus.reads;
+        dma.hdma_line(&mut bus);
+        assert_eq!(bus.reads - reads_after_line1, 2);
+        assert_eq!(dma.hdma[0].address, 0x1003);
+        assert_eq!(dma.hdma[0].line_counter, 0x81);
+    }
+
+    #[test]
+    fn hdma_poweron_channel_direction_bit_reads_b_and_writes_a() {
+        // ares `Channel::transfer`: direction (DMAP bit 7) selects B->A.
+        // The power-on channel state is DMAP=$FF (direction=1, mode=7,
+        // indirect) with BBAD=$FF and A1T=$FFFF. Pipe Dream (Japan) enables
+        // channel 6 via $420C=0x40 without configuring it; because the
+        // transfer is B->A, the wrapped B-bus target $2100 (INIDISP) must
+        // never be written. Treating it as A->B clobbered INIDISP with 0
+        // every scanline from frame 4 and rendered the game dark.
+        let mut dma = Dma::new();
+        dma.set_hdma_enable(0x40);
+        let mut bus = DirectionBus {
+            ram: vec![0; 0x10000],
+            reads_b: Vec::new(),
+            writes_a: Vec::new(),
+            writes_b: Vec::new(),
+        };
+        bus.ram[0xFFFF] = 0xFF; // LoROM fill byte: line counter $FF, active
+        dma.hdma_setup(&mut bus);
+        dma.hdma_line(&mut bus);
+        // No B-bus write, so $2100 (INIDISP) is untouched.
+        assert!(bus.writes_b.is_empty());
+        // Mode 7 wraps the target: $FF, $FF, $00, $00; all are B-bus reads.
+        assert_eq!(bus.reads_b, vec![0xFF, 0xFF, 0x00, 0x00]);
+        // Values read from the B bus go to the A-bus indirect address.
+        assert_eq!(
+            bus.writes_a,
+            vec![
+                (0xFF_0000, 0x5A),
+                (0xFF_0001, 0x5A),
+                (0xFF_0002, 0x5A),
+                (0xFF_0003, 0x5A),
+            ]
+        );
     }
 
     #[test]

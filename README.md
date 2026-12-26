@@ -120,27 +120,211 @@ accuracy). The first full ares NES pass (7,101 headered images) measured 7,069
 with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
-while ares matched Unko. Full SNES stage (2026-12-13 refresh plus the 2026-12-15 corrected-alignment
-re-measure of 66 rows and the 2026-12-15 full below-100 refresh of 130 rows,
-ares; 4,642 archives, one ledger row per unique content): **4,292 scored, no
-harness errors**, **98.4%** exact on the row own metric, **93.6%** raw-audio
-exact, **92.2%** both exact, **68** rows below 100 (66 unique contents).
-Only the re-measured rows use the corrected no-skip capture rule; the
-remaining 2026-12-13 rows have not yet been re-measured and still carry their
-earlier-rule measurements, so a full corrected refresh remains a follow-up.
-On 2026-12-15 the two Morita rows, Donald in Maui Mallard (Europe) and Res
-Arcana - Diana Ray - Uranai no Meikyuu (Japan) were re-measured to 100.000%
-video and audio at 120 frames under the corrected no-skip rule after the ST018
-ARM cycle-timing alignment, DRAM refresh/HDMA phase alignment, HDMA idle-edge
-APU peer synchronization, ares-exact auto-joypad start edge and NMI latch/hold
-timing fixes. The 8-title regression is 100.0 video for all titles, with
-Super Metroid, Donkey Kong Country and Secret of Mana audio also 100.0. The
-full below-100 refresh on 2026-12-15 then re-measured all 130 below-100 rows
-(116 at 120 frames, 14 at 400): 62 moved to 100.000% video, 60 kept the same
-below-100 score and 8 changed while staying below 100 (three lower; only
-below-100 rows were selected, so no previously perfect ledger row was altered,
-and perfect rows were not re-measured). The remaining 2026-12-13 rows still
-await the full corrected refresh.
+while ares matched Unko. Full SNES stage (ares; 4,642
+archives, one ledger row per unique content; latest full rescan19 on 2026-12-24
+on `aab158a8` after the timer-2 reset on `$F1` writes fix; earlier full
+rescan18 was on `9bcbb703` with the EVENT-CC92 competition-cart fix
+`8f24289a`, plus the serial 2026-12-24 Derby Stallion 96 update after the
+BSC-1A5M-02 3 MiB mapping fix `f704cd45`, plus the serial PowerFest 94
+competition-cart update after the EVENT-PF94 board model `680f9acf`, plus the
+serial Super Siika update after the ares-performance CGRAM latch fix
+`b7651a4c`, plus the serial Best of the Best Championship Karate update after
+the PPU write-only register open-bus/MDR read fix `2d3d8f06`, plus the serial
+Pagemaster update after the HTIME=0 H-IRQ poll alignment fix `73f39740`):
+**4,299 scored, no
+harness errors**, **99.7%** exact video on the row own metric (4,288), **99.7%**
+raw-audio exact over scored rows (4,288; 4,290 over all rows), **99.5%** both
+exact (4,279), **11** rows below 100 (10 unique contents), **11** audio rows
+below 100 (11 unique contents) and **18** unscored. The unscored split is 15 non-game/unloadable images (11
+enhancement-chip/BIOS images, a headerless Satellaview program with two
+Cassette Kensaki title rows sharing one SHA, and two 8 KiB throughput dumps)
+plus 3 real game rows with no score (Aladdin 2000 ares capture failed, Natsume
+Championship Wrestling blank-differing excluded, Pocky & Rocky
+ours-never-rendered). The 2026-12-19 full corrected refresh re-measured the
+4,114 rows still carrying 2026-12-13 measurements; the ST018 attach gate was
+fixed (14 regressions and 15 newly unscored rows restored), the layout fix
+recovered 17 below-100 rows, the DSP firmware selection fix recovered Planet's
+Champ and Top Gear 3000 (Europe), and the three
+Smash Tennis / Super Family Tennis rows were rescored 100.000 video after the
+standard-gamepad data2 auto-poll fix (Smash Tennis audio 98.7152 twice, Super
+Family Tennis audio 100.000). The raw-audio alignment pass fixed the
+equal-probe offset tie in `tools/snes-oracle/diff-audio-raw.py` (offset 0
+instead of the -max_offset boundary) and its skipped final probe window,
+re-measured all 206 rows with numeric audio below 100 at their stored frame
+rules and recovered 92 rows to 100.000 audio (4,095 -> 4,187 exact audio over
+all rows); the subsequent 2026-12-21 to 2026-12-24 full rescans raised exact audio to
+4,277 over all rows (4,275 scored), meeting the 4,250 exact-audio target by 27
+rows, with the remaining 24 audio rows characterised in
+`docs/plans/snes-zero-triage.md`. The
+2026-12-23 rescan9 after the LoROM/ExLoROM SRAM bank bit mapping fix
+(`647eeff8`) gained Thoroughbred Breeder III (Japan) video 99.608 -> 100.0
+(serial-verified), bringing exact video to 4,258 and both exact to 4,224. The
+2026-12-23 rescan10 after the OAM biased-Y + `$213C` actual 2-clock latch +
+HDMA timing fix (`380157eb`) gained 7 audio rows and 3 video rows (Star Glider
+(Japan) (Demo) and (Demo) (1992-09-23) 99.972 -> 100 and Shodan Morita Shougi
+(Japan) 91.445 -> 100, serial-verified), bringing exact video to 4,261, exact
+audio to 4,269 over all rows (4,267 scored) and both exact to 4,234;
+Daibakushou Jinsei Gekijou - Dokidoki Seishun Hen (Japan), Hercules (USA)
+(Pirate) and Pipe Dream (Japan) moved slightly lower while staying non-exact,
+4 stale pass-B method rows were skipped, the 11 enhancement-chip rows were
+kept, and Aladdin 2000's capture failure left its already-unscored row
+unscored. The 2026-12-23 rescan11 after the CGRAM low-byte latch fix
+(`e4cd52c3`) gained 3 video rows (Bug's Life, A (USA) (Pirate) 89.732 -> 100,
+Emmitt Smith Football (USA) 99.721 -> 100, Porky Pig's Haunted Holiday (USA)
+(Beta 2) (Subgames) 79.688 -> 100); Super Siika (World) (Aftermarket) (Unl)
+improved 60.915 -> 61.731 without reaching 100; audio was unchanged. The 4
+stale pass-B method rows (Hayazashi Nidan Morita Shougi (Japan), Mega Man X2
+(USA), Mega Man X3 (USA), Power Rangers Zeo - Battle Racers (USA)) were
+skipped so the existing 120/last method and values remain; all four stay 100
+video (including Power Rangers Zeo - Battle Racers 100.0, so no Zeo
+regression), whereas the fresh pass-B rows had proposed 400 frames. The 11
+enhancement-chip rows were kept and Aladdin 2000's capture failure left its
+already-unscored row unscored, bringing exact video to 4,264, both exact to
+4,237 and below-100 video rows to 35 (34 unique contents). The 2026-12-23
+rescan12 after the GSU RAM 0xFF power-on fix (`3449af71`) gained Super Mario
+World 2 - Yoshi's Island (Europe) (En,Fr,De) video 99.475 -> 100.0; Stunt Race
+FX (USA) (Rev 1) audio improved 54.5977 -> 70.4609 and Wild Trax (Japan) (En)
+(Rev 1) audio improved 54.6009 -> 69.7459 (both still non-exact). Two transient
+full-rescan oracle capture failures were serially re-verified at 100.0 video /
+100.0 audio and restored: Pachi-Slot Land - Pachipachi Coin no Densetsu
+(Japan) and Sonic The Hedgehog (USA) (Pirate) (Alt). The 4 stale pass-B method
+rows (Hayazashi Nidan Morita Shougi (Japan), Mega Man X2 (USA), Mega Man X3
+(USA), Power Rangers Zeo - Battle Racers (USA)) were skipped keeping their
+existing 120/last rows; the 11 enhancement-chip rows were kept and Aladdin
+2000's capture failure left its already-unscored row unscored, bringing exact
+video to 4,265, audio exact unchanged at 4,269 over all rows (4,267 scored),
+both exact to 4,238 and below-100 video rows to 34 (33 unique contents).
+The 2026-12-24 rescan18 full scan on `9bcbb703` (direct colour `6aebf52e`,
+HDMA live state `0885511e`, mosaic `f3d713db`, display power-on `ebd0c84c`,
+open-bus MDR `7e7440de`, mode7 hflip `7f5659f7`, vblank re-arm `9bcbb703`)
+was merged with the EVENT-CC92 competition-cart fix `8f24289a`; intermediate
+rescans 13-17 were superseded by rescan18 and are not recorded as full ledger
+history. Video gained 100 on 16 rows (Ardy Lightfoot (Japan) 95.592 -> 100,
+Blues Brothers, The (Japan) (En) 97.618 -> 100 and (USA) 97.543 -> 100, Deae
+Tonosama Appare Ichiban (Japan) 0 -> 100, Energy Breaker (Japan) 13.395 -> 100,
+Hameln no Violin Hiki (Japan) 94.362 -> 100, Hanafuda Ou (Japan) 92.777 -> 100,
+Itoi Shigesato no Bass Tsuri No. 1 (Japan) 99.648 -> 100, JWP Joshi Pro Wres -
+Pure Wrestle Queens (Japan) 90.47 -> 100, Nakajima Satoru Kanshuu - Super F-1
+Hero (Japan) 9.375 -> 100, Pachinko Monogatari - Pachi-Slot mo Aru deyo!!
+(Japan) 96.917 -> 100, Rin Kaihou Kudan no Igo Taidou (Japan) 93.715 -> 100,
+Romance of the Three Kingdoms II (USA) 98.314 -> 100, Super Sangokushi II
+(Japan) and (Rev 1) 96.6 -> 100, Wondrous Magic (Japan) 95.592 -> 100). Audio
+gained 100 on 8 rows (Deae Tonosama Appare Ichiban (Japan) 99.4291 -> 100,
+Hana no Keiji - Kumo no Kanata ni (Japan) 89.3343 -> 100, Nintendo Campus
+Challenge 1992 (USA, Europe) (Competition Cart) 99.5988 -> 100, Nintendo
+Challenge (Japan) (En) (Competition Cart) 99.5988 -> 100, Radical Psycho
+Machine Racing (USA) (Beta) and (Beta) (1991-08-14) 82.3966 -> 100, Super
+Bases Loaded (USA) 62.5612 -> 100, Super Professional Baseball (Japan) 92.7256
+-> 100). Non-exact audio shifts were Hercules (USA) (Pirate) 71.601 -> 71.1156
+and Pipe Dream (Japan) 68.3673 -> 70.9999. Nintendo Challenge (Japan), Nintendo
+Campus Challenge 1992 and Magical Quest (Europe) (Rev 1) were serially
+re-verified on `8f24289a` at 100.0 video/audio; without EVENT-CC92 the
+competition carts showed 0 video / 68.6 audio. The 4 stale pass-B method rows
+(Hayazashi Nidan Morita Shougi, Mega Man X2 (USA), Mega Man X3 (USA), Power
+Rangers Zeo - Battle Racers (USA)) were skipped, retaining their 120/last rows
+at 100.0, the 11 enhancement-chip rows were kept and Aladdin 2000's capture
+failure left its already-unscored row unscored. At rescan18 exact video is
+4,281, audio exact is 4,277 over all rows (4,275 scored), both exact is 4,261
+and below-100
+rows are 18 video (17 unique contents) and 24 audio (24 unique contents); the
+4,250 exact-audio target is met at 27 rows above target.
+The 2026-12-24 BSC-1A5M-02 3 MiB mapping fix (`f704cd45`) was applied serially
+after rescan18 (not a second full rescan): Derby Stallion 96 (Japan) video went
+68.867 -> 100.0 (audio 100.0, serial-verified at 120 frames), while Sound Novel
+Tsukuru (Japan) was already 100/100 without change. That is +1 exact video and
++1 both exact with audio unchanged: exact video is now 4,282, audio exact is
+4,277 over all rows (4,275 scored), both exact is 4,262 and below-100 rows are
+17 video (16 unique contents) and 24 audio (24 unique contents); the 4,250
+exact-audio target remains met at 27 rows above target.
+The 2026-12-24 EVENT-PF94 PowerFest 94 competition board model (`680f9acf`) was
+applied serially after rescan18 (not a second full rescan): both PowerFest 94
+(USA) Competition Cart rows (1m and 10k points) went 71.402 -> 100.0 video and
+25.2826 -> 100.0 audio at 400 frames, serial-verified on the final binary. That
+is +2 exact video and +2 exact audio over all rows (+2 scored audio) and +2 both
+exact: exact video is now 4,284, audio exact is 4,279 over all rows (4,277
+scored), both exact is 4,264 and below-100 rows are 15 video (14 unique
+contents) and 22 audio (22 unique contents); the 4,250 exact-audio target is
+met at 29 rows above target (all rows).
+The 2026-12-24 ares-performance CGRAM latch behavior fix (`b7651a4c`,
+cherry-pick of `5fd1ec3e`) was applied serially after rescan18 (not a second
+full rescan): Super Siika (World) (Aftermarket) (Unl) video went 61.731 ->
+100.0 while audio stayed 100.0 at 120 frames, serial-verified on the final
+binary. That is +1 exact video and +1 both exact with audio unchanged: exact
+video is now 4,285, audio exact is 4,279 over all rows (4,277 scored), both
+exact is 4,265 and below-100 rows are 14 video (13 unique contents) and 22
+audio (22 unique contents); the 4,250 exact-audio target remains met at 29
+rows above target (all rows).
+The 2026-12-24 PPU write-only register open-bus/MDR read fix (`2d3d8f06`,
+cherry-pick of exp `377f99e3`, matching ares `PPU::readIO`) was applied serially
+after rescan18 (not a second full rescan): Best of the Best - Championship
+Karate (Europe), (Europe) (Beta 1) and (Europe) (Beta 2) video all went
+42.259 -> 100.0 while audio stayed 100.0 at 120 frames, serial-verified on the
+final binary; the USA variant was already 100/100. That is +3 exact video and
++3 both exact with audio unchanged: exact video is now 4,288, audio exact is
+4,279 over all rows (4,277 scored), both exact is 4,268 and below-100 rows are
+11 video (10 unique contents) and 22 audio (22 unique contents); the 4,250
+exact-audio target remains met at 29 rows above target (all rows).
+The 2026-12-24 HTIME=0 horizontal IRQ poll alignment fix (`73f39740`,
+cherry-pick of exp `2fd18abf`, matching ares `CPU::irqPoll` hcounter-6) was
+applied serially after rescan18 (not a second full rescan): Pagemaster, The
+(USA) audio went 96.9201 -> 100.0 while video stayed 100.0 at 400 frames,
+serial-verified on the final binary. That is +1 exact audio over all rows (+1
+scored audio) and +1 both exact with video unchanged: exact video is 4,288,
+audio exact is 4,280 over all rows (4,278 scored), both exact is 4,269 and
+below-100 rows are 11 video (10 unique contents) and 21 audio (21 unique
+contents); the 4,250 exact-audio target remains met at 30 rows above target
+(all rows).
+The 2026-12-24 rescan19 full scan on `aab158a8` (timer-2 reset on `$F1`
+writes) re-measured all 4,317 rows. Audio gained 100 on 10 rows (Air Cavalry
+(Europe) 99.2194 -> 100, Air Cavalry (USA) 98.5543 -> 100, Bishoujo Senshi
+Sailor Moon - Another Story (Japan) 65.5647 -> 100, Daibakushou Jinsei
+Gekijou - Dokidoki Seishun Hen (Japan) 95.7126 -> 100, Doom (USA) 92.5262 ->
+100,
+Isozuri - Ritou Hen (Japan) 82.2353 -> 100, NFL Football Game (USA) (Proto)
+95.0774 -> 100, Super Off Road (Europe) 67.4353 -> 100, Super Off Road (Japan)
+(En) 81.5877 -> 100, Taikyoku Igo - Goliath (Japan) 68.2277 -> 100); video was
+unchanged. Non-exact audio shift was Pipe Dream (Japan) 70.9999 -> 70.6953.
+Four rows whose parallel rescan scores were transient capture/timing artifacts
+were serially re-verified and restored: Hat Trick Hero (Japan) (En) and Heiwa
+Pachinko World 3 (Japan) at 100/100 @120 frames, Super Famista 4 (Japan) at
+400 frames first-both-rendered and Tecmo Super NBA Basketball (USA) (SNS-XM) at
+400 frames, all 100/100. The 4 stale pass-B method rows (Hayazashi Nidan
+Morita Shougi, Mega Man X2 (USA), Mega Man X3 (USA), Power Rangers Zeo - Battle
+Racers (USA)) were skipped, retaining their existing 120/last rows; the 11
+enhancement-chip rows were kept and Aladdin 2000's capture failure left its
+already-unscored row unscored. At rescan19 the ledger has 4,299 scored, exact
+video 4,288, exact audio 4,290 over all rows (4,288 scored), both exact 4,279,
+and below-100 rows are 11 video (10 unique contents) and 11 audio (11 unique
+contents); the 4,250 exact-audio target is met at 40 rows above target (all
+rows).
+The 2026-12-25 serial HDMA fixes (`30135095` direction bit, `e39a37c5`
+unconditional per-line HDMA reload read and inline HDMA-during-DMA timing)
+left both changed rows non-exact: Pipe Dream (Japan) audio 68.5198 -> 70.6753
+with video 100.0, and Hercules (USA) (Pirate) audio 71.1156 -> 71.1187.
+Residual 113 exact is 102/113 unchanged and controls are 17/17. The ledger
+currently has 4,317 rows, 4,299 scored, 4,289 exact video (99.8%), 4,290 exact
+audio over all rows (4,288 scored; 99.7%), 4,279 both exact (99.5%), 10 video
+and 11 audio rows below 100, and 18 unscored.
+The 2026-12-25 HDMA APU port write fix (`a7a5c16d`, cherry-picked from
+`80612e46`) routes HDMA $2140-$2143 writes to the peer-owned APU: during
+`Snes::step` the real APU lives in the `ApuPeer` while `self.apu` is a
+placeholder, so HDMA channel writes to $2140-$2143 were lost. Writes are now
+buffered with the HDMA trigger clock and applied to the peer in FIFO order
+while synchronizing the S-SMP (ares `CPU::writeAPU` ares/sfc/cpu/io.cpp:158,
+`SMP::portWrite` ares/sfc/smp/io.cpp:20,
+`CPU::hdmaRun`/`Channel::hdmaTransfer` ares/sfc/cpu/dma.cpp:30-41,199-221).
+Serial verification at 120 frames on the final binary: N-Warp Daisakusen
+(World) (Aftermarket) (Unl) audio 24.3536 -> 100.0 (exact) and (World) (v1.1)
+(Aftermarket) (Unl) audio 22.6873 -> 100.0 (exact), video stays 100.0.
+Residual 113 exact is 102/113 -> 104/113, no exact losses; both N-Warp rows
+gained and no other residual row changed; controls are 17/17. The ledger now
+has 4,317 rows, 4,299 scored, 4,289 exact video (99.8%), 4,292 exact audio
+over all rows (4,290 scored; 99.8%), 4,281 both exact (99.6%), 10 video rows
+below 100 (9 unique contents), 9 audio rows below 100 (9 unique contents), and
+18 unscored; the 4,250 exact-audio target is met at 42 rows above target (all
+rows).
+The 2026-12-15 corrected-alignment and below-100 passes remain in the ledger
+history.
 The 73.4% this line carried before was a 2026-11-25 headline that predates the
 crop/alignment fixes and the index-metric rows; the ledger is the source of
 truth. Details:

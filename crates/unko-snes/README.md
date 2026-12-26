@@ -35,9 +35,9 @@ guide (boot sequence, firmware, frame loop, audio, save states) is in
 - S-CPU general-purpose DMA, HDMA, controller ports/auto-poll and the
   hardware multiply/divide unit
 - Coprocessors: SuperFX (GSU), SA-1, S-DD1, SPC7110 (+EXSPC7110 expansion),
-  CX4, NEC DSP-1/2/3/4, OBC1, MSU1 (data ROM seek/read plus 44.1 kHz
-  streaming audio), the Sharp S-RTC and the two-slot Sufami Turbo base
-  cartridge
+  CX4, NEC DSP-1/2/3/4, OBC1, ST018, MSU1 (data ROM seek/read plus 44.1 kHz
+  streaming audio), the Sharp S-RTC, the two-slot Sufami Turbo base cartridge
+  and the BS-X/Satellaview memory controller
 - Versioned save states (S-CPU, S-SMP/S-DSP, PPU, DMA/HDMA, WRAM, SRAM and
   every coprocessor) with a round-trip continuation test
 - Minimal S-CPU memory map: WRAM mirrors, cartridge windows, SRAM, reset,
@@ -56,8 +56,15 @@ F-Zero, Castlevania IV, Super Mario All-Stars, Chrono Trigger and Mega Man X2
 with its CX4 firmware installed). The S-SMP runs in a clock-granular peer
 coroutine that advances with ares' exact rational master-clock credit; it is
 bit-identical to the per-access model on every measured title. ST018 and
-Satellaview/BS-X support is limited to the documented interfaces; Sufami Turbo
-and the Sharp S-RTC are implemented. See `docs/snes-accuracy-divergences.md`.
+Satellaview/BS-X are implemented and validated on retail images:
+`Hayazashi Nidan Morita Shougi 2 (Japan)` matches ares at 100.000% video/audio
+over 120 frames with user-supplied `st018.rom` and matches the MesenCE
+reference frame; the BS-X Rev 1 image matches ares at 100.0/100.0 over 600
+frames with 600/600 per-frame crop hashes (the 120-frame row is uniform-equal).
+Live Satellaview broadcast/server
+data and retail BS Memory Pack images are not validated; firmware remains
+user-supplied. Sufami Turbo and the Sharp S-RTC are implemented. See
+`docs/snes-accuracy-divergences.md`.
 
 ## Accuracy sources
 

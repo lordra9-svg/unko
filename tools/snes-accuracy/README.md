@@ -19,6 +19,29 @@ Per ROM:
 - compare the final RGBA frame with `diff-frame.py` (NTSC/PAL/hires flags)
 - compare raw S-DSP PCM with `diff-audio-raw.py`
 
+Coprocessor firmware is resolved from the local ares paths unless overridden
+by `UNKO_DSP1_ROM`, `UNKO_DSP2_ROM`, `UNKO_DSP3_ROM`, `UNKO_DSP4_ROM`,
+`UNKO_CX4_ROM` or `UNKO_ST018_ROM`; a cartridge declaring one of those chips
+without a matching image prints a missing-firmware warning (the capture then
+measures a hung core, not a rendering comparison). No firmware is committed.
+
+The cartridge type byte `$03`-`$05` only identifies the NEC DSP family, not
+the concrete chip. `run.py` selects the firmware deterministically from the
+documented DSP-2/3/4 cartridge identities (SHA-256, with title-prefix fallback
+for variants): Dungeon Master (Europe/Japan/Rev 1/USA) is DSP-2 and gets
+`dsp2.rom`; SD Gundam GX (Japan) is DSP-3 and gets `dsp3.rom`; Planet's
+Champ TG 3000 (Japan) and Top Gear 3000 (Europe/USA) are DSP-4 and get
+`dsp4.rom`. Everything else defaults to `dsp1.rom`. The sibling files are
+taken from the firmware directory of `DSP1_ROM` (the same directory as the
+default local ares path). An explicitly set `UNKO_DSP1_ROM` continues to
+override the firmware for every NEC DSP cartridge; a per-chip `UNKO_DSPn_ROM`
+overrides that chip only. Selection never probes or scores against ares.
+
+BS-X retail images are themselves the 1 MiB
+base-cartridge image and are passed as the ROM; no separate BS-X BIOS path is
+needed. The optional BS Memory Pack is attached in `snes-info` through
+`BSX_PACK` and is not auto-resolved by `run.py`.
+
 `diff-frame.py` also classifies the compared region as `equal`, `differing`,
 `mixed` or `no`. `equal` stays a 100.000 score; `differing` (both blank,
 different colours) is recorded as `video_pct: null`, `uniform: "excluded"`

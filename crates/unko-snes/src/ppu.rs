@@ -95,6 +95,9 @@ pub struct Ppu {
     bg_mode: u8,
     /// $2106 MOSAIC
     mosaic: u8,
+    /// ares `Mosaic::vcounter`: vertical mosaic phase, advanced once per
+    /// visible scanline and reloaded when mosaic turns on.
+    mosaic_vcounter: u16,
     /// $2107-$210A BGnSC
     bg_sc: [u8; 4],
     /// $210B/$210C BG12NBA/BG34NBA
@@ -122,6 +125,7 @@ pub struct Ppu {
     /// $2121/$2122 CGRAM
     cgram_address: u8,
     cgram_latch: bool,
+    cgram_write_latch: u8,
     cgram_read_latch: u16,
     /// $2123-$2129 windows and main/sub screens
     w12sel: u8,
@@ -166,8 +170,9 @@ pub struct Ppu {
     /// ares `latch.oamAddress`: the sprite index the renderer last evaluated;
     /// OAM accesses during active display are redirected here.
     latch_oam_address: u8,
-    /// ares `latch.cgramAddress`: the palette index the renderer last looked
-    /// up; CGRAM accesses during active display are redirected here.
+    /// ares `latch.cgramAddress`: CGRAM accesses during active display are
+    /// redirected here. In ares' default `ppu-performance` PPU the renderer
+    /// never updates it, so it remains at its power-on value 0.
     latch_cgram_address: u8,
     line_event: bool,
     layer_mask: Option<u8>,
@@ -185,7 +190,17 @@ impl Ppu {
         Self {
             vram: vec![0; 0x8000].into_boxed_slice(),
             cgram: [0; 256],
-            oam: [0; 0x220],
+            oam: {
+                // ares `OAM::Object` powers on with the biased Y byte at 0, so
+                // `OAM::read` returns `y - 1` = 0xFF until the game writes it.
+                let mut oam = [0u8; 0x220];
+                let mut n = 1;
+                while n < 0x200 {
+                    oam[n] = 0xFF;
+                    n += 4;
+                }
+                oam
+            },
             framebuffer: vec![0; MAX_FRAME_SIZE].into_boxed_slice(),
             index_buffer: Vec::new().into_boxed_slice(),
             record_indices: false,
@@ -204,8 +219,11 @@ impl Ppu {
             frame_ready: false,
             debug_frame: 0,
             display_brightness: 0,
-            // ares `PPU::power`: the PPU powers up force-blanked.
-            display_disable: true,
+            // ares `ppu-performance/ppu.cpp` `PPU::power`: `io = {}` leaves
+            // displayDisable clear (ares's pixel-accurate ppu/ implementation
+            // powers force-blanked, but the oracle capture uses the default
+            // ppu-performance core).
+            display_disable: false,
             obsel: 0,
             oam_base: 0,
             oam_address: 0,
@@ -214,6 +232,7 @@ impl Ppu {
             first_sprite: 0,
             bg_mode: 0,
             mosaic: 0,
+            mosaic_vcounter: 0,
             bg_sc: [0; 4],
             bg_nba: [0; 4],
             bg_h: [0; 4],
@@ -235,6 +254,7 @@ impl Ppu {
             m7y: 0,
             cgram_address: 0,
             cgram_latch: false,
+            cgram_write_latch: 0,
             cgram_read_latch: 0,
             w12sel: 0,
             w34sel: 0,
@@ -685,10 +705,19 @@ impl Ppu {
             self.oam_address = self.oam_base << 1;
             self.set_first_sprite();
         }
-        if self.line >= self.vdisp() && !self.nmi_fired {
-            self.nmi_fired = true;
-            self.vblank = true;
-            self.nmi = true;
+        // ares `CPU::nmiPoll` edge-detects `vcounter(2) >= vdisp` every
+        // poll. If a mid-frame SETINI overscan switch raises vdisp past the
+        // current line, vblank must fall and the new line's edge must fire
+        // again (Blues Brothers, JWP).
+        if self.line >= self.vdisp() {
+            if !self.nmi_fired {
+                self.nmi_fired = true;
+                self.vblank = true;
+                self.nmi = true;
+            }
+        } else {
+            self.vblank = false;
+            self.nmi_fired = false;
         }
         // ares `PPU::main` presents the frame at vcounter 240 in both modes.
         if self.line == 240 {
@@ -809,6 +838,7 @@ impl Ppu {
             }
         }
         if self.line >= 1 && self.line <= self.visible_last() {
+            self.mosaic_scanline();
             // ares `DAC::scanline`: without overscan the row pointer is
             // `vcounter + 8`, which our cropped output folds into row
             // `vcounter - 1`; with overscan it is `vcounter` (row 0 is the top
@@ -927,7 +957,18 @@ impl Ppu {
                 self.counters_latched = false;
                 self.ppu2_mdr | (u8::from(self.field) << 7)
             }
-            _ => 0,
+            // ares `PPU::readIO`: the write-only PPU1-side registers return
+            // the PPU1 latch, and every remaining write-only register returns
+            // `data`, the CPU's open-bus MDR. Returning 0 lost the last byte
+            // on the bus: Best of the Best reads TM (`$212C`) to clear the
+            // OBJ bit and writes it back, so a zero read cleared BG1 as well.
+            0x2104..=0x2106
+            | 0x2108..=0x210A
+            | 0x2114..=0x2116
+            | 0x2118..=0x211A
+            | 0x2124..=0x2126
+            | 0x2128..=0x212A => self.ppu1_mdr,
+            _ => mdr,
         }
     }
 
@@ -999,7 +1040,16 @@ impl Ppu {
                 self.set_first_sprite();
             }
             0x2105 => self.bg_mode = data,
-            0x2106 => self.mosaic = data,
+            0x2106 => {
+                let was_enabled = self.mosaic & 0x0F != 0;
+                self.mosaic = data;
+                // ares `PPU::writeIO` $2106: enabling mosaic reloads the
+                // vertical counter from the new size; changing the size while
+                // already enabled leaves the running counter alone.
+                if !was_enabled && self.mosaic & 0x0F != 0 {
+                    self.mosaic_vcounter = self.mosaic_size() as u16 + 1;
+                }
+            }
             0x2107..=0x210A => self.bg_sc[usize::from(address - 0x2107)] = data,
             0x210B => {
                 self.bg_nba[0] = data & 0x0F;
@@ -1083,15 +1133,21 @@ impl Ppu {
                 self.cgram_latch = false;
             }
             0x2122 => {
-                let address = self.cgram_target();
                 if self.cgram_latch {
                     self.cgram_latch = false;
+                    // ares `writeCGRAM`: the first byte only fills
+                    // `latch.cgram`; the low byte is committed with the high
+                    // byte on the second write. Writing the first byte
+                    // straight into CGRAM could land it on a different
+                    // redirected address during active display and left the
+                    // real palette entry with a stale low byte.
+                    let address = self.cgram_target();
                     self.cgram[address] =
-                        (self.cgram[address] & 0x00FF) | (u16::from(data & 0x7F) << 8);
+                        (u16::from(data & 0x7F) << 8) | u16::from(self.cgram_write_latch);
                     self.cgram_address = self.cgram_address.wrapping_add(1);
                 } else {
                     self.cgram_latch = true;
-                    self.cgram[address] = (self.cgram[address] & 0xFF00) | u16::from(data);
+                    self.cgram_write_latch = data;
                 }
             }
             0x2123 => self.w12sel = data,
@@ -1118,32 +1174,50 @@ impl Ppu {
                     self.color_blue = data & 0x1F;
                 }
             }
-            0x2133 => self.setini = data,
+            0x2133 => {
+                self.setini = data;
+                if self.line < self.vdisp() {
+                    self.vblank = false;
+                    self.nmi_fired = false;
+                }
+            }
             0x2137 => {}
             _ => {}
         }
     }
 
-    /// The H value `$213C` reports (ares `PPUcounter::hdot`). A line is 1364
-    /// clocks, 1360 on the NTSC short line. Dots 323 and 327 are two clocks
-    /// longer, and removing those stretches keeps the reported value at
-    /// 0..339 on a 341-dot line: fullsnes' latch histogram records dot 340
-    /// never appearing (AccuracySNES B2.01).
-    fn latched_hcounter(&self) -> u16 {
-        let clocks = u32::from(self.dot) * 4;
+    /// The H value `$213C` reports (ares `PPUcounter::hdot`) from the actual
+    /// 2-clock line counter. A line is 1364 clocks, 1360 on the NTSC short
+    /// line. Dots 323 and 327 are two clocks longer, and removing those
+    /// stretches keeps the reported value at 0..339 on a 341-dot line:
+    /// fullsnes' latch histogram records dot 340 never appearing
+    /// (AccuracySNES B2.01).
+    fn latched_hcounter_from(&self, hcounter: u32) -> u16 {
         let adjusted = if self.line_dots == 340 {
-            clocks
+            hcounter
         } else {
-            clocks - u32::from(clocks > 1292) * 2 - u32::from(clocks > 1310) * 2
+            hcounter - u32::from(hcounter > 1292) * 2 - u32::from(hcounter > 1310) * 2
         };
         (adjusted >> 2) as u16
     }
 
-    /// Latch the H/V counters for `$213C`/`$213D` (ares `latchCounters`).
-    pub fn latch_counters(&mut self) {
-        self.latched_h = self.latched_hcounter();
-        self.latched_v = self.line;
+    /// Latch the H/V counters for `$213C`/`$213D` at the scheduler's actual
+    /// 2-clock line position (ares `latchCounters`: `io.hcounter = cpu.hdot()`,
+    /// `io.vcounter = cpu.vcounter()`). `dot` can be offset from the line
+    /// clock by two clocks because the PPU dot tick carries a phase across
+    /// bus accesses, so this must not derive H from `dot * 4`.
+    pub fn latch_counters_at(&mut self, hcounter: u32, line: u16) {
+        self.latched_h = self.latched_hcounter_from(hcounter);
+        self.latched_v = line;
         self.counters_latched = true;
+    }
+
+    /// Latch the H/V counters from the PPU's own dot/line position (used by
+    /// unit tests and reset paths); system callers use [`Self::latch_counters_at`].
+    pub fn latch_counters(&mut self) {
+        let hcounter = u32::from(self.dot) * 4;
+        let line = self.line;
+        self.latch_counters_at(hcounter, line);
     }
 
     fn vram_increment(&self) -> u16 {
@@ -1219,6 +1293,35 @@ impl Ppu {
     /// Whether mosaic is enabled for a BG layer.
     fn layer_mosaic(&self, layer: usize) -> bool {
         self.mosaic & (1 << layer) != 0
+    }
+
+    /// ares `Mosaic::scanline`: advance the vertical mosaic counter once per
+    /// visible scanline and reload it when it expires.
+    fn mosaic_scanline(&mut self) {
+        let enabled = self.mosaic & 0x0F != 0;
+        if self.line == 1 {
+            self.mosaic_vcounter = if enabled {
+                self.mosaic_size() as u16 + 1
+            } else {
+                0
+            };
+        }
+        if self.mosaic_vcounter != 0 {
+            self.mosaic_vcounter -= 1;
+            if self.mosaic_vcounter == 0 {
+                self.mosaic_vcounter = if enabled {
+                    self.mosaic_size() as u16
+                } else {
+                    0
+                };
+            }
+        }
+    }
+
+    /// ares `Mosaic::voffset`: the source-line offset for a mosaic-enabled
+    /// background on the current scanline.
+    fn mosaic_voffset(&self) -> u32 {
+        (self.mosaic_size() as u32).wrapping_sub(u32::from(self.mosaic_vcounter))
     }
 
     /// Window configuration for a layer: BG1-4 = 0-3, OBJ = 4, colour = 5.
@@ -1312,7 +1415,9 @@ impl Ppu {
     }
 
     /// ares `PPU::readCGRAM`/`writeCGRAM`: during the visible window the access
-    /// is redirected to the palette index the renderer last looked up.
+    /// is redirected to `latch.cgramAddress`. ares' `ppu-performance` renderer
+    /// never assigns that latch (only the pixel-accurate `DAC::paletteColor`
+    /// does), so it stays 0 for the oracle path used here.
     fn cgram_target(&self) -> usize {
         let visible = !self.display_disable
             && self.line > 0
@@ -1371,8 +1476,8 @@ impl Ppu {
         } else {
             sprite_size(base_size, size, true)
         } >> u16::from(obj_interlace);
-        // Range evaluation keys on OBJ.YLOC itself, not the drawn first line.
-        let first = usize::from(self.oam[base + 1]);
+        // ares keys on the stored (biased) OBJ.Y, i.e. the first drawn line.
+        let first = usize::from(self.oam[base + 1]) + 1;
         let row = self.line.wrapping_sub(first as u16) & 0xFF;
         if row < height {
             self.obj_scan_count = self.obj_scan_count.wrapping_add(1);
@@ -1404,8 +1509,8 @@ impl Ppu {
             let high_bit = (usize::from(sprite) & 3) * 2;
             let size = (high >> (high_bit + 1)) & 1;
             let height = sprite_height(size) >> u16::from(obj_interlace);
-            // The fetch phase keys on OBJ.YLOC itself.
-            let first = usize::from(self.oam[base + 1]);
+            // The fetch phase keys on the stored (biased) OBJ.Y.
+            let first = usize::from(self.oam[base + 1]) + 1;
             let row = self.line.wrapping_sub(first as u16) & 0xFF;
             if row >= height {
                 continue;
@@ -1587,8 +1692,7 @@ impl Ppu {
         // the tile row for `size` lines, aligned so line 1 and pixel 0 start a
         // new block.
         let mosaic_y = if mosaic {
-            let offset = (y as u32).saturating_sub(1) % mosaic_size;
-            (y as u32) - offset
+            (y as u32).wrapping_sub(self.mosaic_voffset())
         } else {
             y as u32
         };
@@ -1605,8 +1709,9 @@ impl Ppu {
         };
 
         // One background pixel: ares `Background::fetchNameTable` +
-        // `fetchCharacter`, returning the palette entry and priority bit.
-        let fetch = |h: u32, v: u32, screen_col: u32| -> Option<(u8, u8)> {
+        // `fetchCharacter`, returning the palette entry, priority bit and, for
+        // BG1 direct colour in modes 3/4, the 15-bit direct colour.
+        let fetch = |h: u32, v: u32, screen_col: u32| -> Option<(u8, u8, Option<u16>)> {
             let mut h = h;
             let mut v = v;
             // Offset per tile (ares `Background::fetchNameTable`, confirmed by
@@ -1692,9 +1797,17 @@ impl Ppu {
             }
             let palette_group = (attributes >> 10) & 0x07;
             let palette = palette_offset + (palette_group << palette_shift) + color;
+            // ares `Background::render`: direct colour applies to BG1 in
+            // modes 3 and 4 when $2130 bit 0 is set.
+            let direct = if layer == 0 && matches!(mode, 3 | 4) && self.cgwsel & 0x01 != 0 {
+                Some(direct_color(color as u8, palette_group as u8))
+            } else {
+                None
+            };
             Some((
                 palette as u8,
                 priority[usize::from(attributes & 0x2000 != 0)],
+                direct,
             ))
         };
 
@@ -1738,7 +1851,7 @@ impl Ppu {
                 let pixel = fetch(h_below, v, mosaic_x);
                 (pixel, pixel)
             };
-            if let Some((color, layer_priority)) = above {
+            if let Some((color, layer_priority, direct)) = above {
                 if main_enable && !(self.tmw & (1 << layer) != 0 && self.window_masks(layer, x)) {
                     plot(
                         main,
@@ -1747,11 +1860,12 @@ impl Ppu {
                             color,
                             priority: layer_priority,
                             layer: layer as u8,
+                            direct,
                         },
                     );
                 }
             }
-            if let Some((color, layer_priority)) = below {
+            if let Some((color, layer_priority, direct)) = below {
                 if sub_enable && !(self.tsw & (1 << layer) != 0 && self.window_masks(layer, x)) {
                     plot(
                         sub,
@@ -1760,6 +1874,7 @@ impl Ppu {
                             color,
                             priority: layer_priority,
                             layer: layer as u8,
+                            direct,
                         },
                     );
                 }
@@ -1793,17 +1908,13 @@ impl Ppu {
         } else {
             mosaic
         };
-        let base_y = y as u32;
+        let base_y = y as i32;
         let y = if vertical_mosaic {
-            base_y - (base_y.saturating_sub(1) % mosaic_size)
+            base_y.wrapping_sub(self.mosaic_voffset() as i32)
         } else {
             base_y
         };
-        let y = if self.m7sel & 0x02 != 0 {
-            255 - y as i32
-        } else {
-            y as i32
-        };
+        let y = if self.m7sel & 0x02 != 0 { 255 - y } else { y };
         // ares `io.repeatMode7` (M7SEL bits 6-7): 0/1 repeat the map, 2 makes
         // out-of-bounds pixels transparent and 3 fetches character 0.
         let repeat_mode = (self.m7sel >> 6) & 0x03;
@@ -1858,12 +1969,22 @@ impl Ppu {
             if palette == 0 {
                 continue;
             }
+            // ares `Background::runMode7`: BG1 direct colour uses palette group 0.
+            let direct = if layer == 0 && self.cgwsel & 0x01 != 0 {
+                Some(direct_color(palette, 0))
+            } else {
+                None
+            };
             let pixel = Pixel {
                 color: palette,
                 priority,
                 layer: layer as u8,
+                direct,
             };
-            let screen_x = x as usize;
+            // ares `Background::renderMode7`: the flip selects the source
+            // column `x`; the output column is the loop index `X`, not the
+            // flipped source coordinate.
+            let screen_x = raw_x as usize;
             if main_enable && !(self.tmw & (1 << layer) != 0 && self.window_masks(layer, screen_x))
             {
                 plot(main, screen_x, pixel);
@@ -2058,6 +2179,7 @@ impl Ppu {
                         color: palette as u8,
                         priority: layer_priority,
                         layer: 4,
+                        direct: None,
                     };
                     let masked = self.window_masks(4, screen_x);
                     if main_enable && !(self.tmw & 0x10 != 0 && masked) {
@@ -2119,8 +2241,10 @@ impl Ppu {
             let above = main[x];
             let below = sub[x];
             let above_backdrop = above.priority == 0;
-            // ares `DAC::paletteColor` latches the palette index it looked up.
-            self.latch_cgram_address = if above_backdrop { 0 } else { above.color };
+            // ares' default `ppu-performance` path never assigns
+            // `latch.cgramAddress` from rendering (`DAC::paletteColor` exists
+            // only in the pixel-accurate PPU), so it stays at its power-on 0.
+            // The oracle runs with PixelAccuracy=false; do not latch `above.color`.
             // ares `Object::render`: palette < 192 is OBJ1, >= 192 is OBJ2.
             // `DAC::pixel` indexes `colorEnable[]` by that source, and
             // `colorEnable[OBJ1]` is hard-wired to zero, so OBJ1 never gets
@@ -2138,6 +2262,8 @@ impl Ppu {
             };
             let above_color = if above_backdrop {
                 self.cgram[0]
+            } else if let Some(direct) = above.direct {
+                direct
             } else {
                 self.cgram[usize::from(above.color)]
             };
@@ -2151,6 +2277,8 @@ impl Ppu {
                 } else {
                     fixed
                 }
+            } else if let Some(direct) = below.direct {
+                direct
             } else {
                 self.cgram[usize::from(below.color)]
             };
@@ -2328,6 +2456,9 @@ struct Pixel {
     color: u8,
     priority: u8,
     layer: u8,
+    /// ares `DAC::directColor` value for BG1 direct-colour modes 3/4/7, when
+    /// $2130 bit 0 is set; `None` means the colour is `cgram[color]`.
+    direct: Option<u16>,
 }
 
 /// Plot an object pixel: a later draw replaces an earlier object pixel
@@ -2349,6 +2480,19 @@ fn plot(buffer: &mut [Pixel; SCREEN_WIDTH], x: usize, pixel: Pixel) {
     if pixel.priority > buffer[x].priority {
         buffer[x] = pixel;
     }
+}
+
+/// ares `PPU::DAC::directColor`: mode 3/4/7 BG1 direct colour, built from
+/// the raw palette byte and the tile's 3-bit palette group.
+fn direct_color(palette: u8, palette_group: u8) -> u16 {
+    let palette = u16::from(palette);
+    let group = u16::from(palette_group & 0x07);
+    ((palette << 7) & 0x6000)
+        + ((group << 10) & 0x1000)
+        + ((palette << 4) & 0x0380)
+        + ((group << 5) & 0x0040)
+        + ((palette << 2) & 0x001C)
+        + ((group << 1) & 0x0002)
 }
 
 /// 15-bit add/subtract blend with optional halving, matching ares `DAC::blend`.
@@ -2438,6 +2582,25 @@ mod tests {
     }
 
     #[test]
+    fn power_up_display_enabled_drops_active_vram_writes_like_ares() {
+        // ares `ppu-performance` `PPU::power` does `io = {}`, so
+        // displayDisable starts clear and active-display VRAM accesses are
+        // dropped until the game force-blanks or enters vblank.
+        let mut ppu = Ppu::new();
+        assert!(!ppu.display_disable());
+        ppu.line = 100;
+        ppu.write(0x2116, 0x00);
+        ppu.write(0x2117, 0x00);
+        ppu.write(0x2118, 0x34);
+        assert_eq!(ppu.vram[0], 0x0000);
+        ppu.write(0x2100, 0x80); // force blank
+        ppu.write(0x2116, 0x00);
+        ppu.write(0x2117, 0x00);
+        ppu.write(0x2118, 0x34);
+        assert_eq!(ppu.vram[0] & 0x00FF, 0x0034);
+    }
+
+    #[test]
     fn mosaic_repeats_background_pixels() {
         fn setup() -> Ppu {
             let mut ppu = Ppu::new();
@@ -2465,6 +2628,7 @@ mod tests {
         assert_eq!(plain, vec![255, 0, 0, 0, 255, 0, 0, 0]);
 
         ppu.write(0x2106, 0x11); // size 2, BG1 mosaic enabled
+        ppu.mosaic_scanline(); // line 1
         ppu.render_line(1, 0);
         let mosaic: Vec<u8> = ppu.framebuffer[0..8 * 4]
             .as_chunks::<4>()
@@ -2476,8 +2640,33 @@ mod tests {
     }
 
     #[test]
+    fn mosaic_size_change_keeps_running_vertical_counter() {
+        // ares `PPU::writeIO` $2106 / `Mosaic::scanline`: changing the size
+        // while mosaic is already enabled leaves `mosaic.vcounter` running;
+        // only a disabled-to-enabled transition reloads it.
+        let mut ppu = Ppu::new();
+        ppu.write(0x2106, 0x31); // BG1 mosaic, size 4
+        assert_eq!(ppu.mosaic_vcounter, 5);
+        ppu.line = 1;
+        ppu.mosaic_scanline();
+        assert_eq!(ppu.mosaic_vcounter, 4);
+        ppu.line = 2;
+        ppu.mosaic_scanline();
+        assert_eq!(ppu.mosaic_vcounter, 3);
+        ppu.write(0x2106, 0x11); // size 2 while already enabled
+        assert_eq!(ppu.mosaic_vcounter, 3);
+        ppu.line = 3;
+        ppu.mosaic_scanline();
+        assert_eq!(ppu.mosaic_vcounter, 2);
+        ppu.write(0x2106, 0x00); // disable
+        ppu.write(0x2106, 0x11); // re-enable reloads from size
+        assert_eq!(ppu.mosaic_vcounter, 3);
+    }
+
+    #[test]
     fn lowest_oam_index_wins_a_sprite_overlap() {
         let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x80); // force blank for OAM access
         ppu.write(0x2101, 0x03); // OBSEL: 8x8 base size, tiles at $6000
         ppu.write(0x212C, 0x10); // objects on the main screen
         ppu.write(0x2102, 0x00);
@@ -2936,6 +3125,84 @@ mod tests {
     }
 
     #[test]
+    fn midframe_overscan_enable_rearms_vblank_edge() {
+        // ares `CPU::nmiPoll`: vblank is a live edge detector on
+        // `vcounter >= vdisp`. Raising vdisp with SETINI mid-vblank clears
+        // the flag and fires a second edge when the line reaches 240.
+        let mut ppu = Ppu::new();
+        for _ in 0..(u32::from(VBLANK_LINE) * u32::from(DOTS_PER_LINE)) {
+            ppu.tick();
+        }
+        assert_eq!(ppu.line(), VBLANK_LINE);
+        assert!(ppu.in_vblank());
+        assert!(ppu.take_nmi());
+        ppu.write(0x2133, 0x04);
+        assert!(!ppu.in_vblank());
+        assert!(!ppu.take_nmi());
+        for _ in 0..(15 * u32::from(DOTS_PER_LINE)) {
+            ppu.tick();
+        }
+        assert_eq!(ppu.line(), 240);
+        assert!(ppu.in_vblank());
+        assert!(ppu.take_nmi());
+    }
+
+    #[test]
+    fn mode7_hflip_flips_source_not_output_column() {
+        // ares `Background::renderMode7`: `x = hflip ? 255 - X : X`, but the
+        // DAC plots to column `X`. Flipping the output column too cancels the
+        // mirror and mirrors the whole frame relative to ares.
+        let mut ppu = mode7_plane();
+        ppu.vram[8] = 0x0200; // source x=0 row 1: colour 2 (green)
+        ppu.vram[15] = 0x0300; // source x=255 row 1: colour 3
+        ppu.write(0x2121, 0x03);
+        ppu.write(0x2122, 0x1F); // colour 3: red
+        ppu.write(0x2122, 0x00);
+        ppu.m7sel = 0x01; // horizontal flip
+        ppu.render_line(1, 0);
+        assert_eq!(&ppu.framebuffer[0..3], &[0xFF, 0x00, 0x00]);
+        assert_eq!(&ppu.framebuffer[255 * 4..255 * 4 + 3], &[0x00, 0xFF, 0x00]);
+    }
+
+    #[test]
+    fn mode7_direct_color_uses_vram_palette_not_cgram() {
+        // ares `Background::runMode7`: when $2130 bit 0 is set, BG1 takes
+        // `DAC::directColor(palette, 0)` from the VRAM palette byte instead of
+        // looking the index up in CGRAM.
+        let mut ppu = mode7_plane();
+        ppu.write(0x2130, 0x01); // direct colour
+        ppu.render_line(0, 0);
+        // directColor(0x02, 0) = 0x0008 = BGR555 (8, 0, 0); brightness 15.
+        assert_eq!(direct_color(0x02, 0), 0x0008);
+        assert_eq!(&ppu.framebuffer[0..4], &[66, 0, 0, 255]);
+    }
+
+    #[test]
+    fn mode3_bg1_direct_color_uses_tile_palette_group() {
+        // ares `Background::render`: direct colour applies to BG1 in modes 3
+        // and 4 and folds the tile's 3-bit palette group into the colour.
+        let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x0F);
+        ppu.write(0x2105, 0x03); // mode 3
+        ppu.write(0x2107, 0x04); // BG1 map at $0400
+        ppu.write(0x210B, 0x00); // BG1 characters at $0000
+        ppu.write(0x212C, 0x01); // BG1 on main screen
+        ppu.write(0x2130, 0x01); // direct colour
+        ppu.write(0x2121, 0x12);
+        ppu.write(0x2122, 0xE0); // cgram[0x12]: green (must be ignored)
+        ppu.write(0x2122, 0x03);
+        ppu.vram[0x400] = 3 << 10; // map entry: character 0, palette group 3
+                                   // Line 1 fetches tile row 1 (address 1): 8bpp colour 0x12 at pixel 0.
+        ppu.vram[1] = 0x8000;
+        ppu.vram[17] = 0x0080;
+        ppu.line = 1;
+        ppu.render_current_line();
+        // directColor(0x12, 3) = 0x014A = BGR555 (10, 10, 0).
+        assert_eq!(direct_color(0x12, 3), 0x014A);
+        assert_eq!(&ppu.framebuffer[0..4], &[82, 82, 0, 255]);
+    }
+
+    #[test]
     fn window_masks_follow_the_selector_and_logic() {
         let mut ppu = Ppu::new();
         ppu.write(0x2126, 10); // WH0: window 1 left
@@ -3024,9 +3291,14 @@ mod tests {
         ppu.write(0x212C, 0x10); // objects on the main screen
         ppu.write(0x2102, 0x00);
         ppu.write(0x2103, 0x00);
-        // Sprite 0: x=0, y=0, tile 0, no flips.
+        // Sprite 0: x=0, y=0, tile 0, no flips. Park the other 127 sprites
+        // off-screen because ares powers them on with biased Y = 0 (logical
+        // Y = 0xFF, visible on line 0).
         for _ in 0..4 {
             ppu.write(0x2104, 0x00);
+        }
+        for n in 1..128 {
+            ppu.oam[n * 4 + 1] = 0xEF;
         }
         // High table: size bit set -> 16x16.
         ppu.write(0x2103, 0x01);
@@ -3075,6 +3347,7 @@ mod tests {
     #[test]
     fn obj1_objects_never_receive_colour_math() {
         let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x80); // force blank for OAM access
         ppu.write(0x2105, 0x00); // mode 0
         ppu.write(0x212C, 0x10); // objects on the main screen
         ppu.write(0x2101, 0x03); // OBSEL character base $6000
@@ -3114,6 +3387,7 @@ mod tests {
     #[test]
     fn object_x_wraps_modulo_512_like_ares() {
         let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x80); // force blank for OAM access
         ppu.write(0x2105, 0x00); // mode 0
         ppu.write(0x212C, 0x10); // objects on the main screen
         ppu.write(0x2101, 0x03); // OBSEL character base $6000
@@ -3297,7 +3571,8 @@ mod tests {
         // bytes address the same high-table byte, and the low table is
         // untouched.
         assert_eq!(ppu.oam[0x200], 0x44);
-        assert_eq!(ppu.oam[..8], [0, 0, 0, 0, 0, 0, 0, 0]);
+        // Power-on Y bytes read as 0xFF (ares biased OAM storage y=0 -> y-1).
+        assert_eq!(ppu.oam[..8], [0, 0xFF, 0, 0, 0, 0xFF, 0, 0]);
         assert_eq!(ppu.read(0x2138, 0), 0x00);
         // Force blank addresses OAM normally again.
         ppu.write(0x2100, 0x80);
@@ -3340,16 +3615,34 @@ mod tests {
     }
 
     #[test]
+    fn cgram_low_byte_latches_instead_of_writing_during_active_display() {
+        let mut ppu = Ppu::new();
+        ppu.cgram[1] = 0x0000;
+        ppu.cgram[0] = 0x0123;
+        ppu.line = 100;
+        ppu.dot = 100;
+        // ares `ppu-performance` never updates latch.cgramAddress from
+        // rendering, so active-display writes are redirected to palette 0.
+        ppu.write(0x2121, 1);
+        ppu.write(0x2122, 0x84); // low byte: ares stores latch.cgram only
+        assert_eq!(ppu.cgram[0], 0x0123);
+        assert_eq!(ppu.cgram[1], 0x0000);
+        ppu.dot = 10; // outside visible window: write uses CGADD address
+        ppu.write(0x2122, 0x10);
+        assert_eq!(ppu.cgram[1], 0x1084);
+        assert_eq!(ppu.cgram[0], 0x0123);
+    }
+
+    #[test]
     fn cgram_access_is_redirected_during_active_display() {
         let mut ppu = Ppu::new();
         ppu.write(0x2100, 0x0F);
         ppu.line = 100;
         ppu.dot = 100; // inside the visible window
-        ppu.latch_cgram_address = 7; // the DAC last looked up palette 7
         ppu.write(0x2121, 0x02);
         ppu.write(0x2122, 0x1F);
         ppu.write(0x2122, 0x00);
-        assert_eq!(ppu.cgram[7], 0x001F);
+        assert_eq!(ppu.cgram[0], 0x001F);
         ppu.write(0x2121, 0x02);
         assert_eq!(ppu.read(0x213B, 0), 0x1F);
         assert_eq!(ppu.read(0x213B, 0), 0x00);
@@ -3359,6 +3652,34 @@ mod tests {
         ppu.write(0x2122, 0xE0);
         ppu.write(0x2122, 0x03);
         assert_eq!(ppu.cgram[2], 0x03E0);
+    }
+
+    #[test]
+    fn rendering_does_not_latch_cgram_address_like_ares_performance() {
+        // Regression for Super Siika (USA)/World aftermarket: the game updates
+        // CGRAM on every active-display line. ares `ppu-performance` never
+        // assigns `latch.cgramAddress` while rendering, so those writes land in
+        // `cgram[0]` and palette 0 entries 4/6/7 keep their last vblank values.
+        let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x0F); // full brightness
+        ppu.write(0x2105, 0x01); // mode 1
+        ppu.write(0x2107, 0x04); // BG1 map at $0400
+        ppu.write(0x210B, 0x00); // BG1 characters at $0000
+        ppu.write(0x2121, 0x01);
+        ppu.write(0x2122, 0x1F); // palette colour 1 = red
+        ppu.write(0x2122, 0x00);
+        ppu.write(0x212C, 0x01); // BG1 on the main screen
+        ppu.vram[1] = 0x0088; // 4bpp tile 0 row 1: colour 1 at pixels 0 and 4
+        ppu.render_line(1, 0);
+        assert_eq!(ppu.latch_cgram_address, 0);
+
+        ppu.line = 100;
+        ppu.dot = 100;
+        ppu.write(0x2121, 0x07);
+        ppu.write(0x2122, 0x34);
+        ppu.write(0x2122, 0x12);
+        assert_eq!(ppu.cgram[0], 0x1234);
+        assert_eq!(ppu.cgram[7], 0x0000);
     }
 
     #[test]
@@ -3417,21 +3738,18 @@ mod tests {
             }
             ppu.write(0x2104, value);
         }
-        // Range evaluation keys on OAM Y itself, so these sprites (Y = 99) are
-        // in range on line 99; the per-sprite scan needs the display on and
-        // advances two dots per sprite (AccuracySNES C7.05). Drawing is on
-        // line Y + 1, so the fetch-phase tile budget is checked by rendering
-        // line 100.
+        // ares stores Y biased (`data + 1`), so these sprites (Y = 99) are in
+        // range on line 100 where they draw; the per-sprite scan needs the
+        // display on and advances two dots per sprite (AccuracySNES C7.05).
         ppu.write(0x2100, 0x0F); // display on
-        ppu.line = 99;
+        ppu.line = 100;
         ppu.dot = 0;
         for _ in 0..70 {
             ppu.tick();
         }
         // The fetch phase runs as the line closes, so Time Over is set at the
-        // end of the line the sprites are evaluated on, one line before they
-        // paint (AccuracySNES C7.06).
-        while ppu.line == 99 {
+        // end of the line the sprites are evaluated on (AccuracySNES C7.06).
+        while ppu.line == 100 {
             ppu.tick();
         }
         ppu.render_line(100, 0);
@@ -3439,6 +3757,43 @@ mod tests {
         assert_ne!(stat & 0x40, 0, "rangeOver should be latched");
         // 32 stored 16x16 sprites are 64 tiles, well over the 34-tile limit.
         assert_ne!(stat & 0x80, 0, "timeOver should be latched");
+    }
+
+    #[test]
+    fn oam_power_on_y_reads_as_0xff_and_round_trips() {
+        let mut ppu = Ppu::new();
+        ppu.write(0x2100, 0x80); // force blank for OAM access
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        // ares OAM::read returns objects[n].y - 1; power-on y is 0, so byte 1
+        // of sprite 0 reads 0xFF until written.
+        assert_eq!(ppu.read(0x2138, 0), 0x00);
+        assert_eq!(ppu.read(0x2138, 0), 0xFF);
+        // Writing Y stores it so the read returns the written value.
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        ppu.write(0x2104, 0x12);
+        ppu.write(0x2104, 0x34);
+        assert_eq!(ppu.oam[1], 0x34);
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        assert_eq!(ppu.read(0x2138, 0), 0x12);
+        assert_eq!(ppu.read(0x2138, 0), 0x34);
+    }
+
+    #[test]
+    fn ophct_uses_the_actual_2_clock_line_counter() {
+        let mut ppu = Ppu::new();
+        ppu.line = 260;
+        // The scheduler can put the line clock two clocks ahead of dot * 4.
+        // At hcounter 1298 ares hdot() reports 324, while dot * 4 = 1296
+        // would report 323.
+        ppu.dot = 324;
+        ppu.latch_counters_at(1298, 260);
+        assert_eq!(ppu.latched_h, 324);
+        assert_eq!(ppu.latched_v, 260);
+        assert_eq!(ppu.read(0x213C, 0), 0x44);
+        assert_eq!(ppu.read(0x213C, 0) & 0x01, 0x01);
     }
 
     #[test]
@@ -3492,6 +3847,30 @@ mod tests {
         ppu.set_region(crate::rom::Region::Pal);
         let pal = ppu.read(0x213F, 0);
         assert_ne!(pal & 0x10, 0);
+    }
+
+    #[test]
+    fn write_only_registers_return_ppu1_latch_or_open_bus() {
+        let mut ppu = Ppu::new();
+        ppu.write(0x212C, 0x11);
+        // ares `PPU::readIO`: TM is write-only and has no case, so it returns
+        // `data` (the CPU open-bus MDR), not zero. Best of the Best reads
+        // `$212C`, clears the OBJ bit and writes it back; a zero read also
+        // clears BG1 and the title loses its background.
+        assert_eq!(ppu.read(0x212C, 0xA5), 0xA5);
+        assert_eq!(ppu.read(0x2100, 0x5A), 0x5A);
+        // The PPU1-side write-only registers return the PPU1 latch instead
+        // (ares `readIO` cases 0x2104..=0x212a return `ppu1.mdr`).
+        ppu.write(0x2100, 0x80); // force blank for OAM access
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        ppu.write(0x2104, 0x7E);
+        ppu.write(0x2104, 0x7E);
+        ppu.write(0x2102, 0x00);
+        ppu.write(0x2103, 0x00);
+        assert_eq!(ppu.read(0x2138, 0), 0x7E);
+        assert_eq!(ppu.read(0x2104, 0xFF), 0x7E);
+        assert_eq!(ppu.read(0x212A, 0xFF), 0x7E);
     }
 
     #[test]

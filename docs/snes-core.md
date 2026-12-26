@@ -103,9 +103,128 @@ Controller state uses the `$4218-$421F` auto-poll bit order
 | 11 | Up | 9 | Left |
 | 10 | Down | 8 | Right |
 
-Use `set_joypad(port, bits)` / `joypad(port)` for ports 0 and 1. The core also
-models the auto-poll hardware and the `$4016` serial ports; peripherals beyond
-standard pads (mouse, multitap, Super Scope) are not emulated.
+Physical ports 0 and 1 are Controller Port 1 (`$4016`) and Controller Port 2
+(`$4017`). Use `set_joypad(port, bits)` / `joypad(port)` for standard pads;
+this is also the path the generic `unko_core::Core::set_input` adapter uses.
+A standard `Gamepad` leaves the port D1/data2 line unconnected, so the console
+reads it low: with no multitap attached, `$421C-$421F` (JOY3/JOY4) and the
+serial `$4016/$4017` data2 bits are `$0000`/0. A `SuperMultitap` drives
+data2 instead, feeding JOY3 or JOY4 as described below.
+
+Select a port device with `set_port_device(port, device)` and query it with
+`port_device(port)`. `PortDevice` is `Gamepad` (the default),
+`SuperMultitap`, `Mouse` or `SuperScope`. Changing the device resets that
+port's serial runtime state while keeping host-held inputs. The `Snes` methods
+forward to the same API on `CpuIo` for standalone core users.
+
+### Super Multitap
+
+Attach `PortDevice::SuperMultitap` to either physical port. The multitap
+occupies that port and provides four internal standard gamepads through
+`set_multitap_joypad(port, slot, bits)` (`slot` 0..=3). While the latch is
+high the port reports the multitap detection signature `0b10` (data1 low,
+data2 high). Which pair is visible depends on the port's iobit:
+
+- iobit high (WRIO bit 6 for port 1, bit 7 for port 2; the `$4201` power-on
+  value is `$FF`, so it starts high) selects slots 0 and 1 on data1/data2;
+- iobit low selects slots 2 and 3.
+
+Serial reads clock both visible internal pads at once. During auto-poll the
+selected pair feeds `JOY1`/`JOY3` when the multitap is on port 1, or
+`JOY2`/`JOY4` when it is on port 2.
+
+### SNES Mouse
+
+Attach `PortDevice::Mouse`. `set_mouse(port, dx, dy, left, right)` adds signed
+motion since the previous latch (`dx` positive right, `dy` positive down)
+and sets the two buttons. Motion accumulates until a latch edge consumes it.
+`set_mouse_sensitivity(port, sensitivity)` selects `MouseSensitivity::Slow`
+(1x), `Normal` (1.5x) or `Fast` (2x); the mouse powers on at `Slow`, and
+reading the port while the latch is high cycles Slow -> Normal -> Fast -> Slow
+while returning 0 on both data lines.
+
+Each serial report is 32 bits, MSB first:
+
+| Bits | Field |
+|---:|---|
+| 0-7 | zero |
+| 8 | right button |
+| 9 | left button |
+| 10-11 | sensitivity (0 slow, 1 normal, 2 fast) |
+| 12-14 | zero |
+| 15 | 1 (signature) |
+| 16 + 17-23 | Y direction (0 down, 1 up) + 7-bit magnitude |
+| 24 + 25-31 | X direction (0 right, 1 left) + 7-bit magnitude |
+
+Magnitudes are clamped to 127 after sensitivity scaling, and zero displacement
+reports direction 0. After the 32nd bit the data line stays high. Auto-poll
+only reads the first 16 bits (buttons, sensitivity and signature); movement
+requires serial reads after a latch. The mouse only drives data1, so data2 is
+low.
+
+### Super Scope
+
+Attach `PortDevice::SuperScope` and set its crosshair and buttons with
+`set_super_scope(port, SuperScopeInput)`, or individually with
+`set_super_scope_position(port, x, y)`, `set_super_scope_trigger`,
+`set_super_scope_cursor`, `set_super_scope_pause` and
+`set_super_scope_turbo`. The default position is the centre of the
+non-overscan screen (128, 120); coordinates are screen pixels with X right and
+Y down, clamped to -16..=272 by -16..=256.
+
+The serial report shifts out eight meaningful bits followed by ones:
+
+| Bit | Field |
+|---:|---|
+| 0 | trigger value AND NOT offscreen |
+| 1 | cursor (level sensitive) |
+| 2 | turbo switch state (toggles on each rising edge) |
+| 3 | pause edge (one report per press) |
+| 4-5 | 0 |
+| 6 | offscreen (`x < 0 \|\| x >= 256 \|\| y < 0 \|\| y >= vdisp`) |
+| 7 | 0 (noise bit) |
+
+The trigger is edge sensitive unless turbo is active, in which case it is
+level sensitive. Auto-poll receives the eight bits followed by eight ones,
+filling `JOY1`/`JOY3` or `JOY2`/`JOY4` according to the physical port.
+
+The light sensor is modelled from the PPU raster counters while the machine
+steps. On Controller Port 2 (index 1; WRIO bit 7), the beam crossing the
+crosshair at `line * 1364 + (x + 24) * 4` strobes iobit and latches the PPU
+counters when WRIO bit 7 was high, exactly as the `$4201` falling edge does
+for hardware light guns. As in ares, the model reads the raster counters
+regardless of forced blank, and the overscan `SETINI` bit changes the
+offscreen cutoff through `vdisp` (225 or 240 lines). A Super Scope on port 1
+does not latch the PPU counters; there only its serial report and iobit state
+are provided.
+
+All three peripheral protocols are implemented as synthetic, unit-tested
+device models from public documentation and ares behaviour. No game ROM or
+hardware capture has been used to validate them, so they remain outside the
+pixel-gate accuracy claims.
+
+### Desktop app mapping
+
+The Unko desktop shell exposes these devices in Settings -> Controllers for
+the two SNES physical ports and passes them through `SnesAdapter`/`Player`:
+
+- standard gamepads keep the existing keyboard/gamepad mapping on ports 0/1
+  and the `Core::set_input` path;
+- the app translates its logical NES-layout mask (A/B/Select/Start/D-pad) to
+  the SNES auto-poll layout for standard gamepads and Super Multitap slots;
+  logical bits without a host binding are ignored, so SNES X/Y/L/R are unbound
+  in the current desktop UI;
+- Super Multitap slots 0-3 receive the four logical players (keyboard port
+  selection plus gamepads 1-4);
+- SNES Mouse uses relative pointer motion and left/right buttons inside the
+  viewport with the Slow/Normal/Fast sensitivity setting (default Slow);
+- Super Scope maps the pointer to the 256x224 display (clamped), left click
+  is the trigger, right click the cursor button, Enter or gamepad Start is
+  Pause and Shift or gamepad Select toggles Turbo.
+
+Only the active device on a port receives input, and switching devices resets
+that device's host-held input. This frontend wiring is covered by synthetic
+unit tests only, matching the core device models above.
 
 ## Audio and media
 
@@ -118,7 +237,11 @@ standard pads (mouse, multitap, Super Scope) are not emulated.
 
 - `save_state() -> Vec<u8>` writes the versioned `SNES` format
   (`SAVE_STATE_MAGIC`, `SAVE_STATE_VERSION`). The layout is not a stable
-  cross-version file format.
+  cross-version file format. Save states include each controller port's
+  attached device, host inputs and mutable peripheral state (multitap pair
+  selectors, mouse report/latch state and Super Scope edge/latch/beam state);
+  reset preserves attached devices and host-held inputs while clearing their
+  serial runtime state.
 - `load_state(&bytes)` validates the magic/version, WRAM/SRAM sizes and nested
   memory lengths. It rejects blobs larger than 64 MiB and decodes `bincode`
   with fixint encoding and a 64 MiB limit, so a malformed length cannot
@@ -133,15 +256,30 @@ Treat save states as untrusted input: only load files you created or trust.
 ## Coprocessors and firmware
 
 Implemented: SuperFX (GSU), SA-1, S-DD1, SPC7110 (+EXSPC7110), CX4, NEC
-DSP-1/2/3/4, OBC1, MSU1, Sharp S-RTC and the two-slot Sufami Turbo base
-cartridge.
+DSP-1/2/3/4, OBC1, MSU1, Sharp S-RTC, ST018 (ARMv3), the BS-X/Satellaview
+memory controller and the two-slot Sufami Turbo base cartridge.
 
 Firmware is user-supplied and never bundled: `set_ipl`, `set_cx4_firmware`,
 `set_dsp1_firmware`, `load_st018_firmware`/`load_st018_data_rom`,
-`load_bsx_pack`. A cart whose firmware is missing runs the base console.
+`load_bsx_pack`. A cart whose firmware is missing runs the base console. The
+ST018 image is the 160 KiB `st018.rom` (or the split program/data images); the
+BS-X retail image is itself the 1 MiB base-cartridge BIOS, so it is passed as
+the ROM and needs no separate BIOS path. A BS Memory Pack is optional and
+attached with `load_bsx_pack`.
 
-Limited: ST018 and Satellaview/BS-X are modelled only as far as the documented
-interfaces above; see `docs/snes-accuracy-divergences.md`.
+Validation scope: the ST018 path renders `Hayazashi Nidan Morita Shougi 2
+(Japan)` at 100.000% video and audio against ares over 120 frames with the
+user-supplied `st018.rom` (and the fully drawn frame 100 of the MesenCE
+reference capture is pixel-identical to our frame 103 at vertical offset 7).
+The BS-X path matches the No-Intro Rev 1 `BS-X - Sore wa Namae o Nusumareta
+Machi no Monogatari (Japan)` image at 100.0% video and audio in the 600-frame
+ares run, with all 600/600 per-frame 256x224 RGBA crop hashes matching; its
+120-frame row is 100.0/100.0 with both frames uniform-equal. Limits: live Satellaview
+broadcast/server data and retail BS Memory Pack images are not validated, and
+firmware remains user-supplied. `Hayazashi Nidan Morita Shougi (Japan)` is
+cartridge type `$F6` (ST011, not ST018); `Shodan Morita Shougi (Japan)` is a
+plain `$02` cart. See `docs/snes-accuracy-divergences.md` and
+`docs/accuracy-status.md`.
 
 ## Determinism and testing
 
