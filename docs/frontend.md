@@ -174,10 +174,11 @@ between machines; see `docs/platforms.md` for the resolution order and the
   current machine state and writes `<save dir>/recordings/<stem>.movie`
   (`UNKOMOV1`: stem, full start state, one 4x u16 input word per frame).
   Playback reloads the start state first, so a movie can be captured or
-  resumed mid-game. Movies embed the current `UNKOST25` state; older movies
-  whose embedded NES start state is legacy (including `UNKOST24`) are refused
-  by the current core and require a compatible older build (see the
-  state-format notes below). The status bar shows `MOVIE REC n` while recording
+  resumed mid-game. Movies embed the current `UNKOST25` state; movies with an
+  embedded legacy `UNKOST24` NES start state still load because the core reads
+  that format, while older embedded states (`UNKOST23` and earlier) are
+  refused and require a compatible older build (see the state-format notes
+  below). The status bar shows `MOVIE REC n` while recording
   and `MOVIE n/total` during playback; playback stops and pauses at the end.
 - Pacing: a `Duration`-based accumulator targets 60.0988 Hz and runs at most
   four catch-up frames per repaint; vsync is left to the windowing backend.
@@ -256,21 +257,26 @@ between machines; see `docs/platforms.md` for the resolution order and the
 - Recording: WAV audio, numbered PNG frames and animated GIF, written under
   `saves/recordings`; all encoders are pure Rust and work on every target.
 - State/SRAM: `saves/<rom>.<core>.slotN.state` and `saves/<rom>.sav`; the core
-  never touches the filesystem. States carry an `UNKOST25` header, a ROM
-  fingerprint and the mapper state, so a state cannot be loaded into a
-  different image or core. The former TetaNES state files are ignored.
+  never touches the filesystem. States are written with an `UNKOST25` header
+  (legacy `UNKOST24` states are still read), a ROM fingerprint and the mapper
+  state, so a state cannot be loaded into a different image or core. The
+  former TetaNES state files are ignored.
 - Audio playback is active through cpal; the Audio page reports the actual
   device rate, channel count, target and measured latency, underruns and
   dropped samples. The queue is primed on the first frame, trimmed after a
   stall, and an underrun repeats the last sample with a short decay instead
   of inserting a hard zero.
 
-The NES state format prefix changed from `UNKOST22`/`UNKOST23`/`UNKOST24` to
-`UNKOST25`, so newer builds reject legacy slots (including `UNKOST24` save
-files) with a bad magic/version error. Before opening a game in this build,
-copy any legacy `UNKOST22`/`UNKOST23`/`UNKOST24` slot file you may want to
-roll back to. Manual saving
-never overwrites an older-format slot: it refuses and suggests another slot.
+The NES state format prefix changed from `UNKOST24` to `UNKOST25`: new builds
+write only `UNKOST25` states and still read legacy `UNKOST24` slots (a
+`UNKOST24` Coolboy state loads with PRG-RAM enabled and writable defaults).
+Older pre-bump builds reject `UNKOST25` states, so rolling back only the
+binary after a new save cannot resume that `UNKOST25` progress: rollback
+requires a compatible build and matching state, sidecars and disk images.
+`UNKOST22`/`UNKOST23` and earlier slots are still rejected with a
+bad magic/version error. Manual saving
+never overwrites an older-format slot (including a readable `UNKOST24` slot):
+it refuses and suggests another slot.
 Automatic shutdown saving also refuses a legacy active slot. On an explicit
 Stop it keeps the game open with a notice so new progress can be saved to
 another slot and Stop retried; app exit instead uses the empty-slot or backup
@@ -775,7 +781,8 @@ and the takeover only removes sidecars it took over with a live legacy state. Wh
 as an owner-only copy, moving that backup back to the live name does not restore
 collaborator group or other access; the backup owner (or another authorized
 operator) must restore the effective group/mode/ACL permissions and verify a
-compatible build can load the restored slot. For
+compatible build can load the restored slot (the current build reads
+`UNKOST24`; `UNKOST22`/`UNKOST23` need an older build). For
 FDS games the slot checkpoint's fingerprint depends on the FDS disk image that
 was loaded at the start of the session that created the checkpoint, together
 with the same FDS BIOS. Keep that session-start disk image alongside the slot;
@@ -806,13 +813,10 @@ exiting; an independent `flush_persistent` disk-image write is not a
 checkpoint substitute because the shared disk image can be invalidated by
 another session and no automatic disk-image backup is kept with the
 checkpoint. Normal same-format saves and empty-slot saves are
-unaffected. Older
-input movies that embed a legacy NES start state (including the old
-`UNKOST24` format) are not playable on the updated Player regardless of any
-slot replacement: the core state-format cutover refuses their embedded start
-state, so replaying them requires a compatible older build. Restoring a
-`.state.legacy` slot backup (`UNKOST24` or `UNKOST22`/`UNKOST23`) repairs
-a save slot for a build that reads that format, but it does not repair or
-restore the separate input-movie workflow because the movie still embeds the
-legacy start state that the new core refuses. GGRS sessions need both peers on
-matching builds.
+unaffected. Input movies whose embedded NES start state is `UNKOST24` are
+still playable because the core reads that format; movies with an older
+embedded state (`UNKOST22`/`UNKOST23` or earlier) remain refused and require
+a compatible older build. Restoring a `.state.legacy` slot backup also needs
+a build that reads its format: `UNKOST24` backups are readable by the current
+build, while `UNKOST22`/`UNKOST23` backups require a compatible older build.
+GGRS sessions need both peers on matching builds.

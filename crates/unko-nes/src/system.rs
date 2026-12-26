@@ -20,6 +20,18 @@ use std::io::Write;
 /// Largest accepted save-state blob.
 pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Current state-format magic written by [`System::save_state`].
+#[cfg(feature = "save-states")]
+const STATE_MAGIC: &[u8; 8] = b"UNKOST25";
+
+/// Previous state-format magic still accepted by [`System::load_state`].
+///
+/// The `UNKOST24` payload is a valid prefix of `UNKOST25` for every mapper;
+/// only the Coolboy mapper state gained two appended `$A001` flag bytes, and
+/// its loader defaults those missing flags to enabled/unprotected.
+#[cfg(feature = "save-states")]
+const LEGACY_STATE_MAGIC: &[u8; 8] = b"UNKOST24";
+
 /// CPU clock in Hz (NTSC).
 pub const CPU_HZ: f64 = 1_789_773.0;
 
@@ -2126,7 +2138,7 @@ impl System {
     #[cfg(feature = "save-states")]
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"UNKOST25");
+        out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&self.cart.fingerprint().to_le_bytes());
         let mut cart_state = Vec::new();
         self.cart.save_state(&mut cart_state)?;
@@ -2180,7 +2192,8 @@ impl System {
         if data.len() > MAX_STATE_BYTES {
             return Err("save state is larger than the 64 MiB limit".into());
         }
-        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST25" {
+        if data.len() < 8 + 8 + 4 || (&data[..8] != STATE_MAGIC && &data[..8] != LEGACY_STATE_MAGIC)
+        {
             return Err("not an Unko state (bad magic/version)".into());
         }
         let fingerprint = u64::from_le_bytes(
@@ -6361,15 +6374,133 @@ mod tests {
 
     #[cfg(feature = "save-states")]
     #[test]
-    fn load_state_rejects_an_older_unkost24_magic() {
-        let system = System::from_ines(&synthetic_nrom(0)).expect("load");
-        let mut state = system.save_state().expect("state");
-        state[..8].copy_from_slice(b"UNKOST24");
-        let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
-        let err = restored
-            .load_state(&state)
-            .expect_err("UNKOST24 state must be rejected by load_state");
-        assert!(err.contains("bad magic/version"), "err: {err}");
+    fn load_state_accepts_legacy_unkost24_magic_and_restores_state() {
+        let rom = synthetic_nrom(0);
+        let mut source = System::from_ines(&rom).expect("source");
+        source.ram[0x0123] = 0xA5;
+        source.ram[0x0456] = 0x5A;
+        let current = source.save_state().expect("state");
+        assert_eq!(&current[..8], b"UNKOST25");
+        let mut legacy = current.clone();
+        legacy[..8].copy_from_slice(b"UNKOST24");
+
+        let mut restored = System::from_ines(&rom).expect("restored");
+        assert_ne!(restored.ram[0x0123], 0xA5);
+        restored
+            .load_state(&legacy)
+            .expect("UNKOST24 state must load");
+        assert_eq!(restored.ram[0x0123], 0xA5);
+        assert_eq!(restored.ram[0x0456], 0x5A);
+        // Re-saving a legacy load writes the current magic with the same
+        // payload.
+        assert_eq!(restored.save_state().expect("resave"), current);
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_rejects_unknown_magic_and_leaves_live_system_unchanged() {
+        let rom = synthetic_nrom(0);
+        let mut source = System::from_ines(&rom).expect("source");
+        source.ram[0x0123] = 0xA5;
+        let current = source.save_state().expect("state");
+
+        for magic in [b"UNKOST23", b"UNKOST22", b"NOTASTAT"] {
+            let mut bad = current.clone();
+            bad[..8].copy_from_slice(magic);
+            let mut target = System::from_ines(&rom).expect("target");
+            target.ram[0x0123] = 0x3C;
+            let err = target
+                .load_state(&bad)
+                .expect_err("unknown magic must be rejected");
+            assert!(err.contains("bad magic/version"), "magic {magic:?}: {err}");
+            assert_eq!(
+                target.ram[0x0123], 0x3C,
+                "failed load must leave live state unchanged"
+            );
+        }
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_rejects_wrong_fingerprint_and_malformed_states_without_touching_live_state() {
+        let rom = synthetic_nrom(0);
+        let mut source = System::from_ines(&rom).expect("source");
+        source.ram[0x0123] = 0xA5;
+        let current = source.save_state().expect("state");
+
+        // A valid state from a different ROM image is refused by fingerprint.
+        let other = System::from_ines(&synthetic_nrom(0x55)).expect("other");
+        let foreign = other.save_state().expect("foreign state");
+        let mut target = System::from_ines(&rom).expect("target");
+        target.ram[0x0123] = 0x3C;
+        let err = target
+            .load_state(&foreign)
+            .expect_err("foreign state must be rejected");
+        assert!(err.contains("different ROM"), "err: {err}");
+        assert_eq!(target.ram[0x0123], 0x3C);
+
+        // Same fingerprint but truncated mapper or SystemState payloads.
+        let cart_len = u32::from_le_bytes(current[16..20].try_into().expect("cart len")) as usize;
+        let cart_end = 20 + cart_len;
+        for malformed in [current[..20].to_vec(), current[..cart_end].to_vec()] {
+            let err = target
+                .load_state(&malformed)
+                .expect_err("malformed state must be rejected");
+            assert!(!err.is_empty());
+            assert_eq!(
+                target.ram[0x0123], 0x3C,
+                "failed load must leave live state unchanged"
+            );
+        }
+    }
+
+    #[cfg(feature = "save-states")]
+    fn legacy_unkost24_coolboy_state(current: &[u8]) -> Vec<u8> {
+        assert_eq!(&current[..8], b"UNKOST25");
+        let cart_len = u32::from_le_bytes(current[16..20].try_into().expect("cart len")) as usize;
+        let cart_end = 20 + cart_len;
+        let mapper_len =
+            u32::from_le_bytes(current[20..24].try_into().expect("mapper len")) as usize;
+        assert_eq!(mapper_len + 4, cart_len);
+        assert!(mapper_len >= 2, "Coolboy payload carries the A001 flags");
+        let mut legacy = Vec::with_capacity(current.len() - 2);
+        legacy.extend_from_slice(&current[..16]);
+        legacy.extend_from_slice(&((cart_len - 2) as u32).to_le_bytes());
+        legacy.extend_from_slice(&((mapper_len - 2) as u32).to_le_bytes());
+        legacy.extend_from_slice(&current[24..cart_end - 2]);
+        legacy.extend_from_slice(&current[cart_end..]);
+        legacy[..8].copy_from_slice(b"UNKOST24");
+        legacy
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_accepts_legacy_unkost24_coolboy_state_with_prg_ram_defaults() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut source = System::from_ines(&rom).expect("source");
+        source.cart.cpu_write(0x6FF7, 0x12);
+        source.cart.cpu_write(0x6000, 0x41);
+        assert_eq!(source.cart.cpu_read(0x8000), 16);
+        // Save with PRG-RAM disabled and write-protected so the dropped
+        // UNKOST24 flag bytes are not the legacy defaults.
+        source.cart.cpu_write(0xA001, 0xC0);
+        let current = source.save_state().expect("state");
+        let legacy = legacy_unkost24_coolboy_state(&current);
+
+        let mut target = System::from_ines(&rom).expect("target");
+        target.cart.cpu_write(0x6FF7, 0x77);
+        target
+            .load_state(&legacy)
+            .expect("legacy Coolboy state must load");
+        assert_eq!(target.cart.cpu_read(0x8000), 16);
+        assert_eq!(target.cart.cpu_read(0x6FF7), 0x12);
+        target.cart.cpu_write(0x6FF7, 0x34);
+        assert_eq!(
+            target.cart.cpu_read(0x6FF7),
+            0x34,
+            "legacy Coolboy states restore PRG-RAM enabled and writable"
+        );
     }
 
     #[cfg(feature = "save-states")]

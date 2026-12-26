@@ -6170,16 +6170,24 @@ probe now reports the `$A001` fields as `12 00 00 12 12 12 12 00`
 returns open bus there).
 
 Because the new `$A001` fields change the state payload, the NES state magic is
-bumped to `UNKOST25`: older builds reject it at the magic/version check, and
-new builds reject old `UNKOST24` save files the same way. `Coolboy` still
-keeps the pre-`$A001` fields as the serialized prefix and appends the two
-flags. The two-byte-short legacy fallback was later removed as dead code
-(2026-12-22): no supported UNKOST25 writer emits a short Coolboy section and
-old UNKOST24 files are rejected at the magic/version check, so `load_state`
-now returns the primary deserialize error. Tests
-`coolboy_state_rejects_one_byte_short_payload_without_replacing_live_state`
-and `coolboy_state_preserves_a001_prg_ram_gating` cover malformed short data
-and round-trip preservation of both `$A001` bits.
+bumped to `UNKOST25`: older pre-bump builds reject `UNKOST25` at the
+magic/version check. The current core reads both `UNKOST24` and `UNKOST25`
+states (still writing only `UNKOST25`), so legacy `UNKOST24` save files resume
+after the upgrade; `UNKOST22`/`UNKOST23` and unknown magics remain rejected.
+`Coolboy` keeps the pre-`$A001` fields as the serialized prefix and appends
+the two flags. `Coolboy::load_state` retries a two-byte-short legacy mapper
+payload with the missing flags defaulted to enabled/unprotected using
+`reject_trailing_bytes`, so an exact `UNKOST24` Coolboy payload loads with
+PRG-RAM enabled and writable while a one-byte-short `UNKOST25` payload still
+fails without replacing live state. Tests
+`coolboy_state_loads_pre_a001_layout_with_defaults`,
+`coolboy_state_rejects_one_byte_short_payload_without_replacing_live_state`,
+`coolboy_state_preserves_a001_prg_ram_gating`,
+`system::tests::load_state_accepts_legacy_unkost24_magic_and_restores_state`
+and
+`system::tests::load_state_accepts_legacy_unkost24_coolboy_state_with_prg_ram_defaults`
+cover legacy loading, malformed short data and round-trip preservation of
+both `$A001` bits.
 
 A follow-up restricts debugger write acceptance for Coolboy's `$6000-$7FFF`
 path to writes the board actually accepts (`prg_write_accepted`): PRG-RAM

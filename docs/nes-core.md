@@ -115,9 +115,11 @@ Miracle Piano. `set_port_device` selects the device on a port.
 ## Save states and battery RAM
 
 `save_state()` returns an opaque `Vec<u8>` (`UNKOST25` format, including a ROM
-fingerprint). `load_state(&bytes)` restores it and rejects a state from a
-different cartridge, as well as older `UNKOST24` states at the magic/version
-check.
+fingerprint). `load_state(&bytes)` also accepts legacy `UNKOST24` states and
+rejects a state from a different cartridge. `UNKOST23`/`UNKOST22` and
+unknown magic values are rejected at the magic/version check. A `UNKOST24`
+Coolboy mapper state predates the two appended `$A001` PRG-RAM flag bytes and
+loads with PRG-RAM enabled and writable.
 
 Safety limits (enforced by the core):
 
