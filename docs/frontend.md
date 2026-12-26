@@ -296,10 +296,11 @@ before the file is restricted; the later ACL clear remains a no-op safeguard.
 For an existing sidecar the replacement applies
 Unix owner and group first while the temp remains owner-only (`fchown` may be
 denied and then use the in-place fallback below), then copies the Linux
-`system.posix_acl_access` ACL xattr or macOS extended access ACL through the
-libSystem ACL APIs, and restores the source mode last before rename, so the
-staged temp never briefly regains owning-group access that the copied ACL
-removes. On Windows it copies
+`system.posix_acl_access` ACL xattr through the open temp file descriptor
+(`fsetxattr`, with no path lookup for applying the ACL) or the macOS extended
+access ACL through the libSystem ACL APIs, and restores the source mode last
+before rename, so the staged temp never briefly regains owning-group access
+that the copied ACL removes. On Windows it copies
 the source DACL and sets the replacement's DACL protection state to match the
 source (so an unprotected source clears the creation-time protection and
 inherits later parent updates like the source; a Windows source with a null
@@ -307,11 +308,11 @@ DACL is rejected rather than silently replaced with a restricted temp DACL,
 leaving the old sidecar unchanged). Failure to copy an existing Unix access ACL
 fails the replacement (or selects the safe in-place fallback below) rather
 than silently revoking access; other Unix ACL mechanisms and extended
-attributes are not copied. When the source has no Linux access ACL, the temp
-file is created under the directory's default ACL, and applying
-the saved mode changes the ACL mask, so a named user granted access by that
-default ACL may gain read access to the replacement sidecar that the previous
-sidecar did not grant. New sidecars stay owner-only while staged, then before
+attributes are not copied. When an existing source sidecar has no Linux access
+ACL, any access ACL inherited from the directory's default ACL is removed from
+the temp through its open descriptor before the source mode is restored, so a
+named user granted access by that default ACL cannot be unmasked on the
+replacement sidecar. New sidecars stay owner-only while staged, then before
 rename receive the policy a normal new file would receive from directory and
 process creation defaults (Unix umask and any parent default ACL; Windows
 inherited parent DACL), matching normal file creation behavior. An existing
@@ -442,13 +443,17 @@ the player must free a slot and verify a new save. Recovery writes the new
 file (created owner-only `0o600` on Unix, and on macOS with a non-inheriting
 ACL so parent inheritable ACL entries are not applied; on Unix a legacy state
 owned by a different uid is refused before backups or publication because the staged
-temp cannot preserve another owner's access, then the temp is given the
-verified legacy state's group and mode where permitted (adopting the source
-group with `fchown` when it differs; if the group cannot be preserved the temp
-file is removed and recovery refuses rather than silently dropping
-collaborator group access; permissions are applied before the write is
-flushed and synced); on Windows the temp file copies the verified legacy
-state's DACL before any
+temp cannot preserve another owner's access, then on Linux the temp is given
+the verified legacy state's access ACL copied from the opened legacy-state
+handle through the temp descriptor, or any inherited temp access ACL is
+removed when the legacy state has none, before the source mode is restored (a
+source ACL read failure refuses recovery rather than silently widening
+access), and the temp is given the verified legacy state's group and mode
+where permitted (adopting the source group with `fchown` when it differs; if
+the group cannot be preserved the temp file is removed and recovery refuses
+rather than silently dropping collaborator group access; permissions are
+applied before the write is flushed and synced); on Windows the temp file
+copies the verified legacy state's DACL before any
 contents are written) (`.tmp`, `.tmp.1`, ... if taken), creates exclusive
 backups of the legacy
 state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
@@ -462,8 +467,10 @@ read+write open fails; a sync failure on a successful read+write open is
 reported rather than retried through a read-only handle, refusing the backup
 and removing the new link) before the link is accepted; if a hard link is unavailable the fallback
 copies into a new file that is created and left owner-only (`0o600`) on Unix,
-with a non-inheriting ACL on macOS so parent inheritable ACL entries are not
-applied (source mode bits and ACLs are not copied; the hard-link path preserves them);
+with a non-inheriting ACL on macOS and any inherited Linux POSIX access ACL
+cleared through the new backup descriptor on Linux before the payload is
+copied, so parent inheritable ACL entries are not applied (source mode bits
+and ACLs are not copied; the hard-link path preserves them);
 on Windows the fallback copies the source file's DACL onto the new file before
 any contents are written (runtime Windows behavior is not exercised on the
 Linux test host); other non-Unix platforms apply the source permissions after

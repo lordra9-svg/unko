@@ -15,7 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod linux_acl {
     use std::ffi::{c_char, c_void, CString};
     use std::io;
+    #[cfg(test)]
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
     use std::path::Path;
 
     const ACL_XATTR_NAME: &[u8] = b"system.posix_acl_access\0";
@@ -31,15 +33,17 @@ mod linux_acl {
             size: usize,
         ) -> isize;
         fn fgetxattr(fd: i32, name: *const c_char, value: *mut c_void, size: usize) -> isize;
-        fn setxattr(
-            path: *const c_char,
+        fn fsetxattr(
+            fd: i32,
             name: *const c_char,
             value: *const c_void,
             size: usize,
             flags: i32,
         ) -> i32;
+        fn fremovexattr(fd: i32, name: *const c_char) -> i32;
     }
 
+    #[cfg(test)]
     fn c_path(path: &Path) -> io::Result<CString> {
         CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
@@ -109,14 +113,14 @@ mod linux_acl {
         read_access_acl_target(AclTarget::Fd(file.as_raw_fd()))
     }
 
-    pub(super) fn write_access_acl(path: &Path, acl: &[u8]) -> io::Result<()> {
-        let c_path = c_path(path)?;
-        // SAFETY: c_path and ACL_XATTR_NAME are NUL-terminated live buffers and
-        // acl is readable for its length.
+    pub(super) fn write_access_acl_fd(file: &std::fs::File, acl: &[u8]) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: file is a live descriptor for the call, ACL_XATTR_NAME is
+        // NUL-terminated, and acl is readable for its length.
         #[allow(unsafe_code)]
         let rc = unsafe {
-            setxattr(
-                c_path.as_ptr(),
+            fsetxattr(
+                file.as_raw_fd(),
                 ACL_XATTR_NAME.as_ptr().cast(),
                 acl.as_ptr().cast(),
                 acl.len(),
@@ -128,6 +132,37 @@ mod linux_acl {
         }
         Ok(())
     }
+
+    pub(super) fn remove_access_acl_fd(file: &std::fs::File) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: file is a live descriptor for the call and ACL_XATTR_NAME is
+        // NUL-terminated.
+        #[allow(unsafe_code)]
+        let rc = unsafe { fremovexattr(file.as_raw_fd(), ACL_XATTR_NAME.as_ptr().cast()) };
+        if rc == -1 {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(ENODATA | EOPNOTSUPP)) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_access_acl_fd(file: &fs::File) -> io::Result<Option<Vec<u8>>> {
+    linux_acl::read_access_acl_fd(file)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write_linux_access_acl_fd(file: &fs::File, acl: &[u8]) -> io::Result<()> {
+    linux_acl::write_access_acl_fd(file, acl)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_linux_access_acl_fd(file: &fs::File) -> io::Result<()> {
+    linux_acl::remove_access_acl_fd(file)
 }
 
 #[cfg(target_os = "macos")]
@@ -2270,7 +2305,7 @@ fn write_slot_sidecar_with_observer(
 }
 
 type SidecarAclReadHook<'a> = &'a dyn Fn(&fs::File) -> io::Result<Option<Vec<u8>>>;
-type SidecarAclWriteHook<'a> = &'a dyn Fn(&Path, &[u8]) -> io::Result<()>;
+type SidecarAclWriteHook<'a> = &'a dyn Fn(&fs::File, &[u8]) -> io::Result<()>;
 
 fn write_slot_sidecar_with_hooks(
     path: &Path,
@@ -2378,10 +2413,16 @@ fn write_slot_sidecar_with_hooks_and_acl(
             #[cfg(target_os = "linux")]
             if let Some(acl) = existing_access_acl.as_deref() {
                 let write_acl = match acl_write_hook {
-                    Some(hook) => hook(&temp, acl),
-                    None => linux_acl::write_access_acl(&temp, acl),
+                    Some(hook) => hook(&file, acl),
+                    None => linux_acl::write_access_acl_fd(&file, acl),
                 };
                 write_acl.map_err(wrap_sidecar_acl_error)?;
+            } else if policy.exists && policy.regular {
+                // An existing regular sidecar has no access ACL: drop any
+                // access ACL inherited from a directory default ACL on the
+                // temp before restoring the source mode, so inherited
+                // named-user entries cannot be unmasked.
+                linux_acl::remove_access_acl_fd(&file).map_err(wrap_sidecar_acl_error)?;
             }
             #[cfg(target_os = "macos")]
             if let Some(source) = policy.source.as_ref() {
@@ -5495,6 +5536,104 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn sidecar_acl_write_uses_open_temp_descriptor_after_symlink_swap() {
+        let (dir, store) = temp_store("sidecar-acl-temp-fd");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&meta)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let Some(source_acl) = linux_acl::read_access_acl(&meta).expect("read source ACL") else {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        };
+        let victim = dir.join("victim");
+        fs::write(&victim, b"victim").expect("victim");
+        let original_link = dir.join("original-temp");
+        let swapped = std::cell::Cell::new(false);
+        let observe_temp = |temp: &Path| {
+            if !swapped.replace(true) {
+                fs::hard_link(temp, &original_link).expect("link original temp inode");
+                fs::remove_file(temp).expect("unlink temp path");
+                std::os::unix::fs::symlink(&victim, temp).expect("symlink temp to victim");
+            }
+        };
+        write_slot_sidecar_with_hooks_and_acl(&meta, b"new meta", &observe_temp, None, None, None)
+            .expect("sidecar write with swapped temp path");
+        assert!(
+            swapped.get(),
+            "observe hook must have swapped the temp path"
+        );
+        assert_eq!(
+            linux_acl::read_access_acl(&original_link).expect("read open temp ACL"),
+            Some(source_acl),
+            "ACL must be applied through the open temp descriptor"
+        );
+        assert_eq!(
+            linux_acl::read_access_acl(&victim).expect("read symlink target ACL"),
+            None,
+            "symlink target must not receive the sidecar ACL"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn existing_sidecar_without_acl_drops_inherited_default_acl_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-acl-no-source-acl");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("mode 0640");
+        let status = std::process::Command::new("setfacl")
+            .arg("-d")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&dir)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let probe_acl = linux_acl::read_access_acl(&probe).expect("read probe ACL");
+        let _ = fs::remove_file(&probe);
+        if probe_acl.is_none() {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        assert_eq!(
+            linux_acl::read_access_acl(&meta).expect("read source ACL"),
+            None,
+            "source sidecar fixture must have no access ACL"
+        );
+
+        write_slot_sidecar(&meta, b"new meta").expect("replace sidecar without source ACL");
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("replacement metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "source mode must still be restored");
+        assert_eq!(
+            linux_acl::read_access_acl(&meta).expect("read replacement ACL"),
+            None,
+            "inherited default ACL named-user entry must not survive on the replacement"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sidecar_acl_copy_keeps_temp_restrictive_until_source_mode_is_restored() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -5523,10 +5662,10 @@ mod tests {
         assert_eq!(source_mode, 0o640, "fixture mode must be 0640");
 
         let observed_temp_mode = std::cell::Cell::new(None);
-        let write_hook = |path: &Path, acl: &[u8]| -> io::Result<()> {
-            let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        let write_hook = |file: &fs::File, acl: &[u8]| -> io::Result<()> {
+            let mode = file.metadata()?.permissions().mode() & 0o777;
             observed_temp_mode.set(Some(mode));
-            linux_acl::write_access_acl(path, acl)
+            linux_acl::write_access_acl_fd(file, acl)
         };
         write_slot_sidecar_with_hooks_and_acl(
             &meta,
@@ -5659,7 +5798,7 @@ mod tests {
         let read_hook = |_: &fs::File| -> io::Result<Option<Vec<u8>>> {
             Err(io::Error::other("injected ACL read failure"))
         };
-        let write_hook = |_: &Path, _: &[u8]| -> io::Result<()> {
+        let write_hook = |_: &fs::File, _: &[u8]| -> io::Result<()> {
             panic!("ACL write hook must not run on read failure")
         };
 
@@ -5743,7 +5882,7 @@ mod tests {
             & 0o777;
         let read_hook =
             |_: &fs::File| -> io::Result<Option<Vec<u8>>> { Ok(Some(vec![1, 2, 3, 4])) };
-        let write_hook = |_: &Path, _: &[u8]| -> io::Result<()> {
+        let write_hook = |_: &fs::File, _: &[u8]| -> io::Result<()> {
             Err(io::Error::other("injected ACL apply failure"))
         };
 

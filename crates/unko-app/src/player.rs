@@ -24,6 +24,10 @@ use crate::slots::{
     retarget_cleanup_marker_payload, sanitize_slot_name, write_slot_sidecar, SlotInfo, SlotMeta,
     SlotStore, SLOT_COUNT,
 };
+#[cfg(target_os = "linux")]
+use crate::slots::{
+    read_linux_access_acl_fd, remove_linux_access_acl_fd, write_linux_access_acl_fd,
+};
 use unko_netplay::{
     DesyncInfo, DesyncMonitor, GgrsNetplay, HolePunchTransport, InputFrame, PredictionMode,
     RelayTransport, RollbackSession, SessionConfig, SessionStats, StateAck, StateChunk, StateHash,
@@ -319,6 +323,11 @@ struct EntryIdentity {
     uid: u32,
     gid: u32,
     permissions: fs::Permissions,
+    /// Linux POSIX access ACL captured from the opened legacy-state source
+    /// handle, or `None` when the source has no access ACL or the identity
+    /// was captured without ACL capture.
+    #[cfg(target_os = "linux")]
+    access_acl: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -342,6 +351,8 @@ impl EntryIdentity {
             uid: metadata.uid(),
             gid: metadata.gid(),
             permissions: metadata.permissions(),
+            #[cfg(target_os = "linux")]
+            access_acl: None,
         }
     }
 
@@ -444,12 +455,17 @@ fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
     }
 }
 
+#[derive(Debug)]
 enum LegacyStateReadError {
     NotWritable,
     Unreadable,
     /// The file starts with a Unko magic but is shorter than the 16-byte
     /// magic plus cartridge fingerprint header.
     Incomplete,
+    /// The Linux access ACL of the legacy state could not be read from the
+    /// opened source handle; recovery refuses rather than widen access.
+    #[cfg(target_os = "linux")]
+    AccessAclUnreadable,
 }
 
 /// Reads the 16-byte magic and cartridge fingerprint header and captured
@@ -485,9 +501,18 @@ fn read_unko_state(path: &Path) -> Result<([u8; 16], EntryIdentity), LegacyState
         }
         Err(_) => return Err(LegacyStateReadError::Unreadable),
     }
+    #[cfg(target_os = "linux")]
+    let access_acl =
+        read_linux_access_acl_fd(&file).map_err(|_| LegacyStateReadError::AccessAclUnreadable)?;
     #[cfg(unix)]
     {
         let identity = EntryIdentity::from_metadata(&metadata);
+        #[cfg(target_os = "linux")]
+        let identity = {
+            let mut identity = identity;
+            identity.access_acl = access_acl;
+            identity
+        };
         Ok((header, identity))
     }
     #[cfg(not(unix))]
@@ -1449,9 +1474,12 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
 /// another owner's group/mode would publish a checkpoint the current user
 /// cannot reopen), so the error propagates and recovery refuses. Otherwise the
 /// temp adopts the source file's group when it differs (so collaborator group
-/// access is preserved), and then takes the source mode. If the group cannot
-/// be adopted the error propagates so the temp file is removed and recovery
-/// refuses rather than silently narrowing access.
+/// access is preserved). On Linux the source access ACL captured from the
+/// opened legacy-state handle is then copied through the temp descriptor, or
+/// any inherited temp access ACL is removed when the source has none, before
+/// the source mode is restored. If the group, ACL or mode cannot be preserved
+/// the error propagates so the temp file is removed and recovery refuses
+/// rather than silently narrowing or widening access.
 fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -1478,6 +1506,12 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
                 )
             })?;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(acl) = source.access_acl.as_deref() {
+            write_linux_access_acl_fd(file, acl)?;
+        } else {
+            remove_linux_access_acl_fd(file)?;
+        }
         file.set_permissions(source.permissions.clone())
     }
     #[cfg(not(unix))]
@@ -1492,8 +1526,11 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 /// non-inheriting extended ACL so parent inheritable ACL entries are not
 /// applied at open time, then refuses a legacy state owned by a different uid
 /// and adopts the verified legacy state's group and permissions (refusing if
-/// the owner or group cannot be preserved) before the contents are flushed
-/// and synced. On Windows the temp file is created with the verified legacy
+/// the owner, group or Linux access ACL cannot be preserved) before the
+/// contents are flushed and synced. On Linux the verified legacy state's
+/// access ACL is copied through the temp descriptor, or any inherited temp
+/// access ACL is removed when the source has none, before the source mode is
+/// restored. On Windows the temp file is created with the verified legacy
 /// state's DACL applied at creation, before any contents are written (and
 /// the DACL copy is repeated after creation as a belt-and-braces check).
 fn create_exit_temp_state(
@@ -1597,11 +1634,13 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
 ///
 /// On Unix the backup is created owner-only (`0o600`) and stays owner-only:
 /// on macOS it is created with a non-inheriting extended ACL so parent
-/// inheritable ACL entries are not applied, and source mode bits and ACLs are
-/// not copied (the hard-link path preserves them). On Windows the backup is
-/// created with the source DACL applied at creation, before any contents are
-/// copied (and the DACL copy is repeated after creation); other non-Unix
-/// platforms apply the source permissions after creation.
+/// inheritable ACL entries are not applied, and on Linux any inherited POSIX
+/// access ACL is cleared through the new backup descriptor before the payload
+/// is copied, and source mode bits and ACLs are not copied (the hard-link path
+/// preserves them). On Windows the backup is created with the source DACL
+/// applied at creation, before any contents are copied (and the DACL copy is
+/// repeated after creation); other non-Unix platforms apply the source
+/// permissions after creation.
 fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
     #[cfg(not(unix))]
@@ -1622,6 +1661,17 @@ fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCo
         drop(backup_file);
         let _ = fs::remove_file(backup);
         return Err(BackupCopyError::Io(err));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let restricted = remove_linux_access_acl_fd(&backup_file)
+            .and_then(|()| backup_file.set_permissions(fs::Permissions::from_mode(0o600)));
+        if let Err(err) = restricted {
+            drop(backup_file);
+            let _ = fs::remove_file(backup);
+            return Err(BackupCopyError::Io(err));
+        }
     }
     if let Err(err) = std::io::copy(&mut source_file, &mut backup_file) {
         drop(backup_file);
@@ -4164,6 +4214,14 @@ impl Player {
                 );
                 return false;
             }
+            #[cfg(target_os = "linux")]
+            Err(LegacyStateReadError::AccessAclUnreadable) => {
+                self.message = format!(
+                    "slot {} legacy state access ACL could not be read",
+                    self.slot
+                );
+                return false;
+            }
         };
         if &header[..8] == new_magic {
             self.message = format!("slot {} already holds the current state format", self.slot);
@@ -5003,6 +5061,12 @@ mod tests {
         state
     }
 
+    #[cfg(target_os = "linux")]
+    fn read_linux_acl(path: &Path) -> Option<Vec<u8>> {
+        let file = fs::File::open(path).expect("open for ACL read");
+        read_linux_access_acl_fd(&file).expect("read Linux access ACL")
+    }
+
     fn fill_slots_with_legacy_active(player: &mut Player) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         player.slot = 0;
         let store = player.slots();
@@ -5584,6 +5648,113 @@ mod tests {
                 .any(|entry| entry.file_name().to_string_lossy().contains(".tmp")),
             "no temp file may remain in the slot directory"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_temp_state_preserves_linux_access_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unko-exit-temp-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod source state");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&state_path)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let Some(source_acl) = read_linux_acl(&state_path) else {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+        let source_mode = fs::metadata(&state_path)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
+        let temp_path = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
+            .expect("stage exit temp with source ACL");
+        assert_eq!(
+            read_linux_acl(&temp_path),
+            Some(source_acl),
+            "staged temp must copy the verified legacy state access ACL"
+        );
+        let temp_mode = fs::metadata(&temp_path)
+            .expect("temp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(temp_mode, source_mode, "source mode must be restored");
+        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_temp_state_removes_inherited_acl_when_source_has_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-exit-temp-no-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod source state");
+        let status = std::process::Command::new("setfacl")
+            .arg("-d")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&dir)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let probe_acl = read_linux_acl(&probe);
+        let _ = fs::remove_file(&probe);
+        if probe_acl.is_none() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(
+            read_linux_acl(&state_path),
+            None,
+            "source legacy state fixture must have no access ACL"
+        );
+        let source_mode = fs::metadata(&state_path)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
+        let temp_path = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
+            .expect("stage exit temp without source ACL");
+        assert_eq!(
+            read_linux_acl(&temp_path),
+            None,
+            "inherited default ACL must be removed from the staged temp"
+        );
+        let temp_mode = fs::metadata(&temp_path)
+            .expect("temp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(temp_mode, source_mode, "source mode must be restored");
+        let _ = fs::remove_file(&temp_path);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6585,6 +6756,53 @@ mod tests {
         }
         assert!(!failed.exists(), "failed fallback must not leave a backup");
         let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backup_fallback_copy_clears_inherited_linux_access_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-backup-fallback-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let source = dir.join("source.state");
+        fs::write(&source, b"backup payload").expect("write source");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).expect("chmod source");
+        let status = std::process::Command::new("setfacl")
+            .arg("-d")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&dir)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let probe_acl = read_linux_acl(&probe);
+        let _ = fs::remove_file(&probe);
+        if probe_acl.is_none() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let backup = dir.join("source.state.legacy");
+        copy_new_backup_fallback(&source, &backup).expect("fallback copy");
+        assert_eq!(fs::read(&backup).expect("backup"), b"backup payload");
+        assert_eq!(
+            read_linux_acl(&backup),
+            None,
+            "fallback backup must not inherit directory default ACL entries"
+        );
+        let mode = fs::metadata(&backup)
+            .expect("backup metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "fallback backup must remain owner-only");
         let _ = fs::remove_dir_all(&dir);
     }
 
