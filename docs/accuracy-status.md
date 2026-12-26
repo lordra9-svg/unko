@@ -857,8 +857,8 @@ Energy Breaker (Japan) 13.395 -> 100, Hameln no Violin Hiki (Japan) 94.362 ->
 100, Hanafuda Ou (Japan) 92.777 -> 100, Itoi Shigesato no Bass Tsuri No. 1
 (Japan) 99.648 -> 100, JWP Joshi Pro Wres - Pure Wrestle Queens (Japan) 90.47
 -> 100, Nakajima Satoru Kanshuu - Super F-1 Hero (Japan) 9.375 -> 100,
-Pachinko Monogatari - Pachi-Slot mo Aru deyo!! (Japan) 96.917 -> 100, Rin
-Kaihou Kudan no Igo Taidou (Japan) 93.715 -> 100, Romance of the Three
+Pachinko Monogatari - Pachi-Slot mo Aru deyo!! (Japan) 96.917 -> 100,
+Rin Kaihou Kudan no Igo Taidou (Japan) 93.715 -> 100, Romance of the Three
 Kingdoms II (USA) 98.314 -> 100, Super Sangokushi II (Japan) and (Rev 1) 96.6
 -> 100, Wondrous Magic (Japan) 95.592 -> 100. Audio gained 100 on 8 rows: Deae
 Tonosama Appare Ichiban (Japan) 99.4291 -> 100, Hana no Keiji - Kumo no Kanata
