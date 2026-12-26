@@ -395,11 +395,13 @@ or unexpected lock-creation errors fail closed and refuse the slot rather
 than run unlocked. Pruning takes the
 per-slot writer locks for every slot in fixed slot order and holds them across
 orphan removal; on contention or any lock error it reports the message and
-prunes nothing. If the lock path exists but
-cannot be opened read-write (for example because it is read-only), it is
-opened read-only and still locked exclusively when free; if another owner
-holds it, contention is reported. If the lock path cannot be opened or
-acquired at all (or is not a regular file), routine slot saves and legacy
+prunes nothing. On Unix an existing lock path is
+checked with metadata before it is opened: a non-regular entry (FIFO,
+directory, symlink, socket or device) is refused without opening it, while a
+regular lock file that cannot be opened read-write (for example because it is
+read-only) is opened read-only and still locked exclusively when free; if
+another owner holds it, contention is reported. If the lock path cannot be
+opened or acquired at all, routine slot saves and legacy
 recovery refuse rather than bypass it; routine slot saves proceed unlocked
 only when the lock path does not exist and cannot be created because directory
 or filesystem permissions or a read-only filesystem persistently restrict
@@ -638,12 +640,15 @@ fingerprint and length and whose modification time is not later than the
 marker's (obsolete legacy sidecars, including when a shutdown-written
 checkpoint added no new sidecars) while leaving successor-changed sidecars
 untouched, then retires the marker. When the readable header
-differs (the pre-publish legacy state is still live) or the state is confirmed
-absent with a matching identity under the marker's ownership rule (a raw
-basename match for an unflagged marker, the folded basename match for a
-flagged folded marker, keeping unfolded case-distinct matching on
-case-sensitive filesystems), it discards only the marker (through the same
-tombstone retirement) and keeps the legacy state and sidecars. When
+differs (the pre-publish legacy state is still live), it discards only the
+marker (through the same tombstone retirement) and keeps the legacy state and
+sidecars. When the state is confirmed absent with a matching identity under the
+marker's ownership rule (a raw basename match for an unflagged marker, the
+folded basename match for a flagged folded marker, keeping unfolded
+case-distinct matching on case-sensitive filesystems), reconciliation syncs
+the publish rename, removes matching legacy sidecars, and retires the marker
+only when no `.thumb` or `.meta` sidecar remains; otherwise it keeps the
+marker. When
 reconciliation finds a trusted `.retiring` tombstone it syncs
 the directory to make the prior retirement durable, removes the tombstone and
 syncs again; if either sync fails the tombstone is kept (or restored) and
@@ -670,11 +675,13 @@ state and sidecars but, without directory sync, leave any owned cleanup marker
 or tombstone pending and report a pending-cleanup diagnostic rather than
 claiming durable retirement; supported-sync platforms retire the cleanup record
 as before. The only exception
-is a confirmed pre-publication or untrusted marker over a readable legacy state
-(its header is not `UNKOST25`) or an absent state with a matching identity,
-where only the marker entry is removed without any directory sync and without
-touching sidecars or the legacy state; current-format or unreadable state
-keeps the marker. For a trusted well-formed marker, an I/O-unreadable state
+is a confirmed pre-publication marker over a readable legacy state (its header
+is not `UNKOST25`) or an absent state with a matching identity, where only the
+marker entry is removed without any directory sync and without touching
+sidecars or the legacy state; for an absent state this happens only when no
+`.thumb` or `.meta` sidecar remains, otherwise the marker is kept. An
+untrusted marker is removed only over a readable legacy state; an absent,
+current-format or unreadable state keeps the marker. For a trusted well-formed marker, an I/O-unreadable state
 header is an error and keeps the marker for a later retry, while a short or
 truncated state header (an interrupted ordinary save) returns `Ok(false)` and
 retains the marker and sidecars so a subsequent save can repair the state and

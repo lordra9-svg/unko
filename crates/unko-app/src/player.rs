@@ -706,6 +706,7 @@ impl RecoveryLock {
         ))
     }
 
+    #[cfg(not(unix))]
     fn lock_path_exists(path: &Path, naming: LockNaming) -> Result<bool, WriterLockError> {
         match fs::symlink_metadata(path) {
             Ok(_) => Ok(true),
@@ -716,6 +717,36 @@ impl RecoveryLock {
                 path.display()
             ))),
         }
+    }
+
+    /// Checks whether the lock path exists as a regular file without opening
+    /// it. Returns `Ok(true)` for an existing regular file, `Ok(false)` when
+    /// the path is absent, and an error for any other entry type (FIFO,
+    /// directory, symlink, socket, device) or metadata failure.
+    #[cfg(unix)]
+    fn lock_path_existing_regular(
+        path: &Path,
+        naming: LockNaming,
+    ) -> Result<bool, WriterLockError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(Self::non_regular_lock_error(path, naming)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(WriterLockError::other(format!(
+                "{} check (lock {}): {err}",
+                naming.prefix,
+                path.display()
+            ))),
+        }
+    }
+
+    #[cfg(unix)]
+    fn non_regular_lock_error(path: &Path, naming: LockNaming) -> WriterLockError {
+        WriterLockError::non_regular(format!(
+            "{} exists but is inaccessible (lock {}): not a regular file",
+            naming.prefix,
+            path.display()
+        ))
     }
 
     fn lock_creation_persistently_restricted(err: &std::io::Error) -> bool {
@@ -739,6 +770,12 @@ impl RecoveryLock {
     ) -> Result<Option<Self>, WriterLockError> {
         #[cfg(unix)]
         {
+            // Refuse an existing non-regular lock path (FIFO, directory,
+            // symlink, socket, device) before opening it: opening a FIFO
+            // read-write succeeds without blocking and would be accepted as a
+            // lock, and the read-only fallback would block in the kernel on a
+            // FIFO before any metadata check.
+            Self::lock_path_existing_regular(path, naming)?;
             let file = match fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -746,23 +783,28 @@ impl RecoveryLock {
                 .truncate(false)
                 .open(path)
             {
-                Ok(file) => file,
-                Err(err) if !Self::lock_path_exists(path, naming)? => {
-                    if Self::lock_creation_persistently_restricted(&err) {
-                        return Ok(None);
+                Ok(file) => {
+                    if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+                        return Err(Self::non_regular_lock_error(path, naming));
                     }
-                    return Err(WriterLockError::unavailable(format!(
-                        "{} create (lock {}): {err}",
-                        naming.prefix,
-                        path.display()
-                    )));
+                    file
                 }
-                Err(rw_err) => {
-                    // An existing lock file that cannot be opened read-write
-                    // may still be lockable read-only (flock works on a
-                    // read-only descriptor). Refuse when it is not a regular
-                    // file or the read-only open/lock fails other than
-                    // contention, since exclusion cannot be proven then.
+                Err(err) => {
+                    if !Self::lock_path_existing_regular(path, naming)? {
+                        if Self::lock_creation_persistently_restricted(&err) {
+                            return Ok(None);
+                        }
+                        return Err(WriterLockError::unavailable(format!(
+                            "{} create (lock {}): {err}",
+                            naming.prefix,
+                            path.display()
+                        )));
+                    }
+                    // An existing regular lock file that cannot be opened
+                    // read-write may still be lockable read-only (flock works
+                    // on a read-only descriptor). Refuse when the read-only
+                    // open/lock fails other than contention, since exclusion
+                    // cannot be proven then.
                     let file = match fs::OpenOptions::new().read(true).open(path) {
                         Ok(file) => file,
                         Err(ro_err) => {
@@ -770,7 +812,7 @@ impl RecoveryLock {
                         }
                     };
                     if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
-                        return Err(Self::inaccessible_lock_error(path, &rw_err, naming));
+                        return Err(Self::non_regular_lock_error(path, naming));
                     }
                     return match flock_exclusive_nb(&file) {
                         Ok(()) => Ok(Some(Self { _file: file })),
@@ -865,6 +907,11 @@ impl RecoveryLock {
     fn strict_lock_at(path: &Path, naming: LockNaming) -> Result<Self, WriterLockError> {
         #[cfg(unix)]
         {
+            // Refuse an existing non-regular lock path before opening it, for
+            // the same reason as acquire_writer_once_at: opening a FIFO
+            // read-write succeeds without blocking and the read-only fallback
+            // would block in the kernel before any metadata check.
+            Self::lock_path_existing_regular(path, naming)?;
             let file = match fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -872,20 +919,14 @@ impl RecoveryLock {
                 .truncate(false)
                 .open(path)
             {
-                Ok(file) => file,
+                Ok(file) => {
+                    if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+                        return Err(Self::non_regular_lock_error(path, naming));
+                    }
+                    file
+                }
                 Err(rw_err) => {
-                    let exists = match fs::symlink_metadata(path) {
-                        Ok(_) => true,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(err) => {
-                            return Err(WriterLockError::other(format!(
-                                "{} check (lock {}): {err}",
-                                naming.prefix,
-                                path.display()
-                            )))
-                        }
-                    };
-                    if !exists {
+                    if !Self::lock_path_existing_regular(path, naming)? {
                         return Err(WriterLockError::unavailable(format!(
                             "{}: {rw_err}",
                             naming.prefix
@@ -894,26 +935,12 @@ impl RecoveryLock {
                     let file = match fs::OpenOptions::new().read(true).open(path) {
                         Ok(file) => file,
                         Err(err) => {
-                            let non_regular =
-                                matches!(fs::metadata(path), Ok(meta) if !meta.is_file());
-                            let message = format!(
-                                "{} exists but is inaccessible (lock {}): {err}",
-                                naming.prefix,
-                                path.display()
-                            );
-                            return Err(if non_regular {
-                                WriterLockError::non_regular(message)
-                            } else {
-                                WriterLockError::inaccessible(message)
-                            });
+                            Self::lock_path_existing_regular(path, naming)?;
+                            return Err(Self::inaccessible_lock_error(path, &err, naming));
                         }
                     };
                     if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
-                        return Err(WriterLockError::non_regular(format!(
-                            "{} exists but is inaccessible (lock {}): {rw_err}",
-                            naming.prefix,
-                            path.display()
-                        )));
+                        return Err(Self::non_regular_lock_error(path, naming));
                     }
                     file
                 }
@@ -7018,6 +7045,84 @@ mod tests {
             "named save must also refuse"
         );
         assert_eq!(fs::read(&state_path).expect("state"), saved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_lock_path_is_refused_without_opening() {
+        let dir = std::env::temp_dir().join(format!("unko-lock-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.NES.slot0.state");
+        let lock_path = legacy_lock_path(&state_path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let err =
+            RecoveryLock::acquire_writer(&state_path).expect_err("FIFO lock path must be refused");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        let err =
+            RecoveryLock::acquire(&state_path).expect_err("strict FIFO lock path must be refused");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        let err = RecoveryLock::acquire_writer_wait(&state_path, Duration::from_secs(1))
+            .expect_err("waited FIFO lock path must be refused");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        assert!(
+            fs::symlink_metadata(&lock_path).is_ok(),
+            "refused FIFO must be left in place"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_fifo_lock_path_is_refused_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("unko-lock-fifo-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.NES.slot0.state");
+        let lock_path = legacy_lock_path(&state_path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).expect("chmod FIFO");
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .is_ok()
+        {
+            // Root or an equivalent capability can still open the FIFO
+            // read-write, so the read-only fallback is not reachable here.
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let thread_state_path = state_path.clone();
+        std::thread::spawn(move || {
+            let result = RecoveryLock::acquire_writer(&thread_state_path).map(|_| ());
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("read-only FIFO lock path must be refused without blocking");
+        let err = result.expect_err("read-only FIFO lock path must be refused");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&dir);
     }
 
