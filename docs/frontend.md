@@ -797,11 +797,15 @@ collaborator group or other access; the backup owner (or another authorized
 operator) must restore the effective group/mode/ACL permissions and verify a
 compatible build can load the restored slot (the current build reads
 `UNKOST24`; `UNKOST22`/`UNKOST23` need an older build). For
-FDS games the slot checkpoint's fingerprint depends on the FDS disk image that
-was loaded at the start of the session that created the checkpoint, together
-with the same FDS BIOS. Keep that session-start disk image alongside the slot;
-because the Player loads the save-directory `<stem>.fds` image, keeping the
-session-start copy beside the slot is not enough. Before opening the game, move
+FDS games the slot checkpoint's fingerprint depends on the FDS disk image
+content loaded at the start of the session that created the checkpoint,
+together with the same FDS BIOS. The current build normalizes a headerless
+input to the canonical (header-normalized) image before computing that
+fingerprint, so restoring the original headerless image works for checkpoints
+created by the current build: startup normalizes it to the same identity. Keep
+that session-start disk image alongside the slot; because the Player loads the
+save-directory `<stem>.fds` image, keeping the session-start copy beside the
+slot is not enough. Before opening the game, move
 the current save-directory `<stem>.fds` image aside and restore the preserved
 session-start image to that live path; otherwise the save-directory image may
 contain later flushed contents and fail the checkpoint's recorded fingerprint.
@@ -810,7 +814,13 @@ failed Stop can flush modified disk contents, and the checkpoint fingerprint is
 from the session load, so a later image may not match the checkpoint's recorded
 disk fingerprint. If the
 original disk image is unavailable the checkpoint may not load, so rollback
-also requires that same disk image and FDS BIOS. `flush_persistent` writes the `.fds` disk image on every flush whenever the
+also requires that same disk image and FDS BIOS. Checkpoints created by older
+builds from a headerless image recorded the unnormalized fingerprint; after
+the current build normalizes startup input they still fail with a
+"belongs to a different ROM" error even when the original headerless image is
+restored, so rolling those back requires a compatible pre-normalization build
+unless identity migration is added (startup normalization fixes newly created
+checkpoints only). `flush_persistent` writes the `.fds` disk image on every flush whenever the
 supplied image is nonempty, whether or not its contents changed (a plain file
 write, best-effort on the shared disk). Exit legacy active-slot
 eviction is refused entirely for FDS sessions: the checkpoint's validity
