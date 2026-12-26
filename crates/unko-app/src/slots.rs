@@ -2122,6 +2122,12 @@ fn write_slot_sidecar_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_slot_sidecar_in_place_with_writer(path, bytes, |file, bytes| file.write_all(bytes))
 }
 
+/// Maximum sidecar size snapshotted before an in-place rewrite. Normal
+/// sidecars are a 64x60 RGBA thumbnail (15,360 bytes) or a small metadata
+/// file; larger existing files are still rewritten in place but are not
+/// snapshotted, so a failed write cannot restore them.
+const IN_PLACE_SIDECAR_SNAPSHOT_MAX_BYTES: usize = 64 * 1024;
+
 fn write_slot_sidecar_in_place_with_writer<W>(
     path: &Path,
     bytes: &[u8],
@@ -2163,13 +2169,20 @@ where
             ),
         ));
     }
-    let previous_contents = if can_snapshot {
-        let mut old = Vec::new();
-        file.read_to_end(&mut old)?;
-        Some(old)
-    } else {
-        None
-    };
+    let previous_contents =
+        if can_snapshot && metadata.len() <= IN_PLACE_SIDECAR_SNAPSHOT_MAX_BYTES as u64 {
+            let mut old = Vec::new();
+            (&mut file)
+                .take(IN_PLACE_SIDECAR_SNAPSHOT_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut old)?;
+            if old.len() > IN_PLACE_SIDECAR_SNAPSHOT_MAX_BYTES {
+                None
+            } else {
+                Some(old)
+            }
+        } else {
+            None
+        };
     file.seek(SeekFrom::Start(0))?;
     file.set_len(0)?;
     let write_err = match writer(&mut file, bytes) {
@@ -6066,6 +6079,56 @@ mod tests {
             fs::read(&meta).expect("restored meta"),
             original,
             "restore must seek to offset 0 and restore original length"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_in_place_sidecar_is_not_snapshotted() {
+        let (dir, store) = temp_store("sidecar-in-place-oversized");
+        let meta = store.meta_path(0);
+        let oversized_len = IN_PLACE_SIDECAR_SNAPSHOT_MAX_BYTES as u64 + 1;
+        {
+            let file = fs::File::create(&meta).expect("oversized meta");
+            file.set_len(oversized_len).expect("set oversized length");
+        }
+        write_slot_sidecar_in_place_with_writer(&meta, b"replacement contents", |file, bytes| {
+            file.write_all(bytes)
+        })
+        .expect("oversized in-place rewrite must succeed");
+        assert_eq!(
+            fs::read(&meta).expect("rewritten meta"),
+            b"replacement contents"
+        );
+
+        {
+            let file = fs::File::create(&meta).expect("oversized meta again");
+            file.set_len(oversized_len).expect("set oversized length");
+        }
+        let err = write_slot_sidecar_in_place_with_writer(
+            &meta,
+            b"replacement contents",
+            |file, bytes| {
+                file.write_all(&bytes[..4])?;
+                Err(io::Error::other(
+                    "injected oversized in-place write failure",
+                ))
+            },
+        )
+        .expect_err("injected oversized in-place write failure must be reported");
+        let message = err.to_string();
+        assert!(
+            message.contains("previous contents could not be saved for restoration"),
+            "oversized snapshot skip must be reported: {message}"
+        );
+        assert!(
+            message.contains("sidecar may be corrupted or incomplete"),
+            "error must report corruption possibility: {message}"
+        );
+        assert_eq!(
+            fs::read(&meta).expect("partial meta"),
+            b"repl",
+            "oversized previous contents must not be restored"
         );
         let _ = fs::remove_dir_all(dir);
     }

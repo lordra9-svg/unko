@@ -1070,10 +1070,29 @@ fn windows_wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
     Ok(wide)
 }
 
+/// Returns the `SetNamedSecurityInfoW` security-information flags that apply
+/// the source DACL and set the target's DACL protection state to match the
+/// source, so an unprotected source also clears the creation-time
+/// `SE_DACL_PROTECTED` on the replacement.
+#[cfg(any(windows, test))]
+fn windows_dacl_copy_info(dacl_protected: bool) -> u32 {
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+    if dacl_protected {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+    }
+}
+
 /// Applies a captured Windows security descriptor's DACL to `target_wide`.
 ///
-/// The descriptor stays owned by the caller, which frees it after this
-/// returns.
+/// The target's DACL protection state is set to match the source: a protected
+/// source DACL keeps `SE_DACL_PROTECTED`, while an unprotected source DACL
+/// clears the creation-time protection so later parent updates inherit as
+/// they would on the source. The descriptor stays owned by the caller, which
+/// frees it after this returns.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn apply_windows_dacl_descriptor(
@@ -1085,8 +1104,6 @@ fn apply_windows_dacl_descriptor(
 
     type Dword = u32;
     const SE_FILE_OBJECT: Dword = 1;
-    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
-    const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
     const SE_DACL_PROTECTED: u16 = 0x1000;
 
     #[link(name = "advapi32")]
@@ -1122,11 +1139,7 @@ fn apply_windows_dacl_descriptor(
     if got_control == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let info = if control & SE_DACL_PROTECTED != 0 {
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
-    } else {
-        DACL_SECURITY_INFORMATION
-    };
+    let info = windows_dacl_copy_info(control & SE_DACL_PROTECTED != 0);
     // SAFETY: target_wide is NUL terminated and dacl points into the valid
     // descriptor, which stays alive until the caller frees it.
     let status = unsafe {
@@ -1148,7 +1161,8 @@ fn apply_windows_dacl_descriptor(
 
 /// Copies the source file's Windows DACL onto `target` before any contents
 /// are written so a restrictive legacy state's access control is not replaced
-/// by the save directory's inheritable DACL.
+/// by the save directory's inheritable DACL. The target's DACL protection
+/// state is set to match the source.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
@@ -1209,7 +1223,8 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
 }
 
 /// Copies the DACL captured from an open source handle onto `target` before
-/// any contents are written.
+/// any contents are written. The target's DACL protection state is set to
+/// match the source.
 ///
 /// Using the handle keeps the DACL on the same inode whose ownership and mode
 /// were captured instead of re-opening the path, so a path replacement cannot
@@ -4906,6 +4921,14 @@ mod tests {
     fn windows_null_dacl_copy_decision_rejects_null_dacl() {
         assert!(windows_null_dacl_copy_error(true).is_some());
         assert!(windows_null_dacl_copy_error(false).is_none());
+    }
+
+    #[test]
+    fn windows_dacl_copy_info_matches_source_protection_state() {
+        // DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        assert_eq!(windows_dacl_copy_info(true), 0x8000_0004);
+        // DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+        assert_eq!(windows_dacl_copy_info(false), 0x2000_0004);
     }
 
     #[test]
