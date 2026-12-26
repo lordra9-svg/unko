@@ -2504,6 +2504,16 @@ impl Player {
             };
             core.load_fds(&disk, &bios, &options)
                 .map_err(|err| err.to_string())?;
+            // Reload from the canonical (header-normalized) disk image when the
+            // input was headerless or otherwise non-canonical, so the core's
+            // cartridge identity (hashed from the loaded bytes and embedded in
+            // saved checkpoints) matches a restart that loads the flushed
+            // canonical FDS file.
+            let canonical = core.disk_image();
+            if canonical != disk {
+                core.load_fds(&canonical, &bios, &options)
+                    .map_err(|err| err.to_string())?;
+            }
             Some(disk_path)
         } else {
             core.load(&rom, &options).map_err(|err| err.to_string())?;
@@ -9446,6 +9456,37 @@ mod tests {
             core.run_frame().expect("frame");
         }
         println!("run_frame: {:?} each", start.elapsed() / 600);
+    }
+
+    #[test]
+    fn fds_checkpoint_loads_after_restart_from_flushed_canonical_disk() {
+        let (dir, mut player) = fds_debug_player("fds-restart-canonical");
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        player.flush_persistent().expect("flush FDS disk");
+        assert!(player.save_state(0), "message: {}", player.message);
+        let entry = crate::library::probe_path(&dir.join("game.fds"))
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: player.save_dir.clone(),
+            fds_bios: dir.join("disksys.rom"),
+            ..Settings::default()
+        };
+        player.shutdown().expect("shutdown");
+        let mut restarted = Player::start_with(&entry, &settings, GameProperties::default())
+            .expect("restart from flushed canonical disk");
+        assert_eq!(
+            fs::read(&disk_path).expect("flushed FDS disk"),
+            restarted.core.disk_image(),
+            "restart must load the flushed canonical disk"
+        );
+        assert!(restarted.load_state(0), "message: {}", restarted.message);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
