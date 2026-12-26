@@ -748,8 +748,8 @@ The SNES oracle is the calibrated ares capture pipeline in
 >
 > **2026-12-22 (CPU lastCycle before final write full rescan6).** After the CPU
 > lastCycle before-final-write fix (`966f995a`), the full corrected rescan6
-> was merged into the ledger. Audio gained 100 on 21 rows (16 Zhang Mahjong II
-> - Xingzuo Nulang Pian (Hong Kong) (Unl), 2048 (World) (Aftermarket) (Unl),
+> was merged into the ledger. Audio gained 100 on 21 rows (16 Zhang Mahjong II -
+> Xingzuo Nulang Pian (Hong Kong) (Unl), 2048 (World) (Aftermarket) (Unl),
 > Garry Kitchen's Super Battletank - War in the Gulf (USA) (Rev 1), HyperZone
 > (Europe), Keeper (Japan), Monster Maker III - Hikari no Majutsushi (Japan),
 > Monster Maker Kids - Ousama ni Naritai (Japan), NHL 96 (USA), Shougi Saikyou
@@ -826,7 +826,7 @@ The SNES oracle is the calibrated ares capture pipeline in
 > unique contents), 39 audio rows below 100 (38 unique contents), 18 unscored,
 > 0 errors**. The 4,250 exact-audio target remains met at 12 rows above target.
 >
-> **2026-12-23 (OAM biased-Y + $213C actual 2-clock latch + HDMA timing full
+> **2026-12-23 (OAM biased-Y + `$213C` actual 2-clock latch + HDMA timing full
 > rescan10).** After the OAM biased-Y + `$213C` actual 2-clock latch + HDMA
 > timing fix (`380157eb`), the full corrected rescan10 was merged into the
 > ledger. Audio gained 100 on 7 rows (Ashita no Joe (Japan), Nigel Mansell F-1

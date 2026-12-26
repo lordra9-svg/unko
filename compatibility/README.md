@@ -238,8 +238,8 @@ and (Japan) (Beta), Lion King, The (Japan) and (World) (Ja) (Disney Classic
 Games), Noughts & Crosses (USA) (Possible Proto) (Nintendo Gateway System),
 Super Family Gelaende (Japan) (NP)), 2 video rows gained 100 (Super Formation
 Soccer 94 - World Cup Edition (Japan) and Super Formation Soccer 94 - World
-Cup Final Data (Japan)), Air Cavalry (Europe) 97.5733 -> 99.2194 and Isozuri
-- Ritou Hen (Japan) 78.3638 -> 82.2353 improved without reaching 100, Doom
+Cup Final Data (Japan)), Air Cavalry (Europe) 97.5733 -> 99.2194 and Isozuri -
+Ritou Hen (Japan) 78.3638 -> 82.2353 improved without reaching 100, Doom
 (USA) 92.5264 -> 92.5262 was a 1-sample non-exact change, 4 stale pass-B
 method rows were skipped, and serial reverify confirmed Hercules (USA)
 (Pirate) and Wizardry VI remained 100 audio, the two video gains, and the 11
@@ -424,8 +424,8 @@ contents); the 4,250 exact-audio target remains met at 30 rows above target
 The 2026-12-24 rescan19 full scan on `aab158a8` (timer-2 reset on `$F1`
 writes) re-measured all 4,317 rows. Audio gained 100 on 10 rows (Air Cavalry
 (Europe) 99.2194 -> 100, Air Cavalry (USA) 98.5543 -> 100, Bishoujo Senshi
-Sailor Moon - Another Story (Japan) 65.5647 -> 100, Daibakushou Jinsei Gekijou
-- Dokidoki Seishun Hen (Japan) 95.7126 -> 100, Doom (USA) 92.5262 -> 100,
+Sailor Moon - Another Story (Japan) 65.5647 -> 100, Daibakushou Jinsei Gekijou -
+Dokidoki Seishun Hen (Japan) 95.7126 -> 100, Doom (USA) 92.5262 -> 100,
 Isozuri - Ritou Hen (Japan) 82.2353 -> 100, NFL Football Game (USA) (Proto)
 95.0774 -> 100, Super Off Road (Europe) 67.4353 -> 100, Super Off Road (Japan)
 (En) 81.5877 -> 100, Taikyoku Igo - Goliath (Japan) 68.2277 -> 100); video was
