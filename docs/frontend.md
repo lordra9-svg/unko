@@ -433,8 +433,9 @@ owned by a different Unix uid, exit-save takeover refuses before creating
 backups or publishing; the checkpoint owner must perform the transition, or
 the player must free a slot and verify a new save. Recovery writes the new
 `UNKOST25` checkpoint to a unique temp
-file (created owner-only `0o600` on Unix; on Unix a legacy state owned by a
-different uid is refused before backups or publication because the staged
+file (created owner-only `0o600` on Unix, and on macOS with a non-inheriting
+ACL so parent inheritable ACL entries are not applied; on Unix a legacy state
+owned by a different uid is refused before backups or publication because the staged
 temp cannot preserve another owner's access, then the temp is given the
 verified legacy state's group and mode where permitted (adopting the source
 group with `fchown` when it differs; if the group cannot be preserved the temp
@@ -454,8 +455,9 @@ through the shared inode (read+write, falling back to read-only only when the
 read+write open fails; a sync failure on a successful read+write open is
 reported rather than retried through a read-only handle, refusing the backup
 and removing the new link) before the link is accepted; if a hard link is unavailable the fallback
-copies into a new file that is created and left owner-only (`0o600`) on Unix
-(source mode bits and ACLs are not copied; the hard-link path preserves them);
+copies into a new file that is created and left owner-only (`0o600`) on Unix,
+with a non-inheriting ACL on macOS so parent inheritable ACL entries are not
+applied (source mode bits and ACLs are not copied; the hard-link path preserves them);
 on Windows the fallback copies the source file's DACL onto the new file before
 any contents are written (runtime Windows behavior is not exercised on the
 Linux test host); other non-Unix platforms apply the source permissions after

@@ -20,7 +20,7 @@ use crate::library::GameEntry;
 use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
-    default_slot_name, now_unix, path_name_hash, read_regular_file,
+    create_restricted_new, default_slot_name, now_unix, path_name_hash, read_regular_file,
     retarget_cleanup_marker_payload, sanitize_slot_name, write_slot_sidecar, SlotInfo, SlotMeta,
     SlotStore, SLOT_COUNT,
 };
@@ -1488,13 +1488,14 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 
 /// Writes the replacement checkpoint into a uniquely created temp file.
 ///
-/// On Unix the temp file is created owner-only (0o600), then refuses a
-/// legacy state owned by a different uid and adopts the verified legacy
-/// state's group and permissions (refusing if the owner or group cannot be
-/// preserved) before the contents are flushed and synced. On Windows the
-/// temp file is created with the verified legacy state's DACL applied at
-/// creation, before any contents are written (and the DACL copy is repeated
-/// after creation as a belt-and-braces check).
+/// On Unix the temp file is created owner-only (0o600), and on macOS with a
+/// non-inheriting extended ACL so parent inheritable ACL entries are not
+/// applied at open time, then refuses a legacy state owned by a different uid
+/// and adopts the verified legacy state's group and permissions (refusing if
+/// the owner or group cannot be preserved) before the contents are flushed
+/// and synced. On Windows the temp file is created with the verified legacy
+/// state's DACL applied at creation, before any contents are written (and
+/// the DACL copy is repeated after creation as a belt-and-braces check).
 fn create_exit_temp_state(
     state_path: &Path,
     state: &[u8],
@@ -1506,16 +1507,7 @@ fn create_exit_temp_state(
         #[cfg(windows)]
         let opened = open_new_file_with_source_dacl(state_path, &path);
         #[cfg(not(windows))]
-        let opened = {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(&path)
-        };
+        let opened = create_restricted_new(&path);
         match opened {
             Ok(mut file) => {
                 #[cfg(windows)]
@@ -1604,11 +1596,12 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
 /// Fallback copy used when an exclusive hard link cannot be made.
 ///
 /// On Unix the backup is created owner-only (`0o600`) and stays owner-only:
-/// source mode bits and ACLs are not copied (the hard-link path preserves
-/// them). On Windows the backup is created with the source DACL applied at
-/// creation, before any contents are copied (and the DACL copy is repeated
-/// after creation); other non-Unix platforms apply the source permissions
-/// after creation.
+/// on macOS it is created with a non-inheriting extended ACL so parent
+/// inheritable ACL entries are not applied, and source mode bits and ACLs are
+/// not copied (the hard-link path preserves them). On Windows the backup is
+/// created with the source DACL applied at creation, before any contents are
+/// copied (and the DACL copy is repeated after creation); other non-Unix
+/// platforms apply the source permissions after creation.
 fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
     #[cfg(not(unix))]
@@ -1616,16 +1609,7 @@ fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCo
     #[cfg(windows)]
     let opened = open_new_file_with_source_dacl(source, backup);
     #[cfg(not(windows))]
-    let opened = {
-        let mut backup_options = fs::OpenOptions::new();
-        backup_options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            backup_options.mode(0o600);
-        }
-        backup_options.open(backup)
-    };
+    let opened = create_restricted_new(backup);
     let mut backup_file = match opened {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {

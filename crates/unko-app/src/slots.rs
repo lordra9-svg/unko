@@ -164,7 +164,6 @@ mod macos_acl {
 
     extern "C" {
         fn acl_get_file(path: *const c_char, acl_type: c_int) -> *mut c_void;
-        fn acl_set_file(path: *const c_char, acl_type: c_int, acl: *mut c_void) -> c_int;
         fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
         fn acl_set_fd_np(fd: c_int, acl: *mut c_void, acl_type: c_int) -> c_int;
         fn acl_init(count: c_int) -> *mut c_void;
@@ -288,17 +287,23 @@ mod macos_acl {
         outcome
     }
 
-    /// Copies the source file's extended ACL onto `target` from the open
-    /// source handle so the ACL belongs to the same inode whose ownership and
-    /// mode were captured.
-    pub(super) fn copy_access_acl_from_fd(source: &std::fs::File, target: &Path) -> io::Result<()> {
-        let target = c_path(target)?;
-        let fd = source.as_raw_fd();
-        // SAFETY: fd is a live descriptor owned by the caller for the duration
-        // of this call and acl_get_fd_np returns either null or an acl_t owned
-        // by us.
+    /// Copies the source file's extended ACL onto the open `target` handle
+    /// from the open source handle so the ACL belongs to the same inode whose
+    /// ownership and mode were captured.
+    ///
+    /// Applying through the target descriptor rather than its path keeps the
+    /// ACL bound to the exclusively created temp inode even if the path name
+    /// is swapped in a shared directory.
+    pub(super) fn copy_access_acl_from_fd(
+        source: &std::fs::File,
+        target: &std::fs::File,
+    ) -> io::Result<()> {
+        let source_fd = source.as_raw_fd();
+        // SAFETY: source_fd is a live descriptor owned by the caller for the
+        // duration of this call and acl_get_fd_np returns either null or an
+        // acl_t owned by us.
         #[allow(unsafe_code)]
-        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        let acl = unsafe { acl_get_fd_np(source_fd, ACL_TYPE_EXTENDED) };
         if acl.is_null() {
             let err = io::Error::last_os_error();
             if matches!(
@@ -310,10 +315,11 @@ mod macos_acl {
             }
             return Err(err);
         }
-        // SAFETY: target is NUL-terminated and acl is a valid acl_t until freed
-        // below.
+        // SAFETY: target.as_raw_fd() is a live descriptor owned by the caller
+        // for the duration of this call, acl is a valid acl_t until freed
+        // below, and acl_set_fd_np does not take ownership.
         #[allow(unsafe_code)]
-        let rc = unsafe { acl_set_file(target.as_ptr(), ACL_TYPE_EXTENDED, acl) };
+        let rc = unsafe { acl_set_fd_np(target.as_raw_fd(), acl, ACL_TYPE_EXTENDED) };
         let result = if rc == -1 {
             Err(io::Error::last_os_error())
         } else {
@@ -2061,7 +2067,14 @@ fn fchown_sidecar(file: &fs::File, uid: u32, gid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
+/// Exclusively creates a new owner-only file.
+///
+/// On Unix the new file is created `0o600`; on macOS it is created via
+/// `openx_np` with mode `0o600` and an empty non-inheriting ACL
+/// (`ACL_FLAG_NO_INHERIT`) so parent inheritable ACL entries are never
+/// applied at open time. On Windows it is created with a protected DACL
+/// granting access only to the current user SID.
+pub(crate) fn create_restricted_new(path: &Path) -> io::Result<fs::File> {
     #[cfg(windows)]
     {
         windows_marker_security::create_restricted_new(path)
@@ -2081,6 +2094,10 @@ fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
         }
         options.open(path)
     }
+}
+
+fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
+    create_restricted_new(path)
 }
 
 /// Opens an existing sidecar once for the write-permission check and policy
@@ -2368,7 +2385,7 @@ fn write_slot_sidecar_with_hooks_and_acl(
             }
             #[cfg(target_os = "macos")]
             if let Some(source) = policy.source.as_ref() {
-                macos_acl::copy_access_acl_from_fd(source, &temp)
+                macos_acl::copy_access_acl_from_fd(source, &file)
                     .map_err(wrap_sidecar_acl_error)?;
             }
             #[cfg(unix)]
