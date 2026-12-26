@@ -588,7 +588,7 @@ pub(crate) fn marker_path_hash(state_path: &Path) -> u64 {
 /// case-distinct slots stay isolated). When the state is missing it is the
 /// caller's raw basename hash so a differently-cased missing alias cannot
 /// retire a marker created for another spelling.
-fn marker_state_identity_hash(state_path: &Path) -> (u64, bool) {
+pub(crate) fn marker_state_identity_hash(state_path: &Path) -> (u64, bool) {
     match canonical_state_identity_hash(state_path) {
         Some(canonical) => {
             if state_basename_case_insensitive(state_path) {

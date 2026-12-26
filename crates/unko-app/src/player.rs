@@ -7551,8 +7551,6 @@ mod tests {
 
     #[test]
     fn retarget_cleanup_marker_recomputes_state_identity_for_published_state() {
-        use crate::slots::path_name_hash;
-
         let dir =
             std::env::temp_dir().join(format!("unko-retarget-identity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7587,11 +7585,17 @@ mod tests {
         let moved = fs::read(&new_path).expect("new marker");
         assert_eq!(moved.len(), 65);
         assert_eq!(&moved[..8], b"UNKOST25");
-        assert_eq!(moved[8], 0x03, "sidecar presence flags preserved");
+        let (expected_identity, folded) = crate::slots::marker_state_identity_hash(&state_path);
+        assert_eq!(moved[8] & 0x03, 0x03, "sidecar presence flags preserved");
+        assert_eq!(
+            moved[8] & 0x04 != 0,
+            folded,
+            "folded-identity bit must match the filesystem"
+        );
+        assert_eq!(moved[8] & !0x07, 0, "no unknown marker flags");
         let identity = u64::from_le_bytes(moved[9..17].try_into().expect("identity bytes"));
         assert_eq!(
-            identity,
-            path_name_hash(&state_path),
+            identity, expected_identity,
             "identity recomputed from the post-publish state path"
         );
         assert_ne!(identity, old_identity);
