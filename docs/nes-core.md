@@ -119,7 +119,8 @@ fingerprint). `load_state(&bytes)` also accepts legacy `UNKOST24` states and
 rejects a state from a different cartridge. `UNKOST23`/`UNKOST22` and
 unknown magic values are rejected at the magic/version check. A `UNKOST24`
 Coolboy mapper state predates the two appended `$A001` PRG-RAM flag bytes and
-loads with PRG-RAM enabled and writable.
+loads with PRG-RAM enabled and writable; a `UNKOST25` state never falls back
+to that legacy layout, so a short `UNKOST25` Coolboy payload is rejected.
 
 Safety limits (enforced by the core):
 

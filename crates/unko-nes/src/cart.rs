@@ -763,6 +763,12 @@ pub trait MapperState {
 
     /// Restores this mapper's state from `data`.
     fn load_state(&mut self, data: &[u8]) -> Result<(), String>;
+
+    /// Restores this mapper's state from a legacy (pre-current-format)
+    /// payload. The default treats it as the current format.
+    fn load_legacy_state(&mut self, data: &[u8]) -> Result<(), String> {
+        self.load_state(data)
+    }
 }
 
 /// A cartridge mapper.
@@ -1713,6 +1719,15 @@ impl Cartridge {
 
     /// Restores the mapper state produced by [`Cartridge::save_state`].
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        self.load_state_inner(data, false)
+    }
+
+    /// Restores the mapper state from a legacy (pre-current-format) payload.
+    pub fn load_legacy_state(&mut self, data: &[u8]) -> Result<(), String> {
+        self.load_state_inner(data, true)
+    }
+
+    fn load_state_inner(&mut self, data: &[u8], legacy: bool) -> Result<(), String> {
         if data.len() < 4 {
             return Err("truncated mapper state".into());
         }
@@ -1725,7 +1740,11 @@ impl Cartridge {
             .checked_add(len)
             .filter(|end| *end <= data.len())
             .ok_or("truncated mapper state")?;
-        self.mapper.load_state(&data[4..end])?;
+        if legacy {
+            self.mapper.load_legacy_state(&data[4..end])?;
+        } else {
+            self.mapper.load_state(&data[4..end])?;
+        }
         self.mapper.restore_header(&self.header);
         Ok(())
     }
@@ -32648,6 +32667,19 @@ impl Mapper for Coolboy {
     }
 }
 
+impl Coolboy {
+    fn install_loaded_state(&mut self, state: Self) -> Result<(), String> {
+        if state.prg.len() != self.prg.len()
+            || state.chr.len() != self.chr.len()
+            || state.prg_ram.len() != self.prg_ram.len()
+        {
+            return Err("mapper state vector length mismatch".into());
+        }
+        *self = state;
+        Ok(())
+    }
+}
+
 impl MapperState for Coolboy {
     fn save_state(&self, out: &mut Vec<u8>) -> Result<(), String> {
         let bytes = bincode::serialize(self).map_err(|err| err.to_string())?;
@@ -32664,37 +32696,29 @@ impl MapperState for Coolboy {
             .with_fixint_encoding()
             .allow_trailing_bytes()
             .with_limit(crate::system::MAX_STATE_BYTES as u64);
-        let state: Self = match options.deserialize(data) {
-            Ok(state) => state,
-            Err(current_err) => {
-                // Legacy UNKOST24 mapper payloads saved before $A001 gating
-                // are two bytes shorter; default the missing flags to
-                // enabled/unprotected. Exact-length decoding keeps a
-                // one-byte-short UNKOST25 payload rejected because the
-                // appended padding would leave a trailing byte.
-                if data.len() + 2 > crate::system::MAX_STATE_BYTES {
-                    return Err(current_err.to_string());
-                }
-                let legacy_options = bincode::DefaultOptions::new()
-                    .with_fixint_encoding()
-                    .reject_trailing_bytes()
-                    .with_limit(crate::system::MAX_STATE_BYTES as u64);
-                let mut legacy = Vec::with_capacity(data.len() + 2);
-                legacy.extend_from_slice(data);
-                legacy.extend_from_slice(&[1, 0]);
-                legacy_options
-                    .deserialize(&legacy)
-                    .map_err(|_| current_err.to_string())?
-            }
-        };
-        if state.prg.len() != self.prg.len()
-            || state.chr.len() != self.chr.len()
-            || state.prg_ram.len() != self.prg_ram.len()
-        {
-            return Err("mapper state vector length mismatch".into());
+        let state: Self = options.deserialize(data).map_err(|err| err.to_string())?;
+        self.install_loaded_state(state)
+    }
+
+    fn load_legacy_state(&mut self, data: &[u8]) -> Result<(), String> {
+        // Legacy UNKOST24 mapper payloads saved before $A001 gating are two
+        // bytes shorter; default the missing flags to enabled/unprotected.
+        // Exact-length decoding keeps a one-byte-short or trimmed UNKOST25
+        // payload from being accepted as legacy input.
+        if data.len().saturating_add(2) > crate::system::MAX_STATE_BYTES {
+            return Err("mapper state is larger than the 64 MiB limit".into());
         }
-        *self = state;
-        Ok(())
+        let legacy_options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(crate::system::MAX_STATE_BYTES as u64);
+        let mut legacy = Vec::with_capacity(data.len() + 2);
+        legacy.extend_from_slice(data);
+        legacy.extend_from_slice(&[1, 0]);
+        let state: Self = legacy_options
+            .deserialize(&legacy)
+            .map_err(|err| err.to_string())?;
+        self.install_loaded_state(state)
     }
 }
 
@@ -42899,7 +42923,9 @@ pub(crate) mod tests {
         legacy[..4].copy_from_slice(&((length - 2) as u32).to_le_bytes());
 
         let mut restored = Cartridge::from_ines(&rom).expect("restored");
-        restored.load_state(&legacy).expect("legacy state loads");
+        restored
+            .load_legacy_state(&legacy)
+            .expect("legacy state loads");
         assert_eq!(restored.cpu_read(0x8000), 16);
         assert_eq!(restored.cpu_read(0x6FF7), 0x12);
         restored.cpu_write(0x6FF7, 0x34);

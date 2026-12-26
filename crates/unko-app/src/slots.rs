@@ -1864,19 +1864,27 @@ fn read_cleanup_marker_for_retirement(path: &Path) -> io::Result<Option<Vec<u8>>
 
 /// Captured access policy and link information for an existing sidecar before
 /// a replacement or in-place fallback.
+#[derive(Debug)]
 struct ExistingSidecarPolicy {
     exists: bool,
     regular: bool,
     link_count: Option<u64>,
     #[cfg(unix)]
     unix_policy: Option<(u32, u32, fs::Permissions)>,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
     #[cfg(not(unix))]
     permissions: Option<fs::Permissions>,
+    #[cfg(windows)]
+    file_identity: Option<WindowsFileIdentity>,
     /// Open handle to the captured source (existing sidecar or new-file
     /// probe). It stays alive until the replacement's ACL/DACL has been
     /// applied so every policy attribute comes from the same opened inode.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     source: Option<fs::File>,
+    /// Captured Windows DACL snapshot from the opened source handle.
+    #[cfg(windows)]
+    dacl: Option<crate::player::WindowsDaclSnapshot>,
 }
 
 impl ExistingSidecarPolicy {
@@ -1899,8 +1907,17 @@ impl ExistingSidecarPolicy {
                     use std::os::unix::fs::MetadataExt;
                     Some((metadata.uid(), metadata.gid(), metadata.permissions()))
                 };
+                #[cfg(unix)]
+                let dev_ino = {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((metadata.dev(), metadata.ino()))
+                };
                 #[cfg(not(unix))]
                 let permissions = Some(metadata.permissions());
+                #[cfg(windows)]
+                let file_identity = Some(windows_file_info(&source)?.0);
+                #[cfg(windows)]
+                let dacl = Some(crate::player::capture_windows_dacl_handle(&source)?);
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 let source = Some(source);
                 Ok(Self {
@@ -1909,14 +1926,21 @@ impl ExistingSidecarPolicy {
                     link_count,
                     #[cfg(unix)]
                     unix_policy,
+                    #[cfg(unix)]
+                    dev_ino,
                     #[cfg(not(unix))]
                     permissions,
+                    #[cfg(windows)]
+                    file_identity,
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     source,
+                    #[cfg(windows)]
+                    dacl,
                 })
             }
             Ok(_) => Ok(Self::absent_policy(true)),
-            Err(_) => Ok(Self::absent_policy(false)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::absent_policy(false)),
+            Err(err) => Err(err),
         }
     }
 
@@ -1927,10 +1951,16 @@ impl ExistingSidecarPolicy {
             link_count: None,
             #[cfg(unix)]
             unix_policy: None,
+            #[cfg(unix)]
+            dev_ino: None,
             #[cfg(not(unix))]
             permissions: None,
+            #[cfg(windows)]
+            file_identity: None,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             source: None,
+            #[cfg(windows)]
+            dacl: None,
         }
     }
 
@@ -1941,8 +1971,12 @@ impl ExistingSidecarPolicy {
             use std::os::unix::fs::MetadataExt;
             Some((metadata.uid(), metadata.gid(), metadata.permissions()))
         };
+        #[cfg(unix)]
+        let dev_ino = None;
         #[cfg(not(unix))]
         let permissions = Some(metadata.permissions());
+        #[cfg(windows)]
+        let file_identity = None;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let source = Some(source);
         Ok(Self {
@@ -1951,10 +1985,16 @@ impl ExistingSidecarPolicy {
             link_count: None,
             #[cfg(unix)]
             unix_policy,
+            #[cfg(unix)]
+            dev_ino,
             #[cfg(not(unix))]
             permissions,
+            #[cfg(windows)]
+            file_identity,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             source,
+            #[cfg(windows)]
+            dacl: None,
         })
     }
 
@@ -2378,6 +2418,131 @@ fn write_slot_sidecar_with_observer(
 type SidecarAclReadHook<'a> = &'a dyn Fn(&fs::File) -> io::Result<Option<Vec<u8>>>;
 type SidecarAclWriteHook<'a> = &'a dyn Fn(&fs::File, &[u8]) -> io::Result<()>;
 
+fn sidecar_policy_changed(path: &Path, reason: &str) -> io::Error {
+    io::Error::other(format!(
+        "sidecar {} changed before replacement: {reason}",
+        path.display()
+    ))
+}
+
+/// Re-reads the live sidecar at `path` and verifies it still matches the
+/// policy captured before staging the replacement. A missing, non-regular,
+/// replaced or policy-changed live sidecar refuses the replacement instead of
+/// overwriting a newer policy or contents.
+fn revalidate_sidecar_policy(
+    path: &Path,
+    policy: &ExistingSidecarPolicy,
+    captured_acl: Option<&[u8]>,
+) -> io::Result<()> {
+    let _ = captured_acl;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Err(sidecar_policy_changed(path, "no longer a regular file")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if policy.exists {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "sidecar {} changed before replacement: disappeared",
+                        path.display()
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    }
+    if !policy.exists || !policy.regular {
+        return Err(sidecar_policy_changed(path, "was created concurrently"));
+    }
+    let live_file = match open_existing_sidecar(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "sidecar {} changed before replacement: {err}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let live_metadata = live_file.metadata()?;
+    if !live_metadata.file_type().is_file() {
+        return Err(sidecar_policy_changed(path, "no longer a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some((dev, ino)) = policy.dev_ino else {
+            return Err(sidecar_policy_changed(path, "captured identity missing"));
+        };
+        if live_metadata.dev() != dev || live_metadata.ino() != ino {
+            return Err(sidecar_policy_changed(path, "inode changed"));
+        }
+        let Some((uid, gid, permissions)) = policy.unix_policy.as_ref() else {
+            return Err(sidecar_policy_changed(path, "captured policy missing"));
+        };
+        if live_metadata.uid() != *uid
+            || live_metadata.gid() != *gid
+            || &live_metadata.permissions() != permissions
+        {
+            return Err(sidecar_policy_changed(path, "ownership or mode changed"));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let Some(permissions) = policy.permissions.as_ref() else {
+            return Err(sidecar_policy_changed(path, "captured policy missing"));
+        };
+        if &live_metadata.permissions() != permissions {
+            return Err(sidecar_policy_changed(path, "permissions changed"));
+        }
+        #[cfg(windows)]
+        {
+            let Some(captured_identity) = policy.file_identity else {
+                return Err(sidecar_policy_changed(path, "captured identity missing"));
+            };
+            let Ok((live_identity, _)) = windows_file_info(&live_file) else {
+                return Err(sidecar_policy_changed(path, "identity unreadable"));
+            };
+            if live_identity != captured_identity {
+                return Err(sidecar_policy_changed(path, "identity changed"));
+            }
+            let Some(captured_dacl) = policy.dacl.as_ref() else {
+                return Err(sidecar_policy_changed(path, "captured DACL missing"));
+            };
+            match crate::player::capture_windows_dacl_handle(&live_file) {
+                Ok(current) if &current == captured_dacl => {}
+                _ => return Err(sidecar_policy_changed(path, "DACL changed")),
+            }
+        }
+    }
+    let live_links = sidecar_link_count_from_open_file(&live_file, &live_metadata);
+    if live_links != policy.link_count {
+        return Err(sidecar_policy_changed(path, "link count changed"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let current = linux_acl::read_access_acl_fd(&live_file).map_err(|err| {
+            sidecar_policy_changed(path, &format!("access ACL unreadable: {err}"))
+        })?;
+        if current.as_deref() != captured_acl {
+            return Err(sidecar_policy_changed(path, "access ACL changed"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let current = macos_acl::extended_acl_bytes_fd(&live_file).map_err(|err| {
+            sidecar_policy_changed(path, &format!("extended ACL unreadable: {err}"))
+        })?;
+        if current.as_deref() != captured_acl {
+            return Err(sidecar_policy_changed(path, "extended ACL changed"));
+        }
+    }
+    Ok(())
+}
+
 fn write_slot_sidecar_with_hooks(
     path: &Path,
     bytes: &[u8],
@@ -2410,6 +2575,21 @@ fn write_slot_sidecar_with_hooks_and_acl(
             None => linux_acl::read_access_acl_fd(source),
         };
         match read {
+            Ok(acl) => acl,
+            Err(err) => {
+                let err = wrap_sidecar_acl_error(err);
+                if policy.can_write_in_place() {
+                    return write_slot_sidecar_in_place(path, bytes);
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let existing_macos_acl = if let Some(source) = policy.source.as_ref() {
+        match macos_acl::extended_acl_bytes_fd(source) {
             Ok(acl) => acl,
             Err(err) => {
                 let err = wrap_sidecar_acl_error(err);
@@ -2526,6 +2706,16 @@ fn write_slot_sidecar_with_hooks_and_acl(
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(mut guard) = probe_guard.take() {
             guard.remove();
+        }
+        #[cfg(target_os = "linux")]
+        let captured_acl = existing_access_acl.as_deref();
+        #[cfg(target_os = "macos")]
+        let captured_acl = existing_macos_acl.as_deref();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let captured_acl: Option<&[u8]> = None;
+        if let Err(err) = revalidate_sidecar_policy(path, &policy, captured_acl) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
         }
         match fs::rename(&temp, path) {
             Ok(()) => return Ok(()),
@@ -5769,7 +5959,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn sidecar_acl_read_uses_captured_source_handle_after_path_swap() {
+    fn sidecar_path_swap_after_capture_refuses_replacement() {
         use std::os::unix::fs::PermissionsExt;
 
         let (dir, store) = temp_store("sidecar-acl-source-handle");
@@ -5789,7 +5979,7 @@ mod tests {
         fs::write(&replacement, b"substituted meta").expect("replacement meta");
         fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600))
             .expect("replacement mode 0600");
-        if source_acl.is_some() {
+        let replacement_acl = if source_acl.is_some() {
             let status = std::process::Command::new("setfacl")
                 .arg("-m")
                 .arg("u:12346:r--")
@@ -5799,20 +5989,29 @@ mod tests {
                 matches!(status, Ok(status) if status.success()),
                 "setfacl must work on the replacement fixture"
             );
-        }
+            linux_acl::read_access_acl(&replacement).expect("read replacement ACL")
+        } else {
+            None
+        };
+        let replacement_mode = fs::metadata(&replacement)
+            .expect("replacement metadata")
+            .permissions()
+            .mode()
+            & 0o777;
 
         let swapped = std::cell::Cell::new(false);
         let read_hook = |file: &fs::File| -> io::Result<Option<Vec<u8>>> {
             if !swapped.replace(true) {
                 // Atomically replace the sidecar path with a different inode
-                // after the source handle has been captured. The ACL read must
-                // still come from the captured handle, not this new path.
+                // after the source handle has been captured. The ACL read
+                // still comes from the captured handle, but the replacement
+                // must be refused because the live path changed.
                 fs::rename(&replacement, &meta)?;
             }
             linux_acl::read_access_acl_fd(file)
         };
 
-        write_slot_sidecar_with_hooks_and_acl(
+        let err = write_slot_sidecar_with_hooks_and_acl(
             &meta,
             b"new meta",
             &|_| {},
@@ -5820,25 +6019,126 @@ mod tests {
             Some(&read_hook),
             None,
         )
-        .expect("sidecar write with swapped source path");
+        .expect_err("a path swap after capture must refuse replacement");
+        assert!(
+            err.to_string().contains("changed before replacement"),
+            "err: {err}"
+        );
         assert!(swapped.get(), "read hook must have swapped the path");
-        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        assert_eq!(
+            fs::read(&meta).expect("swapped live sidecar"),
+            b"substituted meta",
+            "swapped live sidecar contents must be preserved"
+        );
         let after_mode = fs::metadata(&meta)
             .expect("replacement metadata")
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(
-            after_mode, 0o640,
-            "captured source mode must survive a path swap"
+            after_mode, replacement_mode,
+            "swapped live sidecar mode must be preserved"
         );
-        if let Some(source_acl) = source_acl {
-            assert_eq!(
-                linux_acl::read_access_acl(&meta).expect("read replacement ACL"),
-                Some(source_acl),
-                "captured source ACL must come from the opened handle, not the swapped path"
-            );
-        }
+        assert_eq!(
+            linux_acl::read_access_acl(&meta).expect("read live ACL"),
+            replacement_acl,
+            "swapped live sidecar ACL must be preserved"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "staged temp must be removed when replacement is refused"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_policy_change_after_capture_refuses_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-policy-change");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("mode 0640");
+
+        let tightened = std::cell::Cell::new(false);
+        let observe = |_temp: &Path| {
+            fs::set_permissions(&meta, fs::Permissions::from_mode(0o600))
+                .expect("tighten live sidecar mode");
+            tightened.set(true);
+        };
+        let err = write_slot_sidecar_with_observer(&meta, b"new meta", &observe)
+            .expect_err("policy change after capture must refuse replacement");
+        assert!(
+            err.to_string().contains("changed before replacement"),
+            "err: {err}"
+        );
+        assert!(tightened.get(), "hook must have tightened the live sidecar");
+        assert_eq!(
+            fs::read(&meta).expect("live sidecar"),
+            b"old meta",
+            "live sidecar contents must be preserved"
+        );
+        let mode = fs::metadata(&meta)
+            .expect("live metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "tightened live mode must be preserved");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "staged temp must be removed when replacement is refused"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_capture_propagates_non_not_found_metadata_error() {
+        let (dir, _store) = temp_store("sidecar-capture-error");
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"regular").expect("blocker");
+        let nested = blocker.join("meta");
+
+        let err = ExistingSidecarPolicy::capture(&nested)
+            .expect_err("non-NotFound metadata error must propagate");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::NotADirectory,
+            "unexpected capture error: {err}"
+        );
+        let write_err = write_slot_sidecar(&nested, b"new meta")
+            .expect_err("write must fail on a non-NotFound metadata error");
+        assert!(!write_err.to_string().is_empty());
+        assert_eq!(fs::read(&blocker).expect("blocker"), b"regular");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "no sidecar temp may be created"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -271,6 +271,9 @@ between machines; see `docs/platforms.md` for the resolution order and the
 The NES state format prefix changed from `UNKOST24` to `UNKOST25`: new builds
 write only `UNKOST25` states and still read legacy `UNKOST24` slots (a
 `UNKOST24` Coolboy state loads with PRG-RAM enabled and writable defaults).
+The Coolboy legacy default applies only when the state magic is `UNKOST24`;
+a `UNKOST25` state whose Coolboy mapper payload is short is rejected and
+leaves the live game unchanged.
 Older pre-bump builds reject `UNKOST25` states, so rolling back only the
 binary after a new save cannot resume that `UNKOST25` progress: rollback
 requires a compatible build and matching state, sidecars and disk images.
@@ -326,7 +329,12 @@ check, and its owner, group, mode, link count and Linux access ACL, macOS
 extended ACL or Windows DACL are captured through that same opened source
 handle rather than re-opened by path, so a shared-directory path replacement
 between capture and replacement cannot donate another file's access policy;
-the handle stays open until the replacement's policy has been applied. A
+the handle stays open until the replacement's policy has been applied. Before
+rename the live sidecar path is re-read and checked against the captured
+policy (regular file, Unix device/inode/owner/group/mode/link count and ACL
+bytes or Windows file identity/DACL); if it disappeared, changed inode, stopped
+being a regular file or changed policy, the staged temp is removed and the
+replacement is refused instead of overwriting the newer sidecar. A
 hard-linked legacy backup is never modified through
 the live sidecar name. If the save
 directory refuses temp creation or rename (or a Unix `fchown` to the existing
@@ -492,8 +500,9 @@ fsync (Windows), after publication the takeover does not remove the legacy
 sidecars or the cleanup marker; the marker stays so readers keep hiding the
 matching legacy sidecars, and the result reports that sidecar cleanup is
 deferred. Before publishing it
-re-verifies the captured sidecar identities; a changed sidecar aborts the
-takeover with the legacy state and sidecars still live. Once backups and these
+re-verifies the captured sidecar identities; a changed sidecar or state
+identity aborts the takeover, removes the staged temp checkpoint, and leaves
+the legacy state and sidecars live. Once backups and these
 identity checks pass, it stages a pending-cleanup marker
 `.unko-slot-<hash>.cleanup` in the slot directory containing the new
 checkpoint magic together with a recorded raw state basename identity, plus a
@@ -614,8 +623,9 @@ A
 failed publish removes the marker. An `Occupied` publish failure (another
 writer replaced or removed the active state before publication) keeps the
 current path as that writer left it, preserves the legacy checkpoint in its
-exclusive backup, and reports the backup and temp locations; the legacy state
-is not guaranteed to still be live at the active path in this case. An I/O
+exclusive backup, removes the staged checkpoint temp, and reports the backup
+location; the legacy state is not guaranteed to still be live at the active
+path in this case. An I/O
 publish failure removes the temp and leaves the legacy state and all sidecars
 untouched. If marker retirement also fails after a failed publish, the app
 reports the cleanup error without guaranteeing removal: the marker (before it
@@ -743,15 +753,18 @@ publish fails, no existing file is overwritten: the prior legacy state stays
 live with its sidecars. Publication requires the live state's captured
 identity unchanged since capture: on Unix device, inode, length, mtime, owner,
 group, mode and metadata change time; on non-Unix platforms the captured bytes,
-length and mtime. This operation's own hard-link backup bumps the source
+length and mtime, plus on Windows the captured DACL snapshot (including the
+protected-DACL flag and null-DACL state). A Windows DACL that cannot be read or
+parsed refuses recovery rather than skipping the check. This operation's own hard-link backup bumps the source
 inode's metadata change time; that ctime bump is accounted for by re-verifying
 every other captured field (including Linux access ACL or macOS extended ACL
 bytes) before adopting only the ctime change. If publication returns `Occupied`
-because another writer replaced or removed the active state, or (on Unix) an
-external permission, ACL or ownership change altered that identity before
+because another writer replaced or removed the active state, or an external
+permission, ACL, ownership or Windows DACL change altered that identity before
 publication, the current path is preserved (possibly that successor or
 absence), the legacy state is preserved in its exclusive backup rather than
-guaranteed live, and the temp/backup locations are reported. An exclusive backup
+guaranteed live, the staged checkpoint temp is removed, and the backup
+location is reported. An exclusive backup
 group remains intact for failures after the group was created; a failure while
 creating the backup group attempts best-effort removal of any partial group
 (see the exclusive backup step above), but cleanup ignores removal errors, so

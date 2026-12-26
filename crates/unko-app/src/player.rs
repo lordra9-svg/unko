@@ -350,6 +350,10 @@ struct EntryIdentity {
     len: u64,
     modified: Option<std::time::SystemTime>,
     permissions: fs::Permissions,
+    /// Captured Windows DACL snapshot, or `None` for identities captured
+    /// without DACL capture (sidecars).
+    #[cfg(windows)]
+    dacl: Option<WindowsDaclSnapshot>,
 }
 
 #[cfg(unix)]
@@ -472,6 +476,13 @@ impl EntryIdentity {
         let Ok(file) = fs::File::open(path) else {
             return false;
         };
+        #[cfg(windows)]
+        if let Some(captured_dacl) = self.dacl.as_ref() {
+            match capture_windows_dacl_handle(&file) {
+                Ok(current) if &current == captured_dacl => {}
+                _ => return false,
+            }
+        }
         let mut bytes = Vec::new();
         if file
             .take(MAX_ENTRY_IDENTITY_BYTES + 1)
@@ -526,6 +537,8 @@ fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             permissions: metadata.permissions(),
+            #[cfg(windows)]
+            dacl: None,
         })
     }
 }
@@ -542,6 +555,10 @@ enum LegacyStateReadError {
     /// widen access.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     AccessAclUnreadable,
+    /// The Windows DACL of the legacy state could not be read from the opened
+    /// source handle; recovery refuses rather than skip checking the DACL.
+    #[cfg(windows)]
+    DaclUnreadable,
 }
 
 /// Reads the 16-byte magic and cartridge fingerprint header and captured
@@ -583,6 +600,9 @@ fn read_unko_state(path: &Path) -> Result<([u8; 16], EntryIdentity), LegacyState
     #[cfg(target_os = "macos")]
     let access_acl = crate::slots::macos_acl::extended_acl_bytes_fd(&file)
         .map_err(|_| LegacyStateReadError::AccessAclUnreadable)?;
+    #[cfg(windows)]
+    let dacl =
+        capture_windows_dacl_handle(&file).map_err(|_| LegacyStateReadError::DaclUnreadable)?;
     #[cfg(unix)]
     {
         let identity = EntryIdentity::from_metadata(&metadata);
@@ -621,6 +641,8 @@ fn read_unko_state(path: &Path) -> Result<([u8; 16], EntryIdentity), LegacyState
                 len: metadata.len(),
                 modified: metadata.modified().ok(),
                 permissions: metadata.permissions(),
+                #[cfg(windows)]
+                dacl: Some(dacl),
             },
         ))
     }
@@ -1222,6 +1244,144 @@ fn windows_dacl_copy_info(dacl_protected: bool) -> u32 {
     } else {
         DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
     }
+}
+
+/// Captured Windows DACL snapshot from an open file handle: the raw DACL
+/// bytes plus whether the DACL is protected, or `bytes: None` for a null DACL.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsDaclSnapshot {
+    bytes: Option<Vec<u8>>,
+    protected: bool,
+}
+
+/// Captures the DACL and protection state of an open Windows file handle.
+///
+/// A null DACL is recorded as `bytes: None` rather than treated as missing so
+/// callers can distinguish it from an unreadable security descriptor. Any
+/// security API failure is returned so callers fail closed.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<WindowsDaclSnapshot> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const ACL_SIZE_INFORMATION_CLASS: Dword = 2;
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: Dword,
+        acl_bytes_in_use: Dword,
+        acl_bytes_free: Dword,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control: *mut u16,
+            revision: *mut Dword,
+        ) -> i32;
+        fn GetAclInformation(
+            acl: *mut c_void,
+            info: *mut c_void,
+            info_len: Dword,
+            info_class: Dword,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: file handle is live for the call and the output pointers refer
+    // to valid local storage.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let result = (|| -> std::io::Result<WindowsDaclSnapshot> {
+        if descriptor.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "security descriptor missing",
+            ));
+        }
+        let mut control: u16 = 0;
+        let mut revision: Dword = 0;
+        // SAFETY: descriptor is a valid security descriptor owned here and
+        // the output pointers refer to valid local storage.
+        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let protected = control & SE_DACL_PROTECTED != 0;
+        if dacl.is_null() {
+            return Ok(WindowsDaclSnapshot {
+                bytes: None,
+                protected,
+            });
+        }
+        let mut info = AclSizeInformation {
+            ace_count: 0,
+            acl_bytes_in_use: 0,
+            acl_bytes_free: 0,
+        };
+        // SAFETY: dacl is a valid ACL from GetSecurityInfo and info is a
+        // correctly sized local buffer.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut AclSizeInformation).cast::<c_void>(),
+                std::mem::size_of::<AclSizeInformation>() as Dword,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let len = info.acl_bytes_in_use as usize;
+        // SAFETY: dacl is a valid ACL with acl_bytes_in_use readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), len) }.to_vec();
+        Ok(WindowsDaclSnapshot {
+            bytes: Some(bytes),
+            protected,
+        })
+    })();
+    // SAFETY: descriptor was allocated by GetSecurityInfo and has not been
+    // freed yet.
+    if !descriptor.is_null() {
+        unsafe {
+            LocalFree(descriptor);
+        }
+    }
+    result
 }
 
 /// Applies a captured Windows security descriptor's DACL to `target_wide`.
@@ -4406,6 +4566,11 @@ impl Player {
                 );
                 return false;
             }
+            #[cfg(windows)]
+            Err(LegacyStateReadError::DaclUnreadable) => {
+                self.message = format!("slot {} legacy state DACL could not be read", self.slot);
+                return false;
+            }
         };
         if &header[..8] == new_magic {
             self.message = format!("slot {} already holds the current state format", self.slot);
@@ -4468,21 +4633,21 @@ impl Player {
         // captured field still matches, so a concurrent permission, ACL,
         // ownership or content change still aborts before publication.
         if !original_identity.refresh_ctime_after_backup(&state_path) {
+            let _ = fs::remove_file(&temp_path);
             self.message = format!(
-                "slot {} changed before publish; kept current file, legacy backup {}, new checkpoint {}",
+                "slot {} changed before publish; kept current file, legacy backup {}; staged checkpoint removed",
                 self.slot,
-                backups[0].display(),
-                temp_path.display()
+                backups[0].display()
             );
             return false;
         }
         for (sidecar, identity) in &mut sidecars {
             if !identity.refresh_ctime_after_backup(sidecar) {
+                let _ = fs::remove_file(&temp_path);
                 self.message = format!(
-                    "legacy sidecar changed before cleanup: {}; backup preserved at {}; new checkpoint {}",
+                    "legacy sidecar changed before cleanup: {}; backup preserved at {}; staged checkpoint removed",
                     sidecar.display(),
-                    backups[0].display(),
-                    temp_path.display()
+                    backups[0].display()
                 );
                 return false;
             }
@@ -4504,11 +4669,11 @@ impl Player {
         // still intact.
         for (sidecar, identity) in &sidecars {
             if !identity.matches_path(sidecar) {
+                let _ = fs::remove_file(&temp_path);
                 self.message = format!(
-                    "legacy sidecar changed before cleanup: {}; backup preserved at {}; new checkpoint {}",
+                    "legacy sidecar changed before cleanup: {}; backup preserved at {}; staged checkpoint removed",
                     sidecar.display(),
-                    backups[0].display(),
-                    temp_path.display()
+                    backups[0].display()
                 );
                 return false;
             }
@@ -4664,13 +4829,13 @@ impl Player {
                 true
             }
             Err(PublishExitError::Occupied) => {
+                let _ = fs::remove_file(&temp_path);
                 let marker_error =
                     remove_cleanup_marker_best_effort(&store, self.slot, &marker_path);
                 self.message = format!(
-                    "slot {} changed before publish; kept current file, legacy backup {}, new checkpoint {}{}",
+                    "slot {} changed before publish; kept current file, legacy backup {}; staged checkpoint removed{}",
                     self.slot,
                     backups[0].display(),
-                    temp_path.display(),
                     marker_error
                 );
                 false
@@ -6032,8 +6197,8 @@ mod tests {
             & 0o777;
         assert_eq!(live_mode, 0o600, "tightened live policy must be preserved");
         assert!(
-            exit_temp_path(&state_path, 0).exists(),
-            "staged checkpoint must be preserved when publish is refused"
+            !exit_temp_path(&state_path, 0).exists(),
+            "staged checkpoint must be removed when publish is refused"
         );
         assert!(
             legacy_backup_path(&state_path, 0).exists(),
@@ -6042,6 +6207,53 @@ mod tests {
         assert!(
             !store.has_cleanup_marker(0),
             "refused publish must remove its cleanup marker"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exit_checkpoint_windows_dacl_change_before_publish_preserves_live_policy() {
+        let (dir, mut player) = debug_player("exit-evict-windows-dacl-change");
+        let (_legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let policy = dir.join("protected-policy");
+        fs::write(&policy, b"policy").expect("policy file");
+        let status = std::process::Command::new("icacls")
+            .arg(&policy)
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg("*S-1-5-32-545:F")
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let hook = {
+            let state_path = state_path.clone();
+            let policy = policy.clone();
+            move |live: &Path| {
+                assert_eq!(live, state_path.as_path());
+                // Replace the live state's DACL/protection state without
+                // touching its bytes or mtime.
+                copy_windows_dacl(&policy, live).expect("apply changed DACL");
+            }
+        };
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook));
+        assert!(
+            player.message.contains("changed before publish"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !exit_temp_path(&state_path, 0).exists(),
+            "staged checkpoint must be removed when a DACL change refuses publish"
+        );
+        assert!(
+            legacy_backup_path(&state_path, 0).exists(),
+            "legacy backup must be preserved"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -9153,8 +9365,8 @@ mod tests {
             meta
         );
         assert!(
-            exit_temp_path(&state_path, 0).exists(),
-            "temp checkpoint preserved"
+            !exit_temp_path(&state_path, 0).exists(),
+            "staged checkpoint must be removed when sidecar check refuses publish"
         );
         assert!(
             !store.has_cleanup_marker(0),
@@ -9203,12 +9415,17 @@ mod tests {
             fs::read(legacy_backup_path(&store.meta_path(0), 0)).expect("meta backup"),
             meta
         );
-        assert!(fs::read(&temp)
-            .expect("temp checkpoint preserved")
-            .starts_with(b"UNKOST25"));
+        assert!(
+            !temp.exists(),
+            "staged checkpoint must be removed when publish is refused"
+        );
         assert!(player.message.contains("changed before publish"));
         assert!(player.message.contains(&state_backup.display().to_string()));
-        assert!(player.message.contains(&temp.display().to_string()));
+        assert!(
+            !player.message.contains(&temp.display().to_string()),
+            "refusal message must not report a retained temp checkpoint: {}",
+            player.message
+        );
         assert!(
             !store.has_cleanup_marker(0),
             "a failed publish must remove its cleanup marker"

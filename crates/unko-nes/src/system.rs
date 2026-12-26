@@ -2196,6 +2196,7 @@ impl System {
         {
             return Err("not an Unko state (bad magic/version)".into());
         }
+        let legacy_state = &data[..8] == LEGACY_STATE_MAGIC;
         let fingerprint = u64::from_le_bytes(
             data[8..16]
                 .try_into()
@@ -2223,7 +2224,11 @@ impl System {
         // Decode the whole payload before touching the live machine, so a
         // malformed SystemState cannot leave the cartridge committed to a
         // mapper state that no longer matches the rest of the system.
-        self.cart.load_state(&data[20..cart_end])?;
+        if legacy_state {
+            self.cart.load_legacy_state(&data[20..cart_end])?;
+        } else {
+            self.cart.load_state(&data[20..cart_end])?;
+        }
         self.cpu = state.cpu;
         self.ppu = state.ppu;
         self.apu = state.apu;
@@ -6500,6 +6505,53 @@ mod tests {
             target.cart.cpu_read(0x6FF7),
             0x34,
             "legacy Coolboy states restore PRG-RAM enabled and writable"
+        );
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_rejects_truncated_unkost25_coolboy_flags_without_touching_live_state() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut source = System::from_ines(&rom).expect("source");
+        source.cart.cpu_write(0x6FF7, 0x12);
+        source.cart.cpu_write(0x6000, 0x41);
+        assert_eq!(source.cart.cpu_read(0x8000), 16);
+        source.cart.cpu_write(0xA001, 0xC0);
+        let current = source.save_state().expect("state");
+        // Apply the legacy Coolboy layout transformation but keep the
+        // UNKOST25 magic: a trimmed UNKOST25 payload is not a UNKOST24 state.
+        let mut trimmed = legacy_unkost24_coolboy_state(&current);
+        trimmed[..8].copy_from_slice(b"UNKOST25");
+
+        let mut target = System::from_ines(&rom).expect("target");
+        target.ram[0x0123] = 0x3C;
+        target.cart.cpu_write(0x6FF7, 0x77);
+        target.cart.cpu_write(0x6000, 0x40);
+        assert_eq!(target.cart.cpu_read(0x8000), 0);
+        let err = target
+            .load_state(&trimmed)
+            .expect_err("trimmed UNKOST25 Coolboy flags must be rejected");
+        assert!(!err.is_empty());
+        assert_eq!(
+            target.ram[0x0123], 0x3C,
+            "failed load must leave live system RAM unchanged"
+        );
+        assert_eq!(
+            target.cart.cpu_read(0x8000),
+            0,
+            "failed load must not replace live mapper state"
+        );
+        assert_eq!(
+            target.cart.cpu_read(0x6FF7),
+            0x77,
+            "failed load must not replace live PRG-RAM"
+        );
+        target.cart.cpu_write(0x6FF7, 0x88);
+        assert_eq!(
+            target.cart.cpu_read(0x6FF7),
+            0x88,
+            "live PRG-RAM must stay writable after a rejected load"
         );
     }
 
