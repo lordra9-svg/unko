@@ -20,6 +20,18 @@ use std::io::Write;
 /// Largest accepted save-state blob.
 pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Current state-format magic written by [`System::save_state`].
+#[cfg(feature = "save-states")]
+const STATE_MAGIC: &[u8; 8] = b"UNKOST25";
+
+/// Previous state-format magic still accepted by [`System::load_state`].
+///
+/// The `UNKOST24` payload is a valid prefix of `UNKOST25` for every mapper;
+/// only the Coolboy mapper state gained two appended `$A001` flag bytes, and
+/// its loader defaults those missing flags to enabled/unprotected.
+#[cfg(feature = "save-states")]
+const LEGACY_STATE_MAGIC: &[u8; 8] = b"UNKOST24";
+
 /// CPU clock in Hz (NTSC).
 pub const CPU_HZ: f64 = 1_789_773.0;
 
@@ -2126,7 +2138,7 @@ impl System {
     #[cfg(feature = "save-states")]
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"UNKOST24");
+        out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&self.cart.fingerprint().to_le_bytes());
         let mut cart_state = Vec::new();
         self.cart.save_state(&mut cart_state)?;
@@ -2180,7 +2192,8 @@ impl System {
         if data.len() > MAX_STATE_BYTES {
             return Err("save state is larger than the 64 MiB limit".into());
         }
-        if data.len() < 8 + 8 + 4 || &data[..8] != b"UNKOST24" {
+        if data.len() < 8 + 8 + 4 || (&data[..8] != STATE_MAGIC && &data[..8] != LEGACY_STATE_MAGIC)
+        {
             return Err("not an Unko state (bad magic/version)".into());
         }
         let fingerprint = u64::from_le_bytes(
@@ -2760,12 +2773,12 @@ impl System {
                     true
                 }
                 0x6000..=0x7FFF => {
-                    self.cart.cpu_write(address, value);
+                    let accepted = self.cart.cpu_write_accepted(address, value);
                     if self.cart.chr_mapping_write(address) {
                         self.refresh_chr();
                     }
                     self.sync_chr_ram_writable();
-                    true
+                    accepted
                 }
                 _ => false,
             },
@@ -5512,6 +5525,147 @@ mod tests {
 
     #[cfg(feature = "debug")]
     #[test]
+    fn debug_poke_cpu_refuses_unaccepted_coolboy_prg_ram_write() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[8] = 0x81; // mapper 268, submapper 8
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut system = System::from_ines(&rom).expect("load");
+        system.ppu.end_warmup();
+        system.sync_cartridge();
+
+        // Writable RAM edits are reported as written.
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x7000, 0x12));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x12);
+
+        // $A001=0xC0 write-protects PRG-RAM: the debugger must report false
+        // and leave the stored byte unchanged.
+        CpuBus::write(&mut system, 0xA001, 0xC0);
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x7000, 0x5A),
+            "protected PRG-RAM debug write must report rejection"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x12);
+        // CPU bus writes still reach the same gate unchanged.
+        CpuBus::write(&mut system, 0x7000, 0x5A);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x12);
+
+        // Outer-register writes remain accepted while RAM is protected.
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x41));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x8000), 16);
+
+        // Lockout rejects outer-register writes and reports that rejection.
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6003, 0x80));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x00));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x8000), 16);
+
+        // $A001=0x80 re-enables writable PRG-RAM; debug writes succeed again.
+        CpuBus::write(&mut system, 0xA001, 0x80);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x7000, 0x5A));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x5A);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_rejects_6000_on_nes2_mapper1_without_prg_ram() {
+        let mut rom = crate::cart::tests::synth_banked(1, 64, 0);
+        rom[7] |= 0x08; // NES 2.0 header
+        rom[10] = 0x00; // no PRG-RAM declared
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 1);
+        assert!(system.cart.prg_ram().is_empty());
+        assert_eq!(system.cart.work_ram(), WorkRam::None);
+        let before_6000 = system.debug_peek(DebugSpace::Cpu, 0x6000);
+        let before_7000 = system.debug_peek(DebugSpace::Cpu, 0x7000);
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A),
+            "mapper 1 with byte 10 = 0 must reject the debug write"
+        );
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x7FFF, 0xA5),
+            "mapper 1 with byte 10 = 0 must reject the rest of the window"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), before_6000);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), before_7000);
+
+        // The same image declaring 8 KiB PRG-RAM accepts the writes.
+        rom[10] = 0x07;
+        let mut system = System::from_ines(&rom).expect("load");
+        assert!(!system.cart.prg_ram().is_empty());
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x7FFF, 0xA5));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7FFF), 0xA5);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_mapper127_register_aliases_match_decode() {
+        let rom = crate::cart::tests::synth_banked(127, 128, 128);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 127);
+        assert!(system.cart.prg_ram().is_empty());
+
+        assert!(
+            system.debug_poke(DebugSpace::Cpu, 0x6000, 0x02),
+            "handled mapper 127 register alias must be accepted"
+        );
+        assert_eq!(
+            system.debug_peek(DebugSpace::Cpu, 0x8000),
+            rom[16 + 2 * 0x2000]
+        );
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6050, 0x01));
+        assert_eq!(system.cart.nametable_map(), Some([1, 0, 0, 0]));
+
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6060, 0x03),
+            "ignored mapper 127 decoded group must be rejected"
+        );
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6070, 0x03));
+        assert_eq!(
+            system.debug_peek(DebugSpace::Cpu, 0x8000),
+            rom[16 + 2 * 0x2000]
+        );
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_accepts_writable_ram_on_generic_mapper() {
+        let mut rom = crate::cart::tests::synth_banked(0, 32, 8);
+        rom[7] |= 0x08; // NES 2.0 header so byte 10 declares PRG-RAM
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 0);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x7000, 0x3C));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), 0x3C);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_rejects_6000_on_generic_board_without_prg_ram() {
+        let rom = crate::cart::tests::synth_banked(0, 32, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 0);
+        assert!(system.cart.prg_ram().is_empty());
+        assert_eq!(system.cart.work_ram(), WorkRam::None);
+        let before_6000 = system.debug_peek(DebugSpace::Cpu, 0x6000);
+        let before_7000 = system.debug_peek(DebugSpace::Cpu, 0x7000);
+
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A),
+            "NROM without PRG-RAM must report the debug write rejected"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), before_6000);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), before_7000);
+
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x7000, 0xA5),
+            "NROM without PRG-RAM must reject writes in the rest of the window"
+        );
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7000), before_7000);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
     fn debug_poke_cpu_6000_syncs_chr_ram_write_protect_to_the_ppu() {
         let mut system = coolboy_submapper8_system();
         assert!(system.debug_poke(DebugSpace::Ppu, 0x0123, 0xA5));
@@ -5523,6 +5677,123 @@ mod tests {
         );
         assert!(!system.ppu.chr_ram_writable);
         assert_eq!(system.debug_peek(DebugSpace::Ppu, 0x0123), 0xA5);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_tec9719_lock_applies_to_mapper126() {
+        let rom = crate::cart::tests::synth_banked(126, 128, 0);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 126);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x41));
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6003, 0x80));
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6000, 0x00),
+            "mapper 126 outer register 0 must be locked"
+        );
+        assert!(
+            !system.debug_poke(DebugSpace::Cpu, 0x6003, 0x00),
+            "mapper 126 outer register 3 must be locked"
+        );
+        assert!(
+            system.debug_poke(DebugSpace::Cpu, 0x6001, 0x22),
+            "locked Tec9719 still accepts index 1"
+        );
+        assert!(
+            system.debug_poke(DebugSpace::Cpu, 0x6002, 0x33),
+            "locked Tec9719 still accepts index 2"
+        );
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_vrc4_ram_gate() {
+        let rom = crate::cart::tests::synth_banked(21, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 21);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        CpuBus::write(&mut system, 0x9004, 0x01);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_unbacked_vrc2_latch_accepted() {
+        let mut rom = crate::cart::tests::synth_banked(22, 64, 8);
+        rom[7] |= 0x08;
+        rom[10] = 0x00;
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 22);
+        assert!(system.cart.prg_ram().is_empty());
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x01));
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6FFF, 0x01));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x7000, 0x01));
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_ks202_rom_gate() {
+        let rom = crate::cart::tests::synth_banked(56, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 56);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        CpuBus::write(&mut system, 0xE000, 5);
+        CpuBus::write(&mut system, 0xF000, 0x04);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x99));
+        CpuBus::write(&mut system, 0xF000, 0x00);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x99));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x99);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_vrc7_wram_gate() {
+        let rom = crate::cart::tests::synth_banked(85, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 85);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        CpuBus::write(&mut system, 0xE000, 0x80);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+        CpuBus::write(&mut system, 0xE000, 0x00);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x99));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_mapper170_register_accepted() {
+        let rom = crate::cart::tests::synth_banked(170, 64, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 170);
+        assert!(system.cart.prg_ram().is_empty());
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6000, 0x01));
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6502, 0x40));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x7777), 0xF7);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6503, 0x01));
+    }
+
+    #[cfg(feature = "debug")]
+    #[test]
+    fn debug_poke_cpu_lh32_and_ks7030_decoded_windows() {
+        let rom = crate::cart::tests::synth_banked(125, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 125);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x02));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6001, 0x02));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x7000, 0x02));
+
+        let rom = crate::cart::tests::synth_banked(347, 128, 8);
+        let mut system = System::from_ines(&rom).expect("load");
+        assert_eq!(system.cart.mapper(), 347);
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6000, 0x5A));
+        assert!(system.debug_poke(DebugSpace::Cpu, 0x6BFF, 0xA5));
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6000), 0x5A);
+        assert_eq!(system.debug_peek(DebugSpace::Cpu, 0x6BFF), 0xA5);
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x6C00, 0x5A));
+        assert!(!system.debug_poke(DebugSpace::Cpu, 0x7000, 0x5A));
     }
 
     #[test]
@@ -6096,22 +6367,140 @@ mod tests {
     fn state_magic_is_current() {
         let system = System::from_ines(&synthetic_nrom(0)).expect("load");
         let state = system.save_state().expect("state");
-        assert_eq!(&state[..8], b"UNKOST24");
+        assert_eq!(&state[..8], b"UNKOST25");
         let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
         restored.load_state(&state).expect("restore");
     }
 
     #[cfg(feature = "save-states")]
     #[test]
-    fn load_state_rejects_an_older_unkost23_magic() {
-        let system = System::from_ines(&synthetic_nrom(0)).expect("load");
-        let mut state = system.save_state().expect("state");
-        state[..8].copy_from_slice(b"UNKOST23");
-        let mut restored = System::from_ines(&synthetic_nrom(0)).expect("load");
-        let err = restored
-            .load_state(&state)
-            .expect_err("UNKOST23 state must be rejected by load_state");
-        assert!(err.contains("bad magic/version"), "err: {err}");
+    fn load_state_accepts_legacy_unkost24_magic_and_restores_state() {
+        let rom = synthetic_nrom(0);
+        let mut source = System::from_ines(&rom).expect("source");
+        source.ram[0x0123] = 0xA5;
+        source.ram[0x0456] = 0x5A;
+        let current = source.save_state().expect("state");
+        assert_eq!(&current[..8], b"UNKOST25");
+        let mut legacy = current.clone();
+        legacy[..8].copy_from_slice(b"UNKOST24");
+
+        let mut restored = System::from_ines(&rom).expect("restored");
+        assert_ne!(restored.ram[0x0123], 0xA5);
+        restored
+            .load_state(&legacy)
+            .expect("UNKOST24 state must load");
+        assert_eq!(restored.ram[0x0123], 0xA5);
+        assert_eq!(restored.ram[0x0456], 0x5A);
+        // Re-saving a legacy load writes the current magic with the same
+        // payload.
+        assert_eq!(restored.save_state().expect("resave"), current);
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_rejects_unknown_magic_and_leaves_live_system_unchanged() {
+        let rom = synthetic_nrom(0);
+        let mut source = System::from_ines(&rom).expect("source");
+        source.ram[0x0123] = 0xA5;
+        let current = source.save_state().expect("state");
+
+        for magic in [b"UNKOST23", b"UNKOST22", b"NOTASTAT"] {
+            let mut bad = current.clone();
+            bad[..8].copy_from_slice(magic);
+            let mut target = System::from_ines(&rom).expect("target");
+            target.ram[0x0123] = 0x3C;
+            let err = target
+                .load_state(&bad)
+                .expect_err("unknown magic must be rejected");
+            assert!(err.contains("bad magic/version"), "magic {magic:?}: {err}");
+            assert_eq!(
+                target.ram[0x0123], 0x3C,
+                "failed load must leave live state unchanged"
+            );
+        }
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_rejects_wrong_fingerprint_and_malformed_states_without_touching_live_state() {
+        let rom = synthetic_nrom(0);
+        let mut source = System::from_ines(&rom).expect("source");
+        source.ram[0x0123] = 0xA5;
+        let current = source.save_state().expect("state");
+
+        // A valid state from a different ROM image is refused by fingerprint.
+        let other = System::from_ines(&synthetic_nrom(0x55)).expect("other");
+        let foreign = other.save_state().expect("foreign state");
+        let mut target = System::from_ines(&rom).expect("target");
+        target.ram[0x0123] = 0x3C;
+        let err = target
+            .load_state(&foreign)
+            .expect_err("foreign state must be rejected");
+        assert!(err.contains("different ROM"), "err: {err}");
+        assert_eq!(target.ram[0x0123], 0x3C);
+
+        // Same fingerprint but truncated mapper or SystemState payloads.
+        let cart_len = u32::from_le_bytes(current[16..20].try_into().expect("cart len")) as usize;
+        let cart_end = 20 + cart_len;
+        for malformed in [current[..20].to_vec(), current[..cart_end].to_vec()] {
+            let err = target
+                .load_state(&malformed)
+                .expect_err("malformed state must be rejected");
+            assert!(!err.is_empty());
+            assert_eq!(
+                target.ram[0x0123], 0x3C,
+                "failed load must leave live state unchanged"
+            );
+        }
+    }
+
+    #[cfg(feature = "save-states")]
+    fn legacy_unkost24_coolboy_state(current: &[u8]) -> Vec<u8> {
+        assert_eq!(&current[..8], b"UNKOST25");
+        let cart_len = u32::from_le_bytes(current[16..20].try_into().expect("cart len")) as usize;
+        let cart_end = 20 + cart_len;
+        let mapper_len =
+            u32::from_le_bytes(current[20..24].try_into().expect("mapper len")) as usize;
+        assert_eq!(mapper_len + 4, cart_len);
+        assert!(mapper_len >= 2, "Coolboy payload carries the A001 flags");
+        let mut legacy = Vec::with_capacity(current.len() - 2);
+        legacy.extend_from_slice(&current[..16]);
+        legacy.extend_from_slice(&((cart_len - 2) as u32).to_le_bytes());
+        legacy.extend_from_slice(&((mapper_len - 2) as u32).to_le_bytes());
+        legacy.extend_from_slice(&current[24..cart_end - 2]);
+        legacy.extend_from_slice(&current[cart_end..]);
+        legacy[..8].copy_from_slice(b"UNKOST24");
+        legacy
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_accepts_legacy_unkost24_coolboy_state_with_prg_ram_defaults() {
+        let mut rom = crate::cart::tests::synth_banked(268, 512, 0);
+        rom[10] = 0x07; // 8 KiB PRG-RAM
+        let mut source = System::from_ines(&rom).expect("source");
+        source.cart.cpu_write(0x6FF7, 0x12);
+        source.cart.cpu_write(0x6000, 0x41);
+        assert_eq!(source.cart.cpu_read(0x8000), 16);
+        // Save with PRG-RAM disabled and write-protected so the dropped
+        // UNKOST24 flag bytes are not the legacy defaults.
+        source.cart.cpu_write(0xA001, 0xC0);
+        let current = source.save_state().expect("state");
+        let legacy = legacy_unkost24_coolboy_state(&current);
+
+        let mut target = System::from_ines(&rom).expect("target");
+        target.cart.cpu_write(0x6FF7, 0x77);
+        target
+            .load_state(&legacy)
+            .expect("legacy Coolboy state must load");
+        assert_eq!(target.cart.cpu_read(0x8000), 16);
+        assert_eq!(target.cart.cpu_read(0x6FF7), 0x12);
+        target.cart.cpu_write(0x6FF7, 0x34);
+        assert_eq!(
+            target.cart.cpu_read(0x6FF7),
+            0x34,
+            "legacy Coolboy states restore PRG-RAM enabled and writable"
+        );
     }
 
     #[cfg(feature = "save-states")]

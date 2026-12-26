@@ -174,8 +174,12 @@ between machines; see `docs/platforms.md` for the resolution order and the
   current machine state and writes `<save dir>/recordings/<stem>.movie`
   (`UNKOMOV1`: stem, full start state, one 4x u16 input word per frame).
   Playback reloads the start state first, so a movie can be captured or
-  resumed mid-game. The status bar shows `MOVIE REC n` while recording and
-  `MOVIE n/total` during playback; playback stops and pauses at the end.
+  resumed mid-game. Movies embed the current `UNKOST25` state; movies with an
+  embedded legacy `UNKOST24` NES start state still load because the core reads
+  that format, while older embedded states (`UNKOST23` and earlier) are
+  refused and require a compatible older build (see the state-format notes
+  below). The status bar shows `MOVIE REC n` while recording
+  and `MOVIE n/total` during playback; playback stops and pauses at the end.
 - Pacing: a `Duration`-based accumulator targets 60.0988 Hz and runs at most
   four catch-up frames per repaint; vsync is left to the windowing backend.
   The UI sleeps until the next frame deadline (`request_repaint_after`), so an
@@ -253,44 +257,590 @@ between machines; see `docs/platforms.md` for the resolution order and the
 - Recording: WAV audio, numbered PNG frames and animated GIF, written under
   `saves/recordings`; all encoders are pure Rust and work on every target.
 - State/SRAM: `saves/<rom>.<core>.slotN.state` and `saves/<rom>.sav`; the core
-  never touches the filesystem. States carry an `UNKOST24` header, a ROM
-  fingerprint and the mapper state, so a state cannot be loaded into a
-  different image or core. The former TetaNES state files are ignored.
+  never touches the filesystem. States are written with an `UNKOST25` header
+  (legacy `UNKOST24` states are still read), a ROM fingerprint and the mapper
+  state, so a state cannot be loaded into a different image or core. The
+  former TetaNES state files are ignored.
 - Audio playback is active through cpal; the Audio page reports the actual
   device rate, channel count, target and measured latency, underruns and
   dropped samples. The queue is primed on the first frame, trimmed after a
   stall, and an underrun repeats the last sample with a short decay instead
   of inserting a hard zero.
 
-The NES state format prefix changed from `UNKOST22`/`UNKOST23` to
-`UNKOST24`, so newer builds reject legacy slots with a bad magic/version
-error. Before opening a game in this build, copy any legacy
-`UNKOST22`/`UNKOST23` slot file you may want to roll back to. Manual saving
-never overwrites an older-format slot: it refuses and suggests another slot.
-Automatic shutdown saving also refuses a legacy active slot; Stop keeps the
-game open with a notice so new progress can be saved to another slot and Stop
-retried. Pressing Stop a second time forces the stop without writing a state
+The NES state format prefix changed from `UNKOST24` to `UNKOST25`: new builds
+write only `UNKOST25` states and still read legacy `UNKOST24` slots (a
+`UNKOST24` Coolboy state loads with PRG-RAM enabled and writable defaults).
+Older pre-bump builds reject `UNKOST25` states, so rolling back only the
+binary after a new save cannot resume that `UNKOST25` progress: rollback
+requires a compatible build and matching state, sidecars and disk images.
+`UNKOST22`/`UNKOST23` and earlier slots are still rejected with a
+bad magic/version error. Manual saving
+never overwrites an older-format slot (including a readable `UNKOST24` slot):
+it refuses and suggests another slot.
+Automatic shutdown saving also refuses a legacy active slot. On an explicit
+Stop it keeps the game open with a notice so new progress can be saved to
+another slot and Stop retried; app exit instead uses the empty-slot or backup
+fallback below. Pressing Stop a second time forces the stop without writing a state
 when the checkpoint write fails; automatic switch or reload paths do not
 consume that retry, so an explicit Stop must be used first. If battery or disk
 data cannot be flushed before switching games, the switch is refused with an
 error. Replacing an existing NES state slot requires both read and write
 permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
+Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
+file (Unix created `0o600`, Windows owner-only restricted DACL) and rename.
+On macOS the temp is created through `openx_np` with mode `0o600` and an
+empty ACL carrying `ACL_FLAG_NO_INHERIT`, so the parent directory's
+inheritable ACL entries are never applied and no descriptor can be opened
+before the file is restricted; the later ACL clear remains a no-op safeguard.
+For an existing sidecar the replacement applies
+Unix owner and group first while the temp remains owner-only (`fchown` may be
+denied and then use the in-place fallback below), then copies the Linux
+`system.posix_acl_access` ACL xattr through the open temp file descriptor
+(`fsetxattr`, with no path lookup for applying the ACL) or the macOS extended
+access ACL through the libSystem ACL APIs, and restores the source mode last
+before rename, so the staged temp never briefly regains owning-group access
+that the copied ACL removes. On Windows it copies
+the source DACL and sets the replacement's DACL protection state to match the
+source (so an unprotected source clears the creation-time protection and
+inherits later parent updates like the source; a Windows source with a null
+DACL is rejected rather than silently replaced with a restricted temp DACL,
+leaving the old sidecar unchanged). Failure to copy an existing Unix access ACL
+fails the replacement (or selects the safe in-place fallback below) rather
+than silently revoking access; other Unix ACL mechanisms and extended
+attributes are not copied. When an existing source sidecar has no Linux access
+ACL, any access ACL inherited from the directory's default ACL is removed from
+the temp through its open descriptor before the source mode is restored, so a
+named user granted access by that default ACL cannot be unmasked on the
+replacement sidecar. New sidecars stay owner-only while staged, then before
+rename receive the policy a normal new file would receive from directory and
+process creation defaults (Unix umask and any parent default ACL; Windows
+inherited parent DACL), matching normal file creation behavior. An existing
+sidecar must also be writable by the current process before replacement is
+staged: directory rename permission alone does not replace a read-only
+sidecar, and the check opens the old file without truncating it and leaves it
+unchanged on failure. The existing sidecar is opened once for that writability
+check, and its owner, group, mode, link count and Linux access ACL, macOS
+extended ACL or Windows DACL are captured through that same opened source
+handle rather than re-opened by path, so a shared-directory path replacement
+between capture and replacement cannot donate another file's access policy;
+the handle stays open until the replacement's policy has been applied. A
+hard-linked legacy backup is never modified through
+the live sidecar name. If the save
+directory refuses temp creation or rename (or a Unix `fchown` to the existing
+owner/group is denied) and the existing sidecar is a regular single-link file,
+the sidecar is rewritten in place preserving its owner/group/mode or DACL;
+multi-link or non-regular sidecars are never modified in place. The in-place
+path truncates before writing. When the existing sidecar was readable and at
+most 64 KiB the fallback snapshots its previous contents and a failed write
+attempts a best-effort restore by seeking to offset 0 and restoring the old
+length; larger files and a sidecar that was writable but not readable (opened
+write-only) have no snapshot available, and a failed write reports that
+restoration was unavailable. In
+either case the failure reports that the sidecar may be corrupted or
+incomplete rather than only stale. Sidecar update failures are reported in
+the save message, and named saves retain that warning alongside the requested
+name when the rename succeeds.
 On app exit, the app first attempts to save the active slot checkpoint
 without repeating an already-attempted persistent-data flush, and falls back
-to creating a checkpoint in the first empty slot only if that fails (a slot
-with orphaned sidecars is treated as occupied). Persistent-data flush failures
-are reported independently on stderr even when the active checkpoint is saved
-or recovered in another slot. If the active checkpoint fails and recovery also
-fails, stderr reports the original checkpoint error; when every slot is
-occupied, the fallback error is recorded internally with no separate visible
-notice that no empty slot was available. The legacy slot is preserved. A failed replacement load leaves
-the running game intact. Rolling back requires moving the current `UNKOST24`
-slot file aside (preserve it) before placing the copied legacy slot back at
-the live `<rom>.<core>.slotN.state` path; there is no automatic backup. For
-FDS games the slot checkpoint's fingerprint depends on the disk image, so
-preserve the accompanying FDS disk image as it was at session start (not a
-copy taken after shutdown) with the slot; rollback also requires the same FDS
-BIOS. Older input movies that embed legacy NES start states are also not
-playable in the new build, and GGRS sessions need both peers on matching
-builds.
+to trying empty slots in order only if that fails (a slot with orphaned
+sidecars is treated as occupied). A failed empty-slot write attempts
+best-effort cleanup of the partial artifact it created, but cleanup ignores
+removal errors: a residue may remain, later recovery counts that path as
+occupied and skips it, retrying recovery does not clear it, and residue can
+contribute to authorizing the legacy takeover fallback even though the legacy
+state is preserved in its exclusive backup. If manually removing a suspected
+residue, first verify it is the failed partial write because the filename
+alone does not distinguish it from a valid checkpoint. If a candidate empty
+slot fails, recovery tries later empty candidates; a successful empty-slot recovery is silent (it
+does not report success or the recovered slot number, and suppresses the
+original active-slot checkpoint error on stderr), while recovery reports
+failure only when none succeeds. The legacy active-slot
+takeover below is attempted only when no empty slot accepted the checkpoint;
+if empty slots existed but every candidate failed, recovery reports the write
+error and leaves the legacy active slot untouched. For FDS games, exit recovery does not save
+progress when no empty slot exists: exit legacy active-slot eviction is
+refused (see below), so the active legacy slot stays untouched. Before mutating anything the takeover
+re-acquires the per-slot writer locks for all slots in fixed slot order and
+re-checks under those locks that every slot is still occupied (state or
+sidecar), holding them through temp creation, backup, publish and the final
+directory sync; if another slot became empty or any slot lock cannot be
+acquired, it reports that the legacy state was kept and leaves the legacy
+state, backups and temp files untouched. Persistent-data flush failures are reported
+independently on stderr even when the active checkpoint is saved or recovered
+in another slot. If the active checkpoint fails and recovery also fails,
+stderr reports the original checkpoint error; when every slot is occupied and
+the fallback below does not apply, the fallback error message is reported on
+stderr during shutdown, with no separate notice that no empty slot was
+available. If all slots are occupied and the active slot holds a readable and
+writable legacy Unko state, the exit path takes a per-slot OS-owned advisory
+lock file named `.unko-slot-<hash>.legacy.lock` in the slot directory (a
+lock-only bounded identity hash: the ASCII-case-folded raw state basename
+always, independent of whether the state exists, so a mixed-case slot keeps
+the same lock path before and after creation/deletion; case-distinct slots on
+a case-sensitive filesystem share one lock safely, and long ROM stems stay
+under the filesystem filename limit; the lock file name may persist, but
+process exit releases the lock so a stale file is harmless), and normal slot
+saves/renames/deletes/clears/prunes take the same lock when it can be created
+so recovery cannot overwrite a concurrent successor. Empty-slot exit recovery
+holds the candidate slot's writer lock while creating its checkpoint and
+retries short lock contention for a bounded period so a metadata-only
+operation such as pruning can release the lock. Persistent contention or lock
+errors fail the candidate slot so it does not report
+`Saved`; however, in the documented unlocked fallback when an absent lock
+path cannot be created because directory or filesystem permissions or a
+read-only filesystem persistently restrict lock creation, the checkpoint may
+still be created and the result reported as `Saved` without a lock. Transient
+or unexpected lock-creation errors fail closed and refuse the slot rather
+than run unlocked. Pruning takes the
+per-slot writer locks for every slot in fixed slot order and holds them across
+orphan removal; on contention or any lock error it reports the message and
+prunes nothing. On Unix an existing lock path is
+checked with metadata before it is opened: a non-regular entry (FIFO,
+directory, symlink, socket or device) is refused without opening it, while a
+regular lock file that cannot be opened read-write (for example because it is
+read-only) is opened read-only and still locked exclusively when free; if
+another owner holds it, contention is reported. If the lock path cannot be
+opened or acquired at all, routine slot saves and legacy
+recovery refuse rather than bypass it; routine slot saves proceed unlocked
+only when the lock path does not exist and cannot be created because directory
+or filesystem permissions or a read-only filesystem persistently restrict
+lock creation, while legacy recovery still refuses rather than run without
+the lock. During app exit shutdown retries short
+writer-lock contention for a few seconds so a metadata-only rename can finish
+and the matching-format checkpoint is written normally, while other slot
+operations remain non-blocking apart from the bounded empty-slot candidate
+retry above. Operational requirement for legacy takeover in
+a shared save directory: stop any older or mixed-version Unko writer before
+allowing takeover. Current builds take per-slot OS-owned writer locks, but
+older builds take no writer locks and may still hold an open handle to the
+legacy state; an older writer whose write completes after takeover's final
+identity check can then rename its result over the new checkpoint even though
+takeover reported success. Code cannot enforce cooperation from an older
+build, so do not mix versions on the same save directory during takeover.
+After an aborted takeover the retained `.legacy` backups are hard links to the
+live legacy files; an older mixed-version writer saving into the slot rewrites
+the shared inode in place, so rollback from those backups after such a save is
+unsupported; stop older writers before takeover.
+Shared-directory mixed-permission limitation: do not share a save directory
+across Unix principals with different permissions (for example one principal
+able to update an existing sidecar but persistently unable to create the
+per-slot lock file because of directory or filesystem permissions, while
+another can create and acquire the lock). A lockless collaborator
+can update a sidecar after takeover's pre-publish identity check and before
+the post-publish cleanup check; the post-publish check preserves the changed
+sidecar, but the new checkpoint has already been promoted with the old slot's
+metadata still beside it, so the slot is not left with rolled-back legacy
+state. Recovery deliberately does not attempt a rollback in that mixed
+permission case because restoring the legacy state under the lock and marker
+rules could risk data loss; keep save directories single-principal (or give
+all writers the same permissions, including lock creation) instead.
+Recovery requires opening the existing legacy
+state read+write; a read-only legacy state is reported as not writable and
+left untouched. When every slot is occupied and the only legacy checkpoint is
+owned by a different Unix uid, exit-save takeover refuses before creating
+backups or publishing; the checkpoint owner must perform the transition, or
+the player must free a slot and verify a new save. Recovery writes the new
+`UNKOST25` checkpoint to a unique temp
+file (created owner-only `0o600` on Unix, and on macOS with a non-inheriting
+ACL so parent inheritable ACL entries are not applied; on Unix a legacy state
+owned by a different uid is refused before backups or publication because the staged
+temp cannot preserve another owner's access, then on Linux the temp is given
+the verified legacy state's access ACL copied from the opened legacy-state
+handle through the temp descriptor, or any inherited temp access ACL is
+removed when the legacy state has none, before the source mode is restored (a
+source ACL read failure refuses recovery rather than silently widening
+access), and the temp is given the verified legacy state's group and mode
+where permitted (adopting the source group with `fchown` when it differs; if
+the group cannot be preserved the temp file is removed and recovery refuses
+rather than silently dropping collaborator group access; permissions are
+applied before the write is flushed and synced); on Windows the temp file
+copies the verified legacy state's DACL before any
+contents are written) (`.tmp`, `.tmp.1`, ... if taken), creates exclusive
+backups of the legacy
+state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
+(`.legacy.1`, ... when any backup path is taken) without overwriting
+existing files, and fsyncs the backup files before any original is removed.
+Backups are made as exclusive hard links where the filesystem supports them,
+preserving the source file's inode, owner, group, mode and ACL/security
+descriptor with no exposure window, and the source file contents are synced
+through the shared inode (read+write, falling back to read-only only when the
+read+write open fails; a sync failure on a successful read+write open is
+reported rather than retried through a read-only handle, refusing the backup
+and removing the new link) before the link is accepted; if a hard link is unavailable the fallback
+copies into a new file that is created and left owner-only (`0o600`) on Unix,
+with a non-inheriting ACL on macOS and any inherited Linux POSIX access ACL
+cleared through the new backup descriptor on Linux before the payload is
+copied, so parent inheritable ACL entries are not applied (source mode bits
+and ACLs are not copied; the hard-link path preserves them);
+on Windows the fallback copies the source file's DACL onto the new file before
+any contents are written (runtime Windows behavior is not exercised on the
+Linux test host); other non-Unix platforms apply the source permissions after
+creation. File contents
+are synced on all platforms; the slot
+directory is fsynced as well on platforms that support directory fsync
+(Unix), while Windows syncs file contents only and cannot confirm
+directory-entry durability after power loss. On platforms without directory
+fsync (Windows), after publication the takeover does not remove the legacy
+sidecars or the cleanup marker; the marker stays so readers keep hiding the
+matching legacy sidecars, and the result reports that sidecar cleanup is
+deferred. Before publishing it
+re-verifies the captured sidecar identities; a changed sidecar aborts the
+takeover with the legacy state and sidecars still live. Once backups and these
+identity checks pass, it stages a pending-cleanup marker
+`.unko-slot-<hash>.cleanup` in the slot directory containing the new
+checkpoint magic together with a recorded raw state basename identity, plus a
+fingerprint (length and FNV-1a hash) and presence flag for each legacy
+`.thumb`/`.meta` sidecar as it exists before publish. The state identity is
+the ASCII-case-folded basename hash, flagged as folded, when the state exists
+on a case-insensitive filesystem, the unfolded canonical stored basename hash
+when it exists on a case-sensitive filesystem, and the non-folded caller
+basename hash when it is missing. Reconciliation acts on a marker when the
+live state exists and its canonical basename matches the recorded identity (a
+folded marker also matches a case-insensitive alias), and when the state is
+absent it retires an unflagged marker only when the caller's raw basename
+matches while a flagged folded marker accepts the folded spelling. A
+differently-cased missing alias sharing the folded marker path therefore
+cannot retire another slot's unfolded marker. Startup
+reconciliation's prefilter inspects the canonical, raw caller-spelling, folded
+fallback and current-path marker and tombstone candidates using the same
+ownership rules, so a raw-identity marker is still found after a mixed-case
+state disappears while the no-work fast path still takes no lock or sync. When a
+publish rename changes the stored canonical basename casing on a
+case-insensitive filesystem, the marker is retargeted to its post-publish path
+with the state identity recomputed from the published state while preserving
+the recorded magic, published-state fingerprint and sidecar fingerprints; an
+unreadable or malformed marker keeps the previous move/error behavior. The
+bounded marker and temp names derive from the canonicalized state file name
+when the state exists on a case-sensitive filesystem (so two state files
+differing only by case keep distinct markers), while on a case-insensitive
+filesystem they derive from the ASCII-case-folded basename even when the state
+exists (so any case-only alias resolves to the same stored name and shares one
+marker), falling back to the ASCII-case-folded basename hash when the state
+cannot be canonicalized. The marker contents are written
+and synced in an exclusive temporary file in the same directory, created
+owner-only (`0o600`) on Unix and on Windows with a protected DACL granting
+access only to the creating user SID, created on macOS with the same `openx_np`
+mode `0o600` non-inheriting empty ACL creation (markers, tombstones, pending
+records and temp markers all use this restricted creation), then installed at
+the final marker path with a
+hard link and the temp removed; a hard link atomically refuses to overwrite any
+existing entry, so a marker path never exposes a zero-byte or partial marker
+and an existing file or symlink (including a dangling symlink) is never opened,
+followed or truncated. On filesystems without hard links the install falls back
+to creating the final marker path directly with exclusive create (still
+refusing an existing file or symlink and never truncating or following), also
+with an owner-only protected DACL on Windows; that
+fallback can expose a partial trusted marker on a mid-write crash, which the
+incomplete-marker reconciliation path handles. If the primary marker path
+already exists the takeover aborts before publishing, leaves the legacy state,
+sidecars and backups intact, removes its staged temp file and reports that the
+pending cleanup marker already exists, with one bounded exception: when the
+primary path is an unremovable untrusted entry (for example a directory, or on
+Unix a foreign-owned entry in a sticky parent or a parent directory that denies
+unlink access) over a readable legacy state, the takeover installs the owned
+marker at a free alternate candidate path derived from the stable raw or
+folded caller-spelling basename identity in `cleanup_marker_candidates`
+(canonical-only candidates are not used because a case-changing publish rename
+can change them). Untrusted primary entries are never obeyed, never hide
+sidecars and never authorize cleanup or eviction; `has_cleanup_marker`,
+trusted-marker lookup, reconciliation and slot deletion recognize a trusted
+owned alternate candidate with the same ownership checks, and if no free
+alternate candidate exists the takeover still refuses safely. The parent
+directory is synced where supported after installing the marker.
+Marker provenance is authenticated before it is trusted: on Unix the marker
+must be a regular file (checked without following symlinks) owned by the current
+effective uid with owner read/write bits and no group or other permission
+bits; on macOS its extended ACL must also grant no write-class allow entry
+(any ACL read error is untrusted). On Windows the marker must be a regular file owned by the current
+process token's user SID whose DACL grants no write-class access to any other
+principal (no non-owner allow ACE carrying write, delete, `WRITE_DAC`,
+`WRITE_OWNER`, generic write or generic all; a null DACL or any token, owner,
+DACL or ACE read/parse failure is untrusted); markers are created with a
+protected non-inherited DACL so parent directory permissions cannot silently
+restore broader write authority. Marker authority is decided from metadata
+(and ownership/type/mode or owner/DACL) before
+opening or reading marker contents, so a foreign owner-only marker's open or
+read error cannot block save/rename; untrusted markers are ignored when
+deciding whether sidecars are hidden and by reconciliation, which leaves them
+untouched and returns no pending cleanup so another principal's entry cannot
+block saving or renaming. As the one exception, an untrusted marker entry
+left by an interrupted pre-publish takeover over a readable legacy state (a
+state header that is not the current `UNKOST25` format) is removed without
+following symlinks and its directory synced on supported platforms (or without
+a directory sync on platforms that lack one, including Windows); sidecars are
+never touched. An
+untrusted marker over a current-format, absent or unreadable state is still
+left in place. The new checkpoint is
+published first (after the legacy state's captured identity is re-verified at
+publish), and the directory is fsynced on platforms that support directory
+fsync. If that publish directory sync fails, the sidecars and marker are kept
+so power loss cannot restore the legacy state without its sidecars, and the
+result reports the publish sync diagnostic with the preserved backup while
+counting the live checkpoint as saved. Only after the publish sync succeeds
+and where directory fsync is supported are matching `.thumb`/`.meta`
+sidecars removed, the directory fsynced again,
+then the marker removed and the directory synced again. On platforms without
+directory fsync (Windows), the sidecars and marker are kept and the result
+reports that sidecar cleanup is deferred. A sidecar removal
+failure or a sidecar-cleanup directory sync failure keeps the marker for the
+next-start reconciliation. During reconciliation, a permission or read-only
+filesystem failure on a cleanup directory entry (sidecar removal, marker
+unlink, retirement tombstone or pending-record creation or removal, or clearing
+an existing tombstone) is deferred with `Ok(false)`, retaining the trusted
+marker, tombstone or pending record and any unremoved sidecars for a later
+retry while saves and renames proceed; all other cleanup I/O errors still
+block. If marker retirement fails, the published checkpoint stays saved, the
+already-synced sidecar removals remain, the diagnostic is recorded and the
+cleanup record stays for a later retry: a failure before the marker is
+unlinked leaves the marker (and removes any staged tombstone), while a failure
+after it leaves (or restores) a trusted `.retiring` tombstone that blocks
+fresh sidecar writes until reconciliation clears it. If the final directory
+sync after removing the tombstone fails, the checkpoint stays saved and the
+prior sidecar removals were already synced; the diagnostic is recorded and the
+code attempts to restore the tombstone so the next reconciliation retries its
+removal. Tombstone restoration can also fail: both errors are reported and the
+tombstone can remain absent, in which case the next reconciliation cannot retry
+its removal (the marker is already retired and the sidecar removals were
+already synced).
+A
+failed publish removes the marker. An `Occupied` publish failure (another
+writer replaced or removed the active state before publication) keeps the
+current path as that writer left it, preserves the legacy checkpoint in its
+exclusive backup, and reports the backup and temp locations; the legacy state
+is not guaranteed to still be live at the active path in this case. An I/O
+publish failure removes the temp and leaves the legacy state and all sidecars
+untouched. If marker retirement also fails after a failed publish, the app
+reports the cleanup error without guaranteeing removal: the marker (before it
+is unlinked) or a trusted `.retiring` retirement tombstone (after it is
+unlinked or restored) can remain, and a later save must reconcile the retained
+cleanup record before writing fresh state or sidecars. If the
+process stops after publish before sidecar cleanup, the marker remains and
+the next `Player::start_with` reconciles it under the
+per-slot writer lock: when the live state's canonical basename matches the
+recorded identity, the readable state header begins with the recorded magic,
+and the full state length and FNV-1a fingerprint match the marker-recorded
+published-state generation, it removes only those legacy sidecars whose
+current content still matches their marker-recorded fingerprint and length
+and whose modification time is not later than the marker's,
+syncs the slot directory, then retires the marker through a sibling
+`.retiring` tombstone (no-overwrite install by hard link, or by an exclusive
+`create_new` copy of the complete marker when hard links are unavailable,
+then unlink marker, sync directory, remove tombstone, sync directory again; an
+occupied tombstone name is skipped and the copy fallback retries the next
+bounded name without overwriting; if all bounded fixed tombstone names and
+all pending-record names are occupied by untrusted entries, retirement is
+deferred like an unavailable directory sync, leaving the trusted marker for a
+later retry so saves and renames still proceed); a sidecar that differs (a successor
+saved new metadata or a thumbnail) or that was absent at marker creation is
+left untouched. A matching magic with a different state generation means a
+successor saved over the published checkpoint; reconciliation still removes
+only those sidecars whose current content matches the marker-recorded legacy
+fingerprint and length and whose modification time is not later than the
+marker's (obsolete legacy sidecars, including when a shutdown-written
+checkpoint added no new sidecars) while leaving successor-changed sidecars
+untouched, then retires the marker. When the readable header
+differs (the pre-publish legacy state is still live), it discards only the
+marker (through the same tombstone retirement) and keeps the legacy state and
+sidecars. When the state is confirmed absent with a matching identity under the
+marker's ownership rule (a raw basename match for an unflagged marker, the
+folded basename match for a flagged folded marker, keeping unfolded
+case-distinct matching on case-sensitive filesystems), reconciliation syncs
+the publish rename, removes matching legacy sidecars, and retires the marker
+only when no `.thumb` or `.meta` sidecar remains; otherwise it keeps the
+marker. When
+reconciliation finds a trusted `.retiring` tombstone it syncs
+the directory to make the prior retirement durable, removes the tombstone and
+syncs again; if either sync fails the tombstone is kept (or restored) and
+reconciliation returns an error so no save proceeds until retirement is
+durable, except when the failure is a permission error opening the Unix save
+directory for synchronization (for example a write+execute-only save
+directory) or a permission or read-only filesystem error while performing a
+directory-entry cleanup operation: removing a sidecar, unlinking a marker,
+creating or removing a retirement tombstone or pending record, or clearing an
+existing tombstone. Reconciliation converts those failures to `Ok(false)`,
+retains the trusted marker, tombstone or pending record and any unremoved
+sidecars for a later retry, and leaves saves and renames unblocked. All other
+cleanup I/O errors still block.
+The marker is therefore retired before the caller can write fresh
+sidecars, so a power loss cannot restore the marker over later saves; on Unix
+the parent-directory syncs make retirement durable. On platforms without
+directory sync (Windows), reconciliation does not remove sidecars, clear
+tombstones or retire a published marker: it leaves the cleanup records and
+legacy sidecars untouched, continues hiding matching legacy sidecars through
+the trusted marker, and reports no reconciliation so ordinary saves and renames
+proceed without deleting anything (deferred cleanup requires a platform or
+filesystem with directory sync). Manual slot deletion and clear-all remove the
+state and sidecars but, without directory sync, leave any owned cleanup marker
+or tombstone pending and report a pending-cleanup diagnostic rather than
+claiming durable retirement; supported-sync platforms retire the cleanup record
+as before. The only exception
+is a confirmed pre-publication marker over a readable legacy state (its header
+is not `UNKOST25`) or an absent state with a matching identity, where only the
+marker entry is removed without any directory sync and without touching
+sidecars or the legacy state; for an absent state this happens only when no
+`.thumb` or `.meta` sidecar remains, otherwise the marker is kept. An
+untrusted marker is removed only over a readable legacy state; an absent,
+current-format or unreadable state keeps the marker. For a trusted well-formed marker, an I/O-unreadable state
+header is an error and keeps the marker for a later retry, while a short or
+truncated state header (an interrupted ordinary save) returns `Ok(false)` and
+retains the marker and sidecars so a subsequent save can repair the state and
+later reconciliation can retry. A malformed marker (older eight-byte markers,
+short markers or any other incomplete content) never deletes sidecars: with a
+readable legacy or absent state header the marker is discarded while sidecars
+stay (through the tombstone retirement); an incomplete marker over a
+current-format `UNKOST25` state is always ignored (`Ok(false)`) with the marker
+and sidecars left untouched, regardless of whether any backup-looking sibling
+name exists, so ordinary saves and shutdown still proceed and no marker
+retirement is attempted from a name-only backup check; an unreadable state
+header keeps the marker. When reconciliation finds neither a marker nor a tombstone it
+returns without opening or syncing the slot directory, so ordinary saves and
+renames work in write+execute-only directories with no pending cleanup
+history. If a directory sync during tombstone retirement fails with a
+non-permission error, reconciliation leaves or restores the tombstone and
+returns an error, so a later reconciliation retries retirement and the next
+save/rename is refused rather than allowing fresh sidecars to be written under
+a restored marker. A permission failure opening a Unix save directory for
+synchronization, or a permission or read-only filesystem failure removing or
+creating cleanup directory entries (sidecars, markers, tombstones or pending
+records), is the exception: reconciliation converts it to `Ok(false)`, so a
+retained tombstone or cleanup record does not block a subsequent save or
+rename. While a
+trusted well-formed marker's recorded header magic matches the live state's
+readable header under the same canonical basename identity (or the state header
+or body cannot be read under that identity),
+`SlotStore::info`, `read_meta` and `Player::thumbnail` hide a legacy sidecar only
+while the current file still matches the marker-recorded legacy fingerprint and
+length and was not modified after the marker was created; a successor-authored
+sidecar that differs, was written after the marker (even when its bytes happen
+to equal the legacy fingerprint), or a state with a different magic or identity
+is shown instead. Visibility checks the live state header magic without
+comparing the full state fingerprint, so a successor checkpoint with the same
+magic but a different state fingerprint may still leave marker-matching legacy
+sidecars hidden until reconciliation removes them or the successor changes
+them or writes new sidecars; a matching legacy sidecar left under a changed
+state generation is removed when reconciliation retires the marker.
+`Player` save, named save, rename and shutdown
+reconcile a pending marker under the held writer lock before writing any state
+or sidecar; a reconciliation failure refuses the operation with the diagnostic
+instead of writing fresh files that the marker would later delete. On
+success it reports the backup location on stderr; other slots are
+untouched. If the active slot is unreadable, not writable, foreign or
+current-format, or lock, backup, backup sync, sidecar identity check or I/O
+publish fails, no existing file is overwritten: the prior legacy state stays
+live with its sidecars. If publication returns `Occupied` because another
+writer replaced or removed the active state before publication, the current
+path is preserved (possibly that successor or absence), the legacy state is
+preserved in its exclusive backup rather than guaranteed live, and the
+temp/backup locations are reported. An exclusive backup group
+remains intact for failures after the group was created; a failure while
+creating the backup group attempts best-effort removal of any partial group
+(see the exclusive backup step above), but cleanup ignores removal errors, so
+a partial group can remain. A failed operation does not report a leftover
+group as a completed backup. If sidecar removal fails, the marker is kept for the
+next-start reconciliation; if sidecar removal fails or a sidecar changed after a
+successful publish, the published checkpoint stays saved and the backup is
+preserved; the result reports the diagnostic with the backup location instead
+of claiming the state is unsaved. A failed post-publish directory sync likewise
+reports the diagnostic, keeps the replaced checkpoint, sidecars, marker and
+preserved backup, and counts as recovered so shutdown does not also report the
+state as not auto-saved. A failed replacement
+load leaves the running game intact. Rolling back an exit checkpoint created
+by this fallback requires moving the current
+`UNKOST25` slot file aside and restoring the `.state.legacy` (or
+`.state.legacy.N`) backup and matching `.thumb.legacy`/`.meta.legacy`
+sidecars to their original names. Before restoring the legacy state, also move
+aside any current `.thumb` or `.meta` sidecar that has no matching legacy
+backup (for example one written by a later save), so stale later sidecars are
+not shown or mixed with the restored legacy state; for very long state basenames, backup and
+temp names use a bounded hashed `.unko-<hash>.legacy`/`.unko-<hash>.tmp`
+form in the same directory while keeping the `.legacy`/`.tmp` markers.
+The hash is 64-bit FNV-1a (offset basis `0xcbf29ce484222325`, prime
+`0x100000001b3`, each byte XOR then multiplied modulo 2^64) over the full
+candidate basename including the suffix, encoded as exactly 16 lowercase hex
+digits: `.unko-<16-hex>` followed by `.legacy` or `.legacy.N` for backups
+(and `.tmp`/`.tmp.N` for temp files). Bytes are the raw filesystem basename
+bytes on Unix and the lossy UTF-8 basename on non-Unix platforms. Each hashed
+backup hashes its own source file's basename plus the suffix: for example the
+state backup candidate basename is `<state basename>.legacy[.N]`, while the
+thumbnail and metadata backups hash `<thumb basename>.legacy[.N]` and
+`<meta basename>.legacy[.N]`, so the three hashes differ even though the
+suffix group matches. To find and roll back a matching group, take the
+`.legacy` or `.legacy.N` suffix from the reported state backup path (or
+choose a suffix attempt), then assess each sidecar candidate basename
+independently with the implementation's 255-byte encoded-name test: encode the
+full candidate basename (including the suffix) as raw filesystem bytes on Unix
+or as lossy UTF-8 bytes on non-Unix platforms, and use the plain
+`<sidecar basename>.legacy[.N]` name only when that encoded candidate is at
+most 255 bytes; otherwise use the hashed `.unko-<hash>.legacy[.N]` name
+computed from that sidecar's own candidate basename with the same suffix (or
+list `.unko-<hash>.legacy[.N]` entries and match the computed hashes). This
+eligibility test is the implementation's own encoded name length, not the
+filesystem's component limit, and it applies separately to each sidecar
+candidate. Thumbnail and metadata backups can use different naming forms
+(plain for one sidecar, hashed for another) depending on each basename's
+encoded length; the success message reports only the state backup
+path, so derive the sidecar backups this way.
+Rolling back to a copied legacy slot
+otherwise requires moving the current `UNKOST25` slot file aside (preserve
+it) before placing that legacy slot back at the live
+`<rom>.<core>.slotN.state` path, and doing the same for any current
+`.thumb` or `.meta` sidecar that has no matching legacy copy (for example
+one written by a later save) so stale sidecars are not mixed with the restored
+state. Before opening the game with a copied legacy slot, also copy its legacy
+`.thumb` and `.meta` sidecars (or identify their matching legacy backups)
+alongside the legacy state, and restore those legacy sidecars with the legacy
+state during rollback; there is no automatic backup outside the exit fallback
+and the takeover only removes sidecars it took over with a live legacy state. When hard links are unavailable and a fallback backup was made
+as an owner-only copy, moving that backup back to the live name does not restore
+collaborator group or other access; the backup owner (or another authorized
+operator) must restore the effective group/mode/ACL permissions and verify a
+compatible build can load the restored slot (the current build reads
+`UNKOST24`; `UNKOST22`/`UNKOST23` need an older build). For
+FDS games the slot checkpoint's fingerprint depends on the FDS disk image
+content loaded at the start of the session that created the checkpoint,
+together with the same FDS BIOS. The current build normalizes a headerless
+input to the canonical (header-normalized) image before computing that
+fingerprint, so restoring the original headerless image works for checkpoints
+created by the current build: startup normalizes it to the same identity. Keep
+that session-start disk image alongside the slot; because the Player loads the
+save-directory `<stem>.fds` image, keeping the session-start copy beside the
+slot is not enough. Before opening the game, move
+the current save-directory `<stem>.fds` image aside and restore the preserved
+session-start image to that live path; otherwise the save-directory image may
+contain later flushed contents and fail the checkpoint's recorded fingerprint.
+Do not preserve an image captured at checkpoint creation or after shutdown: a
+failed Stop can flush modified disk contents, and the checkpoint fingerprint is
+from the session load, so a later image may not match the checkpoint's recorded
+disk fingerprint. If the
+original disk image is unavailable the checkpoint may not load, so rollback
+also requires that same disk image and FDS BIOS. Checkpoints created by older
+builds from a headerless image recorded the unnormalized fingerprint; after
+the current build normalizes startup input they still fail with a
+"belongs to a different ROM" error even when the original headerless image is
+restored, so rolling those back requires a compatible pre-normalization build
+unless identity migration is added (startup normalization fixes newly created
+checkpoints only). `flush_persistent` writes the `.fds` disk image on every flush whenever the
+supplied image is nonempty, whether or not its contents changed (a plain file
+write, best-effort on the shared disk). Exit legacy active-slot
+eviction is refused entirely for FDS sessions: the checkpoint's validity
+depends on the shared disk image, which another session can legitimately
+change after this session flushes or publishes, so no checkpoint that
+displaced a legacy live slot could be guaranteed independently loadable. The
+refusal leaves the legacy state, sidecars, backups and temp files untouched
+and reports that the legacy state was kept because the FDS checkpoint depends
+on the shared disk image. Consequence for a full slot set with an active
+`UNKOST24` FDS checkpoint: exit auto-checkpoint is refused (no empty slot is
+available and legacy eviction is refused), so the player must move a slot
+aside (preserve or remove one slot's files) and verify a manual save before
+exiting; an independent `flush_persistent` disk-image write is not a
+checkpoint substitute because the shared disk image can be invalidated by
+another session and no automatic disk-image backup is kept with the
+checkpoint. Normal same-format saves and empty-slot saves are
+unaffected. Input movies whose embedded NES start state is `UNKOST24` are
+still playable because the core reads that format; movies with an older
+embedded state (`UNKOST22`/`UNKOST23` or earlier) remain refused and require
+a compatible older build. Restoring a `.state.legacy` slot backup also needs
+a build that reads its format: `UNKOST24` backups are readable by the current
+build, while `UNKOST22`/`UNKOST23` backups require a compatible older build.
+GGRS sessions need both peers on matching builds.

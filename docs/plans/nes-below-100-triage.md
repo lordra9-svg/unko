@@ -6136,6 +6136,80 @@ ares still cannot score mapper 268 (unsupported / uniform blank), so the
 title rows stay status `ok` with the geometry metric unchanged and the
 headline is unchanged. The ledger note records this fix and validation.
 
+### Mapper 268 Coolboy `$A001` PRG-RAM gating: synthetic probe and fix (2026-12-18)
+
+A synthetic mapper-268 probe (`/tmp/opencode/nes-check/m268-all-probe/gen.py`,
+46 result bytes rendered as background bits, plus the CHR probe in
+`gen_chr.py`) was run on FCEUX 2.8.1, puNES 0.112 and unko across
+submappers 0/1/2/3/8/9. The probe confirms the outer-register window,
+mirroring, lockout, GNROM PRG/CHR mapping, CHR mode 0/1 mapping and the
+`$xxx0` CHR mask/alternate-A17 bit agree with at least one oracle (the
+remaining differences are FCEUX ignoring nonzero `$xxx2` TTT and puNES
+aliasing `$7000-$7FFF` for even submappers and enforcing lockout in
+GNROM mode, both already recorded as oracle quirks).
+
+The probe exposed one real unko defect: `Coolboy` ignored the MMC3
+`$A001` PRG-RAM bits. Before the fix, after `$A001=0x00` a write of `0x34`
+to `$6FF7` was retained and read back as `0x34`; after `$A001=0xC0` a
+write of `0x56` was also accepted. puNES models the standard chip enable
+(`$A001` bit 7) and write protect (`$A001` bit 6): `$A001=0x00` disables
+reads and writes, `$A001=0xC0` allows reads and blocks writes. unko's
+general `Mmc3` mapper already modelled both bits.
+
+Commit `28c8e10e` adds `ram_enabled` and `ram_write_protect` to
+`Coolboy` (power-on true/false, matching `Mmc3` and preserving behaviour
+before an explicit `$A001` write), decodes `$A001`, returns 0 from
+`$6000-$7FFF` while disabled, and gates both overlay and ordinary
+PRG-RAM writes while still updating outer registers. The regression test
+`cart::tests::coolboy_a001_controls_prg_ram_access` failed on the base
+(`left: 18, right: 0` after disabling and reading back `0x12`), and passes
+after the fix. The 7/7 Coolboy tests pass; `unko-nes` full tests, clippy
+and fmt were recorded clean by the implementing builder. The fixed CLI
+probe now reports the `$A001` fields as `12 00 00 12 12 12 12 00`
+(disabled read modelled as 0 per the existing `Mmc3` convention; puNES
+returns open bus there).
+
+Because the new `$A001` fields change the state payload, the NES state magic is
+bumped to `UNKOST25`: older pre-bump builds reject `UNKOST25` at the
+magic/version check. The current core reads both `UNKOST24` and `UNKOST25`
+states (still writing only `UNKOST25`), so legacy `UNKOST24` save files resume
+after the upgrade; `UNKOST22`/`UNKOST23` and unknown magics remain rejected.
+`Coolboy` keeps the pre-`$A001` fields as the serialized prefix and appends
+the two flags. `Coolboy::load_state` retries a two-byte-short legacy mapper
+payload with the missing flags defaulted to enabled/unprotected using
+`reject_trailing_bytes`, so an exact `UNKOST24` Coolboy payload loads with
+PRG-RAM enabled and writable while a one-byte-short `UNKOST25` payload still
+fails without replacing live state. Tests
+`coolboy_state_loads_pre_a001_layout_with_defaults`,
+`coolboy_state_rejects_one_byte_short_payload_without_replacing_live_state`,
+`coolboy_state_preserves_a001_prg_ram_gating`,
+`system::tests::load_state_accepts_legacy_unkost24_magic_and_restores_state`
+and
+`system::tests::load_state_accepts_legacy_unkost24_coolboy_state_with_prg_ram_defaults`
+cover legacy loading, malformed short data and round-trip preservation of
+both `$A001` bits.
+
+A follow-up restricts debugger write acceptance for Coolboy's `$6000-$7FFF`
+path to writes the board actually accepts (`prg_write_accepted`): PRG-RAM
+writes report false while disabled or write-protected by `$A001`, outer bank
+writes report false under `$xxx3` lockout except outer-register index 2
+(`address & 7 == 2`, including mirrors across the selected 4 KiB outer
+window), which the mapper exempts and still accepts; mapper 268 submapper 2
+selects the `$7000-$7FFF` window, so `$7002` is still accepted after
+`$7003=0x80` even while `$A001` write-protects PRG-RAM. CPU-bus writes are
+unchanged.
+`debug_poke` reports a rejected write only when neither the outer register
+nor overlay RAM accepts the write; overlay RAM may still accept even when the
+outer register is locked.
+On ordinary app exit with a legacy-format active slot and no empty slot, the
+app now backs up the legacy state plus `.thumb`/`.meta` sidecars to
+`.legacy[.N]` (create-new, never overwriting existing backups) before
+publishing the new `UNKOST25` checkpoint; explicit Stop still retains the
+running game on first refusal. This exit recovery applies only to eligible
+non-FDS sessions: for FDS sessions, exit legacy active-slot eviction is
+refused even when no empty slot exists, so FDS progress is not saved by exit
+recovery.
+
 ### Shuihu Xin Zhuan 2-pixel residual: frame timing, not scroll/priority (2026-12-18)
 
 The remaining Shuihu Xin Zhuan (China) (Unl) (mapper 268 submapper 0,

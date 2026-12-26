@@ -20,7 +20,13 @@ use crate::library::GameEntry;
 use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
-    default_slot_name, now_unix, sanitize_slot_name, SlotInfo, SlotMeta, SlotStore, SLOT_COUNT,
+    create_restricted_new, default_slot_name, now_unix, path_name_hash, read_regular_file,
+    retarget_cleanup_marker_payload, sanitize_slot_name, write_slot_sidecar, SlotInfo, SlotMeta,
+    SlotStore, SLOT_COUNT,
+};
+#[cfg(target_os = "linux")]
+use crate::slots::{
+    read_linux_access_acl_fd, remove_linux_access_acl_fd, write_linux_access_acl_fd,
 };
 use unko_netplay::{
     DesyncInfo, DesyncMonitor, GgrsNetplay, HolePunchTransport, InputFrame, PredictionMode,
@@ -77,10 +83,33 @@ enum SlotWriteError {
     Io(std::io::Error),
 }
 
+/// Outcome of saving a checkpoint into the first free slot.
+///
+/// Distinguishes "every slot is occupied" from "an empty slot existed but its
+/// write failed" so exit recovery only attempts legacy active-slot takeover
+/// when no empty slot was available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewSlotOutcome {
+    Saved(u8),
+    NoEmptySlot,
+    WriteFailed,
+}
+
 /// Writes a state without blindly replacing a concurrently created or legacy
 /// slot. New files are created exclusively; existing files are validated and
 /// rewritten through the same opened handle.
 fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
+    write_slot_state_with_writer(path, state, |file, state| file.write_all(state))
+}
+
+fn write_slot_state_with_writer<W>(
+    path: &Path,
+    state: &[u8],
+    mut writer: W,
+) -> Result<(), SlotWriteError>
+where
+    W: FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+{
     let Some(new_magic) = unko_magic(state) else {
         // Non-UNKOST formats (e.g. SNES states) keep merge-base write-only
         // behavior so targets writable but not readable still succeed.
@@ -93,7 +122,9 @@ fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
         .open(path)
     {
         Ok(mut file) => {
-            if let Err(err) = file.write_all(state) {
+            if let Err(err) = writer(&mut file, state) {
+                remove_created_file_if_same(&file, path);
+                drop(file);
                 return Err(SlotWriteError::Io(err));
             }
             return Ok(());
@@ -108,7 +139,14 @@ fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
                         .create_new(true)
                         .open(path)
                     {
-                        Ok(mut file) => file.write_all(state).map_err(SlotWriteError::Io),
+                        Ok(mut file) => match writer(&mut file, state) {
+                            Ok(()) => Ok(()),
+                            Err(err) => {
+                                remove_created_file_if_same(&file, path);
+                                drop(file);
+                                Err(SlotWriteError::Io(err))
+                            }
+                        },
                         Err(err) => Err(SlotWriteError::Io(err)),
                     };
                 }
@@ -137,7 +175,7 @@ fn write_slot_state(path: &Path, state: &[u8]) -> Result<(), SlotWriteError> {
     file.seek(std::io::SeekFrom::Start(0))
         .map_err(SlotWriteError::Io)?;
     file.set_len(0).map_err(SlotWriteError::Io)?;
-    file.write_all(state).map_err(SlotWriteError::Io)
+    writer(&mut file, state).map_err(SlotWriteError::Io)
 }
 
 enum CreateSlotError {
@@ -161,23 +199,1767 @@ fn remove_created_file_if_same(file: &fs::File, path: &Path) {
             let _ = fs::remove_file(path);
         }
     }
+    #[cfg(windows)]
+    {
+        let Ok((opened, _)) = crate::slots::windows_file_info(file) else {
+            return;
+        };
+        let Ok(current_file) = fs::File::open(path) else {
+            return;
+        };
+        let Ok((current, _)) = crate::slots::windows_file_info(&current_file) else {
+            return;
+        };
+        if opened == current {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // Without a stable file-identity check, remove the failed artifact on a
+        // best-effort basis so a partial empty-slot write is not mistaken for
+        // an occupied slot later.
+        let _ = (file, path);
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Appends a dotted suffix group: `.<tag>`, then `.<tag>.1`, and so on.
+///
+/// When the resulting basename would exceed the 255-byte component limit, the
+/// basename is replaced with a bounded FNV-1a hash of the full candidate name
+/// (including the suffix group) in the same directory, keeping the suffix
+/// markers visible and distinct per source, tag and index.
+fn suffixed_path(path: &Path, tag: &str, index: usize) -> PathBuf {
+    let suffix = if index == 0 {
+        format!(".{tag}")
+    } else {
+        format!(".{tag}.{index}")
+    };
+    let mut name = path.as_os_str().to_os_string();
+    name.push(&suffix);
+    let candidate = PathBuf::from(name);
+    let candidate_name = candidate
+        .file_name()
+        .unwrap_or_else(|| candidate.as_os_str());
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        candidate_name.as_bytes()
+    };
+    #[cfg(not(unix))]
+    let lossy = candidate_name.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+    if bytes.len() <= 255 {
+        return candidate;
+    }
+    let hash = rom_fingerprint(bytes);
+    let parent = candidate.parent().unwrap_or_else(|| Path::new(""));
+    parent.join(format!(".unko-{hash:016x}{suffix}"))
+}
+
+/// Backup path for a legacy active-slot file under suffix attempt `index`.
+fn legacy_backup_path(path: &Path, index: usize) -> PathBuf {
+    suffixed_path(path, "legacy", index)
+}
+
+/// Temp path for a replacement exit checkpoint under suffix attempt `index`.
+fn exit_temp_path(path: &Path, index: usize) -> PathBuf {
+    suffixed_path(path, "tmp", index)
+}
+
+/// Per-slot lock path for legacy exit-recovery work.
+///
+/// Uses a lock-only identity independent of whether the state file exists:
+/// the ASCII-case-folded raw state basename always. A mixed-case slot
+/// therefore keeps the same lock path before and after its state is created
+/// or deleted, so another process cannot derive a different lock for the same
+/// slot. Case-distinct slots on a case-sensitive filesystem share a lock
+/// (over-serialising them, which is safe), and case aliases on a
+/// case-insensitive filesystem share the lock too. Long ROM stems stay under
+/// the filesystem component limit.
+fn legacy_lock_path(state_path: &Path) -> PathBuf {
+    let hash = path_name_hash(state_path);
+    let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".unko-slot-{hash:016x}.legacy.lock"))
+}
+
+/// Reconciles pending legacy-sidecar cleanup markers under each slot's writer
+/// lock, so a takeover interrupted after publish cannot leave legacy sidecars
+/// presented as metadata for the replacement checkpoint.
+fn reconcile_pending_slot_cleanups(store: &SlotStore) {
+    let pending = store.pending_cleanup_work_flags();
+    for slot in 0..SLOT_COUNT {
+        if !pending[usize::from(slot)] {
+            continue;
+        }
+        let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+            Ok(lock) => lock,
+            Err(_) => continue,
+        };
+        let _ = store.reconcile_cleanup_marker(slot);
+    }
+}
+
+/// Retires a pending cleanup marker through the durable tombstone protocol
+/// after a failed publish, returning a diagnostic suffix on failure.
+fn remove_cleanup_marker_best_effort(store: &SlotStore, slot: u8, marker_path: &Path) -> String {
+    match store.retire_cleanup_marker_durable(slot, marker_path) {
+        Ok(()) => String::new(),
+        Err(err) => format!("; cleanup marker removal: {err}"),
+    }
+}
+
+/// Captured identity of a readable regular file used to detect replacement,
+/// plus the permissions intended for the replacement checkpoint.
+#[derive(Clone)]
+#[cfg(unix)]
+struct EntryIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    uid: u32,
+    gid: u32,
+    permissions: fs::Permissions,
+    /// Linux POSIX access ACL captured from the opened legacy-state source
+    /// handle, or `None` when the source has no access ACL or the identity
+    /// was captured without ACL capture.
+    #[cfg(target_os = "linux")]
+    access_acl: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+#[cfg(not(unix))]
+struct EntryIdentity {
+    bytes: Vec<u8>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    permissions: fs::Permissions,
+}
+
+#[cfg(unix)]
+impl EntryIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            permissions: metadata.permissions(),
+            #[cfg(target_os = "linux")]
+            access_acl: None,
+        }
+    }
+
+    fn matches_path(&self, path: &Path) -> bool {
+        let Ok(metadata) = fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        self.dev == {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        } && self.ino == {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        } && self.len == metadata.len()
+            && self.modified == metadata.modified().ok()
+    }
+}
+
+/// Upper bound for non-Unix identity snapshots, matching the 64 MiB save-state
+/// size limit enforced by the cores.
+#[cfg(not(unix))]
+const MAX_ENTRY_IDENTITY_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(not(unix))]
+impl EntryIdentity {
+    fn matches_path(&self, path: &Path) -> bool {
+        let Ok(metadata) = fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        if metadata.len() > MAX_ENTRY_IDENTITY_BYTES
+            || metadata.len() != self.len
+            || metadata.modified().ok() != self.modified
+        {
+            return false;
+        }
+        let Ok(file) = fs::File::open(path) else {
+            return false;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_ENTRY_IDENTITY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return false;
+        }
+        bytes.len() as u64 <= MAX_ENTRY_IDENTITY_BYTES && bytes == self.bytes
+    }
+}
+
+fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
+    #[cfg(unix)]
+    {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(EntryIdentity::from_metadata(&metadata))
+    }
     #[cfg(not(unix))]
     {
-        // Without a stable file-identity check, skip unlinking on failure
-        // rather than risk deleting a successor's checkpoint at the path.
-        let _ = (file, path);
+        let file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        if metadata.len() > MAX_ENTRY_IDENTITY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "state file exceeds the 64 MiB identity limit",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_ENTRY_IDENTITY_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_ENTRY_IDENTITY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "state file exceeds the 64 MiB identity limit",
+            ));
+        }
+        Ok(EntryIdentity {
+            bytes,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            permissions: metadata.permissions(),
+        })
+    }
+}
+
+#[derive(Debug)]
+enum LegacyStateReadError {
+    NotWritable,
+    Unreadable,
+    /// The file starts with a Unko magic but is shorter than the 16-byte
+    /// magic plus cartridge fingerprint header.
+    Incomplete,
+    /// The Linux access ACL of the legacy state could not be read from the
+    /// opened source handle; recovery refuses rather than widen access.
+    #[cfg(target_os = "linux")]
+    AccessAclUnreadable,
+}
+
+/// Reads the 16-byte magic and cartridge fingerprint header and captured
+/// identity of a legacy Unko state file with both read and write access
+/// (replacing an existing NES state requires opening it read+write, matching
+/// the slot writer).
+fn read_unko_state(path: &Path) -> Result<([u8; 16], EntryIdentity), LegacyStateReadError> {
+    let mut file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(_) => {
+            if fs::File::open(path).is_ok() {
+                return Err(LegacyStateReadError::NotWritable);
+            }
+            return Err(LegacyStateReadError::Unreadable);
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|_| LegacyStateReadError::Unreadable)?;
+    if !metadata.is_file() {
+        return Err(LegacyStateReadError::Unreadable);
+    }
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header[..8])
+        .map_err(|_| LegacyStateReadError::Unreadable)?;
+    if unko_magic(&header[..8]).is_none() {
+        return Err(LegacyStateReadError::Unreadable);
+    }
+    match file.read_exact(&mut header[8..]) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(LegacyStateReadError::Incomplete);
+        }
+        Err(_) => return Err(LegacyStateReadError::Unreadable),
+    }
+    #[cfg(target_os = "linux")]
+    let access_acl =
+        read_linux_access_acl_fd(&file).map_err(|_| LegacyStateReadError::AccessAclUnreadable)?;
+    #[cfg(unix)]
+    {
+        let identity = EntryIdentity::from_metadata(&metadata);
+        #[cfg(target_os = "linux")]
+        let identity = {
+            let mut identity = identity;
+            identity.access_acl = access_acl;
+            identity
+        };
+        Ok((header, identity))
+    }
+    #[cfg(not(unix))]
+    {
+        if metadata.len() > MAX_ENTRY_IDENTITY_BYTES {
+            return Err(LegacyStateReadError::Unreadable);
+        }
+        let mut bytes = header.to_vec();
+        let remaining = MAX_ENTRY_IDENTITY_BYTES - header.len() as u64 + 1;
+        file.take(remaining)
+            .read_to_end(&mut bytes)
+            .map_err(|_| LegacyStateReadError::Unreadable)?;
+        if bytes.len() as u64 > MAX_ENTRY_IDENTITY_BYTES {
+            return Err(LegacyStateReadError::Unreadable);
+        }
+        Ok((
+            header,
+            EntryIdentity {
+                bytes,
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                permissions: metadata.permissions(),
+            },
+        ))
+    }
+}
+
+/// Syncs the slot directory entry after a state file write.
+///
+/// Callers sync the file contents on every platform. Directory fsync is only
+/// available on Unix in std; Windows has no portable Rust directory fsync, so
+/// directory-entry durability after power loss cannot be confirmed there and
+/// this is a no-op.
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let dir = fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Whether this platform can sync a directory entry after a rename.
+fn sync_parent_dir_supported() -> bool {
+    cfg!(unix)
+}
+
+/// Per-slot advisory lock held for legacy exit recovery and slot mutations.
+#[derive(Debug)]
+struct RecoveryLock {
+    _file: fs::File,
+}
+
+/// Why a writer-lock acquisition failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterLockFailure {
+    /// Another owner holds the lock; retryable until the timeout.
+    Contention,
+    /// An existing regular lock file could not be opened or locked.
+    InaccessibleExistingFile,
+    /// The lock path is absent and could not be created.
+    Unavailable,
+    /// The lock path exists but is not a regular file.
+    NonRegularPath,
+    /// Any other filesystem or metadata error.
+    Other,
+}
+
+/// A writer-lock acquisition failure with its classification and message.
+struct WriterLockError {
+    kind: WriterLockFailure,
+    message: String,
+}
+
+impl WriterLockError {
+    fn new(kind: WriterLockFailure, message: String) -> Self {
+        Self { kind, message }
+    }
+
+    fn contention(message: String) -> Self {
+        Self::new(WriterLockFailure::Contention, message)
+    }
+
+    fn inaccessible(message: String) -> Self {
+        Self::new(WriterLockFailure::InaccessibleExistingFile, message)
+    }
+
+    fn unavailable(message: String) -> Self {
+        Self::new(WriterLockFailure::Unavailable, message)
+    }
+
+    fn non_regular(message: String) -> Self {
+        Self::new(WriterLockFailure::NonRegularPath, message)
+    }
+
+    fn other(message: String) -> Self {
+        Self::new(WriterLockFailure::Other, message)
+    }
+
+    fn retryable(&self) -> bool {
+        self.kind == WriterLockFailure::Contention
+    }
+}
+
+/// How long shutdown waits for a short metadata-only slot rename to release
+/// the writer lock before reporting contention.
+const SHUTDOWN_WRITER_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bounded wait for an empty-slot candidate's writer lock to be released by a
+/// short metadata-only operation (for example prune) before failing the slot.
+const NEW_SLOT_WRITER_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Message wording for an advisory recovery lock file.
+#[derive(Clone, Copy)]
+struct LockNaming {
+    /// Start of the contention message, finished with ` (lock <path>)`.
+    contention: &'static str,
+    /// Prefix for other lock errors.
+    prefix: &'static str,
+}
+
+const SLOT_LOCK_NAMING: LockNaming = LockNaming {
+    contention: "slot legacy recovery already in progress",
+    prefix: "legacy recovery lock",
+};
+
+impl RecoveryLock {
+    /// Acquires the per-slot writer lock for routine slot mutations.
+    ///
+    /// Returns `Ok(Some(lock))` when the lock was acquired and `Ok(None)` only
+    /// when the lock path does not exist and cannot be created because the
+    /// directory or filesystem restricts it, so routine saves still work in
+    /// such directories. A lock held by another owner, or a lock path that
+    /// exists but cannot be opened or acquired, is an error.
+    fn acquire_writer(state_path: &Path) -> Result<Option<Self>, String> {
+        Self::acquire_writer_once_at(&legacy_lock_path(state_path), SLOT_LOCK_NAMING)
+            .map_err(|err| err.message)
+    }
+
+    /// Like `acquire_writer`, but retries contention for up to `timeout`.
+    ///
+    /// Only shutdown uses this so a short metadata-only rename from another
+    /// instance can release the lock; exclusion is not weakened.
+    fn acquire_writer_wait(state_path: &Path, timeout: Duration) -> Result<Option<Self>, String> {
+        Self::acquire_writer_wait_at(&legacy_lock_path(state_path), SLOT_LOCK_NAMING, timeout)
+    }
+
+    fn acquire_writer_wait_at(
+        lock_path: &Path,
+        naming: LockNaming,
+        timeout: Duration,
+    ) -> Result<Option<Self>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match Self::acquire_writer_once_at(lock_path, naming) {
+                Ok(lock) => return Ok(lock),
+                Err(err) if err.retryable() && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.message),
+            }
+        }
+    }
+
+    fn acquire(state_path: &Path) -> Result<Self, String> {
+        Self::acquire_at(&legacy_lock_path(state_path), SLOT_LOCK_NAMING)
+    }
+
+    fn acquire_at(lock_path: &Path, naming: LockNaming) -> Result<Self, String> {
+        Self::strict_lock_at(lock_path, naming).map_err(|err| err.message)
+    }
+
+    fn contention_error(path: &Path, naming: LockNaming) -> WriterLockError {
+        WriterLockError::contention(format!("{} (lock {})", naming.contention, path.display()))
+    }
+
+    fn inaccessible_lock_error(
+        path: &Path,
+        err: &std::io::Error,
+        naming: LockNaming,
+    ) -> WriterLockError {
+        WriterLockError::inaccessible(format!(
+            "{} exists but is inaccessible (lock {}): {err}",
+            naming.prefix,
+            path.display()
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn lock_path_exists(path: &Path, naming: LockNaming) -> Result<bool, WriterLockError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(WriterLockError::other(format!(
+                "{} check (lock {}): {err}",
+                naming.prefix,
+                path.display()
+            ))),
+        }
+    }
+
+    /// Checks whether the lock path exists as a regular file without opening
+    /// it. Returns `Ok(true)` for an existing regular file, `Ok(false)` when
+    /// the path is absent, and an error for any other entry type (FIFO,
+    /// directory, symlink, socket, device) or metadata failure.
+    #[cfg(unix)]
+    fn lock_path_existing_regular(
+        path: &Path,
+        naming: LockNaming,
+    ) -> Result<bool, WriterLockError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(Self::non_regular_lock_error(path, naming)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(WriterLockError::other(format!(
+                "{} check (lock {}): {err}",
+                naming.prefix,
+                path.display()
+            ))),
+        }
+    }
+
+    #[cfg(unix)]
+    fn non_regular_lock_error(path: &Path, naming: LockNaming) -> WriterLockError {
+        WriterLockError::non_regular(format!(
+            "{} exists but is inaccessible (lock {}): not a regular file",
+            naming.prefix,
+            path.display()
+        ))
+    }
+
+    fn lock_creation_persistently_restricted(err: &std::io::Error) -> bool {
+        let kind_restricted = matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        );
+        #[cfg(windows)]
+        {
+            kind_restricted || matches!(err.raw_os_error(), Some(5) | Some(19))
+        }
+        #[cfg(not(windows))]
+        {
+            kind_restricted
+        }
+    }
+
+    fn acquire_writer_once_at(
+        path: &Path,
+        naming: LockNaming,
+    ) -> Result<Option<Self>, WriterLockError> {
+        #[cfg(unix)]
+        {
+            // Refuse an existing non-regular lock path (FIFO, directory,
+            // symlink, socket, device) before opening it: opening a FIFO
+            // read-write succeeds without blocking and would be accepted as a
+            // lock, and the read-only fallback would block in the kernel on a
+            // FIFO before any metadata check.
+            Self::lock_path_existing_regular(path, naming)?;
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+            {
+                Ok(file) => {
+                    if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+                        return Err(Self::non_regular_lock_error(path, naming));
+                    }
+                    file
+                }
+                Err(err) => {
+                    if !Self::lock_path_existing_regular(path, naming)? {
+                        if Self::lock_creation_persistently_restricted(&err) {
+                            return Ok(None);
+                        }
+                        return Err(WriterLockError::unavailable(format!(
+                            "{} create (lock {}): {err}",
+                            naming.prefix,
+                            path.display()
+                        )));
+                    }
+                    // An existing regular lock file that cannot be opened
+                    // read-write may still be lockable read-only (flock works
+                    // on a read-only descriptor). Refuse when the read-only
+                    // open/lock fails other than contention, since exclusion
+                    // cannot be proven then.
+                    let file = match fs::OpenOptions::new().read(true).open(path) {
+                        Ok(file) => file,
+                        Err(ro_err) => {
+                            return Err(Self::inaccessible_lock_error(path, &ro_err, naming))
+                        }
+                    };
+                    if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+                        return Err(Self::non_regular_lock_error(path, naming));
+                    }
+                    return match flock_exclusive_nb(&file) {
+                        Ok(()) => Ok(Some(Self { _file: file })),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            Err(Self::contention_error(path, naming))
+                        }
+                        Err(err) => Err(Self::inaccessible_lock_error(path, &err, naming)),
+                    };
+                }
+            };
+            match flock_exclusive_nb(&file) {
+                Ok(()) => Ok(Some(Self { _file: file })),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(Self::contention_error(path, naming))
+                }
+                Err(err) => Err(WriterLockError::other(format!("{}: {err}", naming.prefix))),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // share_mode(0) denies all sharing, giving an exclusive OS lock.
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
+                    return Err(Self::contention_error(path, naming));
+                }
+                Err(err) => {
+                    if !Self::lock_path_exists(path, naming)? {
+                        if Self::lock_creation_persistently_restricted(&err) {
+                            return Ok(None);
+                        }
+                        return Err(WriterLockError::unavailable(format!(
+                            "{} create (lock {}): {err}",
+                            naming.prefix,
+                            path.display()
+                        )));
+                    }
+                    // Existing lock file that cannot be opened read-write:
+                    // open it read-only without create/write and hold an
+                    // exclusive share-mode handle. An active owner denies
+                    // sharing and surfaces as a contention error.
+                    let file = match fs::OpenOptions::new().read(true).share_mode(0).open(path) {
+                        Ok(file) => file,
+                        Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
+                            return Err(Self::contention_error(path, naming));
+                        }
+                        Err(ro_err) => {
+                            return Err(Self::inaccessible_lock_error(path, &ro_err, naming))
+                        }
+                    };
+                    return Ok(Some(Self { _file: file }));
+                }
+            };
+            Ok(Some(Self { _file: file }))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(err) => {
+                    if Self::lock_path_exists(path, naming)? {
+                        return Err(Self::inaccessible_lock_error(path, &err, naming));
+                    }
+                    if Self::lock_creation_persistently_restricted(&err) {
+                        return Ok(None);
+                    }
+                    return Err(WriterLockError::unavailable(format!(
+                        "{} create (lock {}): {err}",
+                        naming.prefix,
+                        path.display()
+                    )));
+                }
+            };
+            Ok(Some(Self { _file: file }))
+        }
+    }
+
+    fn strict_lock_at(path: &Path, naming: LockNaming) -> Result<Self, WriterLockError> {
+        #[cfg(unix)]
+        {
+            // Refuse an existing non-regular lock path before opening it, for
+            // the same reason as acquire_writer_once_at: opening a FIFO
+            // read-write succeeds without blocking and the read-only fallback
+            // would block in the kernel before any metadata check.
+            Self::lock_path_existing_regular(path, naming)?;
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+            {
+                Ok(file) => {
+                    if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+                        return Err(Self::non_regular_lock_error(path, naming));
+                    }
+                    file
+                }
+                Err(rw_err) => {
+                    if !Self::lock_path_existing_regular(path, naming)? {
+                        return Err(WriterLockError::unavailable(format!(
+                            "{}: {rw_err}",
+                            naming.prefix
+                        )));
+                    }
+                    let file = match fs::OpenOptions::new().read(true).open(path) {
+                        Ok(file) => file,
+                        Err(err) => {
+                            Self::lock_path_existing_regular(path, naming)?;
+                            return Err(Self::inaccessible_lock_error(path, &err, naming));
+                        }
+                    };
+                    if !file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+                        return Err(Self::non_regular_lock_error(path, naming));
+                    }
+                    file
+                }
+            };
+            if let Err(err) = flock_exclusive_nb(&file) {
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(Self::contention_error(path, naming));
+                }
+                return Err(WriterLockError::inaccessible(format!(
+                    "{}: {err}",
+                    naming.prefix
+                )));
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // share_mode(0) denies all sharing, giving an exclusive OS lock.
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(err) => {
+                    if matches!(err.raw_os_error(), Some(32) | Some(33)) {
+                        return Err(Self::contention_error(path, naming));
+                    }
+                    let exists = match fs::symlink_metadata(path) {
+                        Ok(_) => true,
+                        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(meta_err) => {
+                            return Err(WriterLockError::other(format!(
+                                "{} check (lock {}): {meta_err}",
+                                naming.prefix,
+                                path.display()
+                            )))
+                        }
+                    };
+                    if !exists {
+                        return Err(WriterLockError::unavailable(format!(
+                            "{}: {err}",
+                            naming.prefix
+                        )));
+                    }
+                    match fs::OpenOptions::new().read(true).share_mode(0).open(path) {
+                        Ok(file) => file,
+                        Err(ro_err) if matches!(ro_err.raw_os_error(), Some(32) | Some(33)) => {
+                            return Err(Self::contention_error(path, naming));
+                        }
+                        Err(ro_err) => {
+                            let non_regular =
+                                matches!(fs::metadata(path), Ok(meta) if !meta.is_file());
+                            let message = format!(
+                                "{} exists but is inaccessible (lock {}): {ro_err}",
+                                naming.prefix,
+                                path.display()
+                            );
+                            return Err(if non_regular {
+                                WriterLockError::non_regular(message)
+                            } else {
+                                WriterLockError::inaccessible(message)
+                            });
+                        }
+                    }
+                }
+            };
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(err) => {
+                    let exists = match fs::symlink_metadata(path) {
+                        Ok(_) => true,
+                        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(meta_err) => {
+                            return Err(WriterLockError::other(format!(
+                                "{} check (lock {}): {meta_err}",
+                                naming.prefix,
+                                path.display()
+                            )))
+                        }
+                    };
+                    if !exists {
+                        return Err(WriterLockError::unavailable(format!(
+                            "{}: {err}",
+                            naming.prefix
+                        )));
+                    }
+                    let non_regular = matches!(fs::metadata(path), Ok(meta) if !meta.is_file());
+                    let message = format!(
+                        "{} exists but is inaccessible (lock {}): {err}",
+                        naming.prefix,
+                        path.display()
+                    );
+                    return Err(if non_regular {
+                        WriterLockError::non_regular(message)
+                    } else {
+                        WriterLockError::inaccessible(message)
+                    });
+                }
+            };
+            Ok(Self { _file: file })
+        }
+    }
+}
+
+// No Drop cleanup: the lock file may persist, but the OS-owned advisory lock
+// is released when the held File is closed (process exit also releases it).
+
+#[cfg(unix)]
+fn flock_exclusive_nb(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    // SAFETY: fd is a live file descriptor owned by the caller for the
+    // duration of this call; flock is a process-wide advisory lock syscall.
+    #[allow(unsafe_code)]
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fchown_group(file: &fs::File, gid: u32) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn fchown(fd: i32, owner: u32, group: u32) -> i32;
+    }
+    // SAFETY: fd is a live file descriptor owned by the caller for the
+    // duration of this call; u32::MAX leaves the owner unchanged.
+    #[allow(unsafe_code)]
+    let rc = unsafe { fchown(file.as_raw_fd(), u32::MAX, gid) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Returns an error message when a source file has a null DACL and therefore
+/// cannot be copied onto a restricted replacement without changing effective
+/// access.
+#[cfg(any(windows, test))]
+fn windows_null_dacl_copy_error(dacl_is_null: bool) -> Option<&'static str> {
+    dacl_is_null
+        .then_some("source file has a null DACL; refusing to replace it with a restricted DACL")
+}
+
+#[cfg(windows)]
+fn windows_wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains an interior NUL",
+        ));
+    }
+    let mut wide = crate::slots::normalize_windows_extended_wide(&wide);
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Returns the `SetNamedSecurityInfoW` security-information flags that apply
+/// the source DACL and set the target's DACL protection state to match the
+/// source, so an unprotected source also clears the creation-time
+/// `SE_DACL_PROTECTED` on the replacement.
+#[cfg(any(windows, test))]
+fn windows_dacl_copy_info(dacl_protected: bool) -> u32 {
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+    if dacl_protected {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+    }
+}
+
+/// Applies a captured Windows security descriptor's DACL to `target_wide`.
+///
+/// The target's DACL protection state is set to match the source: a protected
+/// source DACL keeps `SE_DACL_PROTECTED`, while an unprotected source DACL
+/// clears the creation-time protection so later parent updates inherit as
+/// they would on the source. The descriptor stays owned by the caller, which
+/// frees it after this returns.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn apply_windows_dacl_descriptor(
+    descriptor: *mut std::ffi::c_void,
+    dacl: *mut std::ffi::c_void,
+    target_wide: &mut [u16],
+) -> std::io::Result<()> {
+    use std::ffi::c_void;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> Dword;
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control: *mut u16,
+            revision: *mut Dword,
+        ) -> i32;
+    }
+
+    if let Some(message) = windows_null_dacl_copy_error(dacl.is_null()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            message,
+        ));
+    }
+    let mut control: u16 = 0;
+    let mut revision: Dword = 0;
+    // SAFETY: descriptor is a valid security descriptor owned by the caller
+    // and the output pointers refer to valid local storage.
+    let got_control =
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    if got_control == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = windows_dacl_copy_info(control & SE_DACL_PROTECTED != 0);
+    // SAFETY: target_wide is NUL terminated and dacl points into the valid
+    // descriptor, which stays alive until the caller frees it.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            target_wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            info,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+/// Copies the source file's Windows DACL onto `target` before any contents
+/// are written so a restrictive legacy state's access control is not replaced
+/// by the save directory's inheritable DACL. The target's DACL protection
+/// state is set to match the source.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    let source_wide = windows_wide_path(source)?;
+    let mut target_wide = windows_wide_path(target)?;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: source_wide is NUL terminated and outlives the call; the output
+    // pointers refer to valid local storage.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            source_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let result = apply_windows_dacl_descriptor(descriptor, dacl, &mut target_wide);
+    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
+    // been freed yet.
+    if !descriptor.is_null() {
+        unsafe {
+            LocalFree(descriptor);
+        }
+    }
+    result
+}
+
+/// Copies the DACL captured from an open source handle onto `target` before
+/// any contents are written. The target's DACL protection state is set to
+/// match the source.
+///
+/// Using the handle keeps the DACL on the same inode whose ownership and mode
+/// were captured instead of re-opening the path, so a path replacement cannot
+/// donate another file's access control.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn copy_windows_dacl_from_handle(
+    source: &fs::File,
+    target: &Path,
+) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    let mut target_wide = windows_wide_path(target)?;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: source handle is live for the call and the output pointers refer
+    // to valid local storage.
+    let status = unsafe {
+        GetSecurityInfo(
+            source.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let result = apply_windows_dacl_descriptor(descriptor, dacl, &mut target_wide);
+    // SAFETY: descriptor was allocated by GetSecurityInfo and has not been
+    // freed yet.
+    if !descriptor.is_null() {
+        unsafe {
+            LocalFree(descriptor);
+        }
+    }
+    result
+}
+
+/// Creates a new exclusive file with the source file's Windows DACL applied
+/// at creation, before any contents are written.
+///
+/// The creation-time descriptor has `SE_DACL_PROTECTED` set so the destination
+/// directory's inheritable ACEs cannot widen access between `CreateFileW` and
+/// the belt-and-braces `copy_windows_dacl` call. Returns the opened handle so
+/// the caller can write to it without an intermediate window where the new
+/// file carries the directory's inheritable DACL. Falls back to an ordinary
+/// exclusive create when the source has no DACL.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Result<fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const GENERIC_WRITE: Dword = 0x4000_0000;
+    const FILE_SHARE_ALL: Dword = 0x0000_0007;
+    const CREATE_NEW: Dword = 1;
+    const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: Dword,
+        descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+        fn SetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control_bits_of_interest: u16,
+            control_bits_to_set: u16,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: Dword,
+            share_mode: Dword,
+            security_attributes: *const SecurityAttributes,
+            creation_disposition: Dword,
+            flags_and_attributes: Dword,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains an interior NUL",
+            ));
+        }
+        let mut wide = crate::slots::normalize_windows_extended_wide(&wide);
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let source_wide = wide(source)?;
+    let target_wide = wide(target)?;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: both wide paths are NUL terminated and outlive the call; the
+    // output pointers refer to valid local storage.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            source_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let result = (|| -> std::io::Result<fs::File> {
+        if dacl.is_null() {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            return options.open(target);
+        }
+        // Protect the DACL so the destination directory's inheritable ACEs
+        // are not merged into the creation-time descriptor before the source
+        // DACL copy below runs.
+        // SAFETY: descriptor is a valid self-relative security descriptor
+        // returned by GetNamedSecurityInfoW.
+        if unsafe { SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let attributes = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as Dword,
+            descriptor,
+            inherit_handle: 0,
+        };
+        // SAFETY: target_wide is NUL terminated and descriptor stays alive
+        // until LocalFree below; CreateFileW copies the security descriptor
+        // onto the new file before returning.
+        let handle = unsafe {
+            CreateFileW(
+                target_wide.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_ALL,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: handle was just returned by CreateFileW and is owned here.
+        Ok(unsafe { fs::File::from_raw_handle(handle) })
+    })();
+    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
+    // been freed yet.
+    if !descriptor.is_null() {
+        unsafe {
+            LocalFree(descriptor);
+        }
+    }
+    result
+}
+
+/// Applies the legacy state's owner, group and permissions to the staged temp
+/// checkpoint.
+///
+/// On Unix the temp file starts at 0o600. If its owner uid differs from the
+/// verified legacy state's owner uid the staged temp is refused (an
+/// unprivileged process cannot preserve another owner's access, and applying
+/// another owner's group/mode would publish a checkpoint the current user
+/// cannot reopen), so the error propagates and recovery refuses. Otherwise the
+/// temp adopts the source file's group when it differs (so collaborator group
+/// access is preserved). On Linux the source access ACL captured from the
+/// opened legacy-state handle is then copied through the temp descriptor, or
+/// any inherited temp access ACL is removed when the source has none, before
+/// the source mode is restored. If the group, ACL or mode cannot be preserved
+/// the error propagates so the temp file is removed and recovery refuses
+/// rather than silently narrowing or widening access.
+fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        let temp_uid = metadata.uid();
+        if temp_uid != source.uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "preserving legacy state owner uid {}: staged temp owner uid {} differs",
+                    source.uid, temp_uid
+                ),
+            ));
+        }
+        if metadata.gid() != source.gid {
+            fchown_group(file, source.gid).map_err(|err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "preserving legacy state group {} and permissions: {err}",
+                        source.gid
+                    ),
+                )
+            })?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(acl) = source.access_acl.as_deref() {
+            write_linux_access_acl_fd(file, acl)?;
+        } else {
+            remove_linux_access_acl_fd(file)?;
+        }
+        file.set_permissions(source.permissions.clone())
+    }
+    #[cfg(not(unix))]
+    {
+        file.set_permissions(source.permissions.clone())
+    }
+}
+
+/// Writes the replacement checkpoint into a uniquely created temp file.
+///
+/// On Unix the temp file is created owner-only (0o600), and on macOS with a
+/// non-inheriting extended ACL so parent inheritable ACL entries are not
+/// applied at open time, then refuses a legacy state owned by a different uid
+/// and adopts the verified legacy state's group and permissions (refusing if
+/// the owner, group or Linux access ACL cannot be preserved) before the
+/// contents are flushed and synced. On Linux the verified legacy state's
+/// access ACL is copied through the temp descriptor, or any inherited temp
+/// access ACL is removed when the source has none, before the source mode is
+/// restored. On Windows the temp file is created with the verified legacy
+/// state's DACL applied at creation, before any contents are written (and
+/// the DACL copy is repeated after creation as a belt-and-braces check).
+fn create_exit_temp_state(
+    state_path: &Path,
+    state: &[u8],
+    source: &EntryIdentity,
+) -> Result<PathBuf, String> {
+    let mut attempt = 0usize;
+    loop {
+        let path = exit_temp_path(state_path, attempt);
+        #[cfg(windows)]
+        let opened = open_new_file_with_source_dacl(state_path, &path);
+        #[cfg(not(windows))]
+        let opened = create_restricted_new(&path);
+        match opened {
+            Ok(mut file) => {
+                #[cfg(windows)]
+                if let Err(err) = copy_windows_dacl(state_path, &path) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("state temp security: {err}"));
+                }
+                if let Err(err) = file.write_all(state) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("state temp write: {err}"));
+                }
+                if let Err(err) = apply_exit_temp_permissions(&file, source) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("state temp permissions: {err}"));
+                }
+                if let Err(err) = file.flush() {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("state temp sync: {err}"));
+                }
+                if let Err(err) = file.sync_all() {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("state temp sync: {err}"));
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(err) => return Err(format!("state temp create: {err}")),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum BackupCopyError {
+    Collision,
+    Io(std::io::Error),
+}
+
+/// Syncs a backup source's contents so a hard-linked backup is durable before
+/// the live file is removed. Tries a read+write handle first and falls back to
+/// read-only only when the read+write open fails (for read-only sources where
+/// the filesystem permits fsync on a read-only handle). If the read+write open
+/// succeeds, its sync result is returned directly so a writeback failure is
+/// never hidden by retrying through another handle; if the fallback fails, the
+/// caller refuses the backup.
+fn sync_backup_source_contents(source: &Path) -> std::io::Result<()> {
+    match fs::OpenOptions::new().read(true).write(true).open(source) {
+        Ok(file) => file.sync_all(),
+        Err(_) => {
+            let file = fs::File::open(source)?;
+            file.sync_all()
+        }
+    }
+}
+
+/// Creates a brand-new backup path, never overwriting anything.
+///
+/// Prefers an exclusive hard link to `source`, which keeps the same inode,
+/// owner, group, mode and ACL/security descriptor with no exposure window.
+/// The source file contents are synced through the shared inode before the
+/// backup is accepted, so the rollback copy is durable before the live file is
+/// removed. If the sync fails the new link is removed and the backup fails. If
+/// hard links are unsupported or cross-device, falls back to copying into a new
+/// file created restrictively on Unix.
+fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
+    match fs::hard_link(source, backup) {
+        Ok(()) => {
+            if let Err(err) = sync_backup_source_contents(source) {
+                let _ = fs::remove_file(backup);
+                return Err(BackupCopyError::Io(err));
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(BackupCopyError::Collision)
+        }
+        Err(_) => {}
+    }
+    copy_new_backup_fallback(source, backup)
+}
+
+/// Fallback copy used when an exclusive hard link cannot be made.
+///
+/// On Unix the backup is created owner-only (`0o600`) and stays owner-only:
+/// on macOS it is created with a non-inheriting extended ACL so parent
+/// inheritable ACL entries are not applied, and on Linux any inherited POSIX
+/// access ACL is cleared through the new backup descriptor before the payload
+/// is copied, and source mode bits and ACLs are not copied (the hard-link path
+/// preserves them). On Windows the backup is created with the source DACL
+/// applied at creation, before any contents are copied (and the DACL copy is
+/// repeated after creation); other non-Unix platforms apply the source
+/// permissions after creation.
+fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
+    let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
+    #[cfg(not(unix))]
+    let source_metadata = source_file.metadata().map_err(BackupCopyError::Io)?;
+    #[cfg(windows)]
+    let opened = open_new_file_with_source_dacl(source, backup);
+    #[cfg(not(windows))]
+    let opened = create_restricted_new(backup);
+    let mut backup_file = match opened {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(BackupCopyError::Collision)
+        }
+        Err(err) => return Err(BackupCopyError::Io(err)),
+    };
+    #[cfg(windows)]
+    if let Err(err) = copy_windows_dacl(source, backup) {
+        drop(backup_file);
+        let _ = fs::remove_file(backup);
+        return Err(BackupCopyError::Io(err));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let restricted = remove_linux_access_acl_fd(&backup_file)
+            .and_then(|()| backup_file.set_permissions(fs::Permissions::from_mode(0o600)));
+        if let Err(err) = restricted {
+            drop(backup_file);
+            let _ = fs::remove_file(backup);
+            return Err(BackupCopyError::Io(err));
+        }
+    }
+    if let Err(err) = std::io::copy(&mut source_file, &mut backup_file) {
+        drop(backup_file);
+        let _ = fs::remove_file(backup);
+        return Err(BackupCopyError::Io(err));
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = backup_file.set_permissions(source_metadata.permissions()) {
+            drop(backup_file);
+            let _ = fs::remove_file(backup);
+            return Err(BackupCopyError::Io(err));
+        }
+    }
+    if let Err(err) = backup_file.flush() {
+        drop(backup_file);
+        let _ = fs::remove_file(backup);
+        return Err(BackupCopyError::Io(err));
+    }
+    if let Err(err) = backup_file.sync_all() {
+        drop(backup_file);
+        let _ = fs::remove_file(backup);
+        return Err(BackupCopyError::Io(err));
+    }
+    Ok(())
+}
+
+/// Creates one exclusive backup per source under the shared `.legacy` suffix
+/// group, retrying with a new suffix group on collision and rolling back any
+/// already-created backups on error.
+fn create_backup_group(
+    sources: &[PathBuf],
+    backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
+) -> Result<Vec<PathBuf>, BackupCopyError> {
+    let mut attempt = 0usize;
+    loop {
+        let mut created = Vec::with_capacity(sources.len());
+        let mut collision = false;
+        for source in sources {
+            let backup = legacy_backup_path(source, attempt);
+            match backup_fn(source, &backup) {
+                Ok(()) => created.push(backup),
+                Err(BackupCopyError::Collision) => {
+                    remove_created_files(&created);
+                    collision = true;
+                    break;
+                }
+                Err(BackupCopyError::Io(err)) => {
+                    remove_created_files(&created);
+                    return Err(BackupCopyError::Io(err));
+                }
+            }
+        }
+        if collision {
+            attempt += 1;
+            continue;
+        }
+        return Ok(created);
+    }
+}
+
+enum PublishExitError {
+    Occupied,
+    Io(std::io::Error),
+}
+
+/// Replaces the legacy live state with the prepared temp file only if the
+/// live path still names the same file that was backed up.
+fn publish_exit_checkpoint(
+    temp: &Path,
+    state_path: &Path,
+    original: &EntryIdentity,
+) -> Result<(), PublishExitError> {
+    if !original.matches_path(state_path) {
+        return Err(PublishExitError::Occupied);
+    }
+    fs::rename(temp, state_path).map_err(PublishExitError::Io)
+}
+
+/// Installs a retargeted cleanup marker payload at `new_path` without
+/// overwriting an existing entry, staging it in an exclusive owner-only temp
+/// file and installing it with a hard link (rename fallback when linking is
+/// unavailable).
+fn install_retargeted_cleanup_marker(new_path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    let parent = new_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = new_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cleanup-marker".to_string());
+    let mut staged: Option<(PathBuf, fs::File)> = None;
+    for attempt in 0..64u32 {
+        let candidate = parent.join(format!(".{file_name}.retarget.{attempt}.tmp"));
+        match SlotStore::create_marker_file_new(&candidate) {
+            Ok(file) => {
+                staged = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some((temp_path, mut file)) = staged else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "could not stage cleanup marker retarget temp for {}",
+                new_path.display()
+            ),
+        ));
+    };
+    let written = file.write_all(payload).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    match fs::hard_link(&temp_path, new_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&temp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&temp_path);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "cleanup marker destination already exists: {}",
+                    new_path.display()
+                ),
+            ))
+        }
+        Err(_) => {
+            if fs::symlink_metadata(new_path).is_ok() {
+                let _ = fs::remove_file(&temp_path);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "cleanup marker destination already exists: {}",
+                        new_path.display()
+                    ),
+                ));
+            }
+            let renamed = fs::rename(&temp_path, new_path);
+            if renamed.is_err() {
+                let _ = fs::remove_file(&temp_path);
+            }
+            renamed
+        }
+    }
+}
+
+/// Atomically moves a cleanup marker to its post-publish canonical path
+/// without overwriting an entry already at the destination.
+///
+/// A complete marker payload is re-encoded with the state identity hash
+/// recomputed from `state_path` so the marker still matches the post-publish
+/// stored basename (a publish rename can change casing on a case-insensitive
+/// filesystem); magic, published-state and sidecar fingerprints are preserved.
+/// An unreadable or malformed payload keeps the previous byte-for-byte move.
+/// Returns `Ok(true)` when the marker was moved, `Ok(false)` when the paths
+/// are already equal or the old marker is absent, and an error when the move
+/// cannot be completed safely. Callers sync the parent directory after a
+/// successful move where supported.
+fn retarget_cleanup_marker(
+    old_path: &Path,
+    new_path: &Path,
+    state_path: &Path,
+) -> std::io::Result<bool> {
+    if old_path == new_path {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(old_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cleanup marker is not a regular file: {}",
+                    old_path.display()
+                ),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    let encoded = read_regular_file(old_path)
+        .ok()
+        .flatten()
+        .and_then(|bytes| retarget_cleanup_marker_payload(&bytes, state_path));
+    if let Some(payload) = encoded {
+        install_retargeted_cleanup_marker(new_path, &payload)?;
+        if let Err(err) = fs::remove_file(old_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                let _ = fs::remove_file(new_path);
+                return Err(err);
+            }
+        }
+        return Ok(true);
+    }
+    match fs::hard_link(old_path, new_path) {
+        Ok(()) => {
+            if let Err(err) = fs::remove_file(old_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    let _ = fs::remove_file(new_path);
+                    return Err(err);
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "cleanup marker destination already exists: {}",
+                    new_path.display()
+                ),
+            ));
+        }
+        Err(_) => {
+            if fs::symlink_metadata(new_path).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "cleanup marker destination already exists: {}",
+                        new_path.display()
+                    ),
+                ));
+            }
+            fs::rename(old_path, new_path)?;
+        }
+    }
+    Ok(true)
+}
+
+fn remove_created_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
     }
 }
 
 /// Creates a brand-new state file, never opening or overwriting an existing
 /// one. `AlreadyExists` is reported separately so callers can try the next slot.
 fn create_new_slot_state(path: &Path, state: &[u8]) -> Result<(), CreateSlotError> {
+    create_new_slot_state_with_writer(path, state, |file, state| file.write_all(state))
+}
+
+/// Creates a brand-new state file using the supplied writer so tests can inject
+/// a partial-write failure and verify the created artifact is removed.
+fn create_new_slot_state_with_writer<W>(
+    path: &Path,
+    state: &[u8],
+    writer: W,
+) -> Result<(), CreateSlotError>
+where
+    W: FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+{
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
     {
-        Ok(mut file) => match file.write_all(state) {
+        Ok(mut file) => match writer(&mut file, state) {
             Ok(()) => Ok(()),
             Err(err) => {
                 remove_created_file_if_same(&file, path);
@@ -722,6 +2504,16 @@ impl Player {
             };
             core.load_fds(&disk, &bios, &options)
                 .map_err(|err| err.to_string())?;
+            // Reload from the canonical (header-normalized) disk image when the
+            // input was headerless or otherwise non-canonical, so the core's
+            // cartridge identity (hashed from the loaded bytes and embedded in
+            // saved checkpoints) matches a restart that loads the flushed
+            // canonical FDS file.
+            let canonical = core.disk_image();
+            if canonical != disk {
+                core.load_fds(&canonical, &bios, &options)
+                    .map_err(|err| err.to_string())?;
+            }
             Some(disk_path)
         } else {
             core.load(&rom, &options).map_err(|err| err.to_string())?;
@@ -820,6 +2612,7 @@ impl Player {
             netplay: None,
             ggrs: None,
         };
+        reconcile_pending_slot_cleanups(&player.slots());
         player.push_rewind_keyframe();
         Ok(player)
     }
@@ -2136,46 +3929,111 @@ impl Player {
     ///
     /// Returns `true` only when the state was persisted.
     pub fn save_state(&mut self, slot: u8) -> bool {
+        let store = self.slots();
+        let lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.message = err;
+                return false;
+            }
+        };
+        self.save_state_with_lock(slot, &store, lock.as_ref())
+    }
+
+    /// Saves the current state into `slot` while the caller already holds the
+    /// writer lock (if one could be acquired), returning whether the state was
+    /// saved and any structured sidecar warning for the caller.
+    fn save_state_with_lock_detailed(
+        &mut self,
+        slot: u8,
+        store: &SlotStore,
+        _held: Option<&RecoveryLock>,
+    ) -> (bool, Option<String>) {
+        if let Err(err) = store.reconcile_cleanup_marker(slot) {
+            self.message = format!("slot {slot} cleanup reconciliation: {err}");
+            return (false, None);
+        }
         let mut state = Vec::new();
         match self.core.save_state(&mut state) {
             Ok(()) => {
-                let store = self.slots();
                 let path = store.state_path(slot);
                 match write_slot_state(&path, &state) {
                     Ok(()) => {
                         let thumb = self.thumbnail_bytes();
-                        let _ = fs::write(store.thumb_path(slot), thumb);
+                        let thumb_error = write_slot_sidecar(&store.thumb_path(slot), &thumb).err();
                         let mut meta = store.read_meta(slot);
                         meta.frame = self.frames;
                         meta.saved_unix = now_unix();
-                        let _ = store.write_meta(slot, &meta);
+                        let meta_error = store.write_meta(slot, &meta).err();
                         self.slot = slot;
-                        self.message = format!("Saved state slot {slot} ({})", meta.name);
-                        true
+                        let sidecar_error = match (thumb_error, meta_error) {
+                            (Some(thumb), Some(meta)) => {
+                                Some(format!("thumbnail: {thumb}; metadata: {meta}"))
+                            }
+                            (Some(thumb), None) => Some(format!("thumbnail: {thumb}")),
+                            (None, Some(meta)) => Some(format!("metadata: {meta}")),
+                            (None, None) => None,
+                        };
+                        let sidecar_warning = sidecar_error.map(|error| {
+                            format!(
+                                "sidecar update failed: {error} (thumbnail/metadata may be stale or corrupted)"
+                            )
+                        });
+                        self.message = match sidecar_warning.as_deref() {
+                            Some(warning) => {
+                                format!("Saved state slot {slot} ({}); {warning}", meta.name)
+                            }
+                            None => format!("Saved state slot {slot} ({})", meta.name),
+                        };
+                        (true, sidecar_warning)
                     }
                     Err(SlotWriteError::Conflict) => {
                         self.message = format!(
                             "slot {slot} holds an older-format state; choose another slot or move it aside"
                         );
-                        false
+                        (false, None)
                     }
                     Err(SlotWriteError::Io(err)) => {
                         self.message = format!("state write: {err}");
-                        false
+                        (false, None)
                     }
                 }
             }
             Err(err) => {
                 self.message = err.to_string();
-                false
+                (false, None)
             }
         }
     }
 
+    /// Saves the current state into `slot` while the caller already holds the
+    /// writer lock (if one could be acquired).
+    fn save_state_with_lock(
+        &mut self,
+        slot: u8,
+        store: &SlotStore,
+        held: Option<&RecoveryLock>,
+    ) -> bool {
+        self.save_state_with_lock_detailed(slot, store, held).0
+    }
+
     /// Saves a state into `slot` with a new name, returning save success.
+    ///
+    /// Holds one writer lock across saving the state and renaming the slot so
+    /// a concurrent writer cannot make the rename fail after the save.
     pub fn save_state_named(&mut self, slot: u8, name: &str) -> bool {
-        if self.save_state(slot) {
-            self.rename_slot(slot, name);
+        let store = self.slots();
+        let lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.message = err;
+                return false;
+            }
+        };
+        let (saved, sidecar_warning) =
+            self.save_state_with_lock_detailed(slot, &store, lock.as_ref());
+        if saved {
+            self.rename_slot_with_lock_and_warning(slot, name, &store, sidecar_warning.as_deref());
             true
         } else {
             false
@@ -2184,19 +4042,50 @@ impl Player {
 
     /// Saves the current state into the first free slot without overwriting
     /// any existing (same-format or legacy) slot file.
+    #[allow(dead_code)] // kept as the boolean API; recovery uses the outcome variant
     pub fn save_state_new_slot(&mut self) -> bool {
+        matches!(self.save_state_new_slot_outcome(), NewSlotOutcome::Saved(_))
+    }
+
+    /// Like [`Player::save_state_new_slot`], but reports whether there was no
+    /// empty slot at all or an empty slot existed whose write failed.
+    pub(crate) fn save_state_new_slot_outcome(&mut self) -> NewSlotOutcome {
         let mut state = Vec::new();
         if let Err(err) = self.core.save_state(&mut state) {
             self.message = err.to_string();
-            return false;
+            return NewSlotOutcome::WriteFailed;
         }
         let store = self.slots();
-        let mut last_error = None;
+        let mut last_error: Option<String> = None;
         for slot in 0..SLOT_COUNT {
             let path = store.state_path(slot);
             let occupied =
                 path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
             if occupied {
+                continue;
+            }
+            // Hold the candidate slot's writer lock while creating the file so
+            // a concurrent clear/delete cannot remove it between create and
+            // reporting the slot as saved. An uncreatable lock path still
+            // permits the save (Ok(None)). Contention is retried for a bounded
+            // period so a short metadata-only operation such as prune can
+            // release the lock; persistent contention or an inaccessible lock
+            // fails this slot and lets the loop try another empty candidate.
+            let _lock = match RecoveryLock::acquire_writer_wait(&path, NEW_SLOT_WRITER_LOCK_TIMEOUT)
+            {
+                Ok(lock) => lock,
+                Err(err) => {
+                    last_error = Some(err);
+                    continue;
+                }
+            };
+            let occupied =
+                path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
+            if occupied {
+                continue;
+            }
+            if let Err(err) = store.reconcile_cleanup_marker(slot) {
+                last_error = Some(format!("slot {slot} cleanup reconciliation: {err}"));
                 continue;
             }
             match create_new_slot_state(&path, &state) {
@@ -2205,52 +4094,542 @@ impl Player {
                     // cannot inherit metadata describing our checkpoint.
                     self.slot = slot;
                     self.message = format!("Saved state slot {slot}");
-                    return true;
+                    return NewSlotOutcome::Saved(slot);
                 }
                 Err(CreateSlotError::Taken) => continue,
-                Err(CreateSlotError::Io(err)) => last_error = Some(err),
+                Err(CreateSlotError::Io(err)) => last_error = Some(err.to_string()),
             }
         }
-        self.message = match last_error {
-            Some(err) => format!("state write: {err}"),
-            None => "No empty state slot; state not saved".into(),
+        match last_error {
+            Some(err) => {
+                self.message = format!("state write: {err}");
+                NewSlotOutcome::WriteFailed
+            }
+            None => {
+                self.message = "No empty state slot; state not saved".into();
+                NewSlotOutcome::NoEmptySlot
+            }
+        }
+    }
+
+    /// Saves the exit checkpoint into the active slot by creating exclusive
+    /// backup copies of a readable legacy active state and its sidecars.
+    ///
+    /// This is an exit-only fallback used after [`Player::save_state_new_slot`]
+    /// fails. Returns `false` without overwriting anything unless the active
+    /// slot holds a readable legacy Unko state whose magic differs from the
+    /// current serialized state.
+    pub fn save_exit_checkpoint_evicting_legacy_active_slot(&mut self) -> bool {
+        self.save_exit_checkpoint_evicting_legacy_active_slot_with(&|_| {})
+    }
+
+    fn save_exit_checkpoint_evicting_legacy_active_slot_with(
+        &mut self,
+        before_publish: &dyn Fn(&Path),
+    ) -> bool {
+        self.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks(&|_| {}, before_publish)
+    }
+
+    fn save_exit_checkpoint_evicting_legacy_active_slot_with_hooks(
+        &mut self,
+        before_sidecar_cleanup: &dyn Fn(&Path),
+        before_publish: &dyn Fn(&Path),
+    ) -> bool {
+        self.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup(
+            before_sidecar_cleanup,
+            before_publish,
+            &copy_new_backup,
+        )
+    }
+
+    fn save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup(
+        &mut self,
+        before_sidecar_cleanup: &dyn Fn(&Path),
+        before_publish: &dyn Fn(&Path),
+        backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
+    ) -> bool {
+        self.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
+            before_sidecar_cleanup,
+            before_publish,
+            backup_fn,
+            sync_parent_dir_supported(),
+        )
+    }
+
+    fn save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
+        &mut self,
+        before_sidecar_cleanup: &dyn Fn(&Path),
+        before_publish: &dyn Fn(&Path),
+        backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
+        dir_sync_supported: bool,
+    ) -> bool {
+        if self.fds_disk.is_some() {
+            self.message = format!(
+                "slot {} legacy state kept: FDS checkpoint validity depends on the shared disk image, which another session can change",
+                self.slot
+            );
+            return false;
+        }
+        let mut state = Vec::new();
+        if let Err(err) = self.core.save_state(&mut state) {
+            self.message = err.to_string();
+            return false;
+        }
+        let Some(new_magic) = unko_magic(&state) else {
+            self.message = "Save state has no Unko format magic".into();
+            return false;
         };
-        false
+        let store = self.slots();
+        // Legacy takeover requires every slot to stay occupied until the new
+        // checkpoint is published. Acquire all slot writer locks in a fixed
+        // order so a concurrent delete or slot fill cannot race the capacity
+        // decision, and re-check capacity under those locks.
+        let mut _slot_locks = Vec::with_capacity(usize::from(SLOT_COUNT));
+        for slot in 0..SLOT_COUNT {
+            match RecoveryLock::acquire(&store.state_path(slot)) {
+                Ok(lock) => _slot_locks.push(lock),
+                Err(err) => {
+                    self.message = format!("slot {} legacy state kept: {err}", self.slot);
+                    return false;
+                }
+            }
+        }
+        for slot in 0..SLOT_COUNT {
+            let path = store.state_path(slot);
+            let occupied =
+                path.exists() || store.thumb_path(slot).exists() || store.meta_path(slot).exists();
+            if !occupied {
+                self.message = format!(
+                    "slot {} legacy state kept: another slot is available",
+                    self.slot
+                );
+                return false;
+            }
+        }
+        let state_path = store.state_path(self.slot);
+        // Refuse a symlink or non-regular active state before creating any
+        // temp/backup files: a symlink's marker identity would be its target
+        // basename, while publication replaces the link itself with a regular
+        // file at the slot path, stranding legacy sidecars under a marker that
+        // can no longer be found.
+        match fs::symlink_metadata(&state_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                self.message = format!(
+                    "slot {} legacy state kept: existing state is a symlink",
+                    self.slot
+                );
+                return false;
+            }
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                self.message = format!(
+                    "slot {} legacy state kept: existing state is not a regular file",
+                    self.slot
+                );
+                return false;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                self.message = format!("slot {} legacy state check: {err}", self.slot);
+                return false;
+            }
+        }
+        let (header, original_identity) = match read_unko_state(&state_path) {
+            Ok(read) => read,
+            Err(LegacyStateReadError::NotWritable) => {
+                self.message = format!("slot {} legacy state is not writable", self.slot);
+                return false;
+            }
+            Err(LegacyStateReadError::Unreadable) => {
+                self.message = format!("slot {} does not hold a readable legacy state", self.slot);
+                return false;
+            }
+            Err(LegacyStateReadError::Incomplete) => {
+                self.message = format!(
+                    "slot {} legacy state kept: existing state belongs to a different cartridge",
+                    self.slot
+                );
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            Err(LegacyStateReadError::AccessAclUnreadable) => {
+                self.message = format!(
+                    "slot {} legacy state access ACL could not be read",
+                    self.slot
+                );
+                return false;
+            }
+        };
+        if &header[..8] == new_magic {
+            self.message = format!("slot {} already holds the current state format", self.slot);
+            return false;
+        }
+        // UNKOST24/25 checkpoints embed the cartridge fingerprint at bytes
+        // 8..16. Refuse to displace a legacy checkpoint for another cartridge
+        // before creating temp files or backups.
+        if state.len() < 16 || header[8..16] != state[8..16] {
+            self.message = format!(
+                "slot {} legacy state kept: existing state belongs to a different cartridge",
+                self.slot
+            );
+            return false;
+        }
+        let temp_path = match create_exit_temp_state(&state_path, &state, &original_identity) {
+            Ok(path) => path,
+            Err(err) => {
+                self.message = err;
+                return false;
+            }
+        };
+
+        let mut sidecars: Vec<(PathBuf, EntryIdentity)> = Vec::new();
+        for sidecar in [store.thumb_path(self.slot), store.meta_path(self.slot)] {
+            match fs::symlink_metadata(&sidecar) {
+                Ok(_) => match capture_entry(&sidecar) {
+                    Ok(identity) => sidecars.push((sidecar, identity)),
+                    Err(err) => {
+                        let _ = fs::remove_file(&temp_path);
+                        self.message = format!("legacy state backup check: {err}");
+                        return false;
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    let _ = fs::remove_file(&temp_path);
+                    self.message = format!("legacy state backup check: {err}");
+                    return false;
+                }
+            }
+        }
+
+        let mut sources = vec![state_path.clone()];
+        sources.extend(sidecars.iter().map(|(path, _)| path.clone()));
+        let backups = match create_backup_group(&sources, backup_fn) {
+            Ok(backups) => backups,
+            Err(BackupCopyError::Io(err)) => {
+                let _ = fs::remove_file(&temp_path);
+                self.message = format!("legacy state backup: {err}");
+                return false;
+            }
+            Err(BackupCopyError::Collision) => {
+                unreachable!("create_backup_group retries collisions with a new suffix")
+            }
+        };
+
+        if let Err(err) = sync_parent_dir(&state_path) {
+            let _ = fs::remove_file(&temp_path);
+            self.message = format!(
+                "legacy state backup sync: {err}; backup preserved at {}",
+                backups[0].display()
+            );
+            return false;
+        }
+
+        before_sidecar_cleanup(&state_path);
+
+        // Verify the captured sidecar identities before publishing: a changed
+        // sidecar aborts the takeover while the legacy state and sidecars are
+        // still intact.
+        for (sidecar, identity) in &sidecars {
+            if !identity.matches_path(sidecar) {
+                self.message = format!(
+                    "legacy sidecar changed before cleanup: {}; backup preserved at {}; new checkpoint {}",
+                    sidecar.display(),
+                    backups[0].display(),
+                    temp_path.display()
+                );
+                return false;
+            }
+        }
+
+        // Record a pending sidecar-cleanup marker before publishing. If the
+        // process stops after the publish and before sidecar cleanup, the next
+        // start matches this magic against the live state and removes the
+        // legacy sidecars.
+        let primary_marker_path = store.cleanup_marker_path(self.slot);
+        let mut marker_path = match store.write_cleanup_marker_path(self.slot, new_magic, &state) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                self.message = format!(
+                    "legacy cleanup marker: {err}; backup preserved at {}",
+                    backups[0].display()
+                );
+                return false;
+            }
+        };
+        if let Err(err) = sync_parent_dir(&state_path) {
+            let _ = store.retire_cleanup_marker_durable(self.slot, &marker_path);
+            let _ = fs::remove_file(&temp_path);
+            self.message = format!(
+                "legacy cleanup marker sync: {err}; backup preserved at {}",
+                backups[0].display()
+            );
+            return false;
+        }
+
+        before_publish(&state_path);
+        match publish_exit_checkpoint(&temp_path, &state_path, &original_identity) {
+            Ok(()) => {
+                // On a case-insensitive filesystem (notably Windows) the
+                // publish rename can change the stored canonical casing of the
+                // live slot basename. Recompute the marker path and move the
+                // marker to its post-publish name without overwriting anything
+                // so lookup and later reconciliation still find it.
+                let post_publish_marker_path = store.cleanup_marker_path(self.slot);
+                let mut marker_diagnostic: Option<String> = None;
+                // An alternate marker was installed because the primary path is
+                // blocked by an unremovable untrusted entry; keep it at its
+                // stable alternate candidate path instead of retargeting onto
+                // that blocked primary path.
+                if marker_path == primary_marker_path && post_publish_marker_path != marker_path {
+                    match retarget_cleanup_marker(
+                        &marker_path,
+                        &post_publish_marker_path,
+                        &state_path,
+                    ) {
+                        Ok(true) => {
+                            marker_path = post_publish_marker_path;
+                            if let Err(err) = sync_parent_dir(&state_path) {
+                                marker_diagnostic =
+                                    Some(format!("cleanup marker retarget directory sync: {err}"));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            marker_diagnostic = Some(format!("cleanup marker retarget: {err}"));
+                        }
+                    }
+                }
+                // The new checkpoint is live, but sidecars and marker must
+                // remain until the publish rename is durable. If the publish
+                // directory sync fails, keep both so power loss cannot restore
+                // the legacy state without its sidecars, and report the
+                // diagnostic with the preserved backup.
+                if let Err(err) = sync_parent_dir(&state_path) {
+                    self.message = format!(
+                        "Saved exit state slot {}; state publish directory sync: {err}; backup preserved at {}",
+                        self.slot,
+                        backups[0].display()
+                    );
+                    return true;
+                }
+                let mut diagnostics: Vec<String> = Vec::new();
+                if let Some(diagnostic) = marker_diagnostic {
+                    diagnostics.push(diagnostic);
+                }
+                if !dir_sync_supported {
+                    // Without directory fsync the post-rename gate cannot
+                    // confirm durability of sidecar/marker removals, so keep
+                    // both: the marker continues to hide the matching legacy
+                    // sidecars and a later start can reconcile them.
+                    diagnostics.push(
+                        "legacy sidecar cleanup deferred: directory sync unsupported on this platform"
+                            .to_string(),
+                    );
+                } else {
+                    let mut sidecar_cleanup_failed = false;
+                    let mut directory_changed = false;
+                    for (sidecar, identity) in &sidecars {
+                        if !identity.matches_path(sidecar) {
+                            diagnostics.push(format!(
+                                "legacy sidecar changed before cleanup: {}",
+                                sidecar.display()
+                            ));
+                            continue;
+                        }
+                        match fs::remove_file(sidecar) {
+                            Ok(()) => directory_changed = true,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                sidecar_cleanup_failed = true;
+                                diagnostics.push(format!(
+                                    "legacy sidecar removal: {err}; {}",
+                                    sidecar.display()
+                                ));
+                            }
+                        }
+                    }
+                    if directory_changed {
+                        if let Err(err) = sync_parent_dir(&state_path) {
+                            diagnostics.push(format!("sidecar cleanup directory sync: {err}"));
+                            // Keep the marker so a later reconciliation can
+                            // retry if the sidecar removals were not durable.
+                            sidecar_cleanup_failed = true;
+                        }
+                    }
+                    if !sidecar_cleanup_failed {
+                        // Retire the marker through the durable tombstone
+                        // protocol so a failed directory sync leaves a
+                        // tombstone that blocks fresh sidecar writes until
+                        // the retirement is durable. Publication has already
+                        // succeeded, so keep the success result and report a
+                        // retirement failure as a diagnostic.
+                        if let Err(err) =
+                            store.retire_cleanup_marker_durable(self.slot, &marker_path)
+                        {
+                            diagnostics.push(format!(
+                                "legacy cleanup marker removal: {err}; {}",
+                                marker_path.display()
+                            ));
+                        }
+                    }
+                }
+                if diagnostics.is_empty() {
+                    self.message = format!(
+                        "Saved exit state slot {}; legacy slot backed up to {}",
+                        self.slot,
+                        backups[0].display()
+                    );
+                } else {
+                    self.message = format!(
+                        "Saved exit state slot {}; {}; backup preserved at {}",
+                        self.slot,
+                        diagnostics.join("; "),
+                        backups[0].display()
+                    );
+                }
+                true
+            }
+            Err(PublishExitError::Occupied) => {
+                let marker_error =
+                    remove_cleanup_marker_best_effort(&store, self.slot, &marker_path);
+                self.message = format!(
+                    "slot {} changed before publish; kept current file, legacy backup {}, new checkpoint {}{}",
+                    self.slot,
+                    backups[0].display(),
+                    temp_path.display(),
+                    marker_error
+                );
+                false
+            }
+            Err(PublishExitError::Io(err)) => {
+                let _ = fs::remove_file(&temp_path);
+                let marker_error =
+                    remove_cleanup_marker_best_effort(&store, self.slot, &marker_path);
+                self.message = format!(
+                    "state publish: {err}; legacy state untouched, backup preserved at {}{}",
+                    backups[0].display(),
+                    marker_error
+                );
+                false
+            }
+        }
     }
 
     /// Renames a saved slot. Empty or whitespace-only names reset the default.
     pub fn rename_slot(&mut self, slot: u8, name: &str) {
         let store = self.slots();
+        let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.message = err;
+                return;
+            }
+        };
+        self.rename_slot_with_lock(slot, name, &store);
+    }
+
+    fn rename_slot_with_lock(&mut self, slot: u8, name: &str, store: &SlotStore) {
+        self.rename_slot_with_lock_and_warning(slot, name, store, None);
+    }
+
+    fn rename_slot_with_lock_and_warning(
+        &mut self,
+        slot: u8,
+        name: &str,
+        store: &SlotStore,
+        sidecar_warning: Option<&str>,
+    ) {
         if !store.state_path(slot).is_file() {
+            return;
+        }
+        if let Err(err) = store.reconcile_cleanup_marker(slot) {
+            self.message = match sidecar_warning {
+                Some(warning) => {
+                    format!("slot {slot} cleanup reconciliation: {err}; {warning}")
+                }
+                None => format!("slot {slot} cleanup reconciliation: {err}"),
+            };
             return;
         }
         let mut meta: SlotMeta = store.read_meta(slot);
         meta.name = sanitize_slot_name(name).unwrap_or_else(|| default_slot_name(slot));
         match store.write_meta(slot, &meta) {
-            Ok(()) => self.message = format!("Renamed slot {slot} to {}", meta.name),
-            Err(err) => self.message = format!("slot rename: {err}"),
+            Ok(()) => {
+                self.message = match sidecar_warning {
+                    Some(warning) => {
+                        format!("Renamed slot {slot} to {}; {warning}", meta.name)
+                    }
+                    None => format!("Renamed slot {slot} to {}", meta.name),
+                };
+            }
+            Err(err) => {
+                self.message = match sidecar_warning {
+                    Some(warning) => format!("slot rename: {err}; {warning}"),
+                    None => format!("slot rename: {err}"),
+                };
+            }
         }
     }
 
     /// Deletes one slot's state, thumbnail and metadata.
     pub fn delete_state(&mut self, slot: u8) {
-        match self.slots().delete(slot) {
-            Ok(()) => self.message = format!("Deleted state slot {slot}"),
+        let store = self.slots();
+        let _lock = match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.message = err;
+                return;
+            }
+        };
+        match store.delete_with_diagnostic(slot) {
+            Ok(None) => self.message = format!("Deleted state slot {slot}"),
+            Ok(Some(diagnostic)) => {
+                self.message = format!("Deleted state slot {slot}; {diagnostic}")
+            }
             Err(err) => self.message = format!("slot delete: {err}"),
         }
     }
 
     /// Deletes every frontend slot for this game.
     pub fn clear_slots(&mut self) {
-        match self.slots().clear() {
-            Ok(()) => self.message = "Deleted all save-state slots".into(),
+        let store = self.slots();
+        let mut _locks: Vec<RecoveryLock> = Vec::with_capacity(usize::from(SLOT_COUNT));
+        for slot in 0..SLOT_COUNT {
+            match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+                Ok(Some(lock)) => _locks.push(lock),
+                Ok(None) => {}
+                Err(err) => {
+                    self.message = err;
+                    return;
+                }
+            }
+        }
+        match store.clear_with_diagnostics() {
+            Ok(None) => self.message = "Deleted all save-state slots".into(),
+            Ok(Some(diagnostic)) => {
+                self.message = format!("Deleted all save-state slots; {diagnostic}")
+            }
             Err(err) => self.message = format!("slot clear: {err}"),
         }
     }
 
     /// Removes sidecars whose state file is missing.
     pub fn prune_slots(&mut self) {
-        match self.slots().prune_orphans() {
+        let store = self.slots();
+        let mut _locks: Vec<RecoveryLock> = Vec::with_capacity(usize::from(SLOT_COUNT));
+        for slot in 0..SLOT_COUNT {
+            match RecoveryLock::acquire_writer(&store.state_path(slot)) {
+                Ok(Some(lock)) => _locks.push(lock),
+                Ok(None) => {}
+                Err(err) => {
+                    self.message = err;
+                    return;
+                }
+            }
+        }
+        match store.prune_orphans() {
             Ok(0) => self.message = "No orphaned save-state files".into(),
             Ok(pruned) => self.message = format!("Removed {pruned} orphaned save-state file(s)"),
             Err(err) => self.message = format!("slot prune: {err}"),
@@ -2290,9 +4669,17 @@ impl Player {
     }
 
     /// Saved thumbnail (`64x60` RGBA) for `slot`, if one exists.
+    ///
+    /// Returns `None` while a trusted pending-cleanup marker hides the slot's
+    /// legacy sidecars, so a stale thumbnail is never presented.
     #[must_use]
     pub fn thumbnail(&self, slot: u8) -> Option<Vec<u8>> {
-        fs::read(self.thumb_path(slot)).ok()
+        if self.slots().pending_cleanup_hides_thumb(slot) {
+            return None;
+        }
+        crate::slots::read_regular_file(&self.thumb_path(slot))
+            .ok()
+            .flatten()
     }
 
     fn thumbnail_bytes(&self) -> Vec<u8> {
@@ -2384,24 +4771,26 @@ impl Player {
         if flush {
             self.flush_persistent()?;
         }
-        let path = self.state_path(self.slot);
         let mut state = Vec::new();
         let save_state = match self.core.save_state(&mut state) {
-            Ok(()) => {
-                if slot_state_conflicts(&path, &state) {
-                    return Err(format!(
-                        "slot {} holds an older-format state; state not auto-saved",
-                        self.slot
-                    ));
-                }
-                true
-            }
+            Ok(()) => true,
             Err(CoreError::Unsupported(_)) => false,
             Err(_) => false,
         };
         if !save_state {
             self.recorder.stop();
             return Ok(());
+        }
+        let path = self.state_path(self.slot);
+        let _lock = RecoveryLock::acquire_writer_wait(&path, SHUTDOWN_WRITER_LOCK_TIMEOUT)?;
+        if let Err(err) = self.slots().reconcile_cleanup_marker(self.slot) {
+            return Err(format!("slot {} cleanup reconciliation: {err}", self.slot));
+        }
+        if slot_state_conflicts(&path, &state) {
+            return Err(format!(
+                "slot {} holds an older-format state; state not auto-saved",
+                self.slot
+            ));
         }
         match write_slot_state(&path, &state) {
             Ok(()) => {
@@ -2608,6 +4997,20 @@ mod tests {
     }
 
     #[test]
+    fn windows_null_dacl_copy_decision_rejects_null_dacl() {
+        assert!(windows_null_dacl_copy_error(true).is_some());
+        assert!(windows_null_dacl_copy_error(false).is_none());
+    }
+
+    #[test]
+    fn windows_dacl_copy_info_matches_source_protection_state() {
+        // DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        assert_eq!(windows_dacl_copy_info(true), 0x8000_0004);
+        // DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+        assert_eq!(windows_dacl_copy_info(false), 0x2000_0004);
+    }
+
+    #[test]
     fn pacer_runs_one_frame_per_interval() {
         let start = Instant::now();
         let mut pacer = pacer_at(start);
@@ -2660,10 +5063,64 @@ mod tests {
         (dir, player)
     }
 
+    fn fds_debug_player(name: &str) -> (PathBuf, Player) {
+        let dir = std::env::temp_dir().join(format!("unko-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let disk = dir.join("game.fds");
+        std::fs::write(&disk, vec![0u8; 65_500]).expect("disk");
+        let bios = dir.join("disksys.rom");
+        std::fs::write(&bios, vec![0u8; 8192]).expect("bios");
+        let entries = unko_rom::probe_path(&disk).expect("probe");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            fds_bios: bios,
+            ..Settings::default()
+        };
+        let player = Player::start_with(&entries[0], &settings, GameProperties::default())
+            .expect("FDS starts");
+        std::fs::create_dir_all(&player.save_dir).expect("save dir");
+        (dir, player)
+    }
+
     fn legacy_state() -> Vec<u8> {
-        let mut state = format!("UNKOST2{}", 3).into_bytes();
+        let mut state = b"UNKOST24".to_vec();
         state.extend_from_slice(b"legacy payload");
         state
+    }
+
+    fn legacy_state_matching(player: &mut Player) -> Vec<u8> {
+        let mut current = Vec::new();
+        player.core.save_state(&mut current).expect("save state");
+        let mut state = current[..16].to_vec();
+        state[..8].copy_from_slice(b"UNKOST24");
+        state.extend_from_slice(b"legacy payload");
+        state
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_acl(path: &Path) -> Option<Vec<u8>> {
+        let file = fs::File::open(path).expect("open for ACL read");
+        read_linux_access_acl_fd(&file).expect("read Linux access ACL")
+    }
+
+    fn fill_slots_with_legacy_active(player: &mut Player) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        player.slot = 0;
+        let store = player.slots();
+        let legacy = legacy_state_matching(player);
+        let thumb = b"legacy thumbnail".to_vec();
+        let meta = b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n".to_vec();
+        fs::write(store.state_path(0), &legacy).expect("legacy state");
+        fs::write(store.thumb_path(0), &thumb).expect("legacy thumb");
+        fs::write(store.meta_path(0), &meta).expect("legacy meta");
+        for slot in 1..SLOT_COUNT {
+            fs::write(
+                store.state_path(slot),
+                format!("occupied slot {slot}").into_bytes(),
+            )
+            .expect("fill slot");
+        }
+        (legacy, thumb, meta)
     }
 
     #[test]
@@ -2684,7 +5141,7 @@ mod tests {
         assert!(player.save_state(1), "empty slot must save");
         let slot1 = player.state_path(1);
         let saved = std::fs::read(&slot1).expect("new state");
-        assert!(saved.starts_with(b"UNKOST24"));
+        assert!(saved.starts_with(b"UNKOST25"));
         #[cfg(unix)]
         let first_inode = {
             use std::os::unix::fs::MetadataExt;
@@ -2693,7 +5150,7 @@ mod tests {
         player.core.run_frame().expect("frame");
         assert!(player.save_state(1), "same-format slot must overwrite");
         let resaved = std::fs::read(&slot1).expect("resaved state");
-        assert!(resaved.starts_with(b"UNKOST24"));
+        assert!(resaved.starts_with(b"UNKOST25"));
         assert_ne!(saved, resaved, "second save must update state bytes");
         #[cfg(unix)]
         {
@@ -2754,7 +5211,7 @@ mod tests {
             "successful shutdown stops the recorder"
         );
         let saved = std::fs::read(player.state_path(0)).expect("saved state");
-        assert!(saved.starts_with(b"UNKOST24"));
+        assert!(saved.starts_with(b"UNKOST25"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2771,9 +5228,85 @@ mod tests {
             "free slot save must pass"
         );
         let saved = std::fs::read(player.state_path(1)).expect("saved state");
-        assert!(saved.starts_with(b"UNKOST24"));
+        assert!(saved.starts_with(b"UNKOST25"));
         assert_eq!(player.slot_infos()[1].name, "Boss");
+        assert_eq!(player.message, "Renamed slot 1 to Boss");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exhausted_retirement_namespace_defers_and_allows_save_and_rename() {
+        let (dir, mut player) = debug_player("retirement-namespace-exhausted");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let state = fs::read(store.state_path(0)).expect("initial state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let base = marker.file_name().expect("marker name").to_os_string();
+        let mut occupied_fixed = Vec::new();
+        for attempt in 0..64u32 {
+            let mut name = base.clone();
+            if attempt == 0 {
+                name.push(".retiring");
+            } else {
+                name.push(format!(".retiring.{attempt}"));
+            }
+            let path = marker.with_file_name(name);
+            fs::create_dir(&path).expect("occupy fixed tombstone name");
+            occupied_fixed.push(path);
+        }
+        let mut occupied_pending = Vec::new();
+        for attempt in 0..64u32 {
+            let mut name = base.clone();
+            name.push(".retiring.pending");
+            if attempt > 0 {
+                name.push(format!(".{attempt}"));
+            }
+            let path = marker.with_file_name(name);
+            fs::create_dir(&path).expect("occupy pending record name");
+            occupied_pending.push(path);
+        }
+
+        assert!(
+            player.save_state(0),
+            "save must proceed when retirement namespace is exhausted: {}",
+            player.message
+        );
+        assert!(
+            !player.message.contains("sidecar update failed"),
+            "save message: {}",
+            player.message
+        );
+        assert!(marker.exists(), "deferred retirement must retain marker");
+
+        player.rename_slot(0, "Still Works");
+        assert!(
+            player.message.contains("Renamed slot 0 to Still Works"),
+            "rename message: {}",
+            player.message
+        );
+        assert!(marker.exists(), "rename must retain deferred marker");
+        assert_eq!(store.read_meta(0).name, "Still Works");
+        for path in occupied_fixed.iter().chain(occupied_pending.iter()) {
+            assert!(path.is_dir(), "untrusted entry must remain untouched");
+        }
+
+        fs::remove_dir(&occupied_fixed[0]).expect("free one tombstone name");
+        assert!(
+            store
+                .reconcile_cleanup_marker(0)
+                .expect("retry retirement after freeing a name"),
+            "marker must retire once a tombstone name is free"
+        );
+        assert!(!marker.exists(), "retired marker must be removed");
+        assert!(!store.has_cleanup_marker(0));
+        for path in occupied_fixed[1..].iter().chain(occupied_pending.iter()) {
+            assert!(path.is_dir(), "remaining untrusted entries stay untouched");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2781,7 +5314,7 @@ mod tests {
         let (dir, mut player) = debug_player("save-new-slot");
         assert!(player.save_state(0), "occupy slot 0");
         let slot0 = std::fs::read(player.state_path(0)).expect("slot0");
-        assert!(slot0.starts_with(b"UNKOST24"));
+        assert!(slot0.starts_with(b"UNKOST25"));
 
         assert!(player.save_state_new_slot(), "free slot 1 must be used");
         assert_eq!(player.slot, 1);
@@ -2791,7 +5324,7 @@ mod tests {
             "occupied slot 0 must remain unchanged"
         );
         let slot1 = std::fs::read(player.state_path(1)).expect("slot1");
-        assert!(slot1.starts_with(b"UNKOST24"));
+        assert!(slot1.starts_with(b"UNKOST25"));
         assert!(
             player.thumbnail(1).is_none(),
             "new-slot recovery must not write a thumbnail sidecar"
@@ -2813,6 +5346,3722 @@ mod tests {
             .collect();
         assert_eq!(before, after, "all slot files must remain unchanged");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_overwrites_current_format_active_slot() {
+        let (dir, mut player) = debug_player("shutdown-current-slot");
+        player.slot = 0;
+        assert!(player.save_state(0), "create current-format active slot");
+        let path = player.state_path(0);
+        let before = std::fs::read(&path).expect("first state");
+        assert!(before.starts_with(b"UNKOST25"));
+        player.core.run_frame().expect("advance");
+        player
+            .shutdown()
+            .expect("current-format slot shutdown saves");
+        let after = std::fs::read(&path).expect("updated state");
+        assert!(after.starts_with(b"UNKOST25"));
+        assert_ne!(
+            before, after,
+            "shutdown must overwrite the current-format slot"
+        );
+        assert!(!legacy_backup_path(&path, 0).exists());
+        assert!(!exit_temp_path(&path, 0).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_waits_for_short_writer_lock_contention() {
+        let (dir, mut player) = debug_player("shutdown-lock-wait");
+        player.slot = 0;
+        assert!(player.save_state(0), "create current-format active slot");
+        let path = player.state_path(0);
+        let before = fs::read(&path).expect("first state");
+        player.core.run_frame().expect("advance");
+        let held = RecoveryLock::acquire(&path).expect("hold lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+            let _ = tx.send(());
+        });
+        player
+            .shutdown()
+            .expect("shutdown must wait for short lock contention");
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("releaser ran");
+        releaser.join().expect("releaser joined");
+        let after = fs::read(&path).expect("updated state");
+        assert!(after.starts_with(b"UNKOST25"));
+        assert_ne!(before, after, "shutdown must write updated state");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_writer_wait_times_out_while_lock_is_held() {
+        let (dir, player) = debug_player("writer-wait-timeout");
+        let state_path = player.state_path(0);
+        let held = RecoveryLock::acquire(&state_path).expect("hold lock");
+        let start = Instant::now();
+        let err =
+            RecoveryLock::acquire_writer_wait(&state_path, std::time::Duration::from_millis(20))
+                .expect_err("held lock must stay exclusive");
+        assert!(err.contains("recovery already in progress"), "err: {err}");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(10));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_evicts_legacy_active_slot_when_all_slots_occupied() {
+        let (dir, mut player) = debug_player("exit-evict-legacy");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let other_slots_before: Vec<Vec<u8>> = (1..SLOT_COUNT)
+            .map(|slot| fs::read(store.state_path(slot)).expect("other slot"))
+            .collect();
+
+        assert!(
+            !player.save_state_new_slot(),
+            "all slots are occupied, so the empty-slot fallback fails"
+        );
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(player.slot, 0, "checkpoint stays in the active slot");
+
+        let saved = fs::read(store.state_path(0)).expect("active checkpoint");
+        assert!(saved.starts_with(b"UNKOST25"));
+        let state_backup = legacy_backup_path(&store.state_path(0), 0);
+        let thumb_backup = legacy_backup_path(&store.thumb_path(0), 0);
+        let meta_backup = legacy_backup_path(&store.meta_path(0), 0);
+        assert_eq!(fs::read(&state_backup).expect("state backup"), legacy);
+        assert_eq!(fs::read(&thumb_backup).expect("thumb backup"), thumb);
+        assert_eq!(fs::read(&meta_backup).expect("meta backup"), meta);
+        assert!(
+            player.message.contains(&state_backup.display().to_string()),
+            "message must point to the rollback backup: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("Saved exit state slot"),
+            "message: {}",
+            player.message
+        );
+        if sync_parent_dir_supported() {
+            assert!(!store.thumb_path(0).exists());
+            assert!(!store.meta_path(0).exists());
+            assert!(
+                !store.has_cleanup_marker(0),
+                "successful takeover must clear its cleanup marker"
+            );
+            assert!(
+                !store.has_retirement_tombstone(0),
+                "successful marker retirement must leave no tombstone"
+            );
+            assert!(
+                player.message.contains("legacy slot backed up to"),
+                "supported platforms must report normal cleanup: {}",
+                player.message
+            );
+        } else {
+            assert_eq!(
+                fs::read(store.thumb_path(0)).expect("thumb retained"),
+                thumb,
+                "sidecars must be retained when directory sync is unsupported"
+            );
+            assert_eq!(
+                fs::read(store.meta_path(0)).expect("meta retained"),
+                meta,
+                "sidecars must be retained when directory sync is unsupported"
+            );
+            assert!(
+                store.has_cleanup_marker(0),
+                "cleanup marker must be kept so readers hide the legacy sidecars"
+            );
+            assert!(
+                player.message.contains("sidecar cleanup deferred"),
+                "message must report deferred cleanup: {}",
+                player.message
+            );
+        }
+        let other_slots_after: Vec<Vec<u8>> = (1..SLOT_COUNT)
+            .map(|slot| fs::read(store.state_path(slot)).expect("other slot"))
+            .collect();
+        assert_eq!(other_slots_before, other_slots_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_refuses_legacy_state_from_different_cartridge() {
+        let (dir, mut player) = debug_player("exit-evict-wrong-cart");
+        let (_legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let mut foreign = legacy_state_matching(&mut player);
+        for byte in &mut foreign[8..16] {
+            *byte ^= 0xFF;
+        }
+        fs::write(store.state_path(0), &foreign).expect("foreign legacy state");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains(
+                "slot 0 legacy state kept: existing state belongs to a different cartridge"
+            ),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("legacy state"),
+            foreign
+        );
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+
+        // A readable magic but short header (missing fingerprint) is refused too.
+        let short = b"UNKOST24".to_vec();
+        fs::write(store.state_path(0), &short).expect("short legacy state");
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains(
+                "slot 0 legacy state kept: existing state belongs to a different cartridge"
+            ),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("short legacy state"),
+            short
+        );
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_refuses_takeover_when_another_slot_is_empty() {
+        let (dir, mut player) = debug_player("exit-evict-empty-other-slot");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        fs::remove_file(store.state_path(2)).expect("free slot 2");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("legacy state kept"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("another slot is available"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+        assert!(!store.state_path(2).exists(), "empty slot stays empty");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_refuses_when_another_slot_lock_is_held() {
+        let (dir, mut player) = debug_player("exit-evict-other-slot-lock");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let held = RecoveryLock::acquire(&store.state_path(2)).expect("hold slot 2 lock");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("legacy state kept"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert_eq!(
+            fs::read(store.state_path(2)).expect("slot 2 state"),
+            b"occupied slot 2"
+        );
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+
+        drop(held);
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "eviction must succeed after the other slot lock is released: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_backups_preserve_source_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-evict-backup-modes");
+        let _ = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640)).expect("chmod state");
+        fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o600)).expect("chmod thumb");
+        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o644)).expect("chmod meta");
+
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        for (source, expected) in [
+            (&state_path, 0o640),
+            (&thumb_path, 0o600),
+            (&meta_path, 0o644),
+        ] {
+            let backup = legacy_backup_path(source, 0);
+            let mode = fs::metadata(&backup)
+                .expect("backup metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, expected, "backup mode for {}", source.display());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_temp_state_refuses_foreign_owner_uid_and_removes_temp() {
+        let dir = std::env::temp_dir().join(format!("unko-exit-temp-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        let mut identity = capture_entry(&state_path).expect("capture identity");
+        identity.uid = identity.uid.wrapping_add(1);
+
+        let err = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
+            .expect_err("legacy state owned by another uid must be refused");
+        assert!(
+            err.contains("owner") && err.contains("uid"),
+            "error must mention the owner uid mismatch: {err}"
+        );
+        assert!(
+            !exit_temp_path(&state_path, 0).exists(),
+            "refused temp checkpoint must be removed"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().contains(".tmp")),
+            "no temp file may remain in the slot directory"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_temp_state_preserves_linux_access_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unko-exit-temp-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod source state");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&state_path)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let Some(source_acl) = read_linux_acl(&state_path) else {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+        let source_mode = fs::metadata(&state_path)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
+        let temp_path = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
+            .expect("stage exit temp with source ACL");
+        assert_eq!(
+            read_linux_acl(&temp_path),
+            Some(source_acl),
+            "staged temp must copy the verified legacy state access ACL"
+        );
+        let temp_mode = fs::metadata(&temp_path)
+            .expect("temp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(temp_mode, source_mode, "source mode must be restored");
+        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_temp_state_removes_inherited_acl_when_source_has_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-exit-temp-no-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod source state");
+        let status = std::process::Command::new("setfacl")
+            .arg("-d")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&dir)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let probe_acl = read_linux_acl(&probe);
+        let _ = fs::remove_file(&probe);
+        if probe_acl.is_none() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(
+            read_linux_acl(&state_path),
+            None,
+            "source legacy state fixture must have no access ACL"
+        );
+        let source_mode = fs::metadata(&state_path)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
+        let temp_path = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
+            .expect("stage exit temp without source ACL");
+        assert_eq!(
+            read_linux_acl(&temp_path),
+            None,
+            "inherited default ACL must be removed from the staged temp"
+        );
+        let temp_mode = fs::metadata(&temp_path)
+            .expect("temp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(temp_mode, source_mode, "source mode must be restored");
+        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_preserves_legacy_state_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (name, expected) in [("exit-perm-600", 0o600), ("exit-perm-640", 0o640)] {
+            let (dir, mut player) = debug_player(name);
+            let _ = fill_slots_with_legacy_active(&mut player);
+            let store = player.slots();
+            let state_path = store.state_path(0);
+            fs::set_permissions(&state_path, fs::Permissions::from_mode(expected))
+                .expect("chmod legacy state");
+            assert!(
+                player.save_exit_checkpoint_evicting_legacy_active_slot(),
+                "message: {}",
+                player.message
+            );
+            let mode = fs::metadata(&state_path)
+                .expect("published state metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, expected,
+                "published checkpoint must preserve the legacy state mode"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_persistent_writes_existing_fds_disk_without_parent_dir_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = fds_debug_player("flush-fds-no-dir-read");
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        let save_dir = disk_path
+            .parent()
+            .expect("disk must have a parent directory")
+            .to_path_buf();
+        player.flush_persistent().expect("create FDS disk");
+        let expected = player.core.disk_image();
+        let stale = vec![0xAA; expected.len()];
+        assert_ne!(stale, expected, "stale image must differ from core image");
+        fs::write(&disk_path, &stale).expect("stale disk image");
+        fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o300)).expect("chmod save dir");
+        if fs::File::open(&save_dir).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still open the directory.
+            let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let result = player.flush_persistent();
+        let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o700));
+        result.expect("ordinary flush must succeed without parent dir read");
+        assert_eq!(fs::read(&disk_path).expect("on-disk FDS disk"), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_save_and_rename_work_in_write_execute_only_save_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("ordinary-no-dir-read");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        assert!(player.save_state(1), "second slot save");
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o300))
+            .expect("chmod save dir");
+        if fs::File::open(&player.save_dir).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still open the directory.
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let save_ok = player.save_state(0);
+        let save_message = player.message.clone();
+        player.rename_slot(1, "Fresh");
+        let rename_message = player.message.clone();
+        let meta_text = fs::read_to_string(store.meta_path(1)).unwrap_or_default();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            save_ok,
+            "ordinary save must succeed without parent dir read: {save_message}"
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        assert!(
+            rename_message.contains("Renamed slot 1 to Fresh"),
+            "rename message: {rename_message}"
+        );
+        assert!(meta_text.contains("name=Fresh"), "meta: {meta_text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_link_sidecar_backups_survive_save_and_rename() {
+        let (dir, mut player) = debug_player("hardlink-sidecar-backups");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"legacy thumb bytes").expect("legacy thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Original name".into(),
+                    frame: 12,
+                    saved_unix: 34,
+                },
+            )
+            .expect("legacy meta");
+        let original_thumb = fs::read(&thumb_path).expect("original thumb");
+        let original_meta = fs::read(&meta_path).expect("original meta");
+        let thumb_backup = legacy_backup_path(&thumb_path, 0);
+        let meta_backup = legacy_backup_path(&meta_path, 0);
+        fs::hard_link(&thumb_path, &thumb_backup).expect("thumb backup hard link");
+        fs::hard_link(&meta_path, &meta_backup).expect("meta backup hard link");
+
+        player.frames = 99;
+        assert!(
+            player.save_state(0),
+            "save after hard-linked sidecar backups: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&thumb_backup).expect("thumb backup"),
+            original_thumb,
+            "save must not write through a hard-linked thumbnail backup"
+        );
+        assert_eq!(
+            fs::read(&meta_backup).expect("meta backup"),
+            original_meta,
+            "save must not write through a hard-linked metadata backup"
+        );
+        let saved_meta = fs::read_to_string(&meta_path).expect("saved meta");
+        assert!(saved_meta.contains("frame=99"), "saved meta: {saved_meta}");
+
+        let rename_backup = legacy_backup_path(&meta_path, 1);
+        let before_rename = fs::read(&meta_path).expect("meta before rename");
+        fs::hard_link(&meta_path, &rename_backup).expect("rename meta backup hard link");
+        player.rename_slot(0, "Renamed");
+        assert!(
+            player.message.contains("Renamed slot 0 to Renamed"),
+            "rename message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&rename_backup).expect("rename meta backup"),
+            before_rename,
+            "rename must not write through a hard-linked metadata backup"
+        );
+        assert!(fs::read_to_string(&meta_path)
+            .expect("renamed meta")
+            .contains("name=Renamed"));
+
+        // Rollback from the preserved backup links restores the original
+        // checkpoint metadata and thumbnail.
+        fs::remove_file(&thumb_path).expect("remove live thumb");
+        fs::copy(&thumb_backup, &thumb_path).expect("restore thumb from backup");
+        fs::remove_file(&meta_path).expect("remove live meta");
+        fs::copy(&meta_backup, &meta_path).expect("restore meta from backup");
+        assert_eq!(
+            fs::read(&thumb_path).expect("restored thumb"),
+            original_thumb
+        );
+        let restored_meta = store.read_meta(0);
+        assert_eq!(restored_meta.name, "Original name");
+        assert_eq!(restored_meta.frame, 12);
+        assert_eq!(restored_meta.saved_unix, 34);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_save_dir_updates_unique_sidecars_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("readonly-dir-unique-sidecars");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"old thumb").expect("old thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Original".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("old meta");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.frames = 77;
+        let saved = player.save_state(0);
+        let save_message = player.message.clone();
+        player.rename_slot(0, "Offline");
+        let rename_message = player.message.clone();
+        let thumb = fs::read(&thumb_path).unwrap_or_default();
+        let meta = fs::read_to_string(&meta_path).unwrap_or_default();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            saved,
+            "save with unique writable sidecars must succeed: {save_message}"
+        );
+        assert!(
+            !save_message.contains("sidecar update failed"),
+            "save message: {save_message}"
+        );
+        assert_ne!(thumb, b"old thumb", "thumbnail sidecar must update");
+        assert!(meta.contains("frame=77"), "meta: {meta}");
+        assert!(
+            rename_message.contains("Renamed slot 0 to Offline"),
+            "rename message: {rename_message}"
+        );
+        assert!(fs::read_to_string(&meta_path)
+            .expect("renamed meta")
+            .contains("name=Offline"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_save_dir_refuses_hard_linked_sidecars_and_reports_stale() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("readonly-dir-hardlink-sidecars");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"old thumb").expect("old thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Original".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("old meta");
+        let thumb_backup = legacy_backup_path(&thumb_path, 0);
+        let meta_backup = legacy_backup_path(&meta_path, 0);
+        fs::hard_link(&thumb_path, &thumb_backup).expect("thumb backup link");
+        fs::hard_link(&meta_path, &meta_backup).expect("meta backup link");
+        let original_thumb = fs::read(&thumb_path).expect("original thumb");
+        let original_meta = fs::read(&meta_path).expect("original meta");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.frames = 88;
+        let saved = player.save_state(0);
+        let save_message = player.message.clone();
+        player.rename_slot(0, "MustNotMutateBackup");
+        let rename_message = player.message.clone();
+        let backup_thumb = fs::read(&thumb_backup).unwrap_or_default();
+        let backup_meta = fs::read(&meta_backup).unwrap_or_default();
+        let live_thumb = fs::read(&thumb_path).unwrap_or_default();
+        let live_meta = fs::read(&meta_path).unwrap_or_default();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            saved,
+            "state save itself must still succeed: {save_message}"
+        );
+        assert!(
+            save_message.contains("sidecar update failed"),
+            "routine save must report stale sidecars: {save_message}"
+        );
+        assert_eq!(backup_thumb, original_thumb, "thumbnail backup changed");
+        assert_eq!(backup_meta, original_meta, "metadata backup changed");
+        assert_eq!(live_thumb, original_thumb, "live thumbnail changed");
+        assert_eq!(live_meta, original_meta, "live metadata changed");
+        assert!(
+            rename_message.contains("slot rename:"),
+            "hard-linked metadata rename must fail safely: {rename_message}"
+        );
+        assert_eq!(fs::read(&meta_backup).expect("meta backup"), original_meta);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_sidecar_in_writable_dir_is_not_replaced_and_rename_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("readonly-sidecar-writable-dir");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"readonly thumb").expect("readonly thumb");
+        fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o444))
+            .expect("chmod read-only thumb");
+        if fs::OpenOptions::new().write(true).open(&thumb_path).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still write the read-only fixture.
+            let _ = fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        fs::write(
+            &meta_path,
+            b"# Unko save-state metadata\nname=Old\nframe=1\nsaved=2\n",
+        )
+        .expect("old meta");
+
+        player.frames = 33;
+        assert!(
+            player.save_state(0),
+            "state save must succeed while thumbnail rejects: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("sidecar update failed: thumbnail:"),
+            "save message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&thumb_path).expect("thumb"),
+            b"readonly thumb",
+            "read-only sidecar bytes must remain unchanged"
+        );
+        assert_eq!(
+            fs::metadata(&thumb_path)
+                .expect("thumb metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444,
+            "read-only sidecar mode must remain unchanged"
+        );
+        let meta_text = fs::read_to_string(&meta_path).expect("updated meta");
+        assert!(meta_text.contains("frame=33"), "meta: {meta_text}");
+
+        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o444))
+            .expect("chmod read-only meta");
+        if fs::OpenOptions::new().write(true).open(&meta_path).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still write the read-only fixture.
+            let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(&thumb_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let meta_before = fs::read(&meta_path).expect("meta before rename");
+        player.message.clear();
+        player.rename_slot(0, "Blocked");
+        assert!(
+            player.message.contains("slot rename:"),
+            "rename must fail when metadata is read-only: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&meta_path).expect("meta after rename"),
+            meta_before,
+            "read-only metadata must remain unchanged"
+        );
+        assert_eq!(
+            fs::metadata(&meta_path)
+                .expect("meta metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444,
+            "read-only metadata mode must remain unchanged"
+        );
+        assert_eq!(store.read_meta(0).name, "Old");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_marker_unlink_denied_in_read_only_dir_allows_rename() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("untrusted-marker-ro-rename");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        fs::write(&state_path, b"UNKOST24 legacy").expect("legacy state");
+        fs::write(
+            store.meta_path(0),
+            b"# Unko save-state metadata\nname=Old\nframe=1\nsaved=2\n",
+        )
+        .expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))
+            .expect("make marker untrusted");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.message.clear();
+        player.rename_slot(0, "Renewed");
+        let message = player.message.clone();
+        let marker_exists = marker.exists();
+        let state = fs::read(&state_path).expect("legacy state");
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            message.contains("Renamed slot 0 to Renewed"),
+            "rename must proceed after denied marker unlink: {message}"
+        );
+        assert!(marker_exists, "untrusted marker must remain in place");
+        assert_eq!(state, b"UNKOST24 legacy");
+        assert_eq!(store.read_meta(0).name, "Renewed");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Without an existing writable metadata file, the read-only directory
+        // still fails the metadata write after denied marker removal.
+        let (dir, mut player) = debug_player("untrusted-marker-ro-no-meta");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        fs::write(&state_path, b"UNKOST24 legacy").expect("legacy state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))
+            .expect("make marker untrusted");
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.message.clear();
+        player.rename_slot(0, "Blocked");
+        let message = player.message.clone();
+        let marker_exists = marker.exists();
+        let state = fs::read(&state_path).expect("legacy state");
+        let meta_exists = store.meta_path(0).exists();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            message.contains("slot rename:"),
+            "missing metadata must still fail in read-only dir: {message}"
+        );
+        assert!(!meta_exists, "metadata must not be created");
+        assert!(marker_exists, "untrusted marker must remain in place");
+        assert_eq!(state, b"UNKOST24 legacy");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_save_preserves_sidecar_warning_and_requested_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("named-save-sidecar-warning");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::write(&thumb_path, b"old thumb").expect("old thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Original".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("old meta");
+        let thumb_backup = legacy_backup_path(&thumb_path, 0);
+        fs::hard_link(&thumb_path, &thumb_backup).expect("thumb backup link");
+        let original_thumb = fs::read(&thumb_path).expect("original thumb");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.frames = 55;
+        let saved = player.save_state_named(0, "Named Warning");
+        let message = player.message.clone();
+        let meta = fs::read_to_string(&meta_path).unwrap_or_default();
+        let live_thumb = fs::read(&thumb_path).unwrap_or_default();
+        let backup_thumb = fs::read(&thumb_backup).unwrap_or_default();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(saved, "named save must succeed: {message}");
+        assert!(
+            message.contains("Renamed slot 0 to Named Warning"),
+            "named save must keep requested name: {message}"
+        );
+        assert!(
+            message.contains("sidecar update failed"),
+            "named save must retain sidecar warning: {message}"
+        );
+        assert!(
+            message.contains("thumbnail:"),
+            "warning must identify stale thumbnail: {message}"
+        );
+        assert!(meta.contains("name=Named Warning"), "meta: {meta}");
+        assert_eq!(live_thumb, original_thumb, "hard-linked thumbnail changed");
+        assert_eq!(backup_thumb, original_thumb, "thumbnail backup changed");
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn named_save_delimiter_in_existing_name_does_not_fake_warning() {
+        let (dir, mut player) = debug_player("named-save-delimiter-no-warning");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "A; sidecar update failed: B".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("delimiter meta");
+
+        assert!(player.save_state_named(0, "Clean Name"));
+        assert_eq!(player.message, "Renamed slot 0 to Clean Name");
+        assert_eq!(store.read_meta(0).name, "Clean Name");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_save_delimiter_name_keeps_only_real_sidecar_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("named-save-delimiter-real-warning");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb_path = store.thumb_path(0);
+        fs::write(&thumb_path, b"old thumb").expect("old thumb");
+        store
+            .write_meta(
+                0,
+                &SlotMeta {
+                    name: "Old; sidecar update failed: Fake".into(),
+                    frame: 1,
+                    saved_unix: 2,
+                },
+            )
+            .expect("delimiter meta");
+        let thumb_backup = legacy_backup_path(&thumb_path, 0);
+        fs::hard_link(&thumb_path, &thumb_backup).expect("thumb backup link");
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        player.frames = 44;
+        assert!(player.save_state_named(0, "Named"));
+        let message = player.message.clone();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            message.contains("Renamed slot 0 to Named"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("sidecar update failed: thumbnail:"),
+            "message: {message}"
+        );
+        assert!(
+            !message.contains("Fake"),
+            "delimiter in old name must not become a warning: {message}"
+        );
+        assert_eq!(store.read_meta(0).name, "Named");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_and_rename_work_in_write_execute_only_dir_with_pending_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("pending-marker-no-dir-read");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &state)
+            .expect("pending cleanup marker");
+        let marker = store.cleanup_marker_path(0);
+        assert!(store.pending_cleanup_hides_sidecars(0));
+
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o300))
+            .expect("chmod save dir");
+        if fs::File::open(&player.save_dir).is_ok() {
+            // Root or CAP_DAC_OVERRIDE can still open the directory.
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let save_ok = player.save_state(0);
+        let save_message = player.message.clone();
+        player.rename_slot(0, "Fresh");
+        let rename_message = player.message.clone();
+        let meta_text = fs::read_to_string(store.meta_path(0)).unwrap_or_default();
+        let marker_still_exists = marker.exists();
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+
+        assert!(
+            save_ok,
+            "save through a pending marker must succeed without parent dir read: {save_message}"
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        assert!(
+            rename_message.contains("Renamed slot 0 to Fresh"),
+            "rename message: {rename_message}"
+        );
+        assert!(meta_text.contains("name=Fresh"), "meta: {meta_text}");
+        assert!(
+            marker_still_exists,
+            "deferred reconciliation must retain the pending marker"
+        );
+
+        // Once directory reads are restored, reconciliation retires the marker.
+        assert!(store
+            .reconcile_cleanup_marker(0)
+            .expect("deferred marker reconciles after restore"));
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_fds_refuses_legacy_eviction_keeping_legacy_state() {
+        let (dir, mut player) = fds_debug_player("exit-evict-fds-refused");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("legacy state kept"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("shared disk image"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(
+            !disk_path.exists(),
+            "refusal must not flush or write the FDS disk"
+        );
+        assert!(!store.has_cleanup_marker(0));
+        for attempt in [0, 1] {
+            assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_backup_collision_uses_next_suffix() {
+        let (dir, mut player) = debug_player("exit-evict-collision");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let existing_backup = legacy_backup_path(&store.state_path(0), 0);
+        fs::write(&existing_backup, b"older backup").expect("existing backup");
+        let existing_temp = exit_temp_path(&store.state_path(0), 0);
+        fs::write(&existing_temp, b"existing temp").expect("existing temp");
+
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(
+            fs::read(&existing_backup).expect("existing backup preserved"),
+            b"older backup"
+        );
+        assert_eq!(
+            fs::read(&existing_temp).expect("existing temp preserved"),
+            b"existing temp"
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.state_path(0), 1)).expect("state backup"),
+            legacy
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.thumb_path(0), 1)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.meta_path(0), 1)).expect("meta backup"),
+            meta
+        );
+        assert!(!legacy_backup_path(&store.thumb_path(0), 0).exists());
+        assert!(!exit_temp_path(&store.state_path(0), 1).exists());
+        assert!(player.message.contains(".legacy.1"));
+        assert!(fs::read(store.state_path(0))
+            .expect("active checkpoint")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_fallback_leaves_non_legacy_or_unreadable_slot_untouched() {
+        let (dir, mut player) = debug_player("exit-evict-current");
+        assert!(player.save_state(0), "create current-format slot");
+        let store = player.slots();
+        for slot in 1..SLOT_COUNT {
+            fs::write(
+                store.state_path(slot),
+                format!("occupied slot {slot}").into_bytes(),
+            )
+            .expect("fill slot");
+        }
+        let before = (
+            fs::read(store.state_path(0)).expect("state"),
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            fs::read(store.meta_path(0)).expect("meta"),
+        );
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player
+                .message
+                .contains("already holds the current state format"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("state"), before.0);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), before.1);
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta"), before.2);
+        assert!(!legacy_backup_path(&store.state_path(0), 0).exists());
+        assert!(!exit_temp_path(&store.state_path(0), 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, mut player) = debug_player("exit-evict-unreadable");
+        fs::write(player.state_path(0), b"foreign state").expect("foreign state");
+        fs::write(player.slots().thumb_path(0), b"keep thumb").expect("thumb");
+        let store = player.slots();
+        for slot in 1..SLOT_COUNT {
+            fs::write(
+                store.state_path(slot),
+                format!("occupied slot {slot}").into_bytes(),
+            )
+            .expect("fill slot");
+        }
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player
+                .message
+                .contains("does not hold a readable legacy state"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(player.state_path(0)).expect("foreign state"),
+            b"foreign state"
+        );
+        assert_eq!(
+            fs::read(player.slots().thumb_path(0)).expect("thumb"),
+            b"keep thumb"
+        );
+        assert!(!legacy_backup_path(&player.state_path(0), 0).exists());
+        assert!(!exit_temp_path(&player.state_path(0), 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_refuses_read_only_legacy_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-evict-read-only");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o400)).expect("chmod state");
+        if fs::OpenOptions::new().write(true).open(&state_path).is_ok() {
+            // Root or an equivalent capability can still open it writable.
+            let _ = fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("not writable"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(&state_path).expect("state"), legacy);
+        assert_eq!(fs::read(&thumb_path).expect("thumb"), thumb);
+        assert_eq!(fs::read(&meta_path).expect("meta"), meta);
+        assert!(!legacy_backup_path(&state_path, 0).exists());
+        assert!(!legacy_backup_path(&thumb_path, 0).exists());
+        assert!(!legacy_backup_path(&meta_path, 0).exists());
+        assert!(!exit_temp_path(&state_path, 0).exists());
+        let _ = fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_backup_failure_keeps_legacy_live_and_cleans_up() {
+        let (dir, mut player) = debug_player("exit-evict-failure");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        // Hard-linking the state backup succeeds; fail the thumbnail backup
+        // through the injected backup function so the state backup created
+        // first must be rolled back by cleanup.
+        let backup_fn = |source: &Path, backup: &Path| {
+            if source == thumb_path {
+                Err(BackupCopyError::Io(std::io::Error::other(
+                    "simulated thumb backup failure",
+                )))
+            } else {
+                copy_new_backup(source, backup)
+            }
+        };
+        assert!(
+            !player.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup(
+                &|_| {},
+                &|_| {},
+                &backup_fn,
+            )
+        );
+        assert!(
+            player.message.contains("legacy state backup:"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(&state_path).expect("legacy stays live"), legacy);
+        assert_eq!(fs::read(&meta_path).expect("meta stays live"), meta);
+        assert_eq!(fs::read(&thumb_path).expect("thumb stays live"), thumb);
+        assert!(
+            !legacy_backup_path(&state_path, 0).exists(),
+            "rolled-back state backup must not remain"
+        );
+        assert!(!legacy_backup_path(&thumb_path, 0).exists());
+        assert!(!legacy_backup_path(&meta_path, 0).exists());
+        assert!(!exit_temp_path(&state_path, 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_fallback_copy_is_owner_only_and_fails_cleanly_on_unreadable_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unko-backup-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let source = dir.join("source.state");
+        fs::write(&source, b"backup payload").expect("write source");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).expect("chmod source");
+        let backup = dir.join("source.state.legacy");
+        copy_new_backup_fallback(&source, &backup).expect("fallback copy");
+        assert_eq!(fs::read(&backup).expect("backup"), b"backup payload");
+        let mode = fs::metadata(&backup)
+            .expect("backup metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "Unix fallback copy stays owner-only and must not copy source mode"
+        );
+
+        let unreadable = dir.join("unreadable.state");
+        fs::write(&unreadable, b"unreadable").expect("write unreadable");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o200))
+            .expect("chmod unreadable");
+        if fs::File::open(&unreadable).is_ok() {
+            let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let failed = dir.join("unreadable.state.legacy");
+        match copy_new_backup_fallback(&unreadable, &failed) {
+            Err(BackupCopyError::Io(_)) => {}
+            Ok(()) => panic!("unreadable source fallback must fail"),
+            Err(BackupCopyError::Collision) => panic!("fresh backup path must not collide"),
+        }
+        assert!(!failed.exists(), "failed fallback must not leave a backup");
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backup_fallback_copy_clears_inherited_linux_access_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-backup-fallback-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let source = dir.join("source.state");
+        fs::write(&source, b"backup payload").expect("write source");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).expect("chmod source");
+        let status = std::process::Command::new("setfacl")
+            .arg("-d")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&dir)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let probe_acl = read_linux_acl(&probe);
+        let _ = fs::remove_file(&probe);
+        if probe_acl.is_none() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let backup = dir.join("source.state.legacy");
+        copy_new_backup_fallback(&source, &backup).expect("fallback copy");
+        assert_eq!(fs::read(&backup).expect("backup"), b"backup payload");
+        assert_eq!(
+            read_linux_acl(&backup),
+            None,
+            "fallback backup must not inherit directory default ACL entries"
+        );
+        let mode = fs::metadata(&backup)
+            .expect("backup metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "fallback backup must remain owner-only");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_backup_syncs_read_only_source_and_refuses_unreadable_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unko-backup-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let read_only = dir.join("readonly.state");
+        fs::write(&read_only, b"read-only payload").expect("write readonly");
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o400)).expect("chmod readonly");
+        let read_only_backup = dir.join("readonly.state.legacy");
+        copy_new_backup(&read_only, &read_only_backup).expect("read-only source hard link");
+        assert_eq!(
+            fs::read(&read_only_backup).expect("readonly backup"),
+            b"read-only payload"
+        );
+        let mode = fs::metadata(&read_only_backup)
+            .expect("backup metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o400, "hard link preserves source mode");
+
+        let unreadable = dir.join("unreadable.state");
+        fs::write(&unreadable, b"unreadable").expect("write unreadable");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o200))
+            .expect("chmod unreadable");
+        if fs::File::open(&unreadable).is_err() {
+            let failed = dir.join("unreadable.state.legacy");
+            match copy_new_backup(&unreadable, &failed) {
+                Err(BackupCopyError::Io(_)) => {}
+                Ok(()) => panic!("unreadable source hard link must not skip content sync"),
+                Err(BackupCopyError::Collision) => panic!("fresh backup path must not collide"),
+            }
+            assert!(!failed.exists(), "failed hard link backup must be removed");
+            assert!(
+                unreadable.exists(),
+                "source must remain after failed backup"
+            );
+        }
+        let _ = fs::set_permissions(&read_only, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn exit_checkpoint_backup_failure_keeps_legacy_live_and_cleans_up() {
+        let (dir, mut player) = debug_player("exit-evict-failure");
+        let (legacy, _thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        // Turning the thumbnail sidecar into a directory makes capture fail
+        // before publish; the legacy state must remain live.
+        fs::remove_file(store.thumb_path(0)).expect("remove thumb");
+        fs::create_dir_all(store.thumb_path(0)).expect("thumb dir");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("legacy stays live"),
+            legacy
+        );
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta stays live"), meta);
+        assert!(store.thumb_path(0).is_dir());
+        assert!(!legacy_backup_path(&store.state_path(0), 0).exists());
+        assert!(!exit_temp_path(&store.state_path(0), 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_recovery_lock_blocks_concurrent_and_is_released() {
+        let (dir, mut player) = debug_player("exit-evict-lock");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let lock_path = legacy_lock_path(&state_path);
+
+        // A stale lock file must not block acquisition (process exit releases
+        // the OS-owned lock; the file name may persist).
+        fs::write(&lock_path, b"stale").expect("write stale lock");
+        {
+            let _stale =
+                RecoveryLock::acquire(&state_path).expect("stale lock file must not block");
+        }
+
+        let held = RecoveryLock::acquire(&state_path).expect("acquire lock");
+        let err = RecoveryLock::acquire(&state_path).expect_err("second acquisition must fail");
+        assert!(err.contains("recovery already in progress"), "err: {err}");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert_eq!(fs::read(&state_path).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta"), meta);
+        assert!(!legacy_backup_path(&state_path, 0).exists());
+        assert!(!legacy_backup_path(&store.thumb_path(0), 0).exists());
+        assert!(!legacy_backup_path(&store.meta_path(0), 0).exists());
+        assert!(!exit_temp_path(&state_path, 0).exists());
+        assert!(player.message.contains("recovery already in progress"));
+
+        drop(held);
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        // The lock file name may persist; ownership must not.
+        let _ = fs::remove_file(&lock_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_post_publish_sync_failure_counts_as_recovered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-evict-sync-fail");
+        let _ = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let save_dir = player.save_dir.clone();
+        let original_mode = fs::metadata(&save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        // Probe whether this process can bypass directory read permission.
+        fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o333)).expect("chmod probe dir");
+        if fs::File::open(&save_dir).is_ok() {
+            let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(original_mode));
+
+        let hook = {
+            let save_dir = save_dir.clone();
+            move |_live: &Path| {
+                // Rename works with write+execute, but opening the directory
+                // for fsync requires read permission and fails.
+                fs::set_permissions(&save_dir, fs::Permissions::from_mode(0o333))
+                    .expect("chmod save dir");
+            }
+        };
+        let result = player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook);
+        let _ = fs::set_permissions(&save_dir, fs::Permissions::from_mode(original_mode));
+        assert!(
+            result,
+            "published checkpoint must count as recovered: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("directory sync"),
+            "message must report the sync error: {}",
+            player.message
+        );
+        assert!(player.message.contains("Saved exit state slot"));
+        let backup = legacy_backup_path(&state_path, 0);
+        assert!(
+            player.message.contains(&backup.display().to_string()),
+            "message must point to preserved backup: {}",
+            player.message
+        );
+        assert!(backup.exists(), "backup must be preserved");
+        assert!(fs::read(&state_path)
+            .expect("checkpoint")
+            .starts_with(b"UNKOST25"));
+        assert!(
+            store.has_cleanup_marker(0),
+            "marker must be kept when the publish directory sync fails"
+        );
+        assert!(
+            store.thumb_path(0).exists() && store.meta_path(0).exists(),
+            "sidecars must be kept when the publish directory sync fails"
+        );
+        assert!(
+            player.message.contains("state publish directory sync"),
+            "message must report the publish sync failure: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_lock_path_blocks_routine_saves() {
+        let (dir, mut player) = debug_player("slot-lock-existing");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let lock_path = legacy_lock_path(&state_path);
+        assert!(player.save_state(0), "initial save");
+        let saved = fs::read(&state_path).expect("state");
+        // A directory at the lock path exists but cannot be opened as a lock
+        // file (EISDIR on Unix, open failure on Windows).
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir_all(&lock_path).expect("lock dir");
+        assert!(
+            RecoveryLock::acquire(&state_path).is_err(),
+            "strict recovery lock must still fail"
+        );
+        let err = RecoveryLock::acquire_writer(&state_path)
+            .expect_err("existing inaccessible lock must not be bypassed");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        assert!(
+            !player.save_state(0),
+            "routine save must refuse while the lock path exists inaccessible"
+        );
+        assert!(
+            player.message.contains("exists but is inaccessible"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !player.save_state_named(0, "Unlocked"),
+            "named save must also refuse"
+        );
+        assert_eq!(fs::read(&state_path).expect("state"), saved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_lock_path_is_refused_without_opening() {
+        let dir = std::env::temp_dir().join(format!("unko-lock-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.NES.slot0.state");
+        let lock_path = legacy_lock_path(&state_path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let err =
+            RecoveryLock::acquire_writer(&state_path).expect_err("FIFO lock path must be refused");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        let err =
+            RecoveryLock::acquire(&state_path).expect_err("strict FIFO lock path must be refused");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        let err = RecoveryLock::acquire_writer_wait(&state_path, Duration::from_secs(1))
+            .expect_err("waited FIFO lock path must be refused");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        assert!(
+            fs::symlink_metadata(&lock_path).is_ok(),
+            "refused FIFO must be left in place"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_fifo_lock_path_is_refused_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("unko-lock-fifo-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.NES.slot0.state");
+        let lock_path = legacy_lock_path(&state_path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).expect("chmod FIFO");
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .is_ok()
+        {
+            // Root or an equivalent capability can still open the FIFO
+            // read-write, so the read-only fallback is not reachable here.
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let thread_state_path = state_path.clone();
+        std::thread::spawn(move || {
+            let result = RecoveryLock::acquire_writer(&thread_state_path).map(|_| ());
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("read-only FIFO lock path must be refused without blocking");
+        let err = result.expect_err("read-only FIFO lock path must be refused");
+        assert!(err.contains("exists but is inaccessible"), "err: {err}");
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_slots_respects_slot_writer_lock_and_refuses_on_contention() {
+        let (dir, mut player) = debug_player("prune-locked-slot");
+        let store = player.slots();
+        let orphan = store.thumb_path(3);
+        fs::write(&orphan, b"orphan thumb").expect("orphan sidecar");
+        let held = RecoveryLock::acquire(&store.state_path(3)).expect("hold slot lock");
+
+        player.prune_slots();
+        assert!(
+            orphan.exists(),
+            "prune must not remove a sidecar while its slot lock is held"
+        );
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+
+        drop(held);
+        player.prune_slots();
+        assert!(
+            !orphan.exists(),
+            "prune must remove the orphan after release"
+        );
+        assert!(
+            player.message.contains("Removed 1"),
+            "message: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_existing_lock_file_is_acquired_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("slot-lock-mode");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let lock_path = legacy_lock_path(&state_path);
+        assert!(player.save_state(0), "initial save");
+        fs::write(&lock_path, b"lock").expect("lock file");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).expect("chmod lock");
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .is_ok()
+        {
+            // Root or an equivalent capability can still open it.
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_file(&lock_path);
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let lock = RecoveryLock::acquire_writer(&state_path)
+            .expect("free read-only lock must be acquired")
+            .expect("read-only lock guard");
+        drop(lock);
+        drop(RecoveryLock::acquire(&state_path).expect("strict lock read-only fallback"));
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        assert!(
+            player.save_state(0),
+            "routine save must succeed: {}",
+            player.message
+        );
+        assert!(fs::read(&state_path)
+            .expect("state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_file(&lock_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_read_only_lock_file_reports_contention() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, player) = debug_player("slot-lock-mode-held");
+        let state_path = player.state_path(0);
+        let lock_path = legacy_lock_path(&state_path);
+        let held = RecoveryLock::acquire(&state_path).expect("hold lock");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).expect("chmod lock");
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .is_ok()
+        {
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            drop(held);
+            let _ = fs::remove_file(&lock_path);
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = RecoveryLock::acquire_writer(&state_path)
+            .expect_err("held read-only lock must contend, not bypass");
+        assert!(err.contains("recovery already in progress"), "err: {err}");
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        drop(held);
+        let _ = fs::remove_file(&lock_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_creation_restriction_classification_fails_closed_on_transient_errors() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(RecoveryLock::lock_creation_persistently_restricted(
+            &Error::new(ErrorKind::PermissionDenied, "denied")
+        ));
+        assert!(RecoveryLock::lock_creation_persistently_restricted(
+            &Error::new(ErrorKind::ReadOnlyFilesystem, "read-only")
+        ));
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+            ErrorKind::WouldBlock,
+        ] {
+            assert!(
+                !RecoveryLock::lock_creation_persistently_restricted(&Error::new(
+                    kind,
+                    "transient"
+                )),
+                "{kind:?} must fail closed instead of allowing lockless fallback"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(RecoveryLock::lock_creation_persistently_restricted(
+                &Error::from_raw_os_error(5)
+            ));
+            assert!(RecoveryLock::lock_creation_persistently_restricted(
+                &Error::from_raw_os_error(19)
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            // On Unix raw error 5 is EIO, a transient I/O failure, not denial.
+            assert!(!RecoveryLock::lock_creation_persistently_restricted(
+                &Error::from_raw_os_error(5)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_uncreatable_lock_path_still_allows_routine_saves() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("slot-lock-uncreatable");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let lock_path = legacy_lock_path(&state_path);
+        assert!(player.save_state(0), "initial save");
+        let _ = fs::remove_file(&lock_path);
+        assert!(!lock_path.exists());
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        // State exists and the lock file is absent; removing write permission
+        // from the directory makes creating the lock impossible.
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            // Root or an equivalent capability can still create files.
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&state_path)
+            .is_err()
+        {
+            // Environment cannot rewrite the existing state file.
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        match RecoveryLock::acquire_writer(&state_path) {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("absent uncreatable lock must degrade to no lock"),
+            Err(err) => panic!("absent uncreatable lock must not error: {err}"),
+        }
+        assert!(!lock_path.exists());
+        player.core.run_frame().expect("advance");
+        assert!(
+            player.save_state(0),
+            "routine save must proceed without the lock: {}",
+            player.message
+        );
+        assert!(fs::read(&state_path)
+            .expect("state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_backup_and_temp_paths_are_bounded_for_long_state_basenames() {
+        let dir = std::env::temp_dir().join(format!("unko-suffix-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join(format!("{}.state", "a".repeat(240)));
+        assert!(
+            state_path
+                .file_name()
+                .expect("state file name")
+                .to_string_lossy()
+                .len()
+                < 255
+        );
+
+        let long_candidates = [
+            legacy_backup_path(&state_path, 0),
+            legacy_backup_path(&state_path, 10),
+            exit_temp_path(&state_path, 0),
+            exit_temp_path(&state_path, 10),
+        ];
+        for (path, marker) in [
+            (&long_candidates[0], ".legacy"),
+            (&long_candidates[1], ".legacy.10"),
+            (&long_candidates[2], ".tmp"),
+            (&long_candidates[3], ".tmp.10"),
+        ] {
+            assert_eq!(path.parent(), state_path.parent());
+            let name = path
+                .file_name()
+                .expect("candidate file name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(name.len() <= 255, "basename too long: {name}");
+            assert!(name.ends_with(marker), "missing {marker} in {name}");
+        }
+        for i in 0..long_candidates.len() {
+            for j in (i + 1)..long_candidates.len() {
+                assert_ne!(
+                    long_candidates[i], long_candidates[j],
+                    "suffix candidates must stay distinct"
+                );
+            }
+        }
+        let other = dir.join(format!("{}.state", "b".repeat(240)));
+        assert_ne!(
+            legacy_backup_path(&state_path, 10),
+            legacy_backup_path(&other, 10),
+            "different source basenames must hash differently"
+        );
+        // The bounded/hashed names round-trip through ordinary filesystem use.
+        for (index, path) in long_candidates.iter().enumerate() {
+            let payload = format!("payload {index}");
+            fs::write(path, payload.as_bytes()).expect("write candidate");
+            assert_eq!(fs::read(path).expect("read candidate"), payload.as_bytes());
+            fs::remove_file(path).expect("remove candidate");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_lock_path_is_bounded_for_long_state_basenames() {
+        let dir = std::env::temp_dir().join(format!("unko-lock-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join(format!("{}.NES.slot0.state", "a".repeat(190)));
+        let lock_path = legacy_lock_path(&state_path);
+        assert_eq!(lock_path.parent(), state_path.parent());
+        let lock_name = lock_path
+            .file_name()
+            .expect("lock file name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            lock_name.len() < 40,
+            "lock basename must stay bounded: {lock_name}"
+        );
+        assert!(lock_name.len() <= 255);
+        assert!(
+            legacy_lock_path(&dir.join(format!("{}.state", "a".repeat(240))))
+                .file_name()
+                .expect("lock file name")
+                .to_string_lossy()
+                .len()
+                < 40,
+            "a state basename whose old lock suffix exceeded 255 must still be bounded"
+        );
+        let lock = RecoveryLock::acquire_writer(&state_path)
+            .expect("bounded lock path acquires")
+            .expect("lock is held");
+        assert!(lock_path.is_file(), "lock file created at bounded path");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_lock_path_is_stable_across_state_creation_and_case() {
+        let dir = std::env::temp_dir().join(format!("unko-lock-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let upper = SlotStore::new(&dir, "Game.nes", "Core");
+        let lower = SlotStore::new(&dir, "game.nes", "core");
+
+        // Missing state: both case aliases share one folded lock path.
+        assert_eq!(
+            legacy_lock_path(&upper.state_path(0)),
+            legacy_lock_path(&lower.state_path(0)),
+            "missing case aliases must share one lock"
+        );
+        let lock_before_create = legacy_lock_path(&upper.state_path(0));
+
+        // Creating a mixed-case state file must not change the lock identity.
+        fs::write(upper.state_path(0), b"UNKOST25 upper").expect("upper state");
+        assert_eq!(
+            legacy_lock_path(&upper.state_path(0)),
+            lock_before_create,
+            "lock path must stay identical before and after state creation"
+        );
+        assert_eq!(
+            legacy_lock_path(&upper.state_path(0)),
+            legacy_lock_path(&lower.state_path(0)),
+            "case-distinct existing files may share one lock"
+        );
+
+        // Sharing a lock never weakens exclusion: a lock held through one
+        // spelling blocks the other spelling too.
+        let held = RecoveryLock::acquire(&upper.state_path(0)).expect("hold upper lock");
+        let err = RecoveryLock::acquire_writer(&lower.state_path(0))
+            .expect_err("case alias must not bypass a held lock");
+        assert!(err.contains("recovery already in progress"), "err: {err}");
+        drop(held);
+
+        // Distinct lowercase state names keep distinct locks.
+        let other = SlotStore::new(&dir, "other.nes", "core");
+        assert_ne!(
+            legacy_lock_path(&upper.state_path(0)),
+            legacy_lock_path(&other.state_path(0)),
+            "distinct lowercase state names must keep distinct locks"
+        );
+
+        // Marker identity remains canonical-when-exists and separate from the
+        // lock identity; on a case-sensitive filesystem these differ.
+        let same_file = match (
+            fs::canonicalize(upper.state_path(0)),
+            fs::canonicalize(lower.state_path(0)),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !same_file {
+            assert_ne!(
+                upper.cleanup_marker_path(0),
+                lower.cleanup_marker_path(0),
+                "marker identity must still distinguish case-separated existing states"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_refuses_symlink_legacy_active_state() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, mut player) = debug_player("exit-evict-symlink");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let target = dir.join("legacy-target.dat");
+        fs::write(&target, &legacy).expect("symlink target");
+        fs::remove_file(&state_path).expect("remove regular state");
+        symlink(&target, &state_path).expect("symlink active state");
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("symlink"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            fs::symlink_metadata(&state_path)
+                .expect("state entry")
+                .file_type()
+                .is_symlink(),
+            "symlink must be left in place"
+        );
+        assert_eq!(fs::read(&target).expect("target"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
+        for attempt in 0..4 {
+            assert!(!legacy_backup_path(&state_path, attempt).exists());
+            assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
+            assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
+            assert!(!exit_temp_path(&state_path, attempt).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_defers_sidecar_cleanup_when_dir_sync_unsupported() {
+        let (dir, mut player) = debug_player("exit-evict-no-dirsync");
+        let (_legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+
+        assert!(player
+            .save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
+                &|_| {},
+                &|_| {},
+                &copy_new_backup,
+                false,
+            ));
+        assert!(
+            fs::read(store.state_path(0))
+                .expect("state")
+                .starts_with(b"UNKOST25"),
+            "new checkpoint must be published"
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            thumb,
+            "sidecars must be retained when directory sync is unsupported"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            meta,
+            "sidecars must be retained when directory sync is unsupported"
+        );
+        assert!(
+            store.has_cleanup_marker(0),
+            "cleanup marker must be kept so readers hide the legacy sidecars"
+        );
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+        assert!(
+            player.message.contains("Saved exit state slot"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("sidecar cleanup deferred"),
+            "message must report deferred cleanup: {}",
+            player.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_state_new_slot_outcome_distinguishes_write_failure_from_full_slots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("save-new-slot-outcome");
+        assert!(player.save_state(0), "occupy slot 0");
+        for slot in 1..SLOT_COUNT {
+            fs::write(player.state_path(slot), b"occupied").expect("fill slot");
+        }
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::NoEmptySlot,
+            "all slots occupied must report NoEmptySlot"
+        );
+        fs::remove_file(player.state_path(1)).expect("free slot 1");
+        let original_mode = fs::metadata(&player.save_dir)
+            .expect("save dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(0o555))
+            .expect("chmod save dir");
+        let probe = player.save_dir.join("write-probe");
+        if fs::File::create(&probe).is_ok() {
+            // Root or an equivalent capability can still create files.
+            let _ = fs::remove_file(&probe);
+            let _ =
+                fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::WriteFailed,
+            "empty slot write failure must report WriteFailed"
+        );
+        assert!(
+            player.message.starts_with("state write:"),
+            "message: {}",
+            player.message
+        );
+        assert!(!player.state_path(1).exists());
+        let _ = fs::set_permissions(&player.save_dir, fs::Permissions::from_mode(original_mode));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_empty_slot_write_residue_does_not_authorize_takeover() {
+        let (dir, mut player) = debug_player("failed-empty-slot-residue");
+        let (legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let empty = store.state_path(1);
+        fs::remove_file(&empty).expect("free slot 1");
+
+        let err = match create_new_slot_state_with_writer(&empty, b"partial state", |file, _| {
+            file.write_all(b"partial").expect("write partial artifact");
+            Err(std::io::Error::other("injected empty-slot write failure"))
+        }) {
+            Ok(()) => panic!("injected write failure must fail"),
+            Err(err) => err,
+        };
+        match err {
+            CreateSlotError::Io(err) => assert!(
+                err.to_string()
+                    .contains("injected empty-slot write failure"),
+                "err: {err}"
+            ),
+            CreateSlotError::Taken => panic!("expected injected IO failure, not Taken"),
+        }
+        assert!(
+            !empty.exists(),
+            "failed empty-slot write must remove its partial artifact"
+        );
+
+        // The locked exit-checkpoint recheck sees the empty slot and refuses
+        // to displace the legacy active checkpoint.
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("another slot is available"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+
+        // Recovery saves into the still-empty slot instead of reporting full.
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::Saved(1)
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("legacy state after empty-slot save"),
+            legacy
+        );
+
+        // A genuinely occupied set still permits the legacy takeover fallback.
+        player.slot = 0;
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(fs::read(store.state_path(0))
+            .expect("published state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_normal_save_residue_does_not_authorize_takeover() {
+        let (dir, mut player) = debug_player("failed-normal-save-residue");
+        let (legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let empty = store.state_path(1);
+        fs::remove_file(&empty).expect("free slot 1");
+
+        let err =
+            match write_slot_state_with_writer(&empty, b"UNKOST25 partial state", |file, bytes| {
+                file.write_all(&bytes[..8]).expect("write partial state");
+                Err(std::io::Error::other("injected ordinary save failure"))
+            }) {
+                Ok(()) => panic!("injected ordinary save failure must fail"),
+                Err(err) => err,
+            };
+        match err {
+            SlotWriteError::Io(err) => assert!(
+                err.to_string().contains("injected ordinary save failure"),
+                "err: {err}"
+            ),
+            SlotWriteError::Conflict => panic!("expected IO failure, not Conflict"),
+        }
+        assert!(
+            !empty.exists(),
+            "failed ordinary NES save must remove its created partial artifact"
+        );
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(
+            player.message.contains("another slot is available"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("legacy state"), legacy);
+
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::Saved(1)
+        );
+        assert_eq!(
+            fs::read(store.state_path(0)).expect("legacy state after free-slot save"),
+            legacy
+        );
+
+        // Genuinely occupied slots still permit the legacy takeover fallback.
+        player.slot = 0;
+        assert!(player.save_exit_checkpoint_evicting_legacy_active_slot());
+        assert!(fs::read(store.state_path(0))
+            .expect("published state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_new_slot_holds_candidate_lock_and_retries_after_release() {
+        let (dir, mut player) = debug_player("save-new-slot-lock");
+        let store = player.slots();
+        for slot in 1..SLOT_COUNT {
+            fs::write(store.state_path(slot), b"occupied").expect("fill slot");
+        }
+        let held = RecoveryLock::acquire(&store.state_path(0)).expect("hold only free slot");
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::WriteFailed,
+            "a locked free slot must not be reported as saved"
+        );
+        assert!(
+            player.message.starts_with("state write:"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !store.state_path(0).exists(),
+            "locked slot must not be left with a partial state"
+        );
+        drop(held);
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::Saved(0),
+            "save must succeed after the writer lock is released"
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_new_slot_retries_contention_until_short_lock_releases() {
+        let (dir, mut player) = debug_player("save-new-slot-lock-release");
+        let store = player.slots();
+        for slot in 1..SLOT_COUNT {
+            fs::write(store.state_path(slot), b"occupied").expect("fill slot");
+        }
+        let held = RecoveryLock::acquire(&store.state_path(0)).expect("hold only free slot");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        assert_eq!(
+            player.save_state_new_slot_outcome(),
+            NewSlotOutcome::Saved(0),
+            "a shortly released writer lock must allow the save to complete"
+        );
+        release.join().expect("release thread");
+        assert!(fs::read(store.state_path(0))
+            .expect("saved state")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_hides_sidecars_while_cleanup_pending_and_ordinary_stays_visible() {
+        let (dir, mut player) = debug_player("thumbnail-pending-cleanup");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        store
+            .write_cleanup_marker(
+                0,
+                b"UNKOST25",
+                &fs::read(store.state_path(0)).expect("saved state"),
+            )
+            .expect("marker");
+        assert!(
+            player.thumbnail(0).is_none(),
+            "pending cleanup must hide the legacy thumbnail"
+        );
+        assert!(player.save_state(1), "second slot save");
+        assert!(
+            player.thumbnail(1).is_some(),
+            "ordinary thumbnail must stay visible"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retarget_cleanup_marker_moves_old_path_without_overwrite() {
+        let dir = std::env::temp_dir().join(format!("unko-retarget-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let old_path = dir.join(".unko-slot-old.cleanup");
+        let new_path = dir.join(".unko-slot-new.cleanup");
+        let state_path = dir.join("game.core.slot0.state");
+        fs::write(&old_path, b"marker bytes").expect("old marker");
+
+        // Same path and an absent source are no-ops.
+        assert!(!retarget_cleanup_marker(&old_path, &old_path, &state_path).expect("same path"));
+        assert!(!retarget_cleanup_marker(&new_path, &old_path, &state_path).expect("missing old"));
+        // A malformed marker keeps the previous byte-for-byte move.
+        assert!(retarget_cleanup_marker(&old_path, &new_path, &state_path).expect("retarget"));
+        assert!(!old_path.exists());
+        assert_eq!(fs::read(&new_path).expect("new marker"), b"marker bytes");
+        // A destination already occupied is refused without overwriting or
+        // removing the source.
+        fs::write(&old_path, b"next marker").expect("old marker 2");
+        let err = retarget_cleanup_marker(&old_path, &new_path, &state_path)
+            .expect_err("existing destination must not be overwritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&new_path).expect("dest"), b"marker bytes");
+        assert_eq!(fs::read(&old_path).expect("source"), b"next marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retarget_cleanup_marker_recomputes_state_identity_for_published_state() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-retarget-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let old_path = dir.join(".unko-slot-old.cleanup");
+        let new_path = dir.join(".unko-slot-new.cleanup");
+        let state_path = dir.join("game.core.slot0.state");
+        fs::write(&state_path, b"UNKOST25 published").expect("state");
+
+        // Craft a complete marker payload recording the pre-publish identity
+        // with one thumb and one meta fingerprint present.
+        let old_identity: u64 = 0x1122_3344_5566_7788;
+        let published_len: u64 = 18;
+        let published_hash: u64 = 0x0102_0304_0506_0708;
+        let thumb_len: u64 = 4;
+        let thumb_hash: u64 = 0x1111_2222_3333_4444;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"UNKOST25");
+        payload.push(0x03); // thumb + meta present
+        payload.extend_from_slice(&old_identity.to_le_bytes());
+        payload.extend_from_slice(&published_len.to_le_bytes());
+        payload.extend_from_slice(&published_hash.to_le_bytes());
+        payload.extend_from_slice(&thumb_len.to_le_bytes());
+        payload.extend_from_slice(&thumb_hash.to_le_bytes());
+        payload.extend_from_slice(&0u64.to_le_bytes());
+        payload.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(payload.len(), 65);
+        fs::write(&old_path, &payload).expect("old marker");
+
+        assert!(retarget_cleanup_marker(&old_path, &new_path, &state_path).expect("retarget"));
+        assert!(!old_path.exists());
+        let moved = fs::read(&new_path).expect("new marker");
+        assert_eq!(moved.len(), 65);
+        assert_eq!(&moved[..8], b"UNKOST25");
+        let (expected_identity, folded) = crate::slots::marker_state_identity_hash(&state_path);
+        assert_eq!(moved[8] & 0x03, 0x03, "sidecar presence flags preserved");
+        assert_eq!(
+            moved[8] & 0x04 != 0,
+            folded,
+            "folded-identity bit must match the filesystem"
+        );
+        assert_eq!(moved[8] & !0x07, 0, "no unknown marker flags");
+        let identity = u64::from_le_bytes(moved[9..17].try_into().expect("identity bytes"));
+        assert_eq!(
+            identity, expected_identity,
+            "identity recomputed from the post-publish state path"
+        );
+        assert_ne!(identity, old_identity);
+        assert_eq!(
+            u64::from_le_bytes(moved[17..25].try_into().expect("published len")),
+            published_len
+        );
+        assert_eq!(
+            u64::from_le_bytes(moved[25..33].try_into().expect("published hash")),
+            published_hash
+        );
+        assert_eq!(
+            u64::from_le_bytes(moved[33..41].try_into().expect("thumb len")),
+            thumb_len
+        );
+        assert_eq!(
+            u64::from_le_bytes(moved[41..49].try_into().expect("thumb hash")),
+            thumb_hash
+        );
+        // Existing destination is still refused without touching source.
+        fs::write(&old_path, &payload).expect("old marker 2");
+        let err = retarget_cleanup_marker(&old_path, &new_path, &state_path)
+            .expect_err("existing payload destination must not be overwritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&new_path).expect("dest"), moved);
+        assert_eq!(fs::read(&old_path).expect("source"), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_pending_slot_cleanups_handles_interrupted_takeover() {
+        let (dir, player) = debug_player("reconcile-pending-cleanup");
+        let store = player.slots();
+        // Process stopped after publish before sidecar cleanup: published
+        // state, marker and legacy sidecars must reconcile to just the state.
+        fs::write(store.state_path(0), b"UNKOST25 published").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 published")
+            .expect("marker");
+        reconcile_pending_slot_cleanups(&store);
+        assert!(store.state_path(0).exists());
+        if sync_parent_dir_supported() {
+            assert!(!store.thumb_path(0).exists());
+            assert!(!store.meta_path(0).exists());
+            assert!(!store.has_cleanup_marker(0));
+        } else {
+            assert!(store.thumb_path(0).exists());
+            assert!(store.meta_path(0).exists());
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync defers published cleanup"
+            );
+            assert!(store.pending_cleanup_hides_thumb(0));
+            assert!(store.pending_cleanup_hides_meta(0));
+        }
+
+        // Process stopped before publish: the legacy state and sidecars stay.
+        fs::write(store.state_path(1), b"UNKOST24 legacy").expect("legacy state");
+        fs::write(store.thumb_path(1), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(1), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(1, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        reconcile_pending_slot_cleanups(&store);
+        assert!(store.state_path(1).exists());
+        assert!(store.thumb_path(1).exists());
+        assert!(store.meta_path(1).exists());
+        assert!(!store.has_cleanup_marker(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_pending_slot_cleanups_finds_raw_marker_after_mixed_case_state_disappears() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-reconcile-mixed-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = SlotStore::new(&dir, "Game.nes", "Core");
+        fs::write(store.state_path(0), b"UNKOST25 checkpoint").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::remove_file(store.state_path(0)).expect("remove state");
+        if marker != store.cleanup_marker_path(0) {
+            assert!(
+                !store.has_cleanup_marker(0),
+                "primary folded path no longer finds the raw-spelling marker"
+            );
+            reconcile_pending_slot_cleanups(&store);
+            assert!(
+                !marker.exists(),
+                "startup prefilter must reconcile the raw-spelling marker"
+            );
+            assert!(
+                !store.thumb_path(0).exists(),
+                "absent-state reconciliation must not leave surviving legacy sidecars"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_cleanup_marker_over_current_state_does_not_block_save() {
+        let (dir, mut player) = debug_player("malformed-marker-current-save");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let marker = store.cleanup_marker_path(0);
+        store
+            .write_cleanup_marker(0, b"UNK", &fs::read(store.state_path(0)).expect("state"))
+            .expect("short marker");
+        // A backup-looking sibling name must not make the malformed marker
+        // block saves or trigger retirement.
+        let mut legacy_backup = store.state_path(0).into_os_string();
+        legacy_backup.push(".legacy");
+        let legacy_backup = std::path::PathBuf::from(legacy_backup);
+        fs::write(&legacy_backup, b"UNKOST24 legacy").expect("backup-looking sibling");
+        assert!(
+            !store
+                .reconcile_cleanup_marker(0)
+                .expect("malformed marker over current-format state is ignored"),
+            "ignored malformed marker is not a pending cleanup"
+        );
+        assert!(marker.exists(), "ignored marker stays in place");
+        assert!(
+            legacy_backup.exists(),
+            "backup-looking sibling stays in place"
+        );
+
+        assert!(
+            player.save_state(0),
+            "save must succeed with ignored malformed marker: {}",
+            player.message
+        );
+        assert!(marker.exists(), "ignored marker stays untouched after save");
+        assert!(store.state_path(0).exists());
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_reconciles_pending_cleanup_marker_before_sidecars() {
+        let (dir, mut player) = debug_player("save-reconcile-cleanup-marker");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        // Simulate an interrupted takeover: published state, cleanup marker
+        // and stale legacy sidecars.
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        fs::write(
+            store.meta_path(0),
+            b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n",
+        )
+        .expect("legacy meta");
+        store
+            .write_cleanup_marker(
+                0,
+                b"UNKOST25",
+                &fs::read(store.state_path(0)).expect("saved state"),
+            )
+            .expect("marker");
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+
+        assert!(
+            player.save_state(0),
+            "save must reconcile: {}",
+            player.message
+        );
+        if sync_parent_dir_supported() {
+            assert!(!store.has_cleanup_marker(0), "marker must be gone");
+        } else {
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync retains the marker for later cleanup"
+            );
+        }
+        assert!(store.thumb_path(0).exists(), "fresh thumb must remain");
+        assert_ne!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb",
+            "fresh thumb must replace legacy thumb"
+        );
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        assert!(store.info(0).has_thumb, "fresh thumbnail must be visible");
+        assert!(
+            !store.pending_cleanup_hides_thumb(0) && !store.pending_cleanup_hides_meta(0),
+            "fresh sidecars stay visible under a retained marker"
+        );
+
+        // A later startup reconciliation must not delete fresh sidecars.
+        reconcile_pending_slot_cleanups(&store);
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_repairs_empty_state_with_pending_marker() {
+        let (dir, mut player) = debug_player("save-repair-empty-state-marker");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        fs::write(
+            store.meta_path(0),
+            b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n",
+        )
+        .expect("legacy meta");
+        let full_state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &full_state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+
+        // Simulate an ordinary save interrupted after truncating the state and
+        // before writing a complete header.
+        fs::write(store.state_path(0), b"").expect("truncated state");
+        assert!(store.pending_cleanup_hides_thumb(0));
+        assert!(store.pending_cleanup_hides_meta(0));
+
+        assert!(
+            player.save_state(0),
+            "save must repair an empty state despite pending marker: {}",
+            player.message
+        );
+        assert!(
+            !player.message.contains("sidecar update failed"),
+            "save message: {}",
+            player.message
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("repaired state")
+            .starts_with(b"UNKOST25"));
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        assert!(store.info(0).has_thumb);
+        assert!(
+            marker.exists(),
+            "deferred reconciliation must retain the cleanup marker"
+        );
+        assert!(
+            !store.pending_cleanup_hides_thumb(0) && !store.pending_cleanup_hides_meta(0),
+            "fresh sidecars stay visible under retained marker"
+        );
+
+        if sync_parent_dir_supported() {
+            assert!(store
+                .reconcile_cleanup_marker(0)
+                .expect("reconcile after state repair"));
+            assert!(!marker.exists(), "marker retires after repaired save");
+            assert!(
+                store.thumb_path(0).exists() && store.meta_path(0).exists(),
+                "fresh sidecars survive marker retirement"
+            );
+        } else {
+            assert!(!store
+                .reconcile_cleanup_marker(0)
+                .expect("unsupported sync defers marker"));
+            assert!(marker.exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repaired_fresh_thumbnail_with_legacy_fingerprint_survives_by_mtime() {
+        let (dir, mut player) = debug_player("save-repair-equal-thumb-fingerprint");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let legacy_thumb = fs::read(store.thumb_path(0)).expect("thumbnail bytes");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("legacy meta");
+        let full_state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &full_state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)
+            .expect("marker handle")
+            .set_modified(old_time)
+            .expect("age marker");
+
+        fs::write(store.state_path(0), b"").expect("truncated state");
+        assert!(
+            player.save_state(0),
+            "save must repair an empty state with pending marker: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("fresh thumb"),
+            legacy_thumb,
+            "fresh thumbnail bytes match the recorded legacy fingerprint"
+        );
+        assert!(
+            !store.pending_cleanup_hides_thumb(0),
+            "fresh thumbnail with identical bytes must stay visible because its modification time is newer than the marker (mtime rule)"
+        );
+
+        if sync_parent_dir_supported() {
+            assert!(store
+                .reconcile_cleanup_marker(0)
+                .expect("reconcile after repaired equal-fingerprint save"));
+            assert_eq!(
+                fs::read(store.thumb_path(0)).expect("thumb after reconcile"),
+                legacy_thumb,
+                "fresh thumbnail with identical bytes must survive reconciliation because its mtime is newer than the marker (mtime rule)"
+            );
+            assert!(!marker.exists());
+        } else {
+            assert!(!store
+                .reconcile_cleanup_marker(0)
+                .expect("unsupported sync defers marker"));
+            assert!(marker.exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_marker_with_truncated_state_allows_save_repair() {
+        let (dir, mut player) = debug_player("malformed-marker-truncated-state");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNK", &state)
+            .expect("malformed trusted marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::write(store.state_path(0), b"UNK").expect("truncated state header");
+
+        assert!(
+            player.save_state(0),
+            "save must repair a truncated state with a malformed marker: {}",
+            player.message
+        );
+        assert!(fs::read(store.state_path(0))
+            .expect("repaired state")
+            .starts_with(b"UNKOST25"));
+        assert!(marker.exists(), "malformed marker must remain untouched");
+        player.message.clear();
+        player.rename_slot(0, "Renamed After Repair");
+        assert!(
+            player
+                .message
+                .contains("Renamed slot 0 to Renamed After Repair"),
+            "rename message: {}",
+            player.message
+        );
+        assert_eq!(store.read_meta(0).name, "Renamed After Repair");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Other state-read I/O errors still propagate with a malformed marker.
+        let (dir, mut player) = debug_player("malformed-marker-io-error");
+        let store = player.slots();
+        fs::create_dir(store.state_path(0)).expect("non-regular state path");
+        store
+            .write_cleanup_marker(0, b"UNK", b"UNKOST25 partial")
+            .expect("malformed trusted marker");
+        assert!(!player.save_state(0), "I/O state read error must fail save");
+        assert!(
+            player.message.contains("cleanup reconciliation"),
+            "message: {}",
+            player.message
+        );
+        assert!(store.state_path(0).is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_slot_reconciles_pending_cleanup_marker_before_meta() {
+        let (dir, mut player) = debug_player("rename-reconcile-cleanup-marker");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        fs::write(
+            store.meta_path(0),
+            b"# Unko save-state metadata\nname=Legacy\nframe=1\nsaved=2\n",
+        )
+        .expect("legacy meta");
+        store
+            .write_cleanup_marker(
+                0,
+                b"UNKOST25",
+                &fs::read(store.state_path(0)).expect("saved state"),
+            )
+            .expect("marker");
+
+        player.rename_slot(0, "Fresh");
+        assert_eq!(store.read_meta(0).name, "Fresh");
+        if sync_parent_dir_supported() {
+            assert!(!store.has_cleanup_marker(0), "marker must be gone");
+            assert!(
+                !store.thumb_path(0).exists(),
+                "legacy thumbnail must be cleaned up"
+            );
+        } else {
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync retains the marker"
+            );
+            assert!(
+                store.thumb_path(0).exists(),
+                "legacy thumbnail is retained for deferred cleanup"
+            );
+            assert!(
+                store.pending_cleanup_hides_thumb(0),
+                "retained legacy thumbnail stays hidden"
+            );
+            assert!(
+                !store.pending_cleanup_hides_meta(0),
+                "fresh metadata stays visible"
+            );
+        }
+        assert_eq!(
+            player.message, "Renamed slot 0 to Fresh",
+            "rename must succeed after reconciliation"
+        );
+        reconcile_pending_slot_cleanups(&store);
+        assert_eq!(store.read_meta(0).name, "Fresh");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_rename_refuse_when_cleanup_reconciliation_fails() {
+        let (dir, mut player) = debug_player("reconcile-failure-refuses-save");
+        let store = player.slots();
+        fs::create_dir(store.state_path(0)).expect("non-regular state path");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("legacy thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("legacy meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 checkpoint")
+            .expect("marker");
+
+        assert!(!player.save_state(0), "save must fail on reconcile error");
+        assert!(
+            player.message.contains("cleanup reconciliation"),
+            "message: {}",
+            player.message
+        );
+        assert!(store.state_path(0).is_dir());
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb"),
+            b"legacy thumb"
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta"),
+            b"name=Legacy\n"
+        );
+        assert!(store.has_cleanup_marker(0));
+        let _ = fs::remove_dir_all(&dir);
+
+        // A regular state file that cannot be read makes rename reconcile
+        // fail after it passes the state-file existence check, proving rename
+        // does not ignore the error and write metadata anyway.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let (dir, mut player) = debug_player("reconcile-failure-refuses-rename");
+            let store = player.slots();
+            assert!(player.save_state(0), "initial save");
+            store
+                .write_meta(
+                    0,
+                    &SlotMeta {
+                        name: "Original".into(),
+                        frame: 5,
+                        saved_unix: 6,
+                    },
+                )
+                .expect("original meta");
+            let state = fs::read(store.state_path(0)).expect("state");
+            store
+                .write_cleanup_marker(0, b"UNKOST25", &state)
+                .expect("marker");
+            let marker = store.cleanup_marker_path(0);
+            fs::set_permissions(store.state_path(0), fs::Permissions::from_mode(0o000))
+                .expect("chmod unreadable state");
+            if fs::File::open(store.state_path(0)).is_ok() {
+                // Root or CAP_DAC_OVERRIDE can still read the file.
+                let _ = fs::set_permissions(store.state_path(0), fs::Permissions::from_mode(0o600));
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+
+            let original_meta = fs::read(store.meta_path(0)).expect("original meta bytes");
+            player.message.clear();
+            player.rename_slot(0, "Blocked");
+            assert!(
+                player.message.contains("cleanup reconciliation"),
+                "rename must report reconciliation error: {}",
+                player.message
+            );
+            assert_ne!(
+                store.read_meta(0).name,
+                "Blocked",
+                "failed reconciliation must not write the requested name"
+            );
+            assert_eq!(
+                fs::read(store.meta_path(0)).expect("meta"),
+                original_meta,
+                "metadata file must remain untouched"
+            );
+            assert!(marker.exists(), "marker must remain after failed rename");
+            assert!(store.state_path(0).is_file());
+            let _ = fs::set_permissions(store.state_path(0), fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn untrusted_cleanup_marker_does_not_block_save_and_rename() {
+        let (dir, mut player) = debug_player("untrusted-marker-save-rename");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb = fs::read(store.thumb_path(0)).expect("initial thumb");
+        let state = fs::read(store.state_path(0)).expect("initial state");
+
+        // A directory at the marker path is untrusted (not a regular owner-only
+        // file on Unix) and must not block saving or renaming.
+        let marker = store.cleanup_marker_path(0);
+        fs::create_dir(&marker).expect("untrusted marker dir");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+        assert!(store.info(0).has_thumb, "sidecars stay visible");
+
+        assert!(
+            player.save_state(0),
+            "untrusted marker must not block save: {}",
+            player.message
+        );
+        assert!(store.state_path(0).exists());
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert_eq!(fs::read(store.state_path(0)).expect("state"), state);
+        assert!(
+            marker.is_dir(),
+            "untrusted marker entry must stay untouched"
+        );
+        assert!(store.info(0).has_thumb, "sidecars remain visible/retained");
+
+        player.rename_slot(0, "Fresh");
+        assert_eq!(player.message, "Renamed slot 0 to Fresh");
+        assert_eq!(store.read_meta(0).name, "Fresh");
+        assert!(store.thumb_path(0).exists());
+        assert!(store.meta_path(0).exists());
+        assert!(
+            marker.is_dir(),
+            "untrusted marker entry must stay untouched"
+        );
+        assert!(store.info(0).has_thumb, "sidecars remain visible/retained");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_owner_marker_does_not_block_save_and_rename() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("unreadable-marker-save-rename");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let thumb = fs::read(store.thumb_path(0)).expect("initial thumb");
+        let state = fs::read(store.state_path(0)).expect("initial state");
+
+        // An owner-only marker whose owner read/write bits are missing is
+        // untrusted from metadata alone, so it must not block save/rename.
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Slot 0");
+
+        assert!(
+            player.save_state(0),
+            "unreadable owner marker must not block save: {}",
+            player.message
+        );
+        assert_eq!(fs::read(store.state_path(0)).expect("state"), state);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert!(
+            marker.exists(),
+            "untrusted marker entry must stay untouched"
+        );
+
+        player.rename_slot(0, "Fresh");
+        assert_eq!(player.message, "Renamed slot 0 to Fresh");
+        assert_eq!(store.read_meta(0).name, "Fresh");
+        assert!(
+            marker.exists(),
+            "untrusted marker entry must stay untouched"
+        );
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("restore mode");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_refuses_existing_cleanup_marker_without_truncation() {
+        let (dir, mut player) = debug_player("exit-evict-existing-marker");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let marker = store.cleanup_marker_path(0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = dir.join("marker-victim");
+            fs::write(&victim, b"victim bytes must survive").expect("victim");
+            symlink(&victim, &marker).expect("symlink marker");
+            assert!(
+                !player.save_exit_checkpoint_evicting_legacy_active_slot(),
+                "takeover must refuse a symlink marker"
+            );
+            assert_eq!(
+                fs::read(&victim).expect("victim"),
+                b"victim bytes must survive",
+                "symlink target must not be truncated"
+            );
+            assert!(
+                fs::symlink_metadata(&marker)
+                    .expect("marker")
+                    .file_type()
+                    .is_symlink(),
+                "marker symlink must remain untouched"
+            );
+            assert_eq!(fs::read(&state_path).expect("legacy state"), legacy);
+            assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+            assert_eq!(fs::read(store.meta_path(0)).expect("meta"), meta);
+            assert!(
+                player
+                    .message
+                    .contains("pending cleanup marker already exists"),
+                "message: {}",
+                player.message
+            );
+            assert!(
+                !exit_temp_path(&state_path, 0).exists(),
+                "staged temp must be removed on marker refusal"
+            );
+            fs::remove_file(&marker).expect("remove symlink");
+        }
+
+        fs::write(&marker, b"existing marker").expect("regular marker");
+        assert!(
+            !player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "takeover must refuse an existing regular marker"
+        );
+        assert_eq!(
+            fs::read(&marker).expect("marker"),
+            b"existing marker",
+            "existing marker must not be truncated or overwritten"
+        );
+        assert_eq!(fs::read(&state_path).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta"), meta);
+        assert!(
+            player
+                .message
+                .contains("pending cleanup marker already exists"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !exit_temp_path(&state_path, 0).exists(),
+            "staged temp must be removed on marker refusal"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_uses_owned_alternate_marker_past_unremovable_untrusted_primary() {
+        let (dir, mut player) = debug_player("exit-evict-untrusted-alternate");
+        // Ensure the state basename has uppercase letters so the folded
+        // caller-spelling alternate marker candidate differs from the primary.
+        player.stem = format!("Debug-{}", player.stem);
+        let (_legacy, _thumb, _meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let primary = store.cleanup_marker_path(0);
+        fs::create_dir(&primary).expect("unremovable untrusted primary marker");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(store.read_meta(0).name, "Legacy");
+        assert!(
+            store.info(0).has_thumb,
+            "untrusted marker must not hide legacy sidecars"
+        );
+
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "takeover must succeed through an owned alternate marker: {}",
+            player.message
+        );
+        assert!(fs::read(&state_path)
+            .expect("state")
+            .starts_with(b"UNKOST25"));
+        assert!(
+            primary.is_dir(),
+            "untrusted primary marker entry must stay untouched"
+        );
+        assert!(
+            !store.has_cleanup_marker(0),
+            "owned alternate marker must be retired after sidecar cleanup"
+        );
+        assert!(!store.thumb_path(0).exists());
+        assert!(!store.meta_path(0).exists());
+        assert!(
+            player.message.contains("Saved exit state slot"),
+            "message: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_with_reconciles_pending_cleanup_markers() {
+        let dir = std::env::temp_dir().join(format!("unko-start-reconcile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("debug.nes");
+        std::fs::write(&path, debug_nrom()).expect("write rom");
+        let entry = crate::library::probe_path(&path)
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            ..Settings::default()
+        };
+        let first =
+            Player::start_with(&entry, &settings, GameProperties::default()).expect("start");
+        let store = first.slots();
+        drop(first);
+        fs::write(store.state_path(0), b"UNKOST25 published").expect("state");
+        fs::write(store.thumb_path(0), b"legacy thumb").expect("thumb");
+        fs::write(store.meta_path(0), b"name=Legacy\n").expect("meta");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", b"UNKOST25 published")
+            .expect("marker");
+        let restarted =
+            Player::start_with(&entry, &settings, GameProperties::default()).expect("restart");
+        let store = restarted.slots();
+        assert!(store.state_path(0).exists());
+        if sync_parent_dir_supported() {
+            assert!(!store.thumb_path(0).exists());
+            assert!(!store.meta_path(0).exists());
+            assert!(!store.has_cleanup_marker(0));
+        } else {
+            assert!(store.thumb_path(0).exists());
+            assert!(store.meta_path(0).exists());
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync defers startup cleanup"
+            );
+            assert!(store.pending_cleanup_hides_thumb(0));
+            assert!(store.pending_cleanup_hides_meta(0));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_named_holds_writer_lock_across_save_and_rename() {
+        let (dir, mut player) = debug_player("save-named-lock");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let held = RecoveryLock::acquire(&state_path).expect("hold lock");
+        assert!(!player.save_state_named(0, "Blocked"));
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+        assert!(
+            !state_path.exists(),
+            "blocked named save must not write state"
+        );
+        assert!(
+            !store.meta_path(0).exists(),
+            "blocked named save must not write metadata"
+        );
+        drop(held);
+        assert!(
+            player.save_state_named(0, "Named"),
+            "named save after release: {}",
+            player.message
+        );
+        assert_eq!(store.read_meta(0).name, "Named");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn held_recovery_lock_blocks_mutating_slot_ops() {
+        let (dir, mut player) = debug_player("slot-lock-mutations");
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        // Start from a saved current-format slot so delete/rename have state.
+        assert!(player.save_state(0), "initial save");
+        let saved = fs::read(&state_path).expect("saved state");
+        let thumb = fs::read(store.thumb_path(0)).expect("thumb");
+        let meta = fs::read(store.meta_path(0)).expect("meta");
+
+        let held = RecoveryLock::acquire(&state_path).expect("hold lock");
+        assert!(!player.save_state(0), "save must refuse while locked");
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&state_path).expect("state after blocked save"),
+            saved
+        );
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb after blocked save"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(store.meta_path(0)).expect("meta after blocked save"),
+            meta
+        );
+
+        player.delete_state(0);
+        assert!(
+            player.message.contains("recovery already in progress"),
+            "delete message: {}",
+            player.message
+        );
+        assert_eq!(
+            fs::read(&state_path).expect("state after blocked delete"),
+            saved
+        );
+
+        drop(held);
+        assert!(player.save_state(0), "save must succeed after lock release");
+        assert!(fs::read(store.state_path(0))
+            .expect("resaved")
+            .starts_with(b"UNKOST25"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_slots_retires_marker_past_full_fixed_tombstone_namespace() {
+        let (dir, mut player) = debug_player("clear-slots-full-tombstones");
+        let store = player.slots();
+        assert!(player.save_state(0), "initial save");
+        let state = fs::read(store.state_path(0)).expect("state");
+        store
+            .write_cleanup_marker(0, b"UNKOST25", &state)
+            .expect("marker");
+        let marker = store.cleanup_marker_path(0);
+        let base_name = marker.file_name().expect("marker file name");
+        let mut occupied = Vec::new();
+        for attempt in 0..64u32 {
+            let mut name = base_name.to_os_string();
+            if attempt == 0 {
+                name.push(".retiring");
+            } else {
+                name.push(format!(".retiring.{attempt}"));
+            }
+            let path = marker.with_file_name(name);
+            fs::create_dir(&path).expect("occupy tombstone name");
+            occupied.push(path);
+        }
+
+        player.clear_slots();
+        assert!(
+            player.message.contains("Deleted all save-state slots"),
+            "message: {}",
+            player.message
+        );
+        assert!(!store.state_path(0).exists());
+        match crate::slots::directory_sync_supported_for_test() {
+            true => {
+                assert!(
+                    !player.message.contains("cleanup record retirement pending"),
+                    "reserved untrusted tombstone names must not block retirement: {}",
+                    player.message
+                );
+                assert!(!marker.exists(), "marker must retire through fallback name");
+            }
+            false => {
+                assert!(
+                    player.message.contains("cleanup record retirement pending"),
+                    "message: {}",
+                    player.message
+                );
+                assert!(
+                    marker.exists(),
+                    "marker must remain pending without directory sync"
+                );
+            }
+        }
+        for path in &occupied {
+            assert!(
+                path.is_dir(),
+                "pre-existing untrusted tombstone entries stay untouched"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_sidecar_successor_is_detected_before_cleanup() {
+        let (dir, mut player) = debug_player("exit-evict-sidecar-successor");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        let hook = {
+            let state_path = state_path.clone();
+            let thumb_path = thumb_path.clone();
+            let meta_path = meta_path.clone();
+            move |_live: &Path| {
+                let successor_state = state_path.with_extension("successor-state");
+                let successor_thumb = thumb_path.with_extension("successor-thumb");
+                let successor_meta = meta_path.with_extension("successor-meta");
+                fs::write(&successor_state, b"UNKOST25successor").expect("write successor state");
+                fs::write(&successor_thumb, b"successor-thumb").expect("write successor thumb");
+                fs::write(&successor_meta, b"successor-meta").expect("write successor meta");
+                fs::rename(&successor_state, &state_path).expect("swap successor state");
+                fs::rename(&successor_thumb, &thumb_path).expect("swap successor thumb");
+                fs::rename(&successor_meta, &meta_path).expect("swap successor meta");
+            }
+        };
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks(&hook, &|_| {}));
+        assert_eq!(
+            fs::read(&state_path).expect("successor state stays live"),
+            b"UNKOST25successor"
+        );
+        assert_eq!(
+            fs::read(&thumb_path).expect("successor thumb stays live"),
+            b"successor-thumb"
+        );
+        assert_eq!(
+            fs::read(&meta_path).expect("successor meta stays live"),
+            b"successor-meta"
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&state_path, 0)).expect("state backup"),
+            legacy
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&thumb_path, 0)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&meta_path, 0)).expect("meta backup"),
+            meta
+        );
+        assert!(
+            exit_temp_path(&state_path, 0).exists(),
+            "temp checkpoint preserved"
+        );
+        assert!(
+            !store.has_cleanup_marker(0),
+            "a pre-publish sidecar abort must not leave a cleanup marker"
+        );
+        // The lock file name may persist, but the OS-owned lock must be released.
+        drop(RecoveryLock::acquire(&state_path).expect("lock must be released"));
+        assert!(player.message.contains("sidecar changed before cleanup"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_preserves_concurrent_successor_and_backup() {
+        let (dir, mut player) = debug_player("exit-evict-successor");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let successor_path = state_path.with_extension("successor");
+        let hook = move |live: &Path| {
+            fs::write(&successor_path, b"UNKOST25successor").expect("write successor");
+            fs::rename(&successor_path, live).expect("install successor");
+        };
+
+        assert!(!player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook));
+        assert_eq!(
+            fs::read(&state_path).expect("successor survives"),
+            b"UNKOST25successor"
+        );
+        // A failed publish must not strip the live slot's sidecars either.
+        assert_eq!(
+            fs::read(store.thumb_path(0)).expect("thumb stays live"),
+            thumb
+        );
+        assert_eq!(fs::read(store.meta_path(0)).expect("meta stays live"), meta);
+        let state_backup = legacy_backup_path(&state_path, 0);
+        let temp = exit_temp_path(&state_path, 0);
+        assert_eq!(
+            fs::read(&state_backup).expect("state backup preserved"),
+            legacy
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.thumb_path(0), 0)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.meta_path(0), 0)).expect("meta backup"),
+            meta
+        );
+        assert!(fs::read(&temp)
+            .expect("temp checkpoint preserved")
+            .starts_with(b"UNKOST25"));
+        assert!(player.message.contains("changed before publish"));
+        assert!(player.message.contains(&state_backup.display().to_string()));
+        assert!(player.message.contains(&temp.display().to_string()));
+        assert!(
+            !store.has_cleanup_marker(0),
+            "a failed publish must remove its cleanup marker"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_process_stop_before_publish_leaves_sidecars_intact() {
+        let (dir, mut player) = debug_player("exit-evict-stop-before-publish");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        let hook = |_live: &Path| {
+            // Simulate the process stopping right before the publish step:
+            // the legacy state and both sidecars must still be live.
+            panic!("simulated process stop before publish");
+        };
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook)
+        }));
+        assert!(
+            stopped.is_err(),
+            "hook must stop the takeover before publish"
+        );
+        assert_eq!(fs::read(&state_path).expect("legacy state intact"), legacy);
+        assert_eq!(fs::read(&thumb_path).expect("thumb intact"), thumb);
+        assert_eq!(fs::read(&meta_path).expect("meta intact"), meta);
+        assert!(
+            exit_temp_path(&state_path, 0).exists(),
+            "staged checkpoint remains until publish"
+        );
+        assert!(
+            legacy_backup_path(&state_path, 0).exists(),
+            "backup group was created before the stop"
+        );
+        assert!(
+            store.has_cleanup_marker(0),
+            "marker must be staged before publish so recovery can reconcile"
+        );
+        // The process-wide locks are released when the unwind drops them.
+        drop(RecoveryLock::acquire(&state_path).expect("slot lock must be released"));
+        // Reconciliation after a pre-publish stop discards the marker and
+        // leaves the legacy state and sidecars untouched.
+        reconcile_pending_slot_cleanups(&store);
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(fs::read(&state_path).expect("legacy state intact"), legacy);
+        assert_eq!(fs::read(&thumb_path).expect("thumb intact"), thumb);
+        assert_eq!(fs::read(&meta_path).expect("meta intact"), meta);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_post_publish_sidecar_change_keeps_checkpoint_saved() {
+        let (dir, mut player) = debug_player("exit-evict-sidecar-after-publish");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        let hook = {
+            let thumb_path = thumb_path.clone();
+            let meta_path = meta_path.clone();
+            move |_live: &Path| {
+                // Replace the sidecars after the pre-publish identity check so
+                // the post-publish cleanup must leave the successor files.
+                let successor_thumb = thumb_path.with_extension("successor-thumb");
+                let successor_meta = meta_path.with_extension("successor-meta");
+                fs::write(&successor_thumb, b"successor-thumb").expect("write successor thumb");
+                fs::write(&successor_meta, b"successor-meta").expect("write successor meta");
+                fs::rename(&successor_thumb, &thumb_path).expect("swap successor thumb");
+                fs::rename(&successor_meta, &meta_path).expect("swap successor meta");
+            }
+        };
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot_with(&hook),
+            "published checkpoint must stay saved: {}",
+            player.message
+        );
+        assert!(fs::read(&state_path)
+            .expect("published checkpoint")
+            .starts_with(b"UNKOST25"));
+        assert_eq!(
+            fs::read(&thumb_path).expect("successor thumb survives"),
+            b"successor-thumb"
+        );
+        assert_eq!(
+            fs::read(&meta_path).expect("successor meta survives"),
+            b"successor-meta"
+        );
+        let state_backup = legacy_backup_path(&state_path, 0);
+        assert_eq!(fs::read(&state_backup).expect("backup preserved"), legacy);
+        assert_eq!(
+            fs::read(legacy_backup_path(&thumb_path, 0)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&meta_path, 0)).expect("meta backup"),
+            meta
+        );
+        if sync_parent_dir_supported() {
+            assert!(
+                !store.has_cleanup_marker(0),
+                "changed sidecars are successors, not pending legacy cleanup"
+            );
+            assert!(
+                player.message.contains("sidecar changed before cleanup"),
+                "message: {}",
+                player.message
+            );
+        } else {
+            assert!(
+                store.has_cleanup_marker(0),
+                "unsupported directory sync must keep the marker for later cleanup"
+            );
+            assert!(
+                player.message.contains("sidecar cleanup deferred"),
+                "message must report deferred cleanup: {}",
+                player.message
+            );
+        }
+        assert!(
+            player.message.contains(&state_backup.display().to_string()),
+            "message must point to the backup: {}",
+            player.message
+        );
+        assert!(
+            player.message.contains("Saved exit state slot"),
+            "message must not claim the state is unsaved: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2840,7 +9089,7 @@ mod tests {
         assert_eq!(player.slot, 2);
         assert!(fs::read(player.state_path(2))
             .expect("slot 2 state")
-            .starts_with(b"UNKOST24"));
+            .starts_with(b"UNKOST25"));
         assert_eq!(fs::read(&orphan_meta).expect("meta after"), meta_bytes);
         assert_eq!(
             fs::read(&orphan_thumb).expect("thumb after"),
@@ -2886,7 +9135,7 @@ mod tests {
         assert!(player.save_state_new_slot(), "create a recovered slot");
         let saved_path = player.state_path(player.slot);
         let saved = std::fs::read(&saved_path).expect("saved state");
-        assert!(saved.starts_with(b"UNKOST24"));
+        assert!(saved.starts_with(b"UNKOST25"));
         player.core.run_frame().expect("advance");
         player.finish_shutdown();
         assert!(!player.recording(), "finish_shutdown stops the recorder");
@@ -3210,6 +9459,37 @@ mod tests {
     }
 
     #[test]
+    fn fds_checkpoint_loads_after_restart_from_flushed_canonical_disk() {
+        let (dir, mut player) = fds_debug_player("fds-restart-canonical");
+        let disk_path = player
+            .fds_disk
+            .clone()
+            .expect("FDS player must have a disk path");
+        player.flush_persistent().expect("flush FDS disk");
+        assert!(player.save_state(0), "message: {}", player.message);
+        let entry = crate::library::probe_path(&dir.join("game.fds"))
+            .expect("probe")
+            .into_iter()
+            .next()
+            .expect("entry");
+        let settings = Settings {
+            save_dir: player.save_dir.clone(),
+            fds_bios: dir.join("disksys.rom"),
+            ..Settings::default()
+        };
+        player.shutdown().expect("shutdown");
+        let mut restarted = Player::start_with(&entry, &settings, GameProperties::default())
+            .expect("restart from flushed canonical disk");
+        assert_eq!(
+            fs::read(&disk_path).expect("flushed FDS disk"),
+            restarted.core.disk_image(),
+            "restart must load the flushed canonical disk"
+        );
+        assert!(restarted.load_state(0), "message: {}", restarted.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fds_entry_loads_with_a_user_bios() {
         let dir = std::env::temp_dir().join("unko-fds-player-test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3423,9 +9703,21 @@ mod tests {
         );
         assert_eq!(adapter.inner().machine().expect("machine").frames, 1);
         let state_path = player.state_path(player.slot);
+        fs::create_dir_all(&player.save_dir).expect("save dir");
+        // A held slot lock or an uncreatable lock path must not break an N64
+        // stop: there is no state to write, so no lock is needed.
+        let held = RecoveryLock::acquire(&state_path).expect("hold lock");
         player
             .shutdown()
             .expect("N64 stop should succeed without a state");
+        assert!(!state_path.exists(), "N64 must not write a state file");
+        drop(held);
+        let lock_path = legacy_lock_path(&state_path);
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir_all(&lock_path).expect("lock dir");
+        player
+            .shutdown()
+            .expect("N64 stop should succeed with uncreatable lock path");
         assert!(!state_path.exists(), "N64 must not write a state file");
         let _ = fs::remove_dir_all(&dir);
     }
