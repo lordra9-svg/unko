@@ -22,6 +22,10 @@ states.
 - `AdvanceFrame` applies every player's input to its controller port and runs
   one core frame.
 
+Both peers must run the same build and core state format because GGRS
+checksums the raw serialized state; mixed formats (such as `UNKOST24` versus
+`UNKOST25`) produce desync reports.
+
 The app resets the core when a GGRS session starts and does not advance frames
 until the handshake reaches `Running`, so both peers begin at frame 0 from the
 same power-on state. GGRS handles input exchange, repeat-last prediction,

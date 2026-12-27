@@ -1774,7 +1774,7 @@ struct TrustedCleanupMarker {
 }
 
 /// Decoded cleanup marker recording which legacy sidecars it authorizes and
-/// the exact published state generation that owns the pending cleanup.
+/// the published state length and fingerprint recorded at marker creation.
 #[derive(Debug)]
 struct CleanupMarker {
     magic: [u8; CLEANUP_MARKER_MAGIC_LEN],
@@ -2721,6 +2721,33 @@ struct LateSidecarPolicy {
     dacl: Option<crate::player::WindowsDaclSnapshot>,
 }
 
+/// File identity of the staged sidecar temp captured from its open handle
+/// before publish, used to bind late-policy adoption to the published staged
+/// instance rather than any file that later occupies the published path.
+#[cfg(unix)]
+type StagedSidecarIdentity = (u64, u64);
+#[cfg(windows)]
+type StagedSidecarIdentity = WindowsFileIdentity;
+#[cfg(not(any(unix, windows)))]
+type StagedSidecarIdentity = ();
+
+#[cfg(unix)]
+fn staged_sidecar_identity(file: &fs::File) -> io::Result<StagedSidecarIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn staged_sidecar_identity(file: &fs::File) -> io::Result<StagedSidecarIdentity> {
+    Ok(windows_file_info(file)?.0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn staged_sidecar_identity(_file: &fs::File) -> io::Result<StagedSidecarIdentity> {
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn capture_late_sidecar_policy(
     policy: &ExistingSidecarPolicy,
@@ -2814,6 +2841,7 @@ fn open_sidecar_matches_staged_policy(
     file: &fs::File,
     policy: &ExistingSidecarPolicy,
     captured_acl: Option<&[u8]>,
+    staged_identity: StagedSidecarIdentity,
 ) -> io::Result<bool> {
     let _ = captured_acl;
     let metadata = file.metadata()?;
@@ -2823,6 +2851,9 @@ fn open_sidecar_matches_staged_policy(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != staged_identity {
+            return Ok(false);
+        }
         let Some((uid, gid, permissions)) = policy.unix_policy.as_ref() else {
             return Ok(false);
         };
@@ -2833,6 +2864,12 @@ fn open_sidecar_matches_staged_policy(
             return Ok(false);
         }
     }
+    #[cfg(windows)]
+    if windows_file_info(file)?.0 != staged_identity {
+        return Ok(false);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = staged_identity;
     #[cfg(not(unix))]
     {
         let Some(permissions) = policy.permissions.as_ref() else {
@@ -2884,10 +2921,11 @@ fn adopt_late_sidecar_policy(
     policy: &ExistingSidecarPolicy,
     captured_acl: Option<&[u8]>,
     late: &LateSidecarPolicy,
+    staged_identity: StagedSidecarIdentity,
 ) -> io::Result<()> {
     let file = open_published_sidecar_for_policy_adoption(path)
         .map_err(|err| sidecar_policy_adoption_error(path, err))?;
-    let matches = open_sidecar_matches_staged_policy(&file, policy, captured_acl)
+    let matches = open_sidecar_matches_staged_policy(&file, policy, captured_acl, staged_identity)
         .map_err(|err| sidecar_policy_adoption_error(path, err))?;
     if !matches {
         return Err(sidecar_policy_adoption_error(
@@ -3024,6 +3062,7 @@ fn write_slot_sidecar_with_hooks_and_acl(
         acl_read_hook,
         acl_write_hook,
         None,
+        None,
     )
 }
 
@@ -3048,9 +3087,33 @@ fn write_slot_sidecar_with_hooks_and_acl_and_pre_rename(
         acl_read_hook,
         acl_write_hook,
         Some(pre_rename_hook),
+        None,
     )
 }
 
+/// Test-only entry point that runs `pre_rename_hook` before the publish
+/// rename and `post_rename_hook` after it and before late-policy adoption, so
+/// a test can simulate policy changes and path replacement in that window.
+#[cfg(all(test, unix))]
+fn write_slot_sidecar_with_rename_hooks(
+    path: &Path,
+    bytes: &[u8],
+    pre_rename_hook: &dyn Fn(&Path),
+    post_rename_hook: &dyn Fn(&Path),
+) -> io::Result<()> {
+    write_slot_sidecar_with_hooks_and_acl_inner(
+        path,
+        bytes,
+        &|_| {},
+        None,
+        None,
+        None,
+        Some(pre_rename_hook),
+        Some(post_rename_hook),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_slot_sidecar_with_hooks_and_acl_inner(
     path: &Path,
     bytes: &[u8],
@@ -3059,6 +3122,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
     acl_read_hook: Option<SidecarAclReadHook<'_>>,
     acl_write_hook: Option<SidecarAclWriteHook<'_>>,
     pre_rename_hook: Option<&dyn Fn(&Path)>,
+    post_rename_hook: Option<&dyn Fn(&Path)>,
 ) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = (acl_read_hook, acl_write_hook);
@@ -3210,6 +3274,17 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             }
             Ok(())
         })();
+        let staged_identity = match &write_result {
+            Ok(()) => match staged_sidecar_identity(&file) {
+                Ok(identity) => Some(identity),
+                Err(err) => {
+                    drop(file);
+                    remove_sidecar_stage(&temp, &stage_dir);
+                    return Err(err);
+                }
+            },
+            Err(_) => None,
+        };
         #[cfg(not(windows))]
         drop(file);
         if let Err(err) = write_result {
@@ -3226,6 +3301,9 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             }
             return Err(err);
         }
+        let Some(staged_identity) = staged_identity else {
+            unreachable!("staged identity is captured after a successful write");
+        };
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(mut guard) = probe_guard.take() {
             guard.remove();
@@ -3257,6 +3335,9 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                     drop(file);
                     apply.map_err(|err| sidecar_published_policy_error(path, err))?;
                 }
+                if let Some(hook) = post_rename_hook {
+                    hook(path);
+                }
                 // POSIX rename has no compare-and-swap: an external chmod,
                 // setfacl or chgrp between revalidation and rename lands on
                 // the old inode. Detect that late change through the still-open
@@ -3265,7 +3346,13 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 match capture_late_sidecar_policy(&policy, captured_acl) {
                     Ok(None) => return Ok(()),
                     Ok(Some(late)) => {
-                        return adopt_late_sidecar_policy(path, &policy, captured_acl, &late);
+                        return adopt_late_sidecar_policy(
+                            path,
+                            &policy,
+                            captured_acl,
+                            &late,
+                            staged_identity,
+                        );
                     }
                     Err(err) => return Err(sidecar_policy_adoption_error(path, err)),
                 }
@@ -3329,23 +3416,6 @@ fn reader_fingerprint_matches(
         hash = fnv1a_update(hash, &buf[..read]);
     }
     Ok(len == expected.len && hash == expected.hash)
-}
-
-/// Continues fingerprinting an open file after a prefix already consumed
-/// from the front (used for the state header followed by its body).
-fn fingerprint_after_prefix(file: &mut fs::File, prefix: &[u8]) -> io::Result<SidecarFingerprint> {
-    let mut hash = fnv1a_update(FNV1A_OFFSET, prefix);
-    let mut len = prefix.len() as u64;
-    let mut buf = [0u8; 8192];
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        len += read as u64;
-        hash = fnv1a_update(hash, &buf[..read]);
-    }
-    Ok(SidecarFingerprint { len, hash })
 }
 
 /// Fingerprint of the published state bytes passed by the takeover caller.
@@ -4174,14 +4244,14 @@ impl SlotStore {
     }
 
     /// Writes the pending-cleanup marker with the published checkpoint magic,
-    /// the exact published state generation (length and FNV-1a fingerprint)
-    /// and the recorded length and fingerprint of each legacy sidecar that
-    /// exists at marker creation.
+    /// the recorded published-state length and FNV-1a fingerprint (kept in the
+    /// marker format) and the recorded length and fingerprint of each legacy
+    /// sidecar that exists at marker creation.
     ///
-    /// Recording the published state generation lets reconciliation tell an
-    /// owned pending cleanup from a successor checkpoint that replaced the
-    /// state after the marker was written, even when the successor wrote
-    /// sidecars whose bytes happen to match the legacy ones.
+    /// Reconciliation acts on the recorded magic and the recorded legacy
+    /// sidecar fingerprints rather than comparing the full state generation,
+    /// so a successor checkpoint that keeps the same magic follows the same
+    /// cleanup path.
     ///
     /// The marker contents are staged in an exclusive temporary file in the
     /// same directory, written and synced, and only then installed at the final
@@ -4545,21 +4615,16 @@ impl SlotStore {
     /// the marker entry is removed (never following symlinks, never touching
     /// sidecars) and `Ok(true)` is returned. An untrusted marker over a
     /// current-format, absent or unreadable state is still left in place.
-    /// When the live state header matches the magic recorded in the marker
-    /// and its full length and FNV-1a fingerprint match the published state
-    /// generation recorded in the marker, the replacement checkpoint was
-    /// published and each legacy sidecar whose current content still matches
-    /// its marker-recorded fingerprint and length and whose modification time
-    /// is not later than the marker's is removed before the marker; a sidecar
-    /// that differs (a successor's fresh metadata or thumbnail), was written
-    /// after the marker even with identical bytes, or was absent at marker
-    /// creation is left untouched.
-    /// When the state header matches the marker magic but the state generation
-    /// differs, a successor saved over the published checkpoint, so sidecars
-    /// that still match the marker-recorded legacy fingerprints and pre-date
-    /// the marker (obsolete legacy sidecars) are removed while successor-
-    /// changed or successor-written ones are left untouched, then the trusted
-    /// marker is retired.
+    /// When the live state header matches the magic recorded in the marker,
+    /// the replacement checkpoint was published (or a successor saved a
+    /// checkpoint with the same magic), and each legacy sidecar whose current
+    /// content still matches its marker-recorded fingerprint and length and
+    /// whose modification time is not later than the marker's is removed
+    /// before the marker; a sidecar that differs (a successor's fresh metadata
+    /// or thumbnail), was written after the marker even with identical bytes,
+    /// or was absent at marker creation is left untouched. Reconciliation does
+    /// not compare the full state generation, so a successor checkpoint with
+    /// the same magic follows this same cleanup path.
     /// When the state header is readable and differs, the process stopped
     /// before publish, so the legacy state and its sidecars stay intact and
     /// only the marker is discarded. When the state is confirmed absent,
@@ -4862,21 +4927,19 @@ impl SlotStore {
         };
         let state_path = self.state_path(slot);
         let mut live = [0u8; CLEANUP_MARKER_MAGIC_LEN];
-        // PublishedMatch: live state is exactly the generation recorded in the
+        // Published: the live state header carries the magic recorded in the
         // marker, so the marker's legacy sidecars may be cleaned. PrePublish:
         // the marker was written before publication and the legacy state is
         // still live; discard only the marker. Absent: the state is gone, so
         // matching legacy sidecars must be removed and the marker retired only
         // when no surviving sidecars remain to attach to a later checkpoint.
-        // PublishedChanged: a successor saved a different state generation
-        // after publication; remove only sidecars that still match the
-        // marker-recorded legacy fingerprints (obsolete legacy sidecars) and
-        // retire the marker.
+        // A successor checkpoint with the same magic also classifies as
+        // Published, so only sidecars that still match the marker-recorded
+        // legacy fingerprints are removed and the marker is retired.
         enum Publication {
             PrePublish,
             Absent,
-            PublishedMatch,
-            PublishedChanged,
+            Published,
         }
         let publication = match open_state_regular_file(&state_path)? {
             Some(mut file) => {
@@ -4908,12 +4971,7 @@ impl SlotStore {
                 if live[..] != parsed.magic[..] {
                     Publication::PrePublish
                 } else {
-                    let fingerprint = fingerprint_after_prefix(&mut file, &live)?;
-                    if fingerprint == parsed.published_state {
-                        Publication::PublishedMatch
-                    } else {
-                        Publication::PublishedChanged
-                    }
+                    Publication::Published
                 }
             }
             None => {
@@ -4993,9 +5051,8 @@ impl SlotStore {
     /// magic (the legacy or older-format state was never replaced), or when the
     /// state is absent, its identity matches the marker's recorded state
     /// identity, and no sidecar survives. A current-format state (`UNKOST25`)
-    /// keeps the marker even if its fingerprint differs from the marker's
-    /// published generation, because a successor state-only save still relies
-    /// on the marker to hide the recorded legacy sidecars. A malformed marker
+    /// keeps the marker, because a successor state-only save still relies on
+    /// the marker to hide the recorded legacy sidecars. A malformed marker
     /// over a legacy or absent state is likewise removed, but never over a
     /// current-format state.
     ///
@@ -6496,6 +6553,56 @@ mod tests {
                         .contains(".unko-sidecar-")
                 }),
             "staging dir and temp must be removed after rename"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_late_policy_adoption_rejects_replaced_published_inode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-late-policy-replaced-inode");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        let late = |live: &Path| {
+            assert_eq!(live, meta.as_path());
+            fs::set_permissions(live, fs::Permissions::from_mode(0o600))
+                .expect("tighten live sidecar mode before rename");
+        };
+        let substitute = dir.join("substitute-sidecar");
+        let replace_published = |live: &Path| {
+            assert_eq!(live, meta.as_path());
+            fs::write(&substitute, b"substitute meta").expect("substitute contents");
+            fs::set_permissions(&substitute, fs::Permissions::from_mode(0o640))
+                .expect("substitute mode");
+            fs::rename(&substitute, live).expect("replace published sidecar");
+        };
+
+        let err =
+            write_slot_sidecar_with_rename_hooks(&meta, b"new meta", &late, &replace_published)
+                .expect_err("replacing the published sidecar must refuse late policy adoption");
+
+        assert!(
+            err.to_string().contains(
+                "published sidecar policy changed concurrently; refusing to overwrite it"
+            ),
+            "err: {err}"
+        );
+        assert_eq!(
+            fs::read(&meta).expect("substitute contents"),
+            b"substitute meta",
+            "substitute published sidecar contents must be untouched"
+        );
+        let mode = fs::metadata(&meta)
+            .expect("substitute metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "substitute published sidecar policy must be untouched"
         );
         let _ = fs::remove_dir_all(dir);
     }

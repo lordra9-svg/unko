@@ -361,12 +361,14 @@ overwriting the newer sidecar. POSIX rename has no compare-and-swap, so an
 external chmod, setfacl or chgrp that lands on the old inode after this
 revalidation and before the rename is detected through the still-open source
 handle after publish: when the old inode's owner, group, mode or ACL/DACL
-changed in that window, the published sidecar is reopened, verified to still
-carry the staged captured policy, and given the late ownership, ACL and mode
-(or Windows DACL) in the same order used for the published policy; a failure
-reports that the sidecar contents were published but the updated live policy
-could not be preserved. If the published path no longer carries the staged policy, adoption
-refuses to overwrite that concurrent change and reports the same diagnostic.
+changed in that window, the published sidecar is reopened, verified to match
+the staged file's device/inode (Windows file identity) and to still carry the
+staged captured policy, and given the late ownership, ACL and mode (or Windows
+DACL) in the same order used for the published policy; a failure reports that
+the sidecar contents were published but the updated live policy could not be
+preserved. If the published path no longer carries the staged policy or is a
+different file, adoption refuses to overwrite that concurrent change and
+reports the same diagnostic.
 The microsecond check-then-rename window itself is accepted as a residual risk.
 A successful rename removes the now-empty staging directory best-effort
 (leaving an empty owner-only directory behind is harmless); a process
@@ -500,19 +502,21 @@ owned by a different uid is refused before backups or publication because the st
 temp cannot preserve another owner's access, then on Linux the temp is given
 the verified legacy state's access ACL copied from the opened legacy-state
 handle through the temp descriptor, or any inherited temp access ACL is
-removed when the legacy state has none, and on macOS the verified legacy
-state's extended ACL is copied from the opened legacy-state source handle
-through the temp descriptor, before the source mode is restored (a source ACL
-read or copy failure, or an unavailable macOS source handle, refuses recovery
-rather than silently widening access), and the temp is given the verified
+removed when the legacy state has none, and on macOS the captured
+`source.access_acl` extended ACL bytes are applied through
+`write_access_acl_fd` (or any extended ACL is cleared when the legacy state
+has none), before the source mode is restored (a source ACL capture or
+apply/clear failure refuses recovery rather than silently widening access),
+and the temp is given the verified
 legacy state's group and mode
 where permitted (adopting the source group with `fchown` when it differs; if
 the group cannot be preserved the temp file is removed and recovery refuses
 rather than silently dropping collaborator group access; permissions are
-applied before the write is flushed and synced); on Windows the temp file is
-created with the verified legacy state's DACL applied through the creation
-security attributes before any contents are written, and the DACL copy is
-repeated after creation as a belt-and-braces check), creates exclusive
+applied before the write is flushed and synced); on Windows the exit temp file
+is created owner-only through `create_restricted_new` and then the captured
+`source.dacl` snapshot is applied once through the temp handle before any
+contents are written, refusing recovery when the captured DACL is absent),
+creates exclusive
 backups of the legacy
 state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
 (`.legacy.1`, ... when any backup path is taken) without overwriting
@@ -529,10 +533,11 @@ with a non-inheriting ACL on macOS and any inherited Linux POSIX access ACL
 cleared through the new backup descriptor on Linux before the payload is
 copied, so parent inheritable ACL entries are not applied (source mode bits
 and ACLs are not copied; the hard-link path preserves them);
-on Windows the fallback copies the source file's DACL onto the new file before
-any contents are written (runtime Windows behavior is not exercised on the
-Linux test host); other non-Unix platforms apply the source permissions after
-creation. File contents
+on Windows the fallback creates the new backup file with the source file's
+DACL applied through the creation security attributes and repeats the DACL
+copy after creation, both before any contents are written (runtime Windows
+behavior is not exercised on the Linux test host); other non-Unix platforms
+apply the source permissions after creation. File contents
 are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
@@ -685,9 +690,8 @@ cleanup record before writing fresh state or sidecars. If the
 process stops after publish before sidecar cleanup, the marker remains and
 the next `Player::start_with` reconciles it under the
 per-slot writer lock: when the live state's canonical basename matches the
-recorded identity, the readable state header begins with the recorded magic,
-and the full state length and FNV-1a fingerprint match the marker-recorded
-published-state generation, it removes only those legacy sidecars whose
+recorded identity and the readable state header begins with the recorded
+magic, it removes only those legacy sidecars whose
 current content still matches their marker-recorded fingerprint and length
 and whose modification time is not later than the marker's,
 syncs the slot directory, then retires the marker through a sibling
@@ -700,13 +704,13 @@ all pending-record names are occupied by untrusted entries, retirement is
 deferred like an unavailable directory sync, leaving the trusted marker for a
 later retry so saves and renames still proceed); a sidecar that differs (a successor
 saved new metadata or a thumbnail) or that was absent at marker creation is
-left untouched. A matching magic with a different state generation means a
-successor saved over the published checkpoint; reconciliation still removes
-only those sidecars whose current content matches the marker-recorded legacy
-fingerprint and length and whose modification time is not later than the
-marker's (obsolete legacy sidecars, including when a shutdown-written
-checkpoint added no new sidecars) while leaving successor-changed sidecars
-untouched, then retires the marker. When the readable header
+left untouched. Reconciliation does not compare the full state fingerprint or
+length, so a successor generation with the same magic follows the same
+cleanup path: only marker-matching legacy sidecars (content, length and
+modification time not later than the marker's, including when a
+shutdown-written checkpoint added no new sidecars) are removed while
+successor-changed sidecars are left untouched, then the marker is retired.
+When the readable header
 differs (the pre-publish legacy state is still live), it discards only the
 marker (through the same tombstone retirement) and keeps the legacy state and
 sidecars. When the state is confirmed absent with a matching identity under the
