@@ -1905,10 +1905,10 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
 /// access is preserved). On Linux the source access ACL captured from the
 /// opened legacy-state handle is then copied through the temp descriptor, or
 /// any inherited temp access ACL is removed when the source has none; on macOS
-/// the source extended ACL is copied from the opened legacy-state source
-/// handle through the temp descriptor (an unavailable source handle or a
-/// failed ACL read/write refuses recovery), before the source mode is
-/// restored. If the group, ACL or mode cannot be preserved the error
+/// the captured extended ACL text bytes are parsed and applied through the
+/// temp descriptor, or any extended ACL is cleared when the source has none,
+/// before the source mode is restored. If the group, ACL or mode cannot be
+/// preserved the error
 /// propagates so the temp file is removed and recovery refuses rather than
 /// silently narrowing or widening access.
 fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::io::Result<()> {
@@ -1966,11 +1966,12 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 /// preserved) before the contents are flushed and synced. On Linux the
 /// verified legacy state's access ACL is copied through the temp descriptor,
 /// or any inherited temp access ACL is removed when the source has none; on
-/// macOS the source extended ACL is copied from the opened legacy-state source
-/// handle through the temp descriptor, before the source mode is restored. On
-/// Windows the temp file is created with the verified legacy
-/// state's DACL applied at creation, before any contents are written (and
-/// the DACL copy is repeated after creation as a belt-and-braces check).
+/// macOS the captured extended ACL bytes are applied through the temp
+/// descriptor, or any extended ACL is cleared when the source has none,
+/// before the source mode is restored. On Windows the temp file is created
+/// owner-only and the captured legacy state DACL snapshot is applied through
+/// the temp handle before any contents are written; a checkpoint whose legacy
+/// state identity has no captured DACL is refused.
 fn create_exit_temp_state(
     state_path: &Path,
     state: &[u8],
