@@ -10618,6 +10618,44 @@ mod tests {
     }
 
     #[test]
+    fn truncated_fds_entry_starts_without_panicking() {
+        let dir = std::env::temp_dir().join("unko-fds-truncated-player-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let disk = dir.join("game.fds");
+        let mut image = Vec::new();
+        image.extend_from_slice(b"FDS\x1a");
+        image.push(2);
+        image.extend(std::iter::repeat_n(0, 11));
+        assert_eq!(image.len(), 16);
+        std::fs::write(&disk, &image).expect("disk");
+        let bios = dir.join("disksys.rom");
+        std::fs::write(&bios, vec![0u8; 8192]).expect("bios");
+        let entries = unko_rom::probe_path(&disk).expect("probe");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            fds_bios: bios,
+            ..Settings::default()
+        };
+        let mut player = Player::start_with(&entries[0], &settings, GameProperties::default())
+            .expect("truncated FDS starts");
+        assert_eq!(player.disk_sides(), 2);
+        let core_image = player.core.disk_image();
+        assert_eq!(core_image.len(), 16 + 2 * 65_500);
+        assert_eq!(&core_image[0..4], b"FDS\x1a");
+        assert_eq!(core_image[4], 2);
+        assert!(core_image[16..].iter().all(|&byte| byte == 0));
+        player.flush_persistent().expect("flush truncated FDS");
+        let flushed = std::fs::read(player.fds_disk.clone().expect("FDS disk path")).expect("read");
+        assert_eq!(flushed.len(), 16 + 2 * 65_500);
+        assert_eq!(&flushed[0..4], b"FDS\x1a");
+        assert_eq!(flushed[4], 2);
+        assert!(flushed[16..].iter().all(|&byte| byte == 0));
+        player.shutdown().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn run_ahead_restore_matches_plain_emulation() {
         let rom = minimal_nrom();
         let mut plain = unko_nes_host::AccuracyCore::new();

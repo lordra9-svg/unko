@@ -36409,20 +36409,24 @@ impl Fds {
     /// inserted side's pending writes flushed back into it.
     pub fn disk_image(&mut self) -> Vec<u8> {
         let current = self.save_current_side();
-        let mut out = Vec::with_capacity(16 + self.disk.len());
+        let mut out = Vec::with_capacity(16 + self.sides.saturating_mul(65_500));
         out.extend_from_slice(b"FDS\x1a");
         out.push(self.sides.min(255) as u8);
         out.extend(std::iter::repeat_n(0, 11));
         for side in 0..self.sides {
             let start = side * 65_500;
-            let end = (start + 65_500).min(self.disk.len());
             if side == self.side {
                 let mut bytes = current.clone();
                 bytes.resize(65_500, 0);
                 out.extend_from_slice(&bytes);
-            } else {
+            } else if start < self.disk.len() {
+                let end = (start + 65_500).min(self.disk.len());
                 out.extend_from_slice(&self.disk[start..end]);
                 out.extend(std::iter::repeat_n(0, 65_500 - (end - start)));
+            } else {
+                // Sides declared in the header but missing from a truncated
+                // body are exported as zero-filled sides.
+                out.extend(std::iter::repeat_n(0, 65_500));
             }
         }
         out
@@ -49751,6 +49755,52 @@ pub(crate) mod tests {
         // Ejecting stops the drive and reports not-ready.
         cart.insert_disk_side(None);
         assert_eq!(cart.cpu_read_io(0x4032) & 0x02, 0x02);
+    }
+
+    #[test]
+    fn fds_truncated_sides_are_zero_padded_when_exported() {
+        let bios = vec![0xEAu8; 0x2000];
+        // A 16-byte fwNES header declaring two sides with no disk body must
+        // still export as a full two-side image instead of panicking.
+        let mut header = Vec::new();
+        header.extend_from_slice(b"FDS\x1a");
+        header.push(2);
+        header.extend(std::iter::repeat_n(0, 11));
+        assert_eq!(header.len(), 16);
+        let mut cart = Cartridge::from_fds(&header, &bios).expect("truncated FDS loads");
+        assert_eq!(cart.disk_side_count(), 2);
+        let image = cart.save_disk_image();
+        assert_eq!(image.len(), 16 + 2 * 65_500);
+        assert_eq!(&image[0..4], b"FDS\x1a");
+        assert_eq!(image[4], 2);
+        assert!(image[5..16].iter().all(|&byte| byte == 0));
+        assert!(image[16..].iter().all(|&byte| byte == 0));
+        // Inserting a side whose bytes are entirely absent must also be safe.
+        cart.insert_disk_side(Some(1));
+        assert_eq!(cart.current_disk_side(), 1);
+        let image = cart.save_disk_image();
+        assert_eq!(image.len(), 16 + 2 * 65_500);
+        assert!(image[16..].iter().all(|&byte| byte == 0));
+
+        // A multi-side image with one full side, a short second side and a
+        // missing third side keeps its data and pads the rest with zeros.
+        let mut short = Vec::new();
+        short.extend_from_slice(b"FDS\x1a");
+        short.push(3);
+        short.extend(std::iter::repeat_n(0, 11));
+        short.extend(std::iter::repeat_n(0x11, 65_500));
+        short.extend_from_slice(&[0x22; 10]);
+        let mut cart = Cartridge::from_fds(&short, &bios).expect("partial FDS loads");
+        assert_eq!(cart.disk_side_count(), 3);
+        let image = cart.save_disk_image();
+        assert_eq!(image.len(), 16 + 3 * 65_500);
+        assert_eq!(image[4], 3);
+        assert!(image[16..16 + 65_500].iter().all(|&byte| byte == 0x11));
+        assert_eq!(&image[16 + 65_500..16 + 65_500 + 10], &[0x22; 10]);
+        assert!(image[16 + 65_500 + 10..16 + 2 * 65_500]
+            .iter()
+            .all(|&byte| byte == 0));
+        assert!(image[16 + 2 * 65_500..].iter().all(|&byte| byte == 0));
     }
 
     #[test]
