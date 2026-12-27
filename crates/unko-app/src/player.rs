@@ -6630,25 +6630,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn exit_temp_stage_dir_permission_denied_is_bounded_and_cleans_up() {
+    fn exit_temp_stage_dir_without_read_permission_succeeds() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir =
-            std::env::temp_dir().join(format!("unko-exit-stage-eacces-{}", std::process::id()));
+            std::env::temp_dir().join(format!("unko-exit-stage-no-read-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
-        let probe = dir.join("open-probe");
-        fs::create_dir(&probe).expect("probe dir");
-        fs::set_permissions(&probe, fs::Permissions::from_mode(0o300)).expect("chmod probe dir");
-        let can_open = fs::File::open(&probe).is_ok();
-        let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o700));
-        let _ = fs::remove_dir(&probe);
-        if can_open {
-            // Root or an equivalent capability can still open a 0o300
-            // directory, so this test cannot observe the EACCES path.
-            let _ = fs::remove_dir_all(&dir);
-            return;
-        }
         let state_path = dir.join("game.nes.slot0.state");
         fs::write(&state_path, legacy_state()).expect("source state");
         fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
@@ -6658,20 +6646,89 @@ mod tests {
         let attempts = std::cell::Cell::new(0u32);
         let hook = |stage_dir: &Path| {
             attempts.set(attempts.get() + 1);
+            // Emulate a restrictive umask (0477) narrowing the 0o700 staging
+            // directory to owner write+execute without owner read.
             fs::set_permissions(stage_dir, fs::Permissions::from_mode(0o300))
-                .expect("chmod staging dir");
+                .expect("chmod staging dir 0300");
+        };
+        let temp =
+            create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity, Some(&hook))
+                .expect("staging dir without read permission must still be usable");
+
+        assert_eq!(
+            attempts.get(),
+            1,
+            "staging must succeed on the first attempt without retrying"
+        );
+        let parent = temp.parent().expect("temp parent").to_path_buf();
+        let parent_mode = fs::metadata(&parent)
+            .expect("stage metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o300, "hook must leave the staging dir 0300");
+        let temp_mode = fs::metadata(&temp)
+            .expect("temp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            temp_mode, 0o640,
+            "staged temp must carry the legacy state policy"
+        );
+        remove_exit_temp(&temp);
+        assert!(
+            !parent.exists(),
+            "staging directory must be removed after cleanup"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmpdir"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging directory may remain after cleanup: {leftovers:?}"
+        );
+        assert_eq!(fs::read(&state_path).expect("source state"), legacy_state());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_temp_stage_dir_group_accessible_is_unusable_and_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-exit-stage-group-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod source state");
+        let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
+
+        let attempts = std::cell::Cell::new(0u32);
+        let hook = |stage_dir: &Path| {
+            attempts.set(attempts.get() + 1);
+            // Openable by the owner (so the lookup-only open succeeds) but not
+            // private to the owner, exercising the verification-failure branch.
+            fs::set_permissions(stage_dir, fs::Permissions::from_mode(0o750))
+                .expect("chmod staging dir 0750");
         };
         let err =
             create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity, Some(&hook))
-                .expect_err("permanently unreadable staging directory must fail");
+                .expect_err("group-accessible staging directory must fail verification");
 
         assert!(
             err.contains("state temp staging failed"),
             "error must report staging failure: {err}"
         );
         assert!(
-            err.contains("Permission denied"),
-            "error must preserve the last EACCES error: {err}"
+            err.contains("owner-only"),
+            "error must preserve the verification failure: {err}"
         );
         assert_eq!(
             attempts.get(),

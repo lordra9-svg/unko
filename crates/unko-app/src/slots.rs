@@ -2459,6 +2459,11 @@ pub(crate) mod anchored_stage {
     /// requiring read or write permission on the file.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const O_IDENTITY: c_int = 0o10000000;
+    /// Lookup-only directory open flag (`O_PATH`) so a staging directory can
+    /// be opened without read permission (for example mode `0o300` created
+    /// under a restrictive umask) while still anchoring `*at` calls.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_SEARCH_DIR: c_int = 0o10000000;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const AT_FDCWD: c_int = -100;
 
@@ -2520,6 +2525,17 @@ pub(crate) mod anchored_stage {
         target_os = "visionos"
     ))]
     const O_IDENTITY: c_int = 0x8000;
+    /// Search-only directory open flag (`O_SEARCH` = `O_EXEC | O_DIRECTORY`)
+    /// so a staging directory can be opened without read permission while
+    /// still anchoring `*at` calls.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const O_SEARCH_DIR: c_int = 0x4010_0000;
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -2566,13 +2582,20 @@ pub(crate) mod anchored_stage {
             .is_some_and(|inner| inner.is::<UnsafeStageDir>())
     }
 
-    /// Opens `stage_dir` without following a final symlink and verifies
-    /// through the descriptor that it is a directory owned by the current
-    /// effective uid with no group or other permission bits.
+    /// Opens `stage_dir` without following a final symlink using a
+    /// lookup/search-only descriptor (`O_PATH` on Linux/Android, `O_SEARCH`
+    /// on Apple targets), so directory read permission is not required (a
+    /// `0o700` staging directory narrowed to `0o300` by a restrictive umask
+    /// still opens), and verifies through the descriptor that it is a
+    /// directory owned by the current effective uid with no group or other
+    /// permission bits.
     pub(crate) fn open_verified_stage_dir(stage_dir: &Path) -> io::Result<fs::File> {
         let mut options = fs::OpenOptions::new();
+        // OpenOptions requires an access mode, but O_PATH/O_SEARCH makes the
+        // descriptor lookup-only, so the O_RDONLY access bits do not require
+        // read permission on the directory.
         options.read(true);
-        options.custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        options.custom_flags(O_SEARCH_DIR | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         let dir = options.open(stage_dir).map_err(unusable_error)?;
         let metadata = dir.metadata().map_err(unusable_error)?;
         if !metadata.file_type().is_dir()
@@ -7096,6 +7119,117 @@ mod tests {
                         .contains(".unko-sidecar-")
                 }),
             "write failure must remove the staging dir and temp"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_stage_dir_without_read_permission_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-stage-no-read");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        let attempts = std::cell::Cell::new(0u32);
+        let hook = |stage_dir: &Path| {
+            attempts.set(attempts.get() + 1);
+            // Emulate a restrictive umask (0477) narrowing the 0o700 staging
+            // directory to owner write+execute without owner read.
+            fs::set_permissions(stage_dir, fs::Permissions::from_mode(0o300))
+                .expect("chmod staging dir 0300");
+            let mode = fs::metadata(stage_dir)
+                .expect("stage metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o300, "hook must leave the staging dir 0300");
+        };
+
+        write_slot_sidecar_with_stage_dir_hook(&meta, b"new meta", &hook)
+            .expect("staging dir without read permission must still be usable");
+        assert_eq!(
+            attempts.get(),
+            1,
+            "staging must succeed on the first attempt without retrying"
+        );
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("meta metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "replacement must preserve old sidecar mode");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "staging dir and temp must be removed after rename"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_sidecar_stage_dir_without_read_permission_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("new-sidecar-stage-no-read");
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let ordinary_mode = fs::metadata(&probe)
+            .expect("ordinary metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = fs::remove_file(&probe);
+        let meta = store.meta_path(0);
+        let attempts = std::cell::Cell::new(0u32);
+        let hook = |stage_dir: &Path| {
+            attempts.set(attempts.get() + 1);
+            fs::set_permissions(stage_dir, fs::Permissions::from_mode(0o300))
+                .expect("chmod staging dir 0300");
+        };
+
+        write_slot_sidecar_with_stage_dir_hook(&meta, b"new meta", &hook)
+            .expect("new sidecar staging dir without read permission must still be usable");
+        assert_eq!(
+            attempts.get(),
+            1,
+            "staging must succeed on the first attempt without retrying"
+        );
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("new sidecar metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        if ordinary_mode != 0o600 {
+            assert_eq!(
+                mode, ordinary_mode,
+                "new sidecar must use ordinary new-file creation mode"
+            );
+        } else {
+            assert_eq!(mode, 0o600);
+        }
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "probe, staging dir and temp must be cleaned up"
         );
         let _ = fs::remove_dir_all(dir);
     }

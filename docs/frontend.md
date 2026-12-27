@@ -293,16 +293,22 @@ permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
 Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
 file inside a private per-attempt staging directory and rename. The staging
-directory is created owner-only: Unix mode `0o700` (any parent default ACL is
-masked to deny group/other access), macOS `mkdirx_np` with mode `0o700` and an
-empty ACL carrying `ACL_FLAG_NO_INHERIT`, and Windows `CreateDirectoryW` with a
-protected DACL granting access only to the creating user SID. On Linux/Android
-and macOS/iOS the temp file is created relative to an opened stage-directory
-descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) verified to be a directory
-owned by the current effective uid with no group/other permission bits, using
-`openat` mode `0o600`, so replacing the staging directory path between
-directory creation and temp creation cannot redirect the temp into another
-directory; a failed open or verification is cleaned up and retried. On macOS
+directory is created owner-only: Unix mode `0o700` subject to the process
+umask (any parent default ACL is masked to deny group/other access), macOS
+`mkdirx_np` with mode `0o700` and an empty ACL carrying
+`ACL_FLAG_NO_INHERIT`, and Windows `CreateDirectoryW` with a protected DACL
+granting access only to the creating user SID. On Linux/Android and macOS/iOS
+the temp file is created relative to a stage-directory descriptor opened
+without following a final symlink using lookup/search-only flags
+(`O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` on Linux/Android,
+`O_SEARCH | O_NOFOLLOW | O_CLOEXEC` on Apple targets), so directory read
+permission is not required and a `0o300` directory left by a restrictive umask
+such as `0477` still opens; the descriptor is verified to be a directory owned
+by the current effective uid with no group/other permission bits, and the temp
+is created with `openat` mode `0o600`, so replacing the staging directory path
+between directory creation and temp creation cannot redirect the temp into
+another directory; a failed open or verification is cleaned up and retried. On
+macOS
 the stage directory's empty non-inheriting ACL means the temp inherits no
 parent ACL entries and no descriptor can be opened before the file is
 restricted; the later ACL clear remains a no-op safeguard. On Windows the temp
@@ -507,14 +513,20 @@ backups or publishing; the checkpoint owner must perform the transition, or
 the player must free a slot and verify a new save. Recovery writes the new
 `UNKOST25` checkpoint to a unique temp file inside a private owner-only staging
 directory (`.tmpdir`, `.tmpdir.1`, ... if taken; the directory is created Unix
-`0o700`, on macOS through `mkdirx_np` with mode `0o700` and an empty
-non-inheriting ACL, and on Windows through `CreateDirectoryW` with a protected
-DACL granting access only to the creating user SID, so the populated staged
-checkpoint cannot be opened by others before publication). On Linux/Android
-and macOS/iOS the temp is created via `openat` relative to an opened
-stage-directory descriptor verified to be a directory owned by the current
-effective uid with no group/other permission bits, so replacing the
-staging-directory path between creation and temp creation cannot redirect the
+`0o700` subject to the process umask, on macOS through `mkdirx_np` with mode
+`0o700` and an empty non-inheriting ACL, and on Windows through
+`CreateDirectoryW` with a protected DACL granting access only to the creating
+user SID, so the populated staged checkpoint cannot be opened by others before
+publication). On Linux/Android and macOS/iOS the temp is created via `openat`
+relative to a stage-directory descriptor opened without following a final
+symlink using lookup/search-only flags
+(`O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` on Linux/Android,
+`O_SEARCH | O_NOFOLLOW | O_CLOEXEC` on Apple targets), so directory read
+permission is not required and a `0o300` directory left by a restrictive umask
+such as `0477` still opens; the descriptor is verified to be a directory owned
+by the current effective uid with no group/other permission bits, so replacing
+the staging-directory path between creation and temp creation cannot redirect
+the
 temp; a failed open or verification removes that path entry without following
 symlinks and retries the next attempt, and the descriptor stays pinned through
 publication (which confirms the staged entry identity and renames relative to
