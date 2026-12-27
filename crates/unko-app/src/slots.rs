@@ -217,6 +217,7 @@ pub(crate) mod macos_acl {
             value: *const c_void,
         ) -> c_int;
         fn openx_np(path: *const c_char, oflags: c_int, sec: *mut c_void) -> c_int;
+        fn mkdirx_np(path: *const c_char, sec: *mut c_void) -> c_int;
     }
 
     fn c_path(path: &Path) -> io::Result<CString> {
@@ -224,16 +225,12 @@ pub(crate) mod macos_acl {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
     }
 
-    /// Exclusively creates `path` with mode `0o600` and an empty extended ACL
-    /// carrying `ACL_FLAG_NO_INHERIT`, atomically at open time.
-    ///
-    /// The initial filesec is applied by `openx_np` while the inode is
-    /// created. Because the initial ACL carries `ACL_FLAG_NO_INHERIT`, XNU's
-    /// ACL inheritance (kauth_acl_inherit) does not fetch the parent
-    /// directory's inheritable entries, so no descriptor can be opened under
-    /// inherited read access before the file is restricted.
-    pub(super) fn create_restricted_new(path: &Path) -> io::Result<std::fs::File> {
-        let path = c_path(path)?;
+    /// Builds a Darwin filesec with `mode` and an empty extended ACL carrying
+    /// `ACL_FLAG_NO_INHERIT`, runs `action` with it, then frees it.
+    fn with_restricted_filesec<T>(
+        mode: u16,
+        action: impl FnOnce(*mut c_void) -> io::Result<T>,
+    ) -> io::Result<T> {
         // SAFETY: acl_init returns either null or an empty acl_t owned by us.
         #[allow(unsafe_code)]
         let acl = unsafe { acl_init(0) };
@@ -272,47 +269,27 @@ pub(crate) mod macos_acl {
             let _ = unsafe { acl_free(acl) };
             return Err(err);
         }
-        // Darwin mode_t is u16.
-        let mode: u16 = 0o600;
-        // SAFETY: security is a valid filesec_t until freed below and mode is a
-        // live Darwin mode_t read by filesec_set_property.
-        #[allow(unsafe_code)]
-        let mode_rc = unsafe {
-            filesec_set_property(security, FILESEC_MODE, std::ptr::from_ref(&mode).cast())
-        };
-        let outcome = if mode_rc != 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            // SAFETY: security is a valid filesec_t until freed below and acl is
-            // a valid acl_t until freed below; filesec_set_property copies the
-            // ACL from the pointer to the acl_t.
+        let outcome = (|| -> io::Result<T> {
+            // SAFETY: security is a valid filesec_t until freed below and mode
+            // is a live Darwin mode_t read by filesec_set_property.
+            #[allow(unsafe_code)]
+            let mode_rc = unsafe {
+                filesec_set_property(security, FILESEC_MODE, std::ptr::from_ref(&mode).cast())
+            };
+            if mode_rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: security is a valid filesec_t and acl is a valid acl_t;
+            // filesec_set_property copies the ACL from the pointer to the acl_t.
             #[allow(unsafe_code)]
             let acl_rc = unsafe {
                 filesec_set_property(security, FILESEC_ACL, std::ptr::from_ref(&acl).cast())
             };
             if acl_rc != 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                // SAFETY: path is NUL-terminated, security is a valid filesec_t
-                // until freed below, and openx_np does not take ownership.
-                #[allow(unsafe_code)]
-                let fd = unsafe {
-                    openx_np(
-                        path.as_ptr(),
-                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                        security,
-                    )
-                };
-                if fd < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    // SAFETY: fd is a newly opened descriptor owned by us and
-                    // File::from_raw_fd takes ownership of it.
-                    #[allow(unsafe_code)]
-                    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-                }
+                return Err(io::Error::last_os_error());
             }
-        };
+            action(security)
+        })();
         // SAFETY: security was returned by filesec_init above and has not been
         // freed.
         #[allow(unsafe_code)]
@@ -321,6 +298,54 @@ pub(crate) mod macos_acl {
         #[allow(unsafe_code)]
         let _ = unsafe { acl_free(acl) };
         outcome
+    }
+
+    /// Exclusively creates `path` with mode `0o600` and an empty extended ACL
+    /// carrying `ACL_FLAG_NO_INHERIT`, atomically at open time.
+    ///
+    /// The initial filesec is applied by `openx_np` while the inode is
+    /// created. Because the initial ACL carries `ACL_FLAG_NO_INHERIT`, XNU's
+    /// ACL inheritance (kauth_acl_inherit) does not fetch the parent
+    /// directory's inheritable entries, so no descriptor can be opened under
+    /// inherited read access before the file is restricted.
+    pub(super) fn create_restricted_new(path: &Path) -> io::Result<std::fs::File> {
+        let path = c_path(path)?;
+        with_restricted_filesec(0o600, |security| {
+            // SAFETY: path is NUL-terminated, security is a valid filesec_t
+            // until freed by the caller, and openx_np does not take ownership.
+            #[allow(unsafe_code)]
+            let fd = unsafe {
+                openx_np(
+                    path.as_ptr(),
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                    security,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fd is a newly opened descriptor owned by us and
+            // File::from_raw_fd takes ownership of it.
+            #[allow(unsafe_code)]
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        })
+    }
+
+    /// Exclusively creates `path` as a mode `0o700` directory with an empty
+    /// extended ACL carrying `ACL_FLAG_NO_INHERIT`, so parent inheritable ACL
+    /// entries are not applied at mkdir time.
+    pub(super) fn create_restricted_dir(path: &Path) -> io::Result<()> {
+        let path = c_path(path)?;
+        with_restricted_filesec(0o700, |security| {
+            // SAFETY: path is NUL-terminated and security is a valid filesec_t
+            // until freed by the caller; mkdirx_np does not take ownership.
+            #[allow(unsafe_code)]
+            let rc = unsafe { mkdirx_np(path.as_ptr(), security) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 
     /// Copies the source file's extended ACL onto the open `target` handle
@@ -1092,6 +1117,10 @@ mod windows_marker_security {
             flags_and_attributes: Dword,
             template_file: Handle,
         ) -> Handle;
+        fn CreateDirectoryW(
+            path_name: *const u16,
+            security_attributes: *const SecurityAttributes,
+        ) -> i32;
     }
 
     /// Copies the current process token's user SID into an aligned buffer.
@@ -1262,23 +1291,29 @@ mod windows_marker_security {
         trusted
     }
 
-    /// Creates `path` exclusively owned by the current process user SID with
-    /// a protected DACL granting access only to that SID. Parent inheritable
-    /// ACEs are blocked by `SE_DACL_PROTECTED`, and the owner is set explicitly
-    /// so a token whose default owner differs from its user SID still passes
-    /// the marker trust check.
-    pub(super) fn create_restricted_new(path: &Path) -> io::Result<std::fs::File> {
+    /// Builds a protected security descriptor owned by the current user SID
+    /// with a DACL granting full access only to that SID and runs `action`
+    /// with the NUL-terminated wide path and `SECURITY_ATTRIBUTES` that
+    /// reference it.
+    ///
+    /// Parent inheritable ACEs are blocked by `SE_DACL_PROTECTED`, and the
+    /// owner is set explicitly so a token whose default owner differs from its
+    /// user SID still passes the trust check.
+    fn with_restricted_attributes<T>(
+        path: &Path,
+        action: impl FnOnce(&[u16], &SecurityAttributes) -> io::Result<T>,
+    ) -> io::Result<T> {
         let Some(user_sid) = current_user_sid() else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "cannot read current user SID for cleanup marker creation",
+                "cannot read current user SID for restricted creation",
             ));
         };
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "cleanup marker path contains NUL",
+                "restricted path contains NUL",
             ));
         }
         let mut wide = super::normalize_windows_extended_wide(&wide);
@@ -1327,20 +1362,47 @@ mod windows_marker_security {
                 security_descriptor: descriptor,
                 inherit_handle: 0,
             };
-            let handle = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
-                0,
-                &attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            );
+            action(&wide, &attributes)
+        }
+    }
+
+    /// Creates `path` exclusively owned by the current process user SID with
+    /// a protected DACL granting access only to that SID.
+    pub(super) fn create_restricted_new(path: &Path) -> io::Result<std::fs::File> {
+        with_restricted_attributes(path, |wide, attributes| {
+            // SAFETY: wide is NUL-terminated and attributes references a valid
+            // security descriptor for the duration of this call.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
+                    0,
+                    attributes,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
             if handle == INVALID_HANDLE_VALUE {
                 return Err(io::Error::last_os_error());
             }
-            Ok(std::fs::File::from_raw_handle(handle as RawHandle))
-        }
+            // SAFETY: handle is a newly created handle owned by us and
+            // File::from_raw_handle takes ownership of it.
+            Ok(unsafe { std::fs::File::from_raw_handle(handle as RawHandle) })
+        })
+    }
+
+    /// Creates `path` exclusively as a directory owned by the current process
+    /// user SID with a protected DACL granting access only to that SID.
+    pub(super) fn create_restricted_dir(path: &Path) -> io::Result<()> {
+        with_restricted_attributes(path, |wide, attributes| {
+            // SAFETY: wide is NUL-terminated and attributes references a valid
+            // security descriptor for the duration of this call.
+            if unsafe { CreateDirectoryW(wide.as_ptr(), attributes) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -2242,6 +2304,38 @@ pub(crate) fn create_restricted_new(path: &Path) -> io::Result<fs::File> {
     }
 }
 
+/// Exclusively creates a new owner-only directory.
+///
+/// On Unix the directory is created mode `0o700` (subject only to a
+/// narrowing umask; any parent default ACL is masked to deny group/other
+/// access). On macOS it is created via `mkdirx_np` with mode `0o700` and an
+/// empty non-inheriting ACL (`ACL_FLAG_NO_INHERIT`). On Windows it is created
+/// with a protected DACL granting access only to the current user SID.
+pub(crate) fn create_restricted_dir(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows_marker_security::create_restricted_dir(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_acl::create_restricted_dir(path)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(path)
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(path)
+        }
+    }
+}
+
 fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
     create_restricted_new(path)
 }
@@ -2543,6 +2637,236 @@ fn revalidate_sidecar_policy(
     Ok(())
 }
 
+/// Sidecar policy re-read from the captured old-inode handle after publish
+/// when the old inode's live policy changed between revalidation and rename.
+struct LateSidecarPolicy {
+    #[cfg(unix)]
+    unix_policy: (u32, u32, fs::Permissions),
+    #[cfg(not(unix))]
+    permissions: fs::Permissions,
+    #[cfg(target_os = "linux")]
+    access_acl: Option<Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    extended_acl: Option<Vec<u8>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn capture_late_sidecar_policy(
+    policy: &ExistingSidecarPolicy,
+    captured_acl: Option<&[u8]>,
+) -> io::Result<Option<LateSidecarPolicy>> {
+    let _ = captured_acl;
+    let Some(source) = policy.source.as_ref() else {
+        return Ok(None);
+    };
+    let metadata = source.metadata()?;
+    let mut changed = false;
+    #[cfg(unix)]
+    let unix_policy = {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, gid, permissions)) = policy.unix_policy.as_ref() else {
+            return Ok(None);
+        };
+        if metadata.uid() != *uid
+            || metadata.gid() != *gid
+            || &metadata.permissions() != permissions
+        {
+            changed = true;
+        }
+        (metadata.uid(), metadata.gid(), metadata.permissions())
+    };
+    #[cfg(not(unix))]
+    let permissions = {
+        let Some(permissions) = policy.permissions.as_ref() else {
+            return Ok(None);
+        };
+        if &metadata.permissions() != permissions {
+            changed = true;
+        }
+        metadata.permissions()
+    };
+    #[cfg(target_os = "linux")]
+    let access_acl = {
+        let current = linux_acl::read_access_acl_fd(source)?;
+        if current.as_deref() != captured_acl {
+            changed = true;
+        }
+        current
+    };
+    #[cfg(target_os = "macos")]
+    let extended_acl = {
+        let current = macos_acl::extended_acl_bytes_fd(source)?;
+        if current.as_deref() != captured_acl {
+            changed = true;
+        }
+        current
+    };
+    #[cfg(windows)]
+    if let Some(captured_dacl) = policy.dacl.as_ref() {
+        let current = crate::player::capture_windows_dacl_handle(source)?;
+        if &current != captured_dacl {
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    Ok(Some(LateSidecarPolicy {
+        #[cfg(unix)]
+        unix_policy,
+        #[cfg(not(unix))]
+        permissions,
+        #[cfg(target_os = "linux")]
+        access_acl,
+        #[cfg(target_os = "macos")]
+        extended_acl,
+    }))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn capture_late_sidecar_policy(
+    _policy: &ExistingSidecarPolicy,
+    _captured_acl: Option<&[u8]>,
+) -> io::Result<Option<LateSidecarPolicy>> {
+    Ok(None)
+}
+
+/// Whether the published sidecar at `path` still carries the policy that was
+/// staged onto it (the captured source policy), so late-policy adoption does
+/// not overwrite a change already applied to the published path.
+fn open_sidecar_matches_staged_policy(
+    file: &fs::File,
+    policy: &ExistingSidecarPolicy,
+    captured_acl: Option<&[u8]>,
+) -> io::Result<bool> {
+    let _ = captured_acl;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some((uid, gid, permissions)) = policy.unix_policy.as_ref() else {
+            return Ok(false);
+        };
+        if metadata.uid() != *uid
+            || metadata.gid() != *gid
+            || &metadata.permissions() != permissions
+        {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let Some(permissions) = policy.permissions.as_ref() else {
+            return Ok(false);
+        };
+        if &metadata.permissions() != permissions {
+            return Ok(false);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let current = linux_acl::read_access_acl_fd(file)?;
+        if current.as_deref() != captured_acl {
+            return Ok(false);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let current = macos_acl::extended_acl_bytes_fd(file)?;
+        if current.as_deref() != captured_acl {
+            return Ok(false);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(captured_dacl) = policy.dacl.as_ref() {
+        let current = crate::player::capture_windows_dacl_handle(file)?;
+        if &current != captured_dacl {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn sidecar_policy_adoption_error(path: &Path, err: io::Error) -> io::Error {
+    io::Error::new(
+        err.kind(),
+        format!(
+            "sidecar {} published with new contents, but the updated live policy could not be preserved: {err} (contents published, no data loss)",
+            path.display()
+        ),
+    )
+}
+
+/// Applies the late live policy captured from the old sidecar inode onto the
+/// newly published sidecar, in the same ownership -> ACL -> mode order used
+/// while staging the replacement.
+fn adopt_late_sidecar_policy(
+    path: &Path,
+    policy: &ExistingSidecarPolicy,
+    captured_acl: Option<&[u8]>,
+    late: &LateSidecarPolicy,
+) -> io::Result<()> {
+    let file =
+        open_existing_sidecar(path).map_err(|err| sidecar_policy_adoption_error(path, err))?;
+    let matches = open_sidecar_matches_staged_policy(&file, policy, captured_acl)
+        .map_err(|err| sidecar_policy_adoption_error(path, err))?;
+    if !matches {
+        return Err(sidecar_policy_adoption_error(
+            path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "published sidecar policy changed concurrently; refusing to overwrite it",
+            ),
+        ));
+    }
+    let result = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            apply_unix_sidecar_ownership(&file, late.unix_policy.0, late.unix_policy.1)?;
+            #[cfg(target_os = "linux")]
+            if let Some(acl) = late.access_acl.as_deref() {
+                linux_acl::write_access_acl_fd(&file, acl).map_err(wrap_sidecar_acl_error)?;
+            } else {
+                linux_acl::remove_access_acl_fd(&file).map_err(wrap_sidecar_acl_error)?;
+            }
+            #[cfg(target_os = "macos")]
+            match late.extended_acl.as_deref() {
+                Some(_) => {
+                    let source = policy.source.as_ref().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "captured source handle unavailable for macOS ACL adoption",
+                        )
+                    })?;
+                    macos_acl::copy_access_acl_from_fd(source, &file)
+                        .map_err(wrap_sidecar_acl_error)?;
+                }
+                None => macos_acl::clear_extended_acl(&file).map_err(wrap_sidecar_acl_error)?,
+            }
+            file.set_permissions(late.unix_policy.2.clone())?;
+        }
+        #[cfg(not(unix))]
+        {
+            file.set_permissions(late.permissions.clone())?;
+            #[cfg(windows)]
+            if let Some(source) = policy.source.as_ref() {
+                crate::player::copy_windows_dacl_between_handles(source, &file)?;
+            }
+        }
+        Ok(())
+    })();
+    result.map_err(|err| sidecar_policy_adoption_error(path, err))
+}
+
+/// Removes a staged sidecar temp and its private staging directory.
+fn remove_sidecar_stage(temp: &Path, stage_dir: &Path) {
+    let _ = fs::remove_file(temp);
+    let _ = fs::remove_dir(stage_dir);
+}
+
 fn write_slot_sidecar_with_hooks(
     path: &Path,
     bytes: &[u8],
@@ -2559,6 +2883,50 @@ fn write_slot_sidecar_with_hooks_and_acl(
     policy_hook: Option<SidecarPolicyHook<'_>>,
     acl_read_hook: Option<SidecarAclReadHook<'_>>,
     acl_write_hook: Option<SidecarAclWriteHook<'_>>,
+) -> io::Result<()> {
+    write_slot_sidecar_with_hooks_and_acl_inner(
+        path,
+        bytes,
+        observe_temp,
+        policy_hook,
+        acl_read_hook,
+        acl_write_hook,
+        None,
+    )
+}
+
+/// Test-only entry point that runs `pre_rename_hook` after the live sidecar
+/// policy revalidation succeeds and immediately before the publish rename, so
+/// a test can simulate an external policy change in that window.
+#[cfg(all(test, unix))]
+fn write_slot_sidecar_with_hooks_and_acl_and_pre_rename(
+    path: &Path,
+    bytes: &[u8],
+    observe_temp: &dyn Fn(&Path),
+    policy_hook: Option<SidecarPolicyHook<'_>>,
+    acl_read_hook: Option<SidecarAclReadHook<'_>>,
+    acl_write_hook: Option<SidecarAclWriteHook<'_>>,
+    pre_rename_hook: &dyn Fn(&Path),
+) -> io::Result<()> {
+    write_slot_sidecar_with_hooks_and_acl_inner(
+        path,
+        bytes,
+        observe_temp,
+        policy_hook,
+        acl_read_hook,
+        acl_write_hook,
+        Some(pre_rename_hook),
+    )
+}
+
+fn write_slot_sidecar_with_hooks_and_acl_inner(
+    path: &Path,
+    bytes: &[u8],
+    observe_temp: &dyn Fn(&Path),
+    policy_hook: Option<SidecarPolicyHook<'_>>,
+    acl_read_hook: Option<SidecarAclReadHook<'_>>,
+    acl_write_hook: Option<SidecarAclWriteHook<'_>>,
+    pre_rename_hook: Option<&dyn Fn(&Path)>,
 ) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = (acl_read_hook, acl_write_hook);
@@ -2627,9 +2995,9 @@ fn write_slot_sidecar_with_hooks_and_acl(
     }
     let mut last_error = None;
     for attempt in 0..64u32 {
-        let temp = parent.join(format!(".unko-sidecar-{hash:016x}.tmp{attempt}"));
-        let mut file = match create_restricted_sidecar_temp(&temp) {
-            Ok(file) => file,
+        let stage_dir = parent.join(format!(".unko-sidecar-{hash:016x}.stage{attempt}"));
+        match create_restricted_dir(&stage_dir) {
+            Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_error = Some(err);
                 continue;
@@ -2638,6 +3006,21 @@ fn write_slot_sidecar_with_hooks_and_acl(
                 return write_slot_sidecar_in_place(path, bytes);
             }
             Err(err) => return Err(err),
+        }
+        let temp = stage_dir.join(format!(".unko-sidecar-{hash:016x}.tmp{attempt}"));
+        let mut file = match create_restricted_sidecar_temp(&temp) {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = fs::remove_dir(&stage_dir);
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    last_error = Some(err);
+                    continue;
+                }
+                if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() {
+                    return write_slot_sidecar_in_place(path, bytes);
+                }
+                return Err(err);
+            }
         };
         observe_temp(&temp);
         let write_result = (|| -> io::Result<()> {
@@ -2692,7 +3075,7 @@ fn write_slot_sidecar_with_hooks_and_acl(
         })();
         drop(file);
         if let Err(err) = write_result {
-            let _ = fs::remove_file(&temp);
+            remove_sidecar_stage(&temp, &stage_dir);
             #[cfg(unix)]
             if is_sidecar_ownership_policy_failure(&err) && policy.can_write_in_place() {
                 return write_slot_sidecar_in_place(path, bytes);
@@ -2714,13 +3097,33 @@ fn write_slot_sidecar_with_hooks_and_acl(
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let captured_acl: Option<&[u8]> = None;
         if let Err(err) = revalidate_sidecar_policy(path, &policy, captured_acl) {
-            let _ = fs::remove_file(&temp);
+            remove_sidecar_stage(&temp, &stage_dir);
             return Err(err);
         }
+        if let Some(hook) = pre_rename_hook {
+            hook(path);
+        }
         match fs::rename(&temp, path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                // Leaving an empty owner-only staging directory would be
+                // harmless, so a removal failure is not reported as a failed
+                // publish.
+                let _ = fs::remove_dir(&stage_dir);
+                // POSIX rename has no compare-and-swap: an external chmod,
+                // setfacl or chgrp between revalidation and rename lands on
+                // the old inode. Detect that late change through the still-open
+                // source handle and adopt the updated policy onto the
+                // published sidecar when it occurred.
+                match capture_late_sidecar_policy(&policy, captured_acl) {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(late)) => {
+                        return adopt_late_sidecar_policy(path, &policy, captured_acl, &late);
+                    }
+                    Err(err) => return Err(sidecar_policy_adoption_error(path, err)),
+                }
+            }
             Err(err) => {
-                let _ = fs::remove_file(&temp);
+                remove_sidecar_stage(&temp, &stage_dir);
                 if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() {
                     return write_slot_sidecar_in_place(path, bytes);
                 }
@@ -5745,6 +6148,312 @@ mod tests {
                         .contains(".unko-sidecar-")
                 }),
             "temp file must be removed after rename"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_temp_is_staged_in_owner_only_private_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-private-stage");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).expect("permissive dir");
+
+        let observed = std::cell::RefCell::new(None);
+        write_slot_sidecar_with_observer(&meta, b"new meta", &|temp| {
+            let parent = temp.parent().expect("temp parent").to_path_buf();
+            let parent_mode = fs::metadata(&parent)
+                .expect("stage metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            *observed.borrow_mut() = Some((parent, parent_mode));
+        })
+        .expect("atomic sidecar write");
+
+        let observed = observed.borrow();
+        let (parent, parent_mode) = observed.as_ref().expect("observer ran");
+        assert_ne!(
+            parent, &dir,
+            "sidecar temp must be staged in a private directory, not the slot directory"
+        );
+        assert_eq!(
+            parent.parent(),
+            Some(dir.as_path()),
+            "staging dir must be a sibling in the slot directory"
+        );
+        assert_eq!(*parent_mode, 0o700, "staging dir must be owner-only");
+        assert_eq!(
+            parent_mode & 0o077,
+            0,
+            "staging dir must deny group/other access"
+        );
+        assert_eq!(fs::read(&meta).expect("meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("meta metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "replacement must preserve old sidecar mode");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "staging dir and temp must be removed after rename"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_stage_dir_stays_owner_only_with_parent_default_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-private-stage-acl");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).expect("permissive dir");
+        let status = std::process::Command::new("setfacl")
+            .arg("-d")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&dir)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+
+        let observed_mode = std::cell::Cell::new(None);
+        write_slot_sidecar_with_observer(&meta, b"new meta", &|temp| {
+            let parent = temp.parent().expect("temp parent");
+            let mode = fs::metadata(parent)
+                .expect("stage metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            observed_mode.set(Some(mode));
+        })
+        .expect("atomic sidecar write");
+
+        assert_eq!(
+            observed_mode.get(),
+            Some(0o700),
+            "staging dir must stay owner-only despite the parent default ACL"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "staging dir and temp must be removed after rename"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_stage_dir_is_removed_on_refusal_and_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-private-stage-cleanup");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+
+        let err = write_slot_sidecar_with_observer(&meta, b"new meta", &|_temp| {
+            fs::set_permissions(&meta, fs::Permissions::from_mode(0o600))
+                .expect("tighten live sidecar mode");
+        })
+        .expect_err("policy change after capture must refuse replacement");
+        assert!(
+            err.to_string().contains("changed before replacement"),
+            "err: {err}"
+        );
+        assert_eq!(fs::read(&meta).expect("live"), b"old meta");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "refusal must remove the staging dir and temp"
+        );
+
+        let failing = |_file: &fs::File| Err(io::Error::other("injected sidecar policy failure"));
+        let err = write_slot_sidecar_with_hooks(&meta, b"new meta", &|_| {}, Some(&failing))
+            .expect_err("injected policy failure must fail the write");
+        assert!(
+            err.to_string().contains("injected sidecar policy failure"),
+            "err: {err}"
+        );
+        assert_eq!(fs::read(&meta).expect("live"), b"old meta");
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "write failure must remove the staging dir and temp"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_late_policy_change_before_rename_is_adopted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-late-policy");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        let late = |live: &Path| {
+            assert_eq!(live, meta.as_path());
+            fs::set_permissions(live, fs::Permissions::from_mode(0o600))
+                .expect("tighten live sidecar mode before rename");
+        };
+
+        write_slot_sidecar_with_hooks_and_acl_and_pre_rename(
+            &meta,
+            b"new meta",
+            &|_| {},
+            None,
+            None,
+            None,
+            &late,
+        )
+        .expect("late live policy change must be adopted after publish");
+
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("meta metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "late live policy change must be adopted onto the published sidecar"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "staging dir and temp must be removed after rename"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_late_acl_change_before_rename_is_adopted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-late-acl");
+        let probe = dir.join("acl-probe");
+        fs::write(&probe, b"probe").expect("probe");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&probe)
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let _ = fs::remove_file(&probe);
+
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+
+        let expected = dir.join("expected-acl");
+        fs::write(&expected, b"expected").expect("expected fixture");
+        fs::set_permissions(&expected, fs::Permissions::from_mode(0o640)).expect("expected mode");
+        let status = std::process::Command::new("setfacl")
+            .arg("-m")
+            .arg("u:12345:r--")
+            .arg(&expected)
+            .status();
+        assert!(
+            matches!(status, Ok(status) if status.success()),
+            "setfacl must apply to the expected fixture"
+        );
+        let expected_acl = linux_acl::read_access_acl(&expected).expect("read expected ACL");
+        let expected_mode = fs::metadata(&expected)
+            .expect("expected metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = fs::remove_file(&expected);
+
+        let late = |live: &Path| {
+            assert_eq!(live, meta.as_path());
+            let status = std::process::Command::new("setfacl")
+                .arg("-m")
+                .arg("u:12345:r--")
+                .arg(live)
+                .status();
+            assert!(
+                matches!(status, Ok(status) if status.success()),
+                "setfacl must apply in the pre-rename window"
+            );
+        };
+        write_slot_sidecar_with_hooks_and_acl_and_pre_rename(
+            &meta,
+            b"new meta",
+            &|_| {},
+            None,
+            None,
+            None,
+            &late,
+        )
+        .expect("late live ACL change must be adopted after publish");
+
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        assert_eq!(
+            linux_acl::read_access_acl(&meta).expect("read replacement ACL"),
+            expected_acl,
+            "late live access ACL must be adopted onto the published sidecar"
+        );
+        let mode = fs::metadata(&meta)
+            .expect("meta metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, expected_mode,
+            "late live mode must be adopted onto the published sidecar"
         );
         let _ = fs::remove_dir_all(dir);
     }

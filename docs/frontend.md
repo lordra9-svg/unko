@@ -292,11 +292,19 @@ error. Replacing an existing NES state slot requires both read and write
 permission: the header is read to verify its format, and unreadable existing
 files are preserved as conflicts; non-NES saves keep write-only behavior.
 Ordinary saves update `.thumb`/`.meta` sidecars through a restrictive temp
-file (Unix created `0o600`, Windows owner-only restricted DACL) and rename.
+file inside a private per-attempt staging directory and rename. The staging
+directory is created owner-only: Unix mode `0o700` (any parent default ACL is
+masked to deny group/other access), macOS `mkdirx_np` with mode `0o700` and an
+empty ACL carrying `ACL_FLAG_NO_INHERIT`, and Windows `CreateDirectoryW` with a
+protected DACL granting access only to the creating user SID. The temp file is
+created inside it (`0o600` on Unix, owner-only restricted DACL on Windows).
 On macOS the temp is created through `openx_np` with mode `0o600` and an
 empty ACL carrying `ACL_FLAG_NO_INHERIT`, so the parent directory's
 inheritable ACL entries are never applied and no descriptor can be opened
 before the file is restricted; the later ACL clear remains a no-op safeguard.
+Because the staged copy is written and carries its captured policy only inside
+the owner-only staging directory, other users cannot open the populated staged
+copy before publication.
 For an existing sidecar the replacement applies
 Unix owner and group first while the temp remains owner-only (`fchown` may be
 denied and then use the in-place fallback below), then copies the Linux
@@ -329,12 +337,27 @@ check, and its owner, group, mode, link count and Linux access ACL, macOS
 extended ACL or Windows DACL are captured through that same opened source
 handle rather than re-opened by path, so a shared-directory path replacement
 between capture and replacement cannot donate another file's access policy;
-the handle stays open until the replacement's policy has been applied. Before
-rename the live sidecar path is re-read and checked against the captured
-policy (regular file, Unix device/inode/owner/group/mode/link count and ACL
-bytes or Windows file identity/DACL); if it disappeared, changed inode, stopped
-being a regular file or changed policy, the staged temp is removed and the
-replacement is refused instead of overwriting the newer sidecar. A
+the handle stays open until the replacement's policy has been applied and
+after publication. Before rename the live sidecar path is re-read and checked
+against the captured policy (regular file, Unix device/inode/owner/group/mode/link
+count and ACL bytes or Windows file identity/DACL); if it disappeared, changed
+inode, stopped being a regular file or changed policy, the staged temp and its
+staging directory are removed and the replacement is refused instead of
+overwriting the newer sidecar. POSIX rename has no compare-and-swap, so an
+external chmod, setfacl or chgrp that lands on the old inode after this
+revalidation and before the rename is detected through the still-open source
+handle after publish: when the old inode's owner, group, mode or ACL/DACL
+changed in that window, the published sidecar is reopened, verified to still
+carry the staged captured policy, and given the late ownership, ACL and mode
+(or Windows DACL) in the same order used while staging; a failure reports that
+the sidecar contents were published but the updated live policy could not be
+preserved. If the published path no longer carries the staged policy, adoption
+refuses to overwrite that concurrent change and reports the same diagnostic.
+The microsecond check-then-rename window itself is accepted as a residual risk.
+A successful rename removes the now-empty staging directory best-effort
+(leaving an empty owner-only directory behind is harmless); a process
+interrupted before publish leaves only the owner-only staging directory and
+its staged temp behind, which other users cannot open or traverse. A
 hard-linked legacy backup is never modified through
 the live sidecar name. If the save
 directory refuses temp creation or rename (or a Unix `fchown` to the existing
@@ -376,7 +399,7 @@ re-checks under those locks that every slot is still occupied (state or
 sidecar), holding them through temp creation, backup, publish and the final
 directory sync; if another slot became empty or any slot lock cannot be
 acquired, it reports that the legacy state was kept and leaves the legacy
-state, backups and temp files untouched. Persistent-data flush failures are reported
+state, backups, temp files and staging directories untouched. Persistent-data flush failures are reported
 independently on stderr even when the active checkpoint is saved or recovered
 in another slot. If the active checkpoint fails and recovery also fails,
 stderr reports the original checkpoint error; when every slot is occupied and
@@ -451,8 +474,13 @@ left untouched. When every slot is occupied and the only legacy checkpoint is
 owned by a different Unix uid, exit-save takeover refuses before creating
 backups or publishing; the checkpoint owner must perform the transition, or
 the player must free a slot and verify a new save. Recovery writes the new
-`UNKOST25` checkpoint to a unique temp
-file (created owner-only `0o600` on Unix, and on macOS with a non-inheriting
+`UNKOST25` checkpoint to a unique temp file inside a private owner-only staging
+directory (`.tmpdir`, `.tmpdir.1`, ... if taken; the directory is created Unix
+`0o700`, on macOS through `mkdirx_np` with mode `0o700` and an empty
+non-inheriting ACL, and on Windows through `CreateDirectoryW` with a protected
+DACL granting access only to the creating user SID, so the populated staged
+checkpoint cannot be opened by others before publication). The temp file itself
+is created owner-only `0o600` on Unix, and on macOS with a non-inheriting
 ACL so parent inheritable ACL entries are not applied; on Unix a legacy state
 owned by a different uid is refused before backups or publication because the staged
 temp cannot preserve another owner's access, then on Linux the temp is given
@@ -470,8 +498,7 @@ rather than silently dropping collaborator group access; permissions are
 applied before the write is flushed and synced); on Windows the temp file is
 created with the verified legacy state's DACL applied through the creation
 security attributes before any contents are written, and the DACL copy is
-repeated after creation as a belt-and-braces check) (`.tmp`, `.tmp.1`, ... if
-taken), creates exclusive
+repeated after creation as a belt-and-braces check), creates exclusive
 backups of the legacy
 state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
 (`.legacy.1`, ... when any backup path is taken) without overwriting
@@ -501,7 +528,8 @@ sidecars or the cleanup marker; the marker stays so readers keep hiding the
 matching legacy sidecars, and the result reports that sidecar cleanup is
 deferred. Before publishing it
 re-verifies the captured sidecar identities; a changed sidecar or state
-identity aborts the takeover, removes the staged temp checkpoint, and leaves
+identity aborts the takeover, removes the staged temp checkpoint and its
+staging directory, and leaves
 the legacy state and sidecars live. Once backups and these
 identity checks pass, it stages a pending-cleanup marker
 `.unko-slot-<hash>.cleanup` in the slot directory containing the new
@@ -550,7 +578,8 @@ with an owner-only protected DACL on Windows; that
 fallback can expose a partial trusted marker on a mid-write crash, which the
 incomplete-marker reconciliation path handles. If the primary marker path
 already exists the takeover aborts before publishing, leaves the legacy state,
-sidecars and backups intact, removes its staged temp file and reports that the
+sidecars and backups intact, removes its staged temp file and staging directory
+and reports that the
 pending cleanup marker already exists, with one bounded exception: when the
 primary path is an unremovable untrusted entry (for example a directory, or on
 Unix a foreign-owned entry in a sticky parent or a parent directory that denies
@@ -588,9 +617,14 @@ a directory sync on platforms that lack one, including Windows); sidecars are
 never touched. An
 untrusted marker over a current-format, absent or unreadable state is still
 left in place. The new checkpoint is
-published first (after the legacy state's captured identity is re-verified at
-publish), and the directory is fsynced on platforms that support directory
-fsync. If that publish directory sync fails, the sidecars and marker are kept
+published first by renaming the staged temp out of its owner-only staging
+directory onto the state path (after the legacy state's captured identity is
+re-verified at publish); the now-empty staging directory is then removed
+best-effort, since leaving an empty owner-only directory behind is harmless.
+The directory is fsynced on platforms that support directory fsync. A process
+interrupted before publish leaves the legacy state and sidecars live and only
+an owner-only staging directory containing the staged temp, which other users
+cannot open or traverse. If that publish directory sync fails, the sidecars and marker are kept
 so power loss cannot restore the legacy state without its sidecars, and the
 result reports the publish sync diagnostic with the preserved backup while
 counting the live checkpoint as saved. Only after the publish sync succeeds
@@ -623,10 +657,12 @@ A
 failed publish removes the marker. An `Occupied` publish failure (another
 writer replaced or removed the active state before publication) keeps the
 current path as that writer left it, preserves the legacy checkpoint in its
-exclusive backup, removes the staged checkpoint temp, and reports the backup
+exclusive backup, removes the staged checkpoint temp and its staging directory,
+and reports the backup
 location; the legacy state is not guaranteed to still be live at the active
 path in this case. An I/O
-publish failure removes the temp and leaves the legacy state and all sidecars
+publish failure removes the temp and its staging directory and leaves the
+legacy state and all sidecars
 untouched. If marker retirement also fails after a failed publish, the app
 reports the cleanup error without guaranteeing removal: the marker (before it
 is unlinked) or a trusted `.retiring` retirement tombstone (after it is
@@ -763,8 +799,8 @@ because another writer replaced or removed the active state, or an external
 permission, ACL, ownership or Windows DACL change altered that identity before
 publication, the current path is preserved (possibly that successor or
 absence), the legacy state is preserved in its exclusive backup rather than
-guaranteed live, the staged checkpoint temp is removed, and the backup
-location is reported. An exclusive backup
+guaranteed live, the staged checkpoint temp and its staging directory are
+removed, and the backup location is reported. An exclusive backup
 group remains intact for failures after the group was created; a failure while
 creating the backup group attempts best-effort removal of any partial group
 (see the exclusive backup step above), but cleanup ignores removal errors, so
@@ -785,13 +821,15 @@ sidecars to their original names. Before restoring the legacy state, also move
 aside any current `.thumb` or `.meta` sidecar that has no matching legacy
 backup (for example one written by a later save), so stale later sidecars are
 not shown or mixed with the restored legacy state; for very long state basenames, backup and
-temp names use a bounded hashed `.unko-<hash>.legacy`/`.unko-<hash>.tmp`
-form in the same directory while keeping the `.legacy`/`.tmp` markers.
+staging-directory names use a bounded hashed
+`.unko-<hash>.legacy`/`.unko-<hash>.tmpdir` form in the same directory while
+keeping the `.legacy`/`.tmpdir` markers (the staged checkpoint temp inside the
+staging directory is named `tmp`).
 The hash is 64-bit FNV-1a (offset basis `0xcbf29ce484222325`, prime
 `0x100000001b3`, each byte XOR then multiplied modulo 2^64) over the full
 candidate basename including the suffix, encoded as exactly 16 lowercase hex
 digits: `.unko-<16-hex>` followed by `.legacy` or `.legacy.N` for backups
-(and `.tmp`/`.tmp.N` for temp files). Bytes are the raw filesystem basename
+(and `.tmpdir`/`.tmpdir.N` for staging directories). Bytes are the raw filesystem basename
 bytes on Unix and the lossy UTF-8 basename on non-Unix platforms. Each hashed
 backup hashes its own source file's basename plus the suffix: for example the
 state backup candidate basename is `<state basename>.legacy[.N]`, while the
@@ -859,7 +897,8 @@ eviction is refused entirely for FDS sessions: the checkpoint's validity
 depends on the shared disk image, which another session can legitimately
 change after this session flushes or publishes, so no checkpoint that
 displaced a legacy live slot could be guaranteed independently loadable. The
-refusal leaves the legacy state, sidecars, backups and temp files untouched
+refusal leaves the legacy state, sidecars, backups, temp files and staging
+directories untouched
 and reports that the legacy state was kept because the FDS checkpoint depends
 on the shared disk image. Consequence for a full slot set with an active
 `UNKOST24` FDS checkpoint: exit auto-checkpoint is refused (no empty slot is

@@ -20,9 +20,9 @@ use crate::library::GameEntry;
 use crate::recording::{RecordModes, Recorder};
 use crate::settings::Settings;
 use crate::slots::{
-    create_restricted_new, default_slot_name, now_unix, path_name_hash, read_regular_file,
-    retarget_cleanup_marker_payload, sanitize_slot_name, write_slot_sidecar, SlotInfo, SlotMeta,
-    SlotStore, SLOT_COUNT,
+    create_restricted_dir, create_restricted_new, default_slot_name, now_unix, path_name_hash,
+    read_regular_file, retarget_cleanup_marker_payload, sanitize_slot_name, write_slot_sidecar,
+    SlotInfo, SlotMeta, SlotStore, SLOT_COUNT,
 };
 #[cfg(target_os = "linux")]
 use crate::slots::{
@@ -264,9 +264,60 @@ fn legacy_backup_path(path: &Path, index: usize) -> PathBuf {
     suffixed_path(path, "legacy", index)
 }
 
+/// Owner-only staging directory path for a replacement exit checkpoint under
+/// suffix attempt `index`.
+fn exit_temp_stage_path(path: &Path, index: usize) -> PathBuf {
+    suffixed_path(path, "tmpdir", index)
+}
+
 /// Temp path for a replacement exit checkpoint under suffix attempt `index`.
+///
+/// The checkpoint is written inside the owner-only staging directory named by
+/// [`exit_temp_stage_path`] so the populated temp never appears directly in
+/// the slot directory before publication.
 fn exit_temp_path(path: &Path, index: usize) -> PathBuf {
-    suffixed_path(path, "tmp", index)
+    exit_temp_stage_path(path, index).join("tmp")
+}
+
+/// Whether `name` is one of the bounded staging directory names produced by
+/// [`exit_temp_stage_path`].
+fn is_exit_temp_stage_dir_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if let Some(prefix) = name.strip_suffix(".tmpdir") {
+        return !prefix.is_empty();
+    }
+    match name.rsplit_once(".tmpdir.") {
+        Some((prefix, index)) => {
+            !prefix.is_empty() && !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Removes the staging directory that holds `temp` when `temp` has the
+/// expected sibling staging-directory layout.
+///
+/// Best-effort: a removal failure leaves an empty owner-only directory that is
+/// harmless.
+fn remove_exit_temp_stage_dir(temp: &Path) {
+    let Some(stage_dir) = temp.parent() else {
+        return;
+    };
+    let expected_temp_name = temp
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new("tmp"));
+    let expected_stage_name = stage_dir
+        .file_name()
+        .is_some_and(is_exit_temp_stage_dir_name);
+    if expected_temp_name && expected_stage_name {
+        let _ = fs::remove_dir(stage_dir);
+    }
+}
+
+/// Removes a staged exit checkpoint temp and its owner-only staging directory.
+fn remove_exit_temp(temp: &Path) {
+    let _ = fs::remove_file(temp);
+    remove_exit_temp_stage_dir(temp);
 }
 
 /// Per-slot lock path for legacy exit-recovery work.
@@ -1874,6 +1925,15 @@ fn create_exit_temp_state(
 ) -> Result<PathBuf, String> {
     let mut attempt = 0usize;
     loop {
+        let stage_dir = exit_temp_stage_path(state_path, attempt);
+        match create_restricted_dir(&stage_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+                continue;
+            }
+            Err(err) => return Err(format!("state temp create: {err}")),
+        }
         let path = exit_temp_path(state_path, attempt);
         #[cfg(windows)]
         let opened = open_new_file_with_source_dacl(state_path, &path);
@@ -1884,33 +1944,39 @@ fn create_exit_temp_state(
                 #[cfg(windows)]
                 if let Err(err) = copy_windows_dacl(state_path, &path) {
                     drop(file);
-                    let _ = fs::remove_file(&path);
+                    remove_exit_temp(&path);
                     return Err(format!("state temp security: {err}"));
                 }
                 if let Err(err) = file.write_all(state) {
                     drop(file);
-                    let _ = fs::remove_file(&path);
+                    remove_exit_temp(&path);
                     return Err(format!("state temp write: {err}"));
                 }
                 if let Err(err) = apply_exit_temp_permissions(&file, source) {
                     drop(file);
-                    let _ = fs::remove_file(&path);
+                    remove_exit_temp(&path);
                     return Err(format!("state temp permissions: {err}"));
                 }
                 if let Err(err) = file.flush() {
                     drop(file);
-                    let _ = fs::remove_file(&path);
+                    remove_exit_temp(&path);
                     return Err(format!("state temp sync: {err}"));
                 }
                 if let Err(err) = file.sync_all() {
                     drop(file);
-                    let _ = fs::remove_file(&path);
+                    remove_exit_temp(&path);
                     return Err(format!("state temp sync: {err}"));
                 }
                 return Ok(path);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
-            Err(err) => return Err(format!("state temp create: {err}")),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_dir(&stage_dir);
+                attempt += 1;
+            }
+            Err(err) => {
+                let _ = fs::remove_dir(&stage_dir);
+                return Err(format!("state temp create: {err}"));
+            }
         }
     }
 }
@@ -4600,14 +4666,14 @@ impl Player {
                 Ok(_) => match capture_entry(&sidecar) {
                     Ok(identity) => sidecars.push((sidecar, identity)),
                     Err(err) => {
-                        let _ = fs::remove_file(&temp_path);
+                        remove_exit_temp(&temp_path);
                         self.message = format!("legacy state backup check: {err}");
                         return false;
                     }
                 },
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
-                    let _ = fs::remove_file(&temp_path);
+                    remove_exit_temp(&temp_path);
                     self.message = format!("legacy state backup check: {err}");
                     return false;
                 }
@@ -4619,7 +4685,7 @@ impl Player {
         let backups = match create_backup_group(&sources, backup_fn) {
             Ok(backups) => backups,
             Err(BackupCopyError::Io(err)) => {
-                let _ = fs::remove_file(&temp_path);
+                remove_exit_temp(&temp_path);
                 self.message = format!("legacy state backup: {err}");
                 return false;
             }
@@ -4633,7 +4699,7 @@ impl Player {
         // captured field still matches, so a concurrent permission, ACL,
         // ownership or content change still aborts before publication.
         if !original_identity.refresh_ctime_after_backup(&state_path) {
-            let _ = fs::remove_file(&temp_path);
+            remove_exit_temp(&temp_path);
             self.message = format!(
                 "slot {} changed before publish; kept current file, legacy backup {}; staged checkpoint removed",
                 self.slot,
@@ -4643,7 +4709,7 @@ impl Player {
         }
         for (sidecar, identity) in &mut sidecars {
             if !identity.refresh_ctime_after_backup(sidecar) {
-                let _ = fs::remove_file(&temp_path);
+                remove_exit_temp(&temp_path);
                 self.message = format!(
                     "legacy sidecar changed before cleanup: {}; backup preserved at {}; staged checkpoint removed",
                     sidecar.display(),
@@ -4654,7 +4720,7 @@ impl Player {
         }
 
         if let Err(err) = sync_parent_dir(&state_path) {
-            let _ = fs::remove_file(&temp_path);
+            remove_exit_temp(&temp_path);
             self.message = format!(
                 "legacy state backup sync: {err}; backup preserved at {}",
                 backups[0].display()
@@ -4669,7 +4735,7 @@ impl Player {
         // still intact.
         for (sidecar, identity) in &sidecars {
             if !identity.matches_path(sidecar) {
-                let _ = fs::remove_file(&temp_path);
+                remove_exit_temp(&temp_path);
                 self.message = format!(
                     "legacy sidecar changed before cleanup: {}; backup preserved at {}; staged checkpoint removed",
                     sidecar.display(),
@@ -4687,7 +4753,7 @@ impl Player {
         let mut marker_path = match store.write_cleanup_marker_path(self.slot, new_magic, &state) {
             Ok(path) => path,
             Err(err) => {
-                let _ = fs::remove_file(&temp_path);
+                remove_exit_temp(&temp_path);
                 self.message = format!(
                     "legacy cleanup marker: {err}; backup preserved at {}",
                     backups[0].display()
@@ -4697,7 +4763,7 @@ impl Player {
         };
         if let Err(err) = sync_parent_dir(&state_path) {
             let _ = store.retire_cleanup_marker_durable(self.slot, &marker_path);
-            let _ = fs::remove_file(&temp_path);
+            remove_exit_temp(&temp_path);
             self.message = format!(
                 "legacy cleanup marker sync: {err}; backup preserved at {}",
                 backups[0].display()
@@ -4708,6 +4774,10 @@ impl Player {
         before_publish(&state_path);
         match publish_exit_checkpoint(&temp_path, &state_path, &original_identity) {
             Ok(()) => {
+                // Leaving the now-empty owner-only staging directory behind
+                // would be harmless, so removal is best-effort and never
+                // turns a successful publish into a failure.
+                remove_exit_temp_stage_dir(&temp_path);
                 // On a case-insensitive filesystem (notably Windows) the
                 // publish rename can change the stored canonical casing of the
                 // live slot basename. Recompute the marker path and move the
@@ -4829,7 +4899,7 @@ impl Player {
                 true
             }
             Err(PublishExitError::Occupied) => {
-                let _ = fs::remove_file(&temp_path);
+                remove_exit_temp(&temp_path);
                 let marker_error =
                     remove_cleanup_marker_best_effort(&store, self.slot, &marker_path);
                 self.message = format!(
@@ -4841,7 +4911,7 @@ impl Player {
                 false
             }
             Err(PublishExitError::Io(err)) => {
-                let _ = fs::remove_file(&temp_path);
+                remove_exit_temp(&temp_path);
                 let marker_error =
                     remove_cleanup_marker_best_effort(&store, self.slot, &marker_path);
                 self.message = format!(
@@ -5302,6 +5372,12 @@ mod tests {
     use super::*;
     use unko_core::Core;
 
+    /// True when neither the staged checkpoint temp nor its owner-only staging
+    /// directory remain for `attempt`.
+    fn exit_temp_absent(path: &Path, attempt: usize) -> bool {
+        !exit_temp_path(path, attempt).exists() && !exit_temp_stage_path(path, attempt).exists()
+    }
+
     fn pacer_at(start: Instant) -> FramePacer {
         FramePacer::new(start)
     }
@@ -5704,7 +5780,7 @@ mod tests {
             "shutdown must overwrite the current-format slot"
         );
         assert!(!legacy_backup_path(&path, 0).exists());
-        assert!(!exit_temp_path(&path, 0).exists());
+        assert!(exit_temp_absent(&path, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5858,7 +5934,7 @@ mod tests {
             assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+            assert!(exit_temp_absent(&store.state_path(0), attempt));
         }
 
         // A readable magic but short header (missing fingerprint) is refused too.
@@ -5883,7 +5959,7 @@ mod tests {
             assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+            assert!(exit_temp_absent(&store.state_path(0), attempt));
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5915,7 +5991,7 @@ mod tests {
             assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+            assert!(exit_temp_absent(&store.state_path(0), attempt));
         }
         assert!(!store.state_path(2).exists(), "empty slot stays empty");
         let _ = fs::remove_dir_all(&dir);
@@ -5950,7 +6026,7 @@ mod tests {
             assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+            assert!(exit_temp_absent(&store.state_path(0), attempt));
         }
 
         drop(held);
@@ -5996,6 +6072,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn exit_temp_state_stages_inside_owner_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("unko-exit-temp-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod source state");
+        let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
+
+        let temp_path = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
+            .expect("stage exit temp");
+        let parent = temp_path.parent().expect("temp parent");
+        assert_ne!(
+            parent, dir,
+            "exit checkpoint temp must be staged in a private directory, not the slot directory"
+        );
+        assert_eq!(
+            parent.parent(),
+            Some(dir.as_path()),
+            "exit staging dir must be a sibling in the slot directory"
+        );
+        let parent_mode = fs::metadata(parent)
+            .expect("stage metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o700, "exit staging dir must be owner-only");
+        assert_eq!(
+            parent_mode & 0o077,
+            0,
+            "exit staging dir must deny group/other access"
+        );
+        let temp_mode = fs::metadata(&temp_path)
+            .expect("temp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            temp_mode, 0o640,
+            "staged temp must carry the legacy state policy"
+        );
+        remove_exit_temp(&temp_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn exit_temp_state_refuses_foreign_owner_uid_and_removes_temp() {
         let dir = std::env::temp_dir().join(format!("unko-exit-temp-owner-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -6012,7 +6138,7 @@ mod tests {
             "error must mention the owner uid mismatch: {err}"
         );
         assert!(
-            !exit_temp_path(&state_path, 0).exists(),
+            exit_temp_absent(&state_path, 0),
             "refused temp checkpoint must be removed"
         );
         assert!(
@@ -6069,7 +6195,7 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(temp_mode, source_mode, "source mode must be restored");
-        let _ = fs::remove_file(&temp_path);
+        remove_exit_temp(&temp_path);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6128,7 +6254,7 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(temp_mode, source_mode, "source mode must be restored");
-        let _ = fs::remove_file(&temp_path);
+        remove_exit_temp(&temp_path);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6197,7 +6323,7 @@ mod tests {
             & 0o777;
         assert_eq!(live_mode, 0o600, "tightened live policy must be preserved");
         assert!(
-            !exit_temp_path(&state_path, 0).exists(),
+            exit_temp_absent(&state_path, 0),
             "staged checkpoint must be removed when publish is refused"
         );
         assert!(
@@ -6248,7 +6374,7 @@ mod tests {
             player.message
         );
         assert!(
-            !exit_temp_path(&state_path, 0).exists(),
+            exit_temp_absent(&state_path, 0),
             "staged checkpoint must be removed when a DACL change refuses publish"
         );
         assert!(
@@ -7054,7 +7180,7 @@ mod tests {
             assert!(!legacy_backup_path(&store.state_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&store.state_path(0), attempt).exists());
+            assert!(exit_temp_absent(&store.state_path(0), attempt));
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7066,6 +7192,8 @@ mod tests {
         let store = player.slots();
         let existing_backup = legacy_backup_path(&store.state_path(0), 0);
         fs::write(&existing_backup, b"older backup").expect("existing backup");
+        let existing_stage = exit_temp_stage_path(&store.state_path(0), 0);
+        fs::create_dir(&existing_stage).expect("existing staging dir");
         let existing_temp = exit_temp_path(&store.state_path(0), 0);
         fs::write(&existing_temp, b"existing temp").expect("existing temp");
 
@@ -7091,7 +7219,7 @@ mod tests {
             meta
         );
         assert!(!legacy_backup_path(&store.thumb_path(0), 0).exists());
-        assert!(!exit_temp_path(&store.state_path(0), 1).exists());
+        assert!(exit_temp_absent(&store.state_path(0), 1));
         assert!(player.message.contains(".legacy.1"));
         assert!(fs::read(store.state_path(0))
             .expect("active checkpoint")
@@ -7128,7 +7256,7 @@ mod tests {
         assert_eq!(fs::read(store.thumb_path(0)).expect("thumb"), before.1);
         assert_eq!(fs::read(store.meta_path(0)).expect("meta"), before.2);
         assert!(!legacy_backup_path(&store.state_path(0), 0).exists());
-        assert!(!exit_temp_path(&store.state_path(0), 0).exists());
+        assert!(exit_temp_absent(&store.state_path(0), 0));
         let _ = fs::remove_dir_all(&dir);
 
         let (dir, mut player) = debug_player("exit-evict-unreadable");
@@ -7159,7 +7287,7 @@ mod tests {
             b"keep thumb"
         );
         assert!(!legacy_backup_path(&player.state_path(0), 0).exists());
-        assert!(!exit_temp_path(&player.state_path(0), 0).exists());
+        assert!(exit_temp_absent(&player.state_path(0), 0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7194,7 +7322,7 @@ mod tests {
         assert!(!legacy_backup_path(&state_path, 0).exists());
         assert!(!legacy_backup_path(&thumb_path, 0).exists());
         assert!(!legacy_backup_path(&meta_path, 0).exists());
-        assert!(!exit_temp_path(&state_path, 0).exists());
+        assert!(exit_temp_absent(&state_path, 0));
         let _ = fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7241,7 +7369,7 @@ mod tests {
         );
         assert!(!legacy_backup_path(&thumb_path, 0).exists());
         assert!(!legacy_backup_path(&meta_path, 0).exists());
-        assert!(!exit_temp_path(&state_path, 0).exists());
+        assert!(exit_temp_absent(&state_path, 0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7402,7 +7530,7 @@ mod tests {
         assert_eq!(fs::read(store.meta_path(0)).expect("meta stays live"), meta);
         assert!(store.thumb_path(0).is_dir());
         assert!(!legacy_backup_path(&store.state_path(0), 0).exists());
-        assert!(!exit_temp_path(&store.state_path(0), 0).exists());
+        assert!(exit_temp_absent(&store.state_path(0), 0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7433,7 +7561,7 @@ mod tests {
         assert!(!legacy_backup_path(&state_path, 0).exists());
         assert!(!legacy_backup_path(&store.thumb_path(0), 0).exists());
         assert!(!legacy_backup_path(&store.meta_path(0), 0).exists());
-        assert!(!exit_temp_path(&state_path, 0).exists());
+        assert!(exit_temp_absent(&state_path, 0));
         assert!(player.message.contains("recovery already in progress"));
 
         drop(held);
@@ -7856,14 +7984,14 @@ mod tests {
         let long_candidates = [
             legacy_backup_path(&state_path, 0),
             legacy_backup_path(&state_path, 10),
-            exit_temp_path(&state_path, 0),
-            exit_temp_path(&state_path, 10),
+            exit_temp_stage_path(&state_path, 0),
+            exit_temp_stage_path(&state_path, 10),
         ];
         for (path, marker) in [
             (&long_candidates[0], ".legacy"),
             (&long_candidates[1], ".legacy.10"),
-            (&long_candidates[2], ".tmp"),
-            (&long_candidates[3], ".tmp.10"),
+            (&long_candidates[2], ".tmpdir"),
+            (&long_candidates[3], ".tmpdir.10"),
         ] {
             assert_eq!(path.parent(), state_path.parent());
             let name = path
@@ -7874,6 +8002,17 @@ mod tests {
             assert!(name.len() <= 255, "basename too long: {name}");
             assert!(name.ends_with(marker), "missing {marker} in {name}");
         }
+        let staged_temp = exit_temp_path(&state_path, 10);
+        assert_eq!(
+            staged_temp.parent(),
+            Some(exit_temp_stage_path(&state_path, 10).as_path()),
+            "staged temp must live inside its staging directory"
+        );
+        assert_eq!(
+            staged_temp.file_name(),
+            Some(std::ffi::OsStr::new("tmp")),
+            "staged temp file name must stay bounded"
+        );
         for i in 0..long_candidates.len() {
             for j in (i + 1)..long_candidates.len() {
                 assert_ne!(
@@ -8032,7 +8171,7 @@ mod tests {
             assert!(!legacy_backup_path(&state_path, attempt).exists());
             assert!(!legacy_backup_path(&store.thumb_path(0), attempt).exists());
             assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
-            assert!(!exit_temp_path(&state_path, attempt).exists());
+            assert!(exit_temp_absent(&state_path, attempt));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9048,7 +9187,7 @@ mod tests {
                 player.message
             );
             assert!(
-                !exit_temp_path(&state_path, 0).exists(),
+                exit_temp_absent(&state_path, 0),
                 "staged temp must be removed on marker refusal"
             );
             fs::remove_file(&marker).expect("remove symlink");
@@ -9075,7 +9214,7 @@ mod tests {
             player.message
         );
         assert!(
-            !exit_temp_path(&state_path, 0).exists(),
+            exit_temp_absent(&state_path, 0),
             "staged temp must be removed on marker refusal"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -9365,7 +9504,7 @@ mod tests {
             meta
         );
         assert!(
-            !exit_temp_path(&state_path, 0).exists(),
+            exit_temp_absent(&state_path, 0),
             "staged checkpoint must be removed when sidecar check refuses publish"
         );
         assert!(
@@ -9403,6 +9542,7 @@ mod tests {
         assert_eq!(fs::read(store.meta_path(0)).expect("meta stays live"), meta);
         let state_backup = legacy_backup_path(&state_path, 0);
         let temp = exit_temp_path(&state_path, 0);
+        let temp_stage = exit_temp_stage_path(&state_path, 0);
         assert_eq!(
             fs::read(&state_backup).expect("state backup preserved"),
             legacy
@@ -9416,8 +9556,8 @@ mod tests {
             meta
         );
         assert!(
-            !temp.exists(),
-            "staged checkpoint must be removed when publish is refused"
+            !temp.exists() && !temp_stage.exists(),
+            "staged checkpoint and its staging dir must be removed when publish is refused"
         );
         assert!(player.message.contains("changed before publish"));
         assert!(player.message.contains(&state_backup.display().to_string()));
@@ -9460,6 +9600,22 @@ mod tests {
             exit_temp_path(&state_path, 0).exists(),
             "staged checkpoint remains until publish"
         );
+        let stage_dir = exit_temp_stage_path(&state_path, 0);
+        assert!(
+            stage_dir.exists(),
+            "staged checkpoint staging dir remains until publish"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&stage_dir)
+                .expect("stage metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "staging dir left by a stop must be owner-only");
+            assert_eq!(mode & 0o077, 0, "staging dir must deny group/other access");
+        }
         assert!(
             legacy_backup_path(&state_path, 0).exists(),
             "backup group was created before the stop"
