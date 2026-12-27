@@ -717,7 +717,7 @@ impl EntryIdentity {
 fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
     #[cfg(unix)]
     {
-        let metadata = fs::metadata(path)?;
+        let metadata = fs::symlink_metadata(path)?;
         if !metadata.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -728,6 +728,22 @@ fn capture_entry(path: &Path) -> std::io::Result<EntryIdentity> {
     }
     #[cfg(not(unix))]
     {
+        // Check the path entry without following symlinks before opening it
+        // or reading its bytes: a symlink sidecar must never be captured
+        // through its target.
+        let link_metadata = fs::symlink_metadata(path)?;
+        if !link_metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        if link_metadata.len() > MAX_ENTRY_IDENTITY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "state file exceeds the 64 MiB identity limit",
+            ));
+        }
         let file = fs::File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
@@ -5017,15 +5033,35 @@ impl Player {
         let mut sidecars: Vec<(PathBuf, EntryIdentity)> = Vec::new();
         for sidecar in [store.thumb_path(self.slot), store.meta_path(self.slot)] {
             match fs::symlink_metadata(&sidecar) {
+                // Refuse a symlink or other non-regular legacy sidecar before
+                // any backup or marker is created: capturing it would follow
+                // the link to a target outside the slot sidecar namespace and
+                // back up that target to EOF under all slot writer locks.
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    remove_exit_temp(&temp_path);
+                    self.message = format!(
+                        "slot {} legacy state kept: legacy sidecar is a symlink: {}",
+                        self.slot,
+                        sidecar.display()
+                    );
+                    return false;
+                }
+                Ok(metadata) if !metadata.file_type().is_file() => {
+                    remove_exit_temp(&temp_path);
+                    self.message = format!(
+                        "slot {} legacy state kept: legacy sidecar is not a regular file: {}",
+                        self.slot,
+                        sidecar.display()
+                    );
+                    return false;
+                }
                 Ok(metadata) => {
                     // Bound the legacy sidecar fingerprint read before any
                     // backup or marker is created: an oversized or sparse
                     // sidecar must fail here while the legacy state and
                     // sidecars are still intact, not while the marker
                     // fingerprints it under all slot writer locks.
-                    if metadata.file_type().is_file()
-                        && metadata.len() > SIDECAR_FINGERPRINT_MAX_BYTES
-                    {
+                    if metadata.len() > SIDECAR_FINGERPRINT_MAX_BYTES {
                         remove_exit_temp(&temp_path);
                         self.message = format!(
                             "slot {} legacy state kept: legacy sidecar too large ({} bytes exceeds the {}-byte fingerprint limit): {}",
@@ -8817,6 +8853,71 @@ mod tests {
             assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
             assert!(exit_temp_absent(&state_path, attempt));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_refuses_symlink_legacy_sidecar_before_backups() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, mut player) = debug_player("exit-evict-symlink-sidecar");
+        let (legacy, _thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        let target = dir.join("outside-sidecar-target.dat");
+        let target_bytes: Vec<u8> = (0..(SIDECAR_FINGERPRINT_MAX_BYTES + 1024))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&target, &target_bytes).expect("symlink sidecar target");
+        fs::remove_file(&thumb_path).expect("remove regular thumb");
+        symlink(&target, &thumb_path).expect("symlink legacy thumb sidecar");
+
+        assert!(
+            !player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "symlink sidecar must abort takeover"
+        );
+        assert!(
+            player.message.contains("legacy state kept")
+                && player.message.contains("legacy sidecar")
+                && player.message.contains("symlink"),
+            "message must name the legacy sidecar refusal: {}",
+            player.message
+        );
+        assert_eq!(fs::read(&state_path).expect("legacy state intact"), legacy);
+        assert_eq!(fs::read(&meta_path).expect("meta intact"), meta);
+        assert!(
+            fs::symlink_metadata(&thumb_path)
+                .expect("thumb entry")
+                .file_type()
+                .is_symlink(),
+            "symlink sidecar must be left in place"
+        );
+        assert_eq!(
+            fs::read(&target).expect("symlink target intact"),
+            target_bytes,
+            "target of symlink sidecar must remain untouched"
+        );
+        assert!(!store.has_cleanup_marker(0), "no cleanup marker");
+        for attempt in 0..4 {
+            assert!(!legacy_backup_path(&state_path, attempt).exists());
+            assert!(!legacy_backup_path(&thumb_path, attempt).exists());
+            assert!(!legacy_backup_path(&meta_path, attempt).exists());
+            assert!(exit_temp_absent(&state_path, attempt));
+        }
+        // No staged exit temp or staging directory may remain in the slot dir.
+        let leftovers: Vec<_> = fs::read_dir(&player.save_dir)
+            .expect("read save dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmpdir") || name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no exit temp or staging dir may remain: {leftovers:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

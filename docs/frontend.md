@@ -398,7 +398,10 @@ The microsecond check-then-rename window itself is accepted as a residual risk.
 A successful rename removes the now-empty staging directory best-effort
 (leaving an empty owner-only directory behind is harmless); a process
 interrupted before publish leaves only the owner-only staging directory and
-its staged temp behind, which other users cannot open or traverse. A
+its staged temp behind: on Unix and macOS other users cannot open or traverse
+that staging directory or staged temp; on Windows the staged temp keeps the
+captured source DACL, so a principal can read it only where that DACL already
+grants read access to the live sidecar. A
 hard-linked legacy backup is never modified through
 the live sidecar name. If the save
 directory refuses temp creation or rename (or a Unix `fchown` to the existing
@@ -599,7 +602,10 @@ fingerprint (length and FNV-1a hash) and presence flag for each legacy
 `.thumb`/`.meta` sidecar larger than 64 KiB (four times a normal 64x60
 RGBA thumbnail) is refused before backups with an explicit
 legacy-sidecar-too-large error, keeping the legacy state and sidecars intact
-without publishing; fingerprint capture and reconciliation bound reads to the
+without publishing; a legacy `.thumb`/`.meta` sidecar must be a regular file
+(checked without following symlinks) and at most 64 KiB, and a symlink or
+other non-regular sidecar is refused before backups leaving the legacy state
+and sidecars intact; fingerprint capture and reconciliation bound reads to the
 same limit, and a recorded fingerprint longer than the limit does not match.
 The state identity is
 the ASCII-case-folded basename hash, flagged as folded, when the state exists
@@ -689,8 +695,11 @@ re-verified at publish); the now-empty staging directory is then removed
 best-effort, since leaving an empty owner-only directory behind is harmless.
 The directory is fsynced on platforms that support directory fsync. A process
 interrupted before publish leaves the legacy state and sidecars live and only
-an owner-only staging directory containing the staged temp, which other users
-cannot open or traverse. If that publish directory sync fails, the sidecars and marker are kept
+an owner-only staging directory containing the staged temp: on Unix and macOS
+other users cannot open or traverse that staging directory or staged temp; on
+Windows the staged exit temp keeps the captured legacy-state DACL, so a
+principal can open it only where that DACL already grants read access to the
+live legacy state. If that publish directory sync fails, the sidecars and marker are kept
 so power loss cannot restore the legacy state without its sidecars, and the
 result reports the publish sync diagnostic with the preserved backup while
 counting the live checkpoint as saved. Only after the publish sync succeeds
