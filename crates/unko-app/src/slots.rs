@@ -2140,17 +2140,46 @@ impl Drop for TempPathGuard {
     }
 }
 
+/// Unpredictable fallback nonce for sidecar probe and staging names.
+///
+/// Used only after all fixed candidate names are occupied by untrusted
+/// entries, so a participant cannot reserve a finite namespace and prevent a
+/// trusted sidecar from being written.
+fn sidecar_fallback_nonce(attempt: u32) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(attempt);
+    hasher.write_u32(std::process::id());
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(elapsed.as_nanos());
+    }
+    hasher.finish()
+}
+
 fn create_sidecar_policy_probe(parent: &Path, hash: u64) -> io::Result<(TempPathGuard, fs::File)> {
-    for attempt in 0..64u32 {
-        let path = parent.join(format!(".unko-sidecar-{hash:016x}.probe{attempt}"));
+    let create = |path: PathBuf| -> io::Result<Option<(TempPathGuard, fs::File)>> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(windows)]
         windows_sidecar_write_access(&mut options);
         match options.open(&path) {
-            Ok(file) => return Ok((TempPathGuard::new(path), file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
+            Ok(file) => Ok(Some((TempPathGuard::new(path), file))),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(err) => Err(err),
+        }
+    };
+    for attempt in 0..64u32 {
+        let path = parent.join(format!(".unko-sidecar-{hash:016x}.probe{attempt}"));
+        if let Some(created) = create(path)? {
+            return Ok(created);
+        }
+    }
+    for attempt in 0..64u32 {
+        let nonce = sidecar_fallback_nonce(attempt);
+        let path = parent.join(format!(".unko-sidecar-{hash:016x}.probe-r{nonce:016x}"));
+        if let Some(created) = create(path)? {
+            return Ok(created);
         }
     }
     Err(io::Error::new(
@@ -3735,8 +3764,20 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         }
     }
     let mut last_error = None;
-    for attempt in 0..64u32 {
-        let stage_dir = parent.join(format!(".unko-sidecar-{hash:016x}.stage{attempt}"));
+    for attempt in 0..128u32 {
+        let (stage_name, temp_name) = if attempt < 64 {
+            (
+                format!(".unko-sidecar-{hash:016x}.stage{attempt}"),
+                format!(".unko-sidecar-{hash:016x}.tmp{attempt}"),
+            )
+        } else {
+            let nonce = sidecar_fallback_nonce(attempt - 64);
+            (
+                format!(".unko-sidecar-{hash:016x}.stage-r{nonce:016x}"),
+                format!(".unko-sidecar-{hash:016x}.tmp-r{nonce:016x}"),
+            )
+        };
+        let stage_dir = parent.join(stage_name);
         match create_restricted_dir(&stage_dir) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -3751,7 +3792,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         if let Some(hook) = stage_dir_hook {
             hook(&stage_dir);
         }
-        let temp = stage_dir.join(format!(".unko-sidecar-{hash:016x}.tmp{attempt}"));
+        let temp = stage_dir.join(temp_name);
         let StagedSidecarTemp {
             mut file,
             stage_dir: staged_dir,
@@ -7981,6 +8022,136 @@ mod tests {
                         .contains(".unko-sidecar-")
                 }),
             "probe and temp files must be cleaned up"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_sidecar_falls_back_to_random_probe_names_when_fixed_probes_occupied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-probe-fallback");
+        let ordinary_probe = dir.join("ordinary-probe");
+        fs::write(&ordinary_probe, b"ordinary").expect("ordinary probe");
+        let ordinary_mode = fs::metadata(&ordinary_probe)
+            .expect("ordinary metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = fs::remove_file(&ordinary_probe);
+        let meta = store.meta_path(0);
+        let hash = raw_basename_hash(&meta);
+        let mut occupied = Vec::new();
+        for attempt in 0..64u32 {
+            let path = dir.join(format!(".unko-sidecar-{hash:016x}.probe{attempt}"));
+            fs::write(&path, format!("occupied {attempt}")).expect("occupy probe name");
+            occupied.push(path);
+        }
+
+        write_slot_sidecar(&meta, b"new meta")
+            .expect("new sidecar must fall back past occupied probe names");
+
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("new sidecar metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        if ordinary_mode != 0o600 {
+            assert_eq!(
+                mode, ordinary_mode,
+                "new sidecar must use ordinary new-file creation mode"
+            );
+        } else {
+            assert_eq!(mode, 0o600);
+        }
+        for (attempt, path) in occupied.iter().enumerate() {
+            assert_eq!(
+                fs::read(path).expect("occupied probe contents"),
+                format!("occupied {attempt}").as_bytes(),
+                "occupied probe entry must stay untouched"
+            );
+        }
+        let mut entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".unko-sidecar-"))
+            .collect();
+        entries.sort();
+        let mut expected: Vec<String> = occupied
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .expect("occupied probe name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(
+            entries, expected,
+            "fallback probe and staging entries must be cleaned up"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_update_falls_back_to_random_stage_names_when_fixed_stages_occupied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-stage-fallback");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        let hash = raw_basename_hash(&meta);
+        let mut occupied = Vec::new();
+        for attempt in 0..64u32 {
+            let path = dir.join(format!(".unko-sidecar-{hash:016x}.stage{attempt}"));
+            fs::create_dir(&path).expect("occupy stage name");
+            occupied.push(path);
+        }
+
+        write_slot_sidecar(&meta, b"new meta")
+            .expect("sidecar update must fall back past occupied stage names");
+
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        let mode = fs::metadata(&meta)
+            .expect("new sidecar metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "replacement must preserve old sidecar mode");
+        for path in &occupied {
+            assert!(path.is_dir(), "occupied stage entry must remain");
+            assert_eq!(
+                fs::read_dir(path).expect("read occupied stage dir").count(),
+                0,
+                "occupied stage directory must stay empty"
+            );
+        }
+        let mut entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".unko-sidecar-"))
+            .collect();
+        entries.sort();
+        let mut expected: Vec<String> = occupied
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .expect("occupied stage name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(
+            entries, expected,
+            "fallback staging dir and temp must be cleaned up"
         );
         let _ = fs::remove_dir_all(dir);
     }
