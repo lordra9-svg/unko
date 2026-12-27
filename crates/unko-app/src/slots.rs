@@ -2389,14 +2389,257 @@ pub(crate) fn create_restricted_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
+/// Platforms whose stage-directory open flags are defined below. On these
+/// Unix targets the sidecar temp is created relative to a verified
+/// stage-directory descriptor; other Unix targets keep path-based temp
+/// creation.
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )
+))]
+mod anchored_stage {
+    use std::ffi::{c_char, c_int, CString};
+    use std::fs;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::Path;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_WRONLY: c_int = 0o1;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_CREAT: c_int = 0o100;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_EXCL: c_int = 0o200;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_NOFOLLOW: c_int = 0o400_000;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_DIRECTORY: c_int = 0o200_000;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_CLOEXEC: c_int = 0o200_0000;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const O_WRONLY: c_int = 0x0001;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const O_EXCL: c_int = 0x0800;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const O_DIRECTORY: c_int = 0x100000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const O_CLOEXEC: c_int = 0x0100_0000;
+
+    extern "C" {
+        fn openat(dirfd: c_int, pathname: *const c_char, oflags: c_int, ...) -> c_int;
+    }
+
+    /// Error marker for a staging directory that did not open as the private
+    /// owner-only directory just created, so the caller cleans up and retries.
+    #[derive(Debug)]
+    pub(super) struct UnsafeStageDir(io::Error);
+
+    impl std::fmt::Display for UnsafeStageDir {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "sidecar staging directory is not a private owner-only directory: {}",
+                self.0
+            )
+        }
+    }
+
+    impl std::error::Error for UnsafeStageDir {}
+
+    pub(super) fn unusable_error(err: io::Error) -> io::Error {
+        io::Error::new(err.kind(), UnsafeStageDir(err))
+    }
+
+    pub(super) fn is_unusable_error(err: &io::Error) -> bool {
+        err.get_ref()
+            .is_some_and(|inner| inner.is::<UnsafeStageDir>())
+    }
+
+    /// Opens `stage_dir` without following a final symlink and verifies
+    /// through the descriptor that it is a directory owned by the current
+    /// effective uid with no group or other permission bits.
+    pub(super) fn open_verified_stage_dir(stage_dir: &Path) -> io::Result<fs::File> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        options.custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        let dir = options.open(stage_dir).map_err(unusable_error)?;
+        let metadata = dir.metadata().map_err(unusable_error)?;
+        if !metadata.file_type().is_dir()
+            || metadata.uid() != super::current_euid()
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(unusable_error(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staging directory ownership or mode is not owner-only",
+            )));
+        }
+        Ok(dir)
+    }
+
+    /// Exclusively creates `temp`'s file name inside the verified directory
+    /// descriptor with mode `0o600`, without following a symlink at the temp
+    /// name.
+    pub(super) fn create_temp_in_dir(dir: &fs::File, temp: &Path) -> io::Result<fs::File> {
+        let Some(name) = temp.file_name() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sidecar temp path has no file name",
+            ));
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sidecar temp name contains interior NUL",
+            )
+        })?;
+        // SAFETY: dir is a live directory descriptor, name is NUL-terminated,
+        // and the variadic mode argument is a promoted 32-bit value used only
+        // when the temp is created.
+        #[allow(unsafe_code)]
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600u32,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a newly created descriptor owned by us.
+        #[allow(unsafe_code)]
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos"
+))]
+fn is_unusable_stage_dir_error(err: &io::Error) -> bool {
+    anchored_stage::is_unusable_error(err)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos"
+)))]
+fn is_unusable_stage_dir_error(_err: &io::Error) -> bool {
+    false
+}
+
+/// Creates the staged sidecar temp inside the just-created private stage
+/// directory.
+///
+/// On Linux/Android and macOS/iOS the temp is created relative to the opened
+/// and verified stage-directory descriptor (mode `0o600`), so replacing the
+/// staging directory path between directory creation and temp creation cannot
+/// redirect the temp into another directory. On macOS the stage directory was
+/// created with an empty non-inheriting ACL, so the temp inherits no parent
+/// ACL entries. On Windows the stage directory keeps its protected DACL and
+/// the temp is created with a protected DACL granting access only to the
+/// current user SID.
+fn create_staged_sidecar_temp(stage_dir: &Path, temp: &Path) -> io::Result<fs::File> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        let dir = anchored_stage::open_verified_stage_dir(stage_dir)?;
+        anchored_stage::create_temp_in_dir(&dir, temp)
+    }
     #[cfg(windows)]
     {
-        windows_marker_security::create_restricted_new_share_delete(path)
+        let _ = stage_dir;
+        windows_marker_security::create_restricted_new_share_delete(temp)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        ))
+    ))]
     {
-        create_restricted_new(path)
+        let _ = stage_dir;
+        create_restricted_new(temp)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = stage_dir;
+        create_restricted_new(temp)
     }
 }
 
@@ -2425,13 +2668,17 @@ fn windows_sidecar_write_access(options: &mut fs::OpenOptions) {
     options.access_mode(GENERIC_WRITE | READ_CONTROL);
 }
 
+/// Access for opening the published sidecar path while the staged handle is
+/// still pinned open (its share mode allows delete only, so data read/write
+/// opens are denied): attribute and security read access is enough to compare
+/// file identity, attributes and DACL before applying the late policy through
+/// the bound staged handle.
 #[cfg(windows)]
-fn windows_sidecar_policy_adoption_access(options: &mut fs::OpenOptions) {
+fn windows_sidecar_published_identity_access(options: &mut fs::OpenOptions) {
     use std::os::windows::fs::OpenOptionsExt;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const READ_CONTROL: u32 = 0x0002_0000;
-    const WRITE_DAC: u32 = 0x0004_0000;
-    options.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC);
+    options.access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL);
 }
 
 fn sidecar_atomic_fallback_allowed(err: &io::Error) -> bool {
@@ -2913,20 +3160,82 @@ fn sidecar_policy_adoption_error(path: &Path, err: io::Error) -> io::Error {
     )
 }
 
+/// Verifies the published sidecar path still refers to the staged file and
+/// that the staged file still carries the staged captured policy, so late
+/// policy adoption does not overwrite a concurrent path replacement or policy
+/// change.
+///
+/// On Unix the pinned staged descriptor prevents inode recycling, so comparing
+/// the published path's device/inode to the staged identity detects a
+/// replacement; the staged descriptor itself is then checked for the staged
+/// policy. On Windows the published path is opened to compare its file
+/// identity and DACL with the staged capture before the late policy is applied
+/// through the pinned staged handle.
+#[cfg(unix)]
+fn published_sidecar_matches_staged(
+    path: &Path,
+    staged: &fs::File,
+    policy: &ExistingSidecarPolicy,
+    captured_acl: Option<&[u8]>,
+    staged_identity: StagedSidecarIdentity,
+) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file()
+                || (metadata.dev(), metadata.ino()) != staged_identity
+            {
+                return Ok(false);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    open_sidecar_matches_staged_policy(staged, policy, captured_acl, staged_identity)
+}
+
+#[cfg(windows)]
+fn published_sidecar_matches_staged(
+    path: &Path,
+    staged: &fs::File,
+    policy: &ExistingSidecarPolicy,
+    captured_acl: Option<&[u8]>,
+    staged_identity: StagedSidecarIdentity,
+) -> io::Result<bool> {
+    let _ = staged;
+    let published = open_published_sidecar_for_policy_adoption(path)?;
+    open_sidecar_matches_staged_policy(&published, policy, captured_acl, staged_identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn published_sidecar_matches_staged(
+    path: &Path,
+    staged: &fs::File,
+    policy: &ExistingSidecarPolicy,
+    captured_acl: Option<&[u8]>,
+    staged_identity: StagedSidecarIdentity,
+) -> io::Result<bool> {
+    let _ = path;
+    open_sidecar_matches_staged_policy(staged, policy, captured_acl, staged_identity)
+}
+
 /// Applies the late live policy captured from the old sidecar inode onto the
-/// newly published sidecar, in the same ownership -> ACL -> mode order used
-/// while staging the replacement.
+/// newly published sidecar through the staged descriptor kept pinned across
+/// the publish rename, in the same ownership -> ACL -> mode order used while
+/// staging the replacement. The published path is first checked to still
+/// refer to the staged file and carry the staged policy, so a replaced path or
+/// concurrent policy change is refused.
 fn adopt_late_sidecar_policy(
     path: &Path,
+    file: &fs::File,
     policy: &ExistingSidecarPolicy,
     captured_acl: Option<&[u8]>,
     late: &LateSidecarPolicy,
     staged_identity: StagedSidecarIdentity,
 ) -> io::Result<()> {
-    let file = open_published_sidecar_for_policy_adoption(path)
-        .map_err(|err| sidecar_policy_adoption_error(path, err))?;
-    let matches = open_sidecar_matches_staged_policy(&file, policy, captured_acl, staged_identity)
-        .map_err(|err| sidecar_policy_adoption_error(path, err))?;
+    let matches =
+        published_sidecar_matches_staged(path, file, policy, captured_acl, staged_identity)
+            .map_err(|err| sidecar_policy_adoption_error(path, err))?;
     if !matches {
         return Err(sidecar_policy_adoption_error(
             path,
@@ -2939,12 +3248,12 @@ fn adopt_late_sidecar_policy(
     let result = (|| -> io::Result<()> {
         #[cfg(unix)]
         {
-            apply_unix_sidecar_ownership(&file, late.unix_policy.0, late.unix_policy.1)?;
+            apply_unix_sidecar_ownership(file, late.unix_policy.0, late.unix_policy.1)?;
             #[cfg(target_os = "linux")]
             if let Some(acl) = late.access_acl.as_deref() {
-                linux_acl::write_access_acl_fd(&file, acl).map_err(wrap_sidecar_acl_error)?;
+                linux_acl::write_access_acl_fd(file, acl).map_err(wrap_sidecar_acl_error)?;
             } else {
-                linux_acl::remove_access_acl_fd(&file).map_err(wrap_sidecar_acl_error)?;
+                linux_acl::remove_access_acl_fd(file).map_err(wrap_sidecar_acl_error)?;
             }
             #[cfg(target_os = "macos")]
             match late.extended_acl.as_deref() {
@@ -2955,10 +3264,10 @@ fn adopt_late_sidecar_policy(
                             "captured source handle unavailable for macOS ACL adoption",
                         )
                     })?;
-                    macos_acl::copy_access_acl_from_fd(source, &file)
+                    macos_acl::copy_access_acl_from_fd(source, file)
                         .map_err(wrap_sidecar_acl_error)?;
                 }
-                None => macos_acl::clear_extended_acl(&file).map_err(wrap_sidecar_acl_error)?,
+                None => macos_acl::clear_extended_acl(file).map_err(wrap_sidecar_acl_error)?,
             }
             file.set_permissions(late.unix_policy.2.clone())?;
         }
@@ -2967,9 +3276,9 @@ fn adopt_late_sidecar_policy(
             file.set_permissions(late.permissions.clone())?;
             #[cfg(windows)]
             if let Some(dacl) = late.dacl.as_ref() {
-                crate::player::apply_windows_dacl_snapshot_handle(&file, dacl)?;
+                crate::player::apply_windows_dacl_snapshot_handle(file, dacl)?;
             } else if let Some(source) = policy.source.as_ref() {
-                crate::player::copy_windows_dacl_between_handles(source, &file)?;
+                crate::player::copy_windows_dacl_between_handles(source, file)?;
             }
         }
         Ok(())
@@ -2977,23 +3286,14 @@ fn adopt_late_sidecar_policy(
     result.map_err(|err| sidecar_policy_adoption_error(path, err))
 }
 
-/// Opens the published sidecar for late policy adoption.
-///
-/// On Windows the handle requests `WRITE_DAC` as well as write access so the
-/// captured late DACL snapshot can be applied; the staged handle has already
-/// closed by this point.
+/// Opens the published Windows sidecar for a read-only identity, attribute
+/// and DACL check before late-policy adoption; the late policy itself is
+/// applied through the staged handle kept open across the rename.
+#[cfg(windows)]
 fn open_published_sidecar_for_policy_adoption(path: &Path) -> io::Result<fs::File> {
-    #[cfg(windows)]
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true);
-        windows_sidecar_policy_adoption_access(&mut options);
-        options.open(path)
-    }
-    #[cfg(not(windows))]
-    {
-        open_existing_sidecar(path)
-    }
+    let mut options = fs::OpenOptions::new();
+    windows_sidecar_published_identity_access(&mut options);
+    options.open(path)
 }
 
 /// Applies the captured sidecar policy to the published Windows sidecar
@@ -3031,10 +3331,26 @@ fn sidecar_published_policy_error(path: &Path, err: io::Error) -> io::Error {
     )
 }
 
-/// Removes a staged sidecar temp and its private staging directory.
+/// Removes one staging entry without following a final symlink: directories
+/// are removed only when empty and every other entry (including a symlink) is
+/// unlinked as a path entry.
+fn remove_stage_entry(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            let _ = fs::remove_dir(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Removes a staged sidecar temp and its private staging directory without
+/// following a replaced final symlink.
 fn remove_sidecar_stage(temp: &Path, stage_dir: &Path) {
-    let _ = fs::remove_file(temp);
-    let _ = fs::remove_dir(stage_dir);
+    remove_stage_entry(temp);
+    remove_stage_entry(stage_dir);
 }
 
 fn write_slot_sidecar_with_hooks(
@@ -3063,6 +3379,7 @@ fn write_slot_sidecar_with_hooks_and_acl(
         acl_write_hook,
         None,
         None,
+        None,
     )
 }
 
@@ -3088,6 +3405,7 @@ fn write_slot_sidecar_with_hooks_and_acl_and_pre_rename(
         acl_write_hook,
         Some(pre_rename_hook),
         None,
+        None,
     )
 }
 
@@ -3110,6 +3428,29 @@ fn write_slot_sidecar_with_rename_hooks(
         None,
         Some(pre_rename_hook),
         Some(post_rename_hook),
+        None,
+    )
+}
+
+/// Test-only entry point that runs `stage_dir_hook` after the private staging
+/// directory is created and before the staged temp is created inside it, so a
+/// test can simulate replacing the staging directory in that window.
+#[cfg(all(test, unix))]
+fn write_slot_sidecar_with_stage_dir_hook(
+    path: &Path,
+    bytes: &[u8],
+    stage_dir_hook: &dyn Fn(&Path),
+) -> io::Result<()> {
+    write_slot_sidecar_with_hooks_and_acl_inner(
+        path,
+        bytes,
+        &|_| {},
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(stage_dir_hook),
     )
 }
 
@@ -3123,6 +3464,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
     acl_write_hook: Option<SidecarAclWriteHook<'_>>,
     pre_rename_hook: Option<&dyn Fn(&Path)>,
     post_rename_hook: Option<&dyn Fn(&Path)>,
+    stage_dir_hook: Option<&dyn Fn(&Path)>,
 ) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = (acl_read_hook, acl_write_hook);
@@ -3208,11 +3550,22 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             }
             Err(err) => return Err(err),
         }
+        if let Some(hook) = stage_dir_hook {
+            hook(&stage_dir);
+        }
         let temp = stage_dir.join(format!(".unko-sidecar-{hash:016x}.tmp{attempt}"));
-        let mut file = match create_restricted_sidecar_temp(&temp) {
+        let mut file = match create_staged_sidecar_temp(&stage_dir, &temp) {
             Ok(file) => file,
             Err(err) => {
-                let _ = fs::remove_dir(&stage_dir);
+                if is_unusable_stage_dir_error(&err) {
+                    // The staging path no longer opens as the private
+                    // owner-only directory just created: remove that path
+                    // entry without touching any replacement target and retry.
+                    remove_stage_entry(&stage_dir);
+                    last_error = Some(err);
+                    continue;
+                }
+                remove_sidecar_stage(&temp, &stage_dir);
                 if err.kind() == io::ErrorKind::AlreadyExists {
                     last_error = Some(err);
                     continue;
@@ -3285,10 +3638,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             },
             Err(_) => None,
         };
-        #[cfg(not(windows))]
-        drop(file);
         if let Err(err) = write_result {
-            #[cfg(windows)]
             drop(file);
             remove_sidecar_stage(&temp, &stage_dir);
             #[cfg(unix)]
@@ -3315,7 +3665,6 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let captured_acl: Option<&[u8]> = None;
         if let Err(err) = revalidate_sidecar_policy(path, &policy, captured_acl) {
-            #[cfg(windows)]
             drop(file);
             remove_sidecar_stage(&temp, &stage_dir);
             return Err(err);
@@ -3328,12 +3677,15 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 // Leaving an empty owner-only staging directory would be
                 // harmless, so a removal failure is not reported as a failed
                 // publish.
-                let _ = fs::remove_dir(&stage_dir);
+                remove_stage_entry(&stage_dir);
                 #[cfg(windows)]
                 {
                     let apply = apply_windows_published_sidecar_policy(&file, &policy);
-                    drop(file);
-                    apply.map_err(|err| sidecar_published_policy_error(path, err))?;
+                    if let Err(err) = apply {
+                        drop(file);
+                        return Err(sidecar_published_policy_error(path, err));
+                    }
+                    // Keep the staged handle open through late-policy adoption.
                 }
                 if let Some(hook) = post_rename_hook {
                     hook(path);
@@ -3342,12 +3694,13 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 // setfacl or chgrp between revalidation and rename lands on
                 // the old inode. Detect that late change through the still-open
                 // source handle and adopt the updated policy onto the
-                // published sidecar when it occurred.
+                // published sidecar through the pinned staged descriptor.
                 match capture_late_sidecar_policy(&policy, captured_acl) {
                     Ok(None) => return Ok(()),
                     Ok(Some(late)) => {
                         return adopt_late_sidecar_policy(
                             path,
+                            &file,
                             &policy,
                             captured_acl,
                             &late,
@@ -3358,7 +3711,6 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 }
             }
             Err(err) => {
-                #[cfg(windows)]
                 drop(file);
                 remove_sidecar_stage(&temp, &stage_dir);
                 if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() {
@@ -6502,6 +6854,71 @@ mod tests {
                         .contains(".unko-sidecar-")
                 }),
             "write failure must remove the staging dir and temp"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_stage_dir_replacement_between_mkdir_and_temp_create_is_retried_safely() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-stage-dir-race");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        let target = dir.join("replacement-target");
+        fs::create_dir(&target).expect("replacement target");
+
+        let attempts = std::cell::Cell::new(0u32);
+        let hook = |stage_dir: &Path| {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            match attempt {
+                0 => {
+                    // Replace the staging directory with a symlink to another
+                    // directory: a temp created through the path would land in
+                    // the target.
+                    fs::remove_dir(stage_dir).expect("remove staging dir");
+                    std::os::unix::fs::symlink(&target, stage_dir)
+                        .expect("symlink staging dir to target");
+                }
+                1 => {
+                    // Replace it with a group-accessible directory.
+                    fs::remove_dir(stage_dir).expect("remove staging dir");
+                    fs::create_dir(stage_dir).expect("replacement staging dir");
+                    fs::set_permissions(stage_dir, fs::Permissions::from_mode(0o755))
+                        .expect("group-accessible staging dir");
+                }
+                _ => {}
+            }
+        };
+
+        write_slot_sidecar_with_stage_dir_hook(&meta, b"new meta", &hook)
+            .expect("stage-dir replacement must be retried safely");
+
+        assert!(
+            attempts.get() >= 3,
+            "hook must have sabotaged two attempts, saw {}",
+            attempts.get()
+        );
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        assert_eq!(
+            fs::read_dir(&target).expect("read target").count(),
+            0,
+            "temp must never be created in the replacement target"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "staging dirs and temps must be cleaned up after retry"
         );
         let _ = fs::remove_dir_all(dir);
     }

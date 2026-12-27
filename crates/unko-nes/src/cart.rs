@@ -5578,6 +5578,14 @@ impl Mapper for Bmc299 {
         }
     }
 
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
+    }
+
     fn chr_read(&self, address: u16) -> u8 {
         let banks = (self.chr.len() / 0x2000).max(1);
         self.chr
@@ -5936,6 +5944,14 @@ impl Mapper for Multicart62 {
                 Mirroring::Vertical
             };
         }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        if address >= 0x8000 {
+            self.prg_write(address, value);
+            return true;
+        }
+        false
     }
 
     fn chr_read(&self, address: u16) -> u8 {
@@ -8932,6 +8948,16 @@ impl Mapper for OneBus256 {
             0x4100..=0x410F => self.sync_native(address, value),
             0x8000..=0xFFFF => self.sync_mmc3(address, value),
             _ => {}
+        }
+    }
+
+    fn prg_write_accepted(&mut self, address: u16, value: u8) -> bool {
+        match address {
+            0x4100..=0x410B | 0x8000..=0xFFFF => {
+                self.prg_write(address, value);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -44427,6 +44453,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bmc_299_prg_write_acceptance_covers_upper_register() {
+        let rom = synth_banked(299, 256, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 299);
+        assert!(cart.cpu_write_accepted(0x8000, 0x31));
+        assert_eq!(cart.cpu_read(0x8000), 12);
+        assert_eq!(cart.ppu_read(0x0000), 0x88);
+        assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+        assert!(!cart.cpu_write_accepted(0x6000, 0x00));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x00));
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            12,
+            "rejected lower writes must not change the selected bank"
+        );
+    }
+
+    #[test]
+    fn multicart62_prg_write_acceptance_covers_upper_registers() {
+        let rom = synth_banked(62, 256, 32);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 62);
+        assert_eq!(cart.cpu_read(0x8000), rom[16]);
+        assert!(cart.cpu_write_accepted(0x8200, 0x00));
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            rom[16 + 0x8000],
+            "accepted upper register write must select the next 32 KiB PRG bank"
+        );
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x5A));
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            rom[16 + 0x8000],
+            "rejected lower writes must not change the selected bank"
+        );
+    }
+
+    #[test]
     fn mmc3_52_outer_and_locked_register() {
         // 1 MiB PRG, 512 KiB CHR.
         let rom = synth_banked(52, 1024, 512);
@@ -44879,6 +44944,32 @@ pub(crate) mod tests {
         assert_eq!(cart.ppu_read(0x0000), c(6));
         cart.cpu_write(0x4106, 1);
         assert_eq!(cart.mirroring(), Mirroring::Horizontal);
+    }
+
+    #[test]
+    fn onebus256_prg_write_acceptance_covers_native_and_forwarded_registers() {
+        let rom = synth_banked(256, 512, 256);
+        let mut cart = Cartridge::from_ines(&rom).expect("cart");
+        assert_eq!(cart.mapper(), 256);
+        let p = |n: usize| rom[16 + n * 0x2000];
+        assert!(cart.cpu_write_accepted(0x4107, 3));
+        assert_eq!(cart.cpu_read(0x8000), p(3));
+        assert!(cart.cpu_write_accepted(0x8000, 6));
+        assert!(cart.cpu_write_accepted(0x8001, 7));
+        assert_eq!(cart.cpu_read(0x8000), p(7));
+        assert!(!cart.cpu_write_accepted(0x6000, 0x5A));
+        assert!(!cart.cpu_write_accepted(0x5000, 0x5A));
+        for ignored in [0x410Cu16, 0x410D, 0x410E, 0x410F] {
+            assert!(
+                !cart.cpu_write_accepted(ignored, 0x00),
+                "undecoded native address {ignored:#06x} must be rejected"
+            );
+        }
+        assert_eq!(
+            cart.cpu_read(0x8000),
+            p(7),
+            "rejected writes must not change the selected bank"
+        );
     }
 
     #[test]

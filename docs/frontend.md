@@ -296,21 +296,28 @@ file inside a private per-attempt staging directory and rename. The staging
 directory is created owner-only: Unix mode `0o700` (any parent default ACL is
 masked to deny group/other access), macOS `mkdirx_np` with mode `0o700` and an
 empty ACL carrying `ACL_FLAG_NO_INHERIT`, and Windows `CreateDirectoryW` with a
-protected DACL granting access only to the creating user SID. The temp file is
-created inside it (`0o600` on Unix, owner-only restricted DACL on Windows).
-On macOS the temp is created through `openx_np` with mode `0o600` and an
-empty ACL carrying `ACL_FLAG_NO_INHERIT`, so the parent directory's
-inheritable ACL entries are never applied and no descriptor can be opened
-before the file is restricted; the later ACL clear remains a no-op safeguard.
-On Unix and macOS the staged copy is written and receives its captured policy
-only inside the owner-only staging directory, so other users cannot open the
-populated staged copy before publication. On Windows the staged temp keeps its
-creation-time owner-only protected DACL through write, revalidation and
-rename; its handle shares only delete access so other opens requesting read or
-write are denied, and the rename succeeds while the handle stays open. The
-captured read-only attribute and DACL are applied through that still-open
-published handle after publish, before it closes, so unpublished staged
-contents never carry the source DACL.
+protected DACL granting access only to the creating user SID. On Linux/Android
+and macOS/iOS the temp file is created relative to an opened stage-directory
+descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) verified to be a directory
+owned by the current effective uid with no group/other permission bits, using
+`openat` mode `0o600`, so replacing the staging directory path between
+directory creation and temp creation cannot redirect the temp into another
+directory; a failed open or verification is cleaned up and retried. On macOS
+the stage directory's empty non-inheriting ACL means the temp inherits no
+parent ACL entries and no descriptor can be opened before the file is
+restricted; the later ACL clear remains a no-op safeguard. On Windows the temp
+keeps the protected-DACL creation path, created inside the protected staging
+directory with an owner-only restricted DACL. On Unix and macOS the staged
+copy is written and receives its captured policy only inside the owner-only
+staging directory, so other users cannot open the populated staged copy before
+publication. On Windows the staged temp keeps its creation-time owner-only
+protected DACL through write, revalidation and rename; its handle shares only
+delete access so other opens requesting read or write are denied, and the
+rename succeeds while the handle stays open. The captured read-only attribute
+and DACL are applied through that still-open published handle after publish,
+before it closes, so unpublished staged contents never carry the source DACL.
+On all platforms the staged descriptor stays pinned open across the publish
+rename through late-policy adoption.
 For an existing sidecar the replacement applies
 Unix owner and group first while the temp remains owner-only (`fchown` may be
 denied and then use the in-place fallback below), then copies the Linux
@@ -361,14 +368,16 @@ overwriting the newer sidecar. POSIX rename has no compare-and-swap, so an
 external chmod, setfacl or chgrp that lands on the old inode after this
 revalidation and before the rename is detected through the still-open source
 handle after publish: when the old inode's owner, group, mode or ACL/DACL
-changed in that window, the published sidecar is reopened, verified to match
-the staged file's device/inode (Windows file identity) and to still carry the
-staged captured policy, and given the late ownership, ACL and mode (or Windows
-DACL) in the same order used for the published policy; a failure reports that
-the sidecar contents were published but the updated live policy could not be
-preserved. If the published path no longer carries the staged policy or is a
-different file, adoption refuses to overwrite that concurrent change and
-reports the same diagnostic.
+changed in that window, the published path is checked to still refer to the
+staged file's device/inode (on Windows the published path is opened and
+compared by file identity and DACL), the pinned staged descriptor is checked
+to still carry the staged captured policy, and the late ownership, ACL and
+mode (or Windows DACL) is applied through that bound staged descriptor in the
+same order used for the published policy; a failure reports that the sidecar
+contents were published but the updated live policy could not be preserved.
+If the published path no longer carries the staged policy or is a different
+file, adoption refuses to overwrite that concurrent change and reports the
+same diagnostic.
 The microsecond check-then-rename window itself is accepted as a residual risk.
 A successful rename removes the now-empty staging directory best-effort
 (leaving an empty owner-only directory behind is harmless); a process
