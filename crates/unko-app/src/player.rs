@@ -297,8 +297,9 @@ fn is_exit_temp_stage_dir_name(name: &std::ffi::OsStr) -> bool {
 /// Removes the staging directory that holds `temp` when `temp` has the
 /// expected sibling staging-directory layout.
 ///
-/// Best-effort: a removal failure leaves an empty owner-only directory that is
-/// harmless.
+/// Best-effort: the path entry is removed without following a final symlink
+/// (directories only when empty, other entries unlinked), so a removal
+/// failure leaves an empty owner-only directory that is harmless.
 fn remove_exit_temp_stage_dir(temp: &Path) {
     let Some(stage_dir) = temp.parent() else {
         return;
@@ -310,14 +311,183 @@ fn remove_exit_temp_stage_dir(temp: &Path) {
         .file_name()
         .is_some_and(is_exit_temp_stage_dir_name);
     if expected_temp_name && expected_stage_name {
-        let _ = fs::remove_dir(stage_dir);
+        crate::slots::remove_stage_entry(stage_dir);
+    }
+}
+
+/// Anchored private staging-directory helpers for exit-checkpoint temps on
+/// Linux/Android and Apple targets.
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )
+))]
+mod anchored_exit_stage {
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    pub(super) fn open_temp(stage_dir: &Path, temp: &Path) -> io::Result<(fs::File, fs::File)> {
+        let dir = crate::slots::anchored_stage::open_verified_stage_dir(stage_dir)?;
+        let file = crate::slots::anchored_stage::create_temp_in_dir(&dir, temp)?;
+        Ok((dir, file))
+    }
+
+    pub(super) fn file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    pub(super) fn publish(
+        stage_dir: &fs::File,
+        temp: &Path,
+        dest: &Path,
+        staged_identity: (u64, u64),
+    ) -> io::Result<()> {
+        if !crate::slots::anchored_stage::entry_matches_identity(stage_dir, temp, staged_identity)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged exit checkpoint was replaced before publication",
+            ));
+        }
+        crate::slots::anchored_stage::rename_temp_in_dir(stage_dir, temp, dest)
+    }
+
+    pub(super) fn unlink_temp(stage_dir: &fs::File, temp: &Path) {
+        crate::slots::anchored_stage::unlink_temp_in_dir(stage_dir, temp);
+    }
+}
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )
+))]
+fn open_exit_temp(stage_dir: &Path, temp: &Path) -> std::io::Result<(fs::File, fs::File)> {
+    anchored_exit_stage::open_temp(stage_dir, temp)
+}
+
+#[cfg(not(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )
+)))]
+fn open_exit_temp(_stage_dir: &Path, temp: &Path) -> std::io::Result<((), fs::File)> {
+    create_restricted_new(temp).map(|file| ((), file))
+}
+
+/// A staged replacement exit checkpoint temp and, on anchored Unix targets,
+/// the verified private staging-directory descriptor it was created in and
+/// the staged file identity used to confirm the published entry.
+///
+/// On Linux/Android and Apple targets the stage-directory descriptor stays
+/// pinned from temp creation through policy application, sync, all checks and
+/// publication, which renames relative to it; replacing the staging directory
+/// path cannot redirect the published source. Other platforms carry only the
+/// path and keep the path-based behavior.
+#[derive(Debug)]
+struct StagedExitTemp {
+    path: PathBuf,
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )
+    ))]
+    stage_dir: fs::File,
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )
+    ))]
+    staged_identity: (u64, u64),
+}
+
+impl StagedExitTemp {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for StagedExitTemp {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for StagedExitTemp {
+    fn as_ref(&self) -> &Path {
+        &self.path
     }
 }
 
 /// Removes a staged exit checkpoint temp and its owner-only staging directory.
-fn remove_exit_temp(temp: &Path) {
-    let _ = fs::remove_file(temp);
-    remove_exit_temp_stage_dir(temp);
+fn remove_exit_temp(temp: &StagedExitTemp) {
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )
+    ))]
+    anchored_exit_stage::unlink_temp(&temp.stage_dir, temp.path());
+    #[cfg(not(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )
+    )))]
+    let _ = fs::remove_file(temp.path());
+    remove_exit_temp_stage_dir(temp.path());
 }
 
 /// Per-slot lock path for legacy exit-recovery work.
@@ -1976,7 +2146,8 @@ fn create_exit_temp_state(
     state_path: &Path,
     state: &[u8],
     source: &EntryIdentity,
-) -> Result<PathBuf, String> {
+    stage_dir_hook: Option<&dyn Fn(&Path)>,
+) -> Result<StagedExitTemp, String> {
     let mut attempt = 0usize;
     loop {
         let stage_dir = exit_temp_stage_path(state_path, attempt);
@@ -1988,58 +2159,131 @@ fn create_exit_temp_state(
             }
             Err(err) => return Err(format!("state temp create: {err}")),
         }
+        if let Some(hook) = stage_dir_hook {
+            hook(&stage_dir);
+        }
         let path = exit_temp_path(state_path, attempt);
-        let opened = create_restricted_new(&path);
-        match opened {
-            Ok(mut file) => {
-                #[cfg(windows)]
-                match source.dacl.as_ref() {
-                    Some(dacl) => {
-                        if let Err(err) = apply_windows_dacl_snapshot_handle(&file, dacl) {
-                            drop(file);
-                            remove_exit_temp(&path);
-                            return Err(format!("state temp security: {err}"));
-                        }
-                    }
-                    None => {
-                        drop(file);
-                        remove_exit_temp(&path);
-                        return Err(
-                            "state temp security: captured legacy state DACL unavailable".into(),
-                        );
-                    }
-                }
-                if let Err(err) = file.write_all(state) {
-                    drop(file);
-                    remove_exit_temp(&path);
-                    return Err(format!("state temp write: {err}"));
-                }
-                if let Err(err) = apply_exit_temp_permissions(&file, source) {
-                    drop(file);
-                    remove_exit_temp(&path);
-                    return Err(format!("state temp permissions: {err}"));
-                }
-                if let Err(err) = file.flush() {
-                    drop(file);
-                    remove_exit_temp(&path);
-                    return Err(format!("state temp sync: {err}"));
-                }
-                if let Err(err) = file.sync_all() {
-                    drop(file);
-                    remove_exit_temp(&path);
-                    return Err(format!("state temp sync: {err}"));
-                }
-                return Ok(path);
+        let opened = open_exit_temp(&stage_dir, &path);
+        let (stage_dir_handle, mut file) = match opened {
+            Ok(opened) => opened,
+            Err(err) if crate::slots::is_unusable_stage_dir_error(&err) => {
+                // The staging path no longer opens as the private owner-only
+                // directory just created: remove that path entry without
+                // following a symlink and retry the next attempt.
+                crate::slots::remove_stage_entry(&stage_dir);
+                attempt += 1;
+                continue;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = fs::remove_dir(&stage_dir);
+                crate::slots::remove_stage_entry(&stage_dir);
                 attempt += 1;
+                continue;
             }
             Err(err) => {
-                let _ = fs::remove_dir(&stage_dir);
+                crate::slots::remove_stage_entry(&stage_dir);
                 return Err(format!("state temp create: {err}"));
             }
+        };
+        #[cfg(not(all(
+            unix,
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            )
+        )))]
+        let _ = stage_dir_handle;
+        #[cfg(all(
+            unix,
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            )
+        ))]
+        let staged_identity = match anchored_exit_stage::file_identity(&file) {
+            Ok(identity) => identity,
+            Err(err) => {
+                drop(file);
+                anchored_exit_stage::unlink_temp(&stage_dir_handle, &path);
+                crate::slots::remove_stage_entry(&stage_dir);
+                return Err(format!("state temp create: {err}"));
+            }
+        };
+        #[cfg(all(
+            unix,
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            )
+        ))]
+        let staged = StagedExitTemp {
+            path: path.clone(),
+            stage_dir: stage_dir_handle,
+            staged_identity,
+        };
+        #[cfg(not(all(
+            unix,
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            )
+        )))]
+        let staged = StagedExitTemp { path: path.clone() };
+        #[cfg(windows)]
+        match source.dacl.as_ref() {
+            Some(dacl) => {
+                if let Err(err) = apply_windows_dacl_snapshot_handle(&file, dacl) {
+                    drop(file);
+                    remove_exit_temp(&staged);
+                    return Err(format!("state temp security: {err}"));
+                }
+            }
+            None => {
+                drop(file);
+                remove_exit_temp(&staged);
+                return Err("state temp security: captured legacy state DACL unavailable".into());
+            }
         }
+        if let Err(err) = file.write_all(state) {
+            drop(file);
+            remove_exit_temp(&staged);
+            return Err(format!("state temp write: {err}"));
+        }
+        if let Err(err) = apply_exit_temp_permissions(&file, source) {
+            drop(file);
+            remove_exit_temp(&staged);
+            return Err(format!("state temp permissions: {err}"));
+        }
+        if let Err(err) = file.flush() {
+            drop(file);
+            remove_exit_temp(&staged);
+            return Err(format!("state temp sync: {err}"));
+        }
+        if let Err(err) = file.sync_all() {
+            drop(file);
+            remove_exit_temp(&staged);
+            return Err(format!("state temp sync: {err}"));
+        }
+        return Ok(staged);
     }
 }
 
@@ -2203,14 +2447,49 @@ enum PublishExitError {
 /// Replaces the legacy live state with the prepared temp file only if the
 /// live path still names the same file that was backed up.
 fn publish_exit_checkpoint(
-    temp: &Path,
+    temp: &StagedExitTemp,
     state_path: &Path,
     original: &EntryIdentity,
 ) -> Result<(), PublishExitError> {
     if !original.matches_path(state_path) {
         return Err(PublishExitError::Occupied);
     }
-    fs::rename(temp, state_path).map_err(PublishExitError::Io)
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )
+    ))]
+    {
+        anchored_exit_stage::publish(
+            &temp.stage_dir,
+            temp.path(),
+            state_path,
+            temp.staged_identity,
+        )
+        .map_err(PublishExitError::Io)
+    }
+    #[cfg(not(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )
+    )))]
+    {
+        fs::rename(temp.path(), state_path).map_err(PublishExitError::Io)
+    }
 }
 
 /// Installs a retargeted cleanup marker payload at `new_path` without
@@ -4594,6 +4873,7 @@ impl Player {
             before_publish,
             backup_fn,
             sync_parent_dir_supported(),
+            None,
         )
     }
 
@@ -4603,6 +4883,7 @@ impl Player {
         before_publish: &dyn Fn(&Path),
         backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
         dir_sync_supported: bool,
+        stage_dir_hook: Option<&dyn Fn(&Path)>,
     ) -> bool {
         if self.fds_disk.is_some() {
             self.message = format!(
@@ -4720,13 +5001,14 @@ impl Player {
             );
             return false;
         }
-        let temp_path = match create_exit_temp_state(&state_path, &state, &original_identity) {
-            Ok(path) => path,
-            Err(err) => {
-                self.message = err;
-                return false;
-            }
-        };
+        let temp_path =
+            match create_exit_temp_state(&state_path, &state, &original_identity, stage_dir_hook) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.message = err;
+                    return false;
+                }
+            };
 
         let mut sidecars: Vec<(PathBuf, EntryIdentity)> = Vec::new();
         for sidecar in [store.thumb_path(self.slot), store.meta_path(self.slot)] {
@@ -6152,8 +6434,9 @@ mod tests {
             .expect("chmod source state");
         let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
 
-        let temp_path = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
-            .expect("stage exit temp");
+        let temp_path =
+            create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity, None)
+                .expect("stage exit temp");
         let parent = temp_path.parent().expect("temp parent");
         assert_ne!(
             parent, dir,
@@ -6190,6 +6473,84 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn exit_temp_stage_dir_replacement_does_not_leak_checkpoint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-stage-dir-race");
+        let _ = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod legacy state");
+
+        let target = dir.join("replacement-target");
+        fs::create_dir(&target).expect("replacement target");
+        let attempts = std::cell::Cell::new(0u32);
+        let stage_dir_hook = |stage_dir: &Path| {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            if attempt == 0 {
+                fs::remove_dir(stage_dir).expect("remove staging dir");
+                std::os::unix::fs::symlink(&target, stage_dir)
+                    .expect("symlink staging dir to replacement target");
+            }
+        };
+        let observed_target_entries = std::cell::RefCell::new(Vec::new());
+        let before_publish = |_live: &Path| {
+            let entries = fs::read_dir(&target)
+                .expect("read replacement target")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect::<Vec<_>>();
+            *observed_target_entries.borrow_mut() = entries;
+        };
+
+        let saved = player
+            .save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
+                &|_| {},
+                &before_publish,
+                &copy_new_backup,
+                true,
+                Some(&stage_dir_hook),
+            );
+
+        assert!(saved, "message: {}", player.message);
+        assert!(
+            observed_target_entries.borrow().is_empty(),
+            "staged checkpoint must never be created in the replacement target: {:?}",
+            observed_target_entries.borrow()
+        );
+        assert!(
+            attempts.get() >= 2,
+            "hook must have sabotaged attempt 0 and retried, saw {}",
+            attempts.get()
+        );
+        let published = fs::read(&state_path).expect("published state");
+        assert!(
+            published.starts_with(b"UNKOST25"),
+            "published checkpoint must be the staged checkpoint"
+        );
+        let mode = fs::metadata(&state_path)
+            .expect("published metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "published checkpoint must keep the source mode"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| { entry.file_name().to_string_lossy().contains(".tmpdir") }),
+            "staging directories must not remain after retry and publish"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn exit_temp_state_refuses_foreign_owner_uid_and_removes_temp() {
         let dir = std::env::temp_dir().join(format!("unko-exit-temp-owner-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -6199,7 +6560,7 @@ mod tests {
         let mut identity = capture_entry(&state_path).expect("capture identity");
         identity.uid = identity.uid.wrapping_add(1);
 
-        let err = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
+        let err = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity, None)
             .expect_err("legacy state owned by another uid must be refused");
         assert!(
             err.contains("owner") && err.contains("uid"),
@@ -6250,8 +6611,9 @@ mod tests {
             .mode()
             & 0o777;
         let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
-        let temp_path = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
-            .expect("stage exit temp with source ACL");
+        let temp_path =
+            create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity, None)
+                .expect("stage exit temp with source ACL");
         assert_eq!(
             read_linux_acl(&temp_path),
             Some(source_acl),
@@ -6309,8 +6671,9 @@ mod tests {
             .mode()
             & 0o777;
         let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
-        let temp_path = create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity)
-            .expect("stage exit temp without source ACL");
+        let temp_path =
+            create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity, None)
+                .expect("stage exit temp without source ACL");
         assert_eq!(
             read_linux_acl(&temp_path),
             None,
@@ -8256,6 +8619,7 @@ mod tests {
                 &|_| {},
                 &copy_new_backup,
                 false,
+                None,
             ));
         assert!(
             fs::read(store.state_path(0))

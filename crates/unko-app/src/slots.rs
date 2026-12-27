@@ -2405,7 +2405,7 @@ pub(crate) fn create_restricted_dir(path: &Path) -> io::Result<()> {
         target_os = "visionos"
     )
 ))]
-mod anchored_stage {
+pub(crate) mod anchored_stage {
     use std::ffi::{c_char, c_int, CString};
     use std::fs;
     use std::io;
@@ -2426,6 +2426,12 @@ mod anchored_stage {
     const O_DIRECTORY: c_int = 0o200_000;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const O_CLOEXEC: c_int = 0o200_0000;
+    /// Lookup-only open flag for re-checking a staged entry's identity without
+    /// requiring read or write permission on the file.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_IDENTITY: c_int = 0o10000000;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const AT_FDCWD: c_int = -100;
 
     #[cfg(any(
         target_os = "macos",
@@ -2475,15 +2481,40 @@ mod anchored_stage {
         target_os = "visionos"
     ))]
     const O_CLOEXEC: c_int = 0x0100_0000;
+    /// Event-only open flag for re-checking a staged entry's identity without
+    /// requiring read or write permission on the file.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const O_IDENTITY: c_int = 0x8000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const AT_FDCWD: c_int = -2;
 
     extern "C" {
         fn openat(dirfd: c_int, pathname: *const c_char, oflags: c_int, ...) -> c_int;
+        fn renameat(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+        ) -> c_int;
+        fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
     }
 
     /// Error marker for a staging directory that did not open as the private
     /// owner-only directory just created, so the caller cleans up and retries.
     #[derive(Debug)]
-    pub(super) struct UnsafeStageDir(io::Error);
+    pub(crate) struct UnsafeStageDir(io::Error);
 
     impl std::fmt::Display for UnsafeStageDir {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2497,11 +2528,11 @@ mod anchored_stage {
 
     impl std::error::Error for UnsafeStageDir {}
 
-    pub(super) fn unusable_error(err: io::Error) -> io::Error {
+    pub(crate) fn unusable_error(err: io::Error) -> io::Error {
         io::Error::new(err.kind(), UnsafeStageDir(err))
     }
 
-    pub(super) fn is_unusable_error(err: &io::Error) -> bool {
+    pub(crate) fn is_unusable_error(err: &io::Error) -> bool {
         err.get_ref()
             .is_some_and(|inner| inner.is::<UnsafeStageDir>())
     }
@@ -2509,7 +2540,7 @@ mod anchored_stage {
     /// Opens `stage_dir` without following a final symlink and verifies
     /// through the descriptor that it is a directory owned by the current
     /// effective uid with no group or other permission bits.
-    pub(super) fn open_verified_stage_dir(stage_dir: &Path) -> io::Result<fs::File> {
+    pub(crate) fn open_verified_stage_dir(stage_dir: &Path) -> io::Result<fs::File> {
         let mut options = fs::OpenOptions::new();
         options.read(true);
         options.custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -2527,22 +2558,26 @@ mod anchored_stage {
         Ok(dir)
     }
 
-    /// Exclusively creates `temp`'s file name inside the verified directory
-    /// descriptor with mode `0o600`, without following a symlink at the temp
-    /// name.
-    pub(super) fn create_temp_in_dir(dir: &fs::File, temp: &Path) -> io::Result<fs::File> {
+    fn entry_name(temp: &Path) -> io::Result<CString> {
         let Some(name) = temp.file_name() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "sidecar temp path has no file name",
+                "staged temp path has no file name",
             ));
         };
-        let name = CString::new(name.as_bytes()).map_err(|_| {
+        CString::new(name.as_bytes()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "sidecar temp name contains interior NUL",
+                "staged temp name contains interior NUL",
             )
-        })?;
+        })
+    }
+
+    /// Exclusively creates `temp`'s file name inside the verified directory
+    /// descriptor with mode `0o600`, without following a symlink at the temp
+    /// name.
+    pub(crate) fn create_temp_in_dir(dir: &fs::File, temp: &Path) -> io::Result<fs::File> {
+        let name = entry_name(temp)?;
         // SAFETY: dir is a live directory descriptor, name is NUL-terminated,
         // and the variadic mode argument is a promoted 32-bit value used only
         // when the temp is created.
@@ -2562,6 +2597,72 @@ mod anchored_stage {
         #[allow(unsafe_code)]
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
+
+    /// Confirms the entry `temp` inside the verified staging directory still
+    /// names the staged regular file with `staged_identity` (device/inode),
+    /// without following a symlink at the temp name. The lookup open needs no
+    /// read or write permission on the file, so it also works after the
+    /// staged policy restores a write-only or unreadable source mode.
+    pub(crate) fn entry_matches_identity(
+        dir: &fs::File,
+        temp: &Path,
+        staged_identity: (u64, u64),
+    ) -> io::Result<bool> {
+        let name = entry_name(temp)?;
+        // SAFETY: dir is a live directory descriptor and name is
+        // NUL-terminated.
+        #[allow(unsafe_code)]
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                O_IDENTITY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a newly opened descriptor owned by us.
+        #[allow(unsafe_code)]
+        let entry = unsafe { fs::File::from_raw_fd(fd) };
+        let metadata = entry.metadata()?;
+        Ok(metadata.file_type().is_file() && (metadata.dev(), metadata.ino()) == staged_identity)
+    }
+
+    /// Publishes the staged entry `temp` to `dest` with a rename relative
+    /// to the pinned staging-directory descriptor, so replacing the staging
+    /// directory path cannot redirect the published source.
+    pub(crate) fn rename_temp_in_dir(dir: &fs::File, temp: &Path, dest: &Path) -> io::Result<()> {
+        let name = entry_name(temp)?;
+        let dest = CString::new(dest.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged destination path contains interior NUL",
+            )
+        })?;
+        // SAFETY: dir is a live directory descriptor, name and dest are
+        // NUL-terminated, and AT_FDCWD resolves dest relative to the current
+        // directory like the path-based rename it replaces.
+        #[allow(unsafe_code)]
+        let rc = unsafe { renameat(dir.as_raw_fd(), name.as_ptr(), AT_FDCWD, dest.as_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Best-effort unlink of the staged entry `temp` relative to the pinned
+    /// staging-directory descriptor, never following a symlink at the temp
+    /// name or a replaced staging-directory path.
+    pub(crate) fn unlink_temp_in_dir(dir: &fs::File, temp: &Path) {
+        let Ok(name) = entry_name(temp) else {
+            return;
+        };
+        // SAFETY: dir is a live directory descriptor and name is
+        // NUL-terminated.
+        #[allow(unsafe_code)]
+        let _ = unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    }
 }
 
 #[cfg(any(
@@ -2573,7 +2674,7 @@ mod anchored_stage {
     target_os = "watchos",
     target_os = "visionos"
 ))]
-fn is_unusable_stage_dir_error(err: &io::Error) -> bool {
+pub(crate) fn is_unusable_stage_dir_error(err: &io::Error) -> bool {
     anchored_stage::is_unusable_error(err)
 }
 
@@ -2586,8 +2687,17 @@ fn is_unusable_stage_dir_error(err: &io::Error) -> bool {
     target_os = "watchos",
     target_os = "visionos"
 )))]
-fn is_unusable_stage_dir_error(_err: &io::Error) -> bool {
+pub(crate) fn is_unusable_stage_dir_error(_err: &io::Error) -> bool {
     false
+}
+
+struct StagedSidecarTemp {
+    file: fs::File,
+    /// On anchored Unix targets this is the verified staging-directory
+    /// descriptor the temp was created in; it stays pinned through
+    /// publication so the staged entry cannot be redirected by replacing the
+    /// staging directory path.
+    stage_dir: Option<fs::File>,
 }
 
 /// Creates the staged sidecar temp inside the just-created private stage
@@ -2601,7 +2711,7 @@ fn is_unusable_stage_dir_error(_err: &io::Error) -> bool {
 /// ACL entries. On Windows the stage directory keeps its protected DACL and
 /// the temp is created with a protected DACL granting access only to the
 /// current user SID.
-fn create_staged_sidecar_temp(stage_dir: &Path, temp: &Path) -> io::Result<fs::File> {
+fn create_staged_sidecar_temp(stage_dir: &Path, temp: &Path) -> io::Result<StagedSidecarTemp> {
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -2613,12 +2723,24 @@ fn create_staged_sidecar_temp(stage_dir: &Path, temp: &Path) -> io::Result<fs::F
     ))]
     {
         let dir = anchored_stage::open_verified_stage_dir(stage_dir)?;
-        anchored_stage::create_temp_in_dir(&dir, temp)
+        match anchored_stage::create_temp_in_dir(&dir, temp) {
+            Ok(file) => Ok(StagedSidecarTemp {
+                file,
+                stage_dir: Some(dir),
+            }),
+            Err(err) => {
+                anchored_stage::unlink_temp_in_dir(&dir, temp);
+                Err(err)
+            }
+        }
     }
     #[cfg(windows)]
     {
         let _ = stage_dir;
-        windows_marker_security::create_restricted_new_share_delete(temp)
+        Ok(StagedSidecarTemp {
+            file: windows_marker_security::create_restricted_new_share_delete(temp)?,
+            stage_dir: None,
+        })
     }
     #[cfg(all(
         unix,
@@ -2634,13 +2756,53 @@ fn create_staged_sidecar_temp(stage_dir: &Path, temp: &Path) -> io::Result<fs::F
     ))]
     {
         let _ = stage_dir;
-        create_restricted_new(temp)
+        Ok(StagedSidecarTemp {
+            file: create_restricted_new(temp)?,
+            stage_dir: None,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = stage_dir;
-        create_restricted_new(temp)
+        Ok(StagedSidecarTemp {
+            file: create_restricted_new(temp)?,
+            stage_dir: None,
+        })
     }
+}
+
+/// Publishes the staged sidecar temp to `path`.
+///
+/// On anchored Unix targets the staged entry is confirmed to still be the
+/// staged file and renamed relative to the pinned verified staging-directory
+/// descriptor, so replacing the staging directory path cannot redirect the
+/// published source. Other platforms keep the path-based rename.
+fn publish_staged_sidecar(
+    stage_dir: Option<&fs::File>,
+    staged_identity: StagedSidecarIdentity,
+    temp: &Path,
+    path: &Path,
+) -> io::Result<()> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    if let Some(dir) = stage_dir {
+        if !anchored_stage::entry_matches_identity(dir, temp, staged_identity)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged sidecar temp was replaced before publication",
+            ));
+        }
+        return anchored_stage::rename_temp_in_dir(dir, temp, path);
+    }
+    let _ = (stage_dir, staged_identity);
+    fs::rename(temp, path)
 }
 
 /// Opens an existing sidecar once for the write-permission check and policy
@@ -3334,7 +3496,7 @@ fn sidecar_published_policy_error(path: &Path, err: io::Error) -> io::Error {
 /// Removes one staging entry without following a final symlink: directories
 /// are removed only when empty and every other entry (including a symlink) is
 /// unlinked as a path entry.
-fn remove_stage_entry(path: &Path) {
+pub(crate) fn remove_stage_entry(path: &Path) {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_dir() => {
             let _ = fs::remove_dir(path);
@@ -3347,10 +3509,46 @@ fn remove_stage_entry(path: &Path) {
 }
 
 /// Removes a staged sidecar temp and its private staging directory without
-/// following a replaced final symlink.
-fn remove_sidecar_stage(temp: &Path, stage_dir: &Path) {
-    remove_stage_entry(temp);
-    remove_stage_entry(stage_dir);
+/// following a symlink.
+///
+/// On anchored Unix targets the temp is unlinked relative to the pinned
+/// verified staging-directory descriptor when available, so cleanup never
+/// follows a replaced staging-directory symlink. On other platforms, and on
+/// anchored targets when no descriptor was obtained, temp creation already
+/// cleaned up through the descriptor on failure, so only the staging path
+/// entry is removed.
+fn remove_sidecar_stage(staged_dir: Option<&fs::File>, temp: &Path, stage_dir: &Path) {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        if let Some(dir) = staged_dir {
+            anchored_stage::unlink_temp_in_dir(dir, temp);
+        } else {
+            let _ = temp;
+        }
+        remove_stage_entry(stage_dir);
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
+    {
+        let _ = staged_dir;
+        remove_stage_entry(temp);
+        remove_stage_entry(stage_dir);
+    }
 }
 
 fn write_slot_sidecar_with_hooks(
@@ -3554,8 +3752,11 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             hook(&stage_dir);
         }
         let temp = stage_dir.join(format!(".unko-sidecar-{hash:016x}.tmp{attempt}"));
-        let mut file = match create_staged_sidecar_temp(&stage_dir, &temp) {
-            Ok(file) => file,
+        let StagedSidecarTemp {
+            mut file,
+            stage_dir: staged_dir,
+        } = match create_staged_sidecar_temp(&stage_dir, &temp) {
+            Ok(staged) => staged,
             Err(err) => {
                 if is_unusable_stage_dir_error(&err) {
                     // The staging path no longer opens as the private
@@ -3565,7 +3766,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                     last_error = Some(err);
                     continue;
                 }
-                remove_sidecar_stage(&temp, &stage_dir);
+                remove_sidecar_stage(None, &temp, &stage_dir);
                 if err.kind() == io::ErrorKind::AlreadyExists {
                     last_error = Some(err);
                     continue;
@@ -3632,7 +3833,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 Ok(identity) => Some(identity),
                 Err(err) => {
                     drop(file);
-                    remove_sidecar_stage(&temp, &stage_dir);
+                    remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
                     return Err(err);
                 }
             },
@@ -3640,7 +3841,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         };
         if let Err(err) = write_result {
             drop(file);
-            remove_sidecar_stage(&temp, &stage_dir);
+            remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
             #[cfg(unix)]
             if is_sidecar_ownership_policy_failure(&err) && policy.can_write_in_place() {
                 return write_slot_sidecar_in_place(path, bytes);
@@ -3666,13 +3867,13 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         let captured_acl: Option<&[u8]> = None;
         if let Err(err) = revalidate_sidecar_policy(path, &policy, captured_acl) {
             drop(file);
-            remove_sidecar_stage(&temp, &stage_dir);
+            remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
             return Err(err);
         }
         if let Some(hook) = pre_rename_hook {
             hook(path);
         }
-        match fs::rename(&temp, path) {
+        match publish_staged_sidecar(staged_dir.as_ref(), staged_identity, &temp, path) {
             Ok(()) => {
                 // Leaving an empty owner-only staging directory would be
                 // harmless, so a removal failure is not reported as a failed
@@ -3712,7 +3913,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             }
             Err(err) => {
                 drop(file);
-                remove_sidecar_stage(&temp, &stage_dir);
+                remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
                 if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() {
                     return write_slot_sidecar_in_place(path, bytes);
                 }
@@ -6925,6 +7126,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sidecar_publish_uses_pinned_stage_dir_after_path_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-publish-stage-dir-race");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).expect("permissive dir");
+
+        let observed = std::cell::RefCell::new(None);
+        let observe_temp = |temp: &Path| {
+            let parent = temp.parent().expect("temp parent").to_path_buf();
+            let name = temp.file_name().expect("temp file name").to_os_string();
+            *observed.borrow_mut() = Some((parent, name));
+        };
+        let pre_rename = |live: &Path| {
+            assert_eq!(live, meta.as_path());
+            let (stage_dir, temp_name) = observed.borrow().clone().expect("observed temp");
+            let moved_aside = dir.join("moved-stage-dir");
+            fs::rename(&stage_dir, &moved_aside).expect("move original staging dir aside");
+            fs::create_dir(&stage_dir).expect("replacement staging dir");
+            fs::write(stage_dir.join(&temp_name), b"malicious meta")
+                .expect("malicious replacement temp");
+        };
+
+        write_slot_sidecar_with_hooks_and_acl_and_pre_rename(
+            &meta,
+            b"new meta",
+            &observe_temp,
+            None,
+            None,
+            None,
+            &pre_rename,
+        )
+        .expect("sidecar publish must stay bound to the pinned staging directory");
+
+        assert_eq!(
+            fs::read(&meta).expect("published meta"),
+            b"new meta",
+            "published sidecar must be the staged bytes, not a replaced staging entry"
+        );
+        let mode = fs::metadata(&meta)
+            .expect("meta metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "published sidecar must keep the staged mode");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn sidecar_late_policy_change_before_rename_is_adopted() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -7181,11 +7434,27 @@ mod tests {
                 std::os::unix::fs::symlink(&victim, temp).expect("symlink temp to victim");
             }
         };
-        write_slot_sidecar_with_hooks_and_acl(&meta, b"new meta", &observe_temp, None, None, None)
-            .expect("sidecar write with swapped temp path");
+        let err = write_slot_sidecar_with_hooks_and_acl(
+            &meta,
+            b"new meta",
+            &observe_temp,
+            None,
+            None,
+            None,
+        )
+        .expect_err("replaced staged temp entry must not be published");
+        assert!(
+            err.to_string().contains("replaced before publication"),
+            "err: {err}"
+        );
         assert!(
             swapped.get(),
             "observe hook must have swapped the temp path"
+        );
+        assert_eq!(
+            fs::read(&meta).expect("live sidecar untouched"),
+            b"old meta",
+            "refused publish must leave the live sidecar untouched"
         );
         assert_eq!(
             linux_acl::read_access_acl(&original_link).expect("read open temp ACL"),

@@ -317,7 +317,13 @@ rename succeeds while the handle stays open. The captured read-only attribute
 and DACL are applied through that still-open published handle after publish,
 before it closes, so unpublished staged contents never carry the source DACL.
 On all platforms the staged descriptor stays pinned open across the publish
-rename through late-policy adoption.
+rename through late-policy adoption. On Linux/Android and macOS/iOS the
+verified staging-directory descriptor is also kept pinned from temp creation
+through publication: before rename the staged entry is confirmed to still be
+the staged file by device/inode and then renamed relative to that descriptor,
+so replacing the staging-directory path cannot redirect publication, and
+failure cleanup unlinks the staged entry relative to the same descriptor
+without following symlinks.
 For an existing sidecar the replacement applies
 Unix owner and group first while the temp remains owner-only (`fchown` may be
 denied and then use the in-place fallback below), then copies the Linux
@@ -504,7 +510,15 @@ directory (`.tmpdir`, `.tmpdir.1`, ... if taken; the directory is created Unix
 `0o700`, on macOS through `mkdirx_np` with mode `0o700` and an empty
 non-inheriting ACL, and on Windows through `CreateDirectoryW` with a protected
 DACL granting access only to the creating user SID, so the populated staged
-checkpoint cannot be opened by others before publication). The temp file itself
+checkpoint cannot be opened by others before publication). On Linux/Android
+and macOS/iOS the temp is created via `openat` relative to an opened
+stage-directory descriptor verified to be a directory owned by the current
+effective uid with no group/other permission bits, so replacing the
+staging-directory path between creation and temp creation cannot redirect the
+temp; a failed open or verification removes that path entry without following
+symlinks and retries the next attempt, and the descriptor stays pinned through
+publication (which confirms the staged entry identity and renames relative to
+it) and cleanup. The temp file itself
 is created owner-only `0o600` on Unix, and on macOS with a non-inheriting
 ACL so parent inheritable ACL entries are not applied; on Unix a legacy state
 owned by a different uid is refused before backups or publication because the staged
