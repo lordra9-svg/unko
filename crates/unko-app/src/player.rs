@@ -264,6 +264,10 @@ fn legacy_backup_path(path: &Path, index: usize) -> PathBuf {
     suffixed_path(path, "legacy", index)
 }
 
+/// Maximum number of staging-directory attempts for a replacement exit
+/// checkpoint, matching the bounded sidecar staging attempts.
+const EXIT_TEMP_STAGE_ATTEMPTS: usize = 128;
+
 /// Owner-only staging directory path for a replacement exit checkpoint under
 /// suffix attempt `index`.
 fn exit_temp_stage_path(path: &Path, index: usize) -> PathBuf {
@@ -2148,13 +2152,13 @@ fn create_exit_temp_state(
     source: &EntryIdentity,
     stage_dir_hook: Option<&dyn Fn(&Path)>,
 ) -> Result<StagedExitTemp, String> {
-    let mut attempt = 0usize;
-    loop {
+    let mut last_error: Option<std::io::Error> = None;
+    for attempt in 0..EXIT_TEMP_STAGE_ATTEMPTS {
         let stage_dir = exit_temp_stage_path(state_path, attempt);
         match create_restricted_dir(&stage_dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                attempt += 1;
+                last_error = Some(err);
                 continue;
             }
             Err(err) => return Err(format!("state temp create: {err}")),
@@ -2171,12 +2175,12 @@ fn create_exit_temp_state(
                 // directory just created: remove that path entry without
                 // following a symlink and retry the next attempt.
                 crate::slots::remove_stage_entry(&stage_dir);
-                attempt += 1;
+                last_error = Some(err);
                 continue;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 crate::slots::remove_stage_entry(&stage_dir);
-                attempt += 1;
+                last_error = Some(err);
                 continue;
             }
             Err(err) => {
@@ -2285,6 +2289,13 @@ fn create_exit_temp_state(
         }
         return Ok(staged);
     }
+    let detail = match last_error {
+        Some(err) => format!(": {err}"),
+        None => String::new(),
+    };
+    Err(format!(
+        "state temp staging failed after {EXIT_TEMP_STAGE_ATTEMPTS} attempts{detail}"
+    ))
 }
 
 #[derive(Debug)]
@@ -6546,6 +6557,138 @@ mod tests {
                 .any(|entry| { entry.file_name().to_string_lossy().contains(".tmpdir") }),
             "staging directories must not remain after retry and publish"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_temp_stage_dir_persistent_sabotage_is_bounded_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mut player) = debug_player("exit-stage-dir-persistent-sabotage");
+        let (legacy, thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let slot_dir = state_path.parent().expect("slot dir").to_path_buf();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod legacy state");
+
+        let target = dir.join("replacement-target");
+        fs::create_dir(&target).expect("replacement target");
+        let attempts = std::cell::Cell::new(0u32);
+        let stage_dir_hook = |stage_dir: &Path| {
+            attempts.set(attempts.get() + 1);
+            fs::remove_dir(stage_dir).expect("remove staging dir");
+            std::os::unix::fs::symlink(&target, stage_dir)
+                .expect("symlink staging dir to replacement target");
+        };
+
+        let saved = player
+            .save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
+                &|_| {},
+                &|_| {},
+                &copy_new_backup,
+                true,
+                Some(&stage_dir_hook),
+            );
+
+        assert!(!saved, "permanently sabotaged staging must fail");
+        assert!(
+            player.message.contains("state temp staging failed"),
+            "message must report staging failure: {}",
+            player.message
+        );
+        assert_eq!(
+            attempts.get(),
+            EXIT_TEMP_STAGE_ATTEMPTS as u32,
+            "staging retries must be bounded to the cap"
+        );
+        assert!(
+            fs::read_dir(&target)
+                .expect("read replacement target")
+                .flatten()
+                .next()
+                .is_none(),
+            "sabotaged staging must never write into the replacement target"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&slot_dir)
+            .expect("read slot dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmpdir"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging directory or symlink may remain in the slot dir: {leftovers:?}"
+        );
+        assert_eq!(fs::read(&state_path).expect("legacy state"), legacy);
+        assert_eq!(fs::read(store.thumb_path(0)).expect("legacy thumb"), thumb);
+        assert_eq!(fs::read(store.meta_path(0)).expect("legacy meta"), meta);
+        assert!(!store.has_cleanup_marker(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_temp_stage_dir_permission_denied_is_bounded_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-exit-stage-eacces-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let probe = dir.join("open-probe");
+        fs::create_dir(&probe).expect("probe dir");
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o300)).expect("chmod probe dir");
+        let can_open = fs::File::open(&probe).is_ok();
+        let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir(&probe);
+        if can_open {
+            // Root or an equivalent capability can still open a 0o300
+            // directory, so this test cannot observe the EACCES path.
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod source state");
+        let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
+
+        let attempts = std::cell::Cell::new(0u32);
+        let hook = |stage_dir: &Path| {
+            attempts.set(attempts.get() + 1);
+            fs::set_permissions(stage_dir, fs::Permissions::from_mode(0o300))
+                .expect("chmod staging dir");
+        };
+        let err =
+            create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity, Some(&hook))
+                .expect_err("permanently unreadable staging directory must fail");
+
+        assert!(
+            err.contains("state temp staging failed"),
+            "error must report staging failure: {err}"
+        );
+        assert!(
+            err.contains("Permission denied"),
+            "error must preserve the last EACCES error: {err}"
+        );
+        assert_eq!(
+            attempts.get(),
+            EXIT_TEMP_STAGE_ATTEMPTS as u32,
+            "staging retries must be bounded to the cap"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmpdir"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging directory may remain after bounded failure: {leftovers:?}"
+        );
+        assert_eq!(fs::read(&state_path).expect("source state"), legacy_state());
         let _ = fs::remove_dir_all(&dir);
     }
 
