@@ -317,11 +317,14 @@ directory with an owner-only restricted DACL. On Unix and macOS the staged
 copy is written and receives its captured policy only inside the owner-only
 staging directory, so other users cannot open the populated staged copy before
 publication. On Windows the staged temp keeps its creation-time owner-only
-protected DACL through write, revalidation and rename; its handle shares only
-delete access so other opens requesting read or write are denied, and the
-rename succeeds while the handle stays open. The captured read-only attribute
-and DACL are applied through that still-open published handle after publish,
-before it closes, so unpublished staged contents never carry the source DACL.
+protected DACL through write and revalidation; its handle shares only delete
+access so other opens requesting read or write are denied. After revalidation
+and before rename, the captured read-only attribute and DACL are applied
+through that still-open staged handle while its share mode still denies data
+read or write opens, and the rename succeeds while the handle stays open, so
+publication atomically exposes the final policy; while the staged temp carries
+the source DACL between the apply and rename, the open handle's share mode
+denies data read or write opens.
 On all platforms the staged descriptor stays pinned open across the publish
 rename through late-policy adoption. On Linux/Android and macOS/iOS the
 verified staging-directory descriptor is also kept pinned from temp creation
@@ -338,15 +341,15 @@ denied and then use the in-place fallback below), then copies the Linux
 access ACL through the libSystem ACL APIs, and restores the source mode last
 before rename, so the staged temp never briefly regains owning-group access
 that the copied ACL removes. On Windows the captured read-only attribute and
-DACL are applied after publish through the still-open handle, and set the
-replacement's DACL protection state to match the source (so an unprotected
-source clears the creation-time protection and inherits later parent updates
-like the source; a Windows source with a null DACL is rejected rather than
-silently replaced with a restricted temp DACL). If applying the captured
-Windows policy through the published handle fails (including a null-DACL
-source), the published sidecar is kept with its owner-only DACL and the error
-reports that contents were published but the captured policy could not be
-applied (contents published, owner-only DACL remains, no data loss).
+DACL are applied through the still-open staged handle after revalidation and
+before rename, and set the replacement's DACL protection state to match the
+source (so an unprotected source clears the creation-time protection and
+inherits later parent updates like the source; a Windows source with a null
+DACL is rejected rather than silently replaced with a restricted temp DACL).
+If applying the captured Windows policy fails before rename (including a
+null-DACL source), the staged temp and staging directory are removed, the
+error is returned, and the existing sidecar is left untouched; nothing is
+published.
 Failure to copy an existing Unix access ACL
 fails the replacement (or selects the safe in-place fallback below) rather
 than silently revoking access; other Unix ACL mechanisms and extended
@@ -358,9 +361,10 @@ replacement sidecar. New sidecars stay owner-only while staged. On Unix and
 macOS they receive before rename the policy a normal new file would receive
 from directory and process creation defaults (Unix umask and any parent
 default ACL), and on Windows the captured inherited parent DACL and read-only
-attribute are applied through the published handle after rename, matching
-normal file creation behavior. On macOS the new-sidecar probe's inherited
-extended ACL is captured through the probe handle before staging so
+attribute are applied through the still-open staged handle after revalidation
+and before rename, matching normal file creation behavior. On macOS the
+new-sidecar probe's inherited extended ACL is captured through the probe
+handle before staging so
 revalidation compares against the ACL that was copied to the staged temp. An
 existing sidecar must also be writable by the current process before
 replacement is staged: directory rename permission alone does not replace a read-only
@@ -385,8 +389,8 @@ staged file's device/inode (on Windows the published path is opened and
 compared by file identity and DACL), the pinned staged descriptor is checked
 to still carry the staged captured policy, and the late ownership, ACL and
 mode (or Windows DACL) is applied through that bound staged descriptor in the
-same order used for the published policy; a failure reports that the sidecar
-contents were published but the updated live policy could not be preserved.
+same order used before rename; a failure reports that the sidecar contents
+were published but the updated live policy could not be preserved.
 If the published path no longer carries the staged policy or is a different
 file, adoption refuses to overwrite that concurrent change and reports the
 same diagnostic.
@@ -568,11 +572,13 @@ with a non-inheriting ACL on macOS and any inherited Linux POSIX access ACL
 cleared through the new backup descriptor on Linux before the payload is
 copied, so parent inheritable ACL entries are not applied (source mode bits
 and ACLs are not copied; the hard-link path preserves them);
-on Windows the fallback creates the new backup file with the source file's
-DACL applied through the creation security attributes and repeats the DACL
-copy after creation, both before any contents are written (runtime Windows
-behavior is not exercised on the Linux test host); other non-Unix platforms
-apply the source permissions after creation. File contents
+on Windows the fallback captures the source DACL once from the opened source
+handle, applies it at backup creation through the creation security
+descriptor, and applies the same snapshot again through the backup handle
+after creation, both before any contents are written, with no path-based
+re-read of the source DACL (runtime Windows behavior is not exercised on the
+Linux test host); other non-Unix platforms apply the source permissions after
+creation. File contents
 are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm

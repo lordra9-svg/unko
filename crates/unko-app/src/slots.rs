@@ -910,7 +910,7 @@ const fn acl_ace_grants_untrusted_write(
 #[cfg(any(windows, test))]
 #[repr(C)]
 #[allow(dead_code)]
-struct SecurityDescriptor {
+pub(crate) struct SecurityDescriptor {
     revision: u8,
     sbz1: u8,
     control: u16,
@@ -3518,16 +3518,19 @@ fn open_published_sidecar_for_policy_adoption(path: &Path) -> io::Result<fs::Fil
     options.open(path)
 }
 
-/// Applies the captured sidecar policy to the published Windows sidecar
-/// through the still-open handle used to stage and rename it.
+/// Applies the captured sidecar policy to the staged Windows sidecar through
+/// the still-open handle used to write and rename it, after revalidation and
+/// immediately before the publish rename.
 ///
+/// The handle shares only delete access, so other opens requesting data read
+/// or write stay denied while the staged temp carries the captured policy.
 /// For an existing sidecar this applies the captured `policy.dacl` snapshot
 /// rather than re-reading the live source handle, so a late DACL change on the
 /// source is detected after publish instead of being silently adopted here.
 /// For a new-sidecar probe (`policy.dacl` is `None`) it copies the probe
 /// DACL through the open handles.
 #[cfg(windows)]
-fn apply_windows_published_sidecar_policy(
+fn apply_windows_staged_sidecar_policy(
     file: &fs::File,
     policy: &ExistingSidecarPolicy,
 ) -> io::Result<()> {
@@ -3540,17 +3543,6 @@ fn apply_windows_published_sidecar_policy(
         crate::player::copy_windows_dacl_between_handles(source, file)?;
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn sidecar_published_policy_error(path: &Path, err: io::Error) -> io::Error {
-    io::Error::new(
-        err.kind(),
-        format!(
-            "sidecar {} contents were published, but the captured policy could not be applied: {err} (contents published, owner-only DACL remains, no data loss)",
-            path.display()
-        ),
-    )
 }
 
 /// Removes one staging entry without following a final symlink: directories
@@ -3858,9 +3850,9 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             // ownership, then copy the source ACL, and restore the source mode
             // last. Applying the source mode before the ACL copy would briefly
             // grant the owning group access that the copied ACL then removes.
-            // Windows keeps the creation-time owner-only DACL through write,
-            // revalidation and rename; its captured policy is applied after
-            // publish through the still-open handle.
+            // Windows keeps the creation-time owner-only DACL through write
+            // and revalidation; its captured policy is applied through the
+            // still-open staged handle after revalidation and before rename.
             #[cfg(unix)]
             if let Some(hook) = policy_hook {
                 hook(&file)?;
@@ -3945,21 +3937,24 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         if let Some(hook) = pre_rename_hook {
             hook(path);
         }
+        // On Windows apply the captured read-only attribute and DACL to the
+        // staged temp through the still-open handle (whose share mode still
+        // denies data read/write opens) immediately before rename, so the
+        // publish rename atomically exposes the final policy and a pre-publish
+        // failure leaves the existing sidecar untouched.
+        #[cfg(windows)]
+        if let Err(err) = apply_windows_staged_sidecar_policy(&file, &policy) {
+            drop(file);
+            remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
+            return Err(err);
+        }
         match publish_staged_sidecar(staged_dir.as_ref(), staged_identity, &temp, path) {
             Ok(()) => {
                 // Leaving an empty owner-only staging directory would be
                 // harmless, so a removal failure is not reported as a failed
                 // publish.
                 remove_stage_entry(&stage_dir);
-                #[cfg(windows)]
-                {
-                    let apply = apply_windows_published_sidecar_policy(&file, &policy);
-                    if let Err(err) = apply {
-                        drop(file);
-                        return Err(sidecar_published_policy_error(path, err));
-                    }
-                    // Keep the staged handle open through late-policy adoption.
-                }
+                // Keep the staged handle open through late-policy adoption.
                 if let Some(hook) = post_rename_hook {
                     hook(path);
                 }
@@ -7390,7 +7385,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sidecar_late_policy_change_before_rename_is_adopted() {
         use std::os::unix::fs::PermissionsExt;
@@ -7441,7 +7436,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sidecar_late_policy_adoption_rejects_replaced_published_inode() {
         use std::os::unix::fs::PermissionsExt;

@@ -24,7 +24,10 @@ states.
 
 Both peers must run the same build and core state format because GGRS
 checksums the raw serialized state; mixed formats (such as `UNKOST24` versus
-`UNKOST25`) produce desync reports.
+`UNKOST25`) produce desync reports when desync detection is enabled
+(`SessionConfig::hash_states`). `SessionConfig::default()` disables desync
+detection (`hash_states: false`), while the desktop app enables it
+(`hash_states: true`).
 
 The app resets the core when a GGRS session starts and does not advance frames
 until the handshake reaches `Running`, so both peers begin at frame 0 from the

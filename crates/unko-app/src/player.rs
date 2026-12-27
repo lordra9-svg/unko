@@ -1604,7 +1604,7 @@ pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<Wi
 /// clears the creation-time protection so later parent updates inherit as
 /// they would on the source. The descriptor stays owned by the caller, which
 /// frees it after this returns.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 #[allow(unsafe_code)]
 fn apply_windows_dacl_descriptor(
     descriptor: *mut std::ffi::c_void,
@@ -1674,7 +1674,7 @@ fn apply_windows_dacl_descriptor(
 /// are written so a restrictive legacy state's access control is not replaced
 /// by the save directory's inheritable DACL. The target's DACL protection
 /// state is set to match the source.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 #[allow(unsafe_code)]
 pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
     use std::ffi::c_void;
@@ -1918,27 +1918,31 @@ pub(crate) fn apply_windows_dacl_snapshot_handle(
     Ok(())
 }
 
-/// Creates a new exclusive file with the source file's Windows DACL applied
+/// Creates a new exclusive file with a captured Windows DACL snapshot applied
 /// at creation, before any contents are written.
 ///
-/// The creation-time descriptor has `SE_DACL_PROTECTED` set so the destination
-/// directory's inheritable ACEs cannot widen access between `CreateFileW` and
-/// the belt-and-braces `copy_windows_dacl` call. Returns the opened handle so
-/// the caller can write to it without an intermediate window where the new
-/// file carries the directory's inheritable DACL. Falls back to an ordinary
-/// exclusive create when the source has no DACL.
+/// The snapshot's ACL bytes are copied into 4-byte-aligned storage and wrapped
+/// in a creation security descriptor with `SE_DACL_PROTECTED` set so the
+/// destination directory's inheritable ACEs cannot widen access between
+/// `CreateFileW` and the handle-based snapshot apply that follows. Returns the
+/// opened handle with `WRITE_DAC` access so the caller can apply the snapshot
+/// through the handle without an intermediate window where the new file
+/// carries the directory's inheritable DACL.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Result<fs::File> {
+fn open_new_file_with_source_dacl(
+    snapshot: &WindowsDaclSnapshot,
+    target: &Path,
+) -> std::io::Result<fs::File> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
 
     type Dword = u32;
-    const SE_FILE_OBJECT: Dword = 1;
-    const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+    const SECURITY_DESCRIPTOR_REVISION: Dword = 1;
     const SE_DACL_PROTECTED: u16 = 0x1000;
     const GENERIC_WRITE: Dword = 0x4000_0000;
+    const READ_CONTROL: Dword = 0x0002_0000;
+    const WRITE_DAC: Dword = 0x0004_0000;
     const FILE_SHARE_ALL: Dword = 0x0000_0007;
     const CREATE_NEW: Dword = 1;
     const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
@@ -1952,16 +1956,13 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
 
     #[link(name = "advapi32")]
     extern "system" {
-        fn GetNamedSecurityInfoW(
-            object_name: *const u16,
-            object_type: Dword,
-            security_info: Dword,
-            owner: *mut *mut c_void,
-            group: *mut *mut c_void,
-            dacl: *mut *mut c_void,
-            sacl: *mut *mut c_void,
-            descriptor: *mut *mut c_void,
-        ) -> Dword;
+        fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: Dword) -> i32;
+        fn SetSecurityDescriptorDacl(
+            descriptor: *mut c_void,
+            dacl_present: i32,
+            dacl: *mut c_void,
+            dacl_defaulted: i32,
+        ) -> i32;
         fn SetSecurityDescriptorControl(
             descriptor: *mut c_void,
             control_bits_of_interest: u16,
@@ -1979,92 +1980,71 @@ fn open_new_file_with_source_dacl(source: &Path, target: &Path) -> std::io::Resu
             flags_and_attributes: Dword,
             template_file: *mut c_void,
         ) -> *mut c_void;
-        fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
-    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "path contains an interior NUL",
-            ));
-        }
-        let mut wide = crate::slots::normalize_windows_extended_wide(&wide);
-        wide.push(0);
-        Ok(wide)
-    }
-
-    let source_wide = wide(source)?;
-    let target_wide = wide(target)?;
-    let mut dacl: *mut c_void = std::ptr::null_mut();
-    let mut descriptor: *mut c_void = std::ptr::null_mut();
-    // SAFETY: both wide paths are NUL terminated and outlive the call; the
-    // output pointers refer to valid local storage.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            source_wide.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut dacl,
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
+    let Some(bytes) = snapshot.bytes.as_ref() else {
+        let message = windows_null_dacl_copy_error(true)
+            .expect("null DACL snapshot always has a copy error message");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            message,
+        ));
     };
-    if status != 0 {
-        return Err(std::io::Error::from_raw_os_error(status as i32));
+    let target_wide = windows_wide_path(target)?;
+    // DACLs must be 4-byte aligned; copy into aligned storage for the call.
+    let mut aligned = vec![0u32; bytes.len().div_ceil(4)];
+    // SAFETY: aligned has ceil(len/4)*4 >= len bytes and is properly aligned,
+    // and bytes is readable for its length.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            aligned.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
     }
-    let result = (|| -> std::io::Result<fs::File> {
-        if dacl.is_null() {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            return options.open(target);
+    let mut descriptor_storage =
+        std::mem::MaybeUninit::<crate::slots::SecurityDescriptor>::zeroed();
+    let descriptor = descriptor_storage.as_mut_ptr().cast::<c_void>();
+    // SAFETY: descriptor points to pointer-aligned SECURITY_DESCRIPTOR storage
+    // and aligned holds the DACL bytes for the duration of the call.
+    unsafe {
+        if InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if SetSecurityDescriptorDacl(descriptor, 1, aligned.as_mut_ptr().cast::<c_void>(), 0) == 0 {
+            return Err(std::io::Error::last_os_error());
         }
         // Protect the DACL so the destination directory's inheritable ACEs
-        // are not merged into the creation-time descriptor before the source
-        // DACL copy below runs.
-        // SAFETY: descriptor is a valid self-relative security descriptor
-        // returned by GetNamedSecurityInfoW.
-        if unsafe { SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) }
-            == 0
-        {
+        // are not merged into the creation-time descriptor before the
+        // handle-based snapshot apply below runs.
+        if SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
             return Err(std::io::Error::last_os_error());
-        }
-        let attributes = SecurityAttributes {
-            length: std::mem::size_of::<SecurityAttributes>() as Dword,
-            descriptor,
-            inherit_handle: 0,
-        };
-        // SAFETY: target_wide is NUL terminated and descriptor stays alive
-        // until LocalFree below; CreateFileW copies the security descriptor
-        // onto the new file before returning.
-        let handle = unsafe {
-            CreateFileW(
-                target_wide.as_ptr(),
-                GENERIC_WRITE,
-                FILE_SHARE_ALL,
-                &attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle as isize == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: handle was just returned by CreateFileW and is owned here.
-        Ok(unsafe { fs::File::from_raw_handle(handle) })
-    })();
-    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
-    // been freed yet.
-    if !descriptor.is_null() {
-        unsafe {
-            LocalFree(descriptor);
         }
     }
-    result
+    let attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as Dword,
+        descriptor,
+        inherit_handle: 0,
+    };
+    // SAFETY: target_wide is NUL terminated and descriptor stays alive for the
+    // duration of the call; CreateFileW copies the security descriptor onto
+    // the new file before returning.
+    let handle = unsafe {
+        CreateFileW(
+            target_wide.as_ptr(),
+            GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_ALL,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle as isize == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: handle was just returned by CreateFileW and is owned here.
+    Ok(unsafe { fs::File::from_raw_handle(handle) })
 }
 
 /// Applies the legacy state's owner, group and permissions to the staged temp
@@ -2354,16 +2334,29 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
 /// inheritable ACL entries are not applied, and on Linux any inherited POSIX
 /// access ACL is cleared through the new backup descriptor before the payload
 /// is copied, and source mode bits and ACLs are not copied (the hard-link path
-/// preserves them). On Windows the backup is created with the source DACL
-/// applied at creation, before any contents are copied (and the DACL copy is
-/// repeated after creation); other non-Unix platforms apply the source
-/// permissions after creation.
+/// preserves them). On Windows the source DACL is captured once from the
+/// opened source handle, applied at backup creation through the creation
+/// security descriptor, and applied again through the backup handle after
+/// creation, both before any contents are copied, with no path-based re-read
+/// of the source DACL; other non-Unix platforms apply the source permissions
+/// after creation.
 fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
     #[cfg(not(unix))]
     let source_metadata = source_file.metadata().map_err(BackupCopyError::Io)?;
     #[cfg(windows)]
-    let opened = open_new_file_with_source_dacl(source, backup);
+    let source_dacl = {
+        let dacl = capture_windows_dacl_handle(&source_file).map_err(BackupCopyError::Io)?;
+        if let Some(message) = windows_null_dacl_copy_error(dacl.bytes.is_none()) {
+            return Err(BackupCopyError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                message,
+            )));
+        }
+        dacl
+    };
+    #[cfg(windows)]
+    let opened = open_new_file_with_source_dacl(&source_dacl, backup);
     #[cfg(not(windows))]
     let opened = create_restricted_new(backup);
     let mut backup_file = match opened {
@@ -2374,7 +2367,7 @@ fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCo
         Err(err) => return Err(BackupCopyError::Io(err)),
     };
     #[cfg(windows)]
-    if let Err(err) = copy_windows_dacl(source, backup) {
+    if let Err(err) = apply_windows_dacl_snapshot_handle(&backup_file, &source_dacl) {
         drop(backup_file);
         let _ = fs::remove_file(backup);
         return Err(BackupCopyError::Io(err));
@@ -8892,9 +8885,6 @@ mod tests {
                 .starts_with(b"UNKOST25"),
             "new checkpoint must be published"
         );
-        assert!(!store.thumb_path(0).exists(), "legacy thumb cleaned");
-        assert!(!store.meta_path(0).exists(), "legacy meta cleaned");
-        assert!(!store.has_cleanup_marker(0));
         assert_eq!(
             fs::read(legacy_backup_path(&store.state_path(0), 0)).expect("state backup"),
             legacy
@@ -8907,6 +8897,36 @@ mod tests {
             fs::read(legacy_backup_path(&store.meta_path(0), 0)).expect("meta backup"),
             meta
         );
+        if sync_parent_dir_supported() {
+            assert!(!store.thumb_path(0).exists(), "legacy thumb cleaned");
+            assert!(!store.meta_path(0).exists(), "legacy meta cleaned");
+            assert!(!store.has_cleanup_marker(0));
+            assert!(
+                player.message.contains("legacy slot backed up to"),
+                "message: {}",
+                player.message
+            );
+        } else {
+            assert_eq!(
+                fs::read(store.thumb_path(0)).expect("thumb retained"),
+                thumb,
+                "sidecars must be retained when directory sync is unsupported"
+            );
+            assert_eq!(
+                fs::read(store.meta_path(0)).expect("meta retained"),
+                meta,
+                "sidecars must be retained when directory sync is unsupported"
+            );
+            assert!(
+                store.has_cleanup_marker(0),
+                "cleanup marker must be kept so readers hide the legacy sidecars"
+            );
+            assert!(
+                player.message.contains("sidecar cleanup deferred"),
+                "message must report deferred cleanup: {}",
+                player.message
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
