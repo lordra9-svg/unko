@@ -2915,6 +2915,14 @@ fn write_slot_sidecar_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// snapshotted, so a failed write cannot restore them.
 const IN_PLACE_SIDECAR_SNAPSHOT_MAX_BYTES: usize = 64 * 1024;
 
+/// Maximum legacy sidecar size accepted when capturing the fingerprint
+/// recorded in a pending-cleanup marker and when matching one during
+/// reconciliation. Normal sidecars are a 64x60 RGBA thumbnail (15,360 bytes)
+/// or a small metadata file; the 64 KiB bound matches the in-place snapshot
+/// limit and stops an oversized or sparse sidecar from forcing an unbounded
+/// read while the shutdown takeover holds every slot writer lock.
+pub(crate) const SIDECAR_FINGERPRINT_MAX_BYTES: u64 = 64 * 1024;
+
 fn write_slot_sidecar_in_place_with_writer<W>(
     path: &Path,
     bytes: &[u8],
@@ -3993,18 +4001,32 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
     }))
 }
 
-/// Reads a file's length and FNV-1a content fingerprint.
+/// Reads a file's length and FNV-1a content fingerprint, reading at most
+/// `SIDECAR_FINGERPRINT_MAX_BYTES + 1` bytes.
+///
+/// An oversized stream is rejected with an explicit error instead of reading
+/// to EOF, so a sparse or concurrently grown sidecar cannot force an unbounded
+/// read.
 fn reader_fingerprint(mut reader: impl Read) -> io::Result<SidecarFingerprint> {
+    let limit = SIDECAR_FINGERPRINT_MAX_BYTES;
     let mut hash = FNV1A_OFFSET;
     let mut len = 0u64;
     let mut buf = [0u8; 8192];
-    loop {
-        let read = reader.read(&mut buf)?;
+    while len <= limit {
+        let remaining = usize::try_from(limit + 1 - len).unwrap_or(usize::MAX);
+        let want = remaining.min(buf.len());
+        let read = reader.read(&mut buf[..want])?;
         if read == 0 {
             break;
         }
         len += read as u64;
         hash = fnv1a_update(hash, &buf[..read]);
+    }
+    if len > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("sidecar too large: exceeds the {limit}-byte fingerprint limit"),
+        ));
     }
     Ok(SidecarFingerprint { len, hash })
 }
@@ -4046,20 +4068,37 @@ fn state_bytes_fingerprint(bytes: &[u8]) -> SidecarFingerprint {
 /// Reads a sidecar's length and FNV-1a content fingerprint.
 ///
 /// A missing or non-regular entry is reported as absent so reconciliation
-/// leaves anything unexpected untouched.
+/// leaves anything unexpected untouched. A regular sidecar larger than
+/// `SIDECAR_FINGERPRINT_MAX_BYTES` is rejected before any content is read.
 fn sidecar_fingerprint(path: &Path) -> io::Result<Option<SidecarFingerprint>> {
     let Some(file) = open_regular_file(path)? else {
         return Ok(None);
     };
+    let metadata = file.metadata()?;
+    if metadata.len() > SIDECAR_FINGERPRINT_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "legacy sidecar too large: {} exceeds the {}-byte fingerprint limit",
+                path.display(),
+                SIDECAR_FINGERPRINT_MAX_BYTES
+            ),
+        ));
+    }
     Ok(Some(reader_fingerprint(file)?))
 }
 
 /// Whether the sidecar at `path` still matches `expected`.
 ///
 /// The file length is checked before any content is hashed, so a mismatched
-/// or grown file is rejected without reading its contents. A missing or
-/// non-regular entry is reported as `false`.
+/// or grown file is rejected without reading its contents. An `expected`
+/// length above `SIDECAR_FINGERPRINT_MAX_BYTES` is rejected without opening
+/// the file so a malformed or trusted marker cannot demand an oversized read.
+/// A missing or non-regular entry is reported as `false`.
 fn sidecar_fingerprint_matches(path: &Path, expected: SidecarFingerprint) -> io::Result<bool> {
+    if expected.len > SIDECAR_FINGERPRINT_MAX_BYTES {
+        return Ok(false);
+    }
     let Some(file) = open_regular_file(path)? else {
         return Ok(false);
     };
@@ -8383,6 +8422,54 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn sidecar_fingerprint_rejects_oversized_sidecar() {
+        let (dir, store) = temp_store("sidecar-fingerprint-oversized");
+        let thumb = store.thumb_path(0);
+        let normal = b"legacy thumbnail".to_vec();
+        fs::write(&thumb, &normal).expect("normal thumb");
+        let fp = sidecar_fingerprint(&thumb)
+            .expect("normal sidecar fingerprint")
+            .expect("normal sidecar present");
+        assert_eq!(fp.len, normal.len() as u64);
+        assert_eq!(fp.hash, fnv1a_hash(&normal));
+
+        {
+            let file = fs::File::create(&thumb).expect("oversized thumb");
+            file.set_len(SIDECAR_FINGERPRINT_MAX_BYTES + 1)
+                .expect("set sparse oversized length");
+        }
+        let err = sidecar_fingerprint(&thumb).expect_err("oversized sidecar must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let message = err.to_string();
+        assert!(
+            message.contains("too large") && message.contains("fingerprint limit"),
+            "error must name the size bound: {message}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sidecar_fingerprint_matches_rejects_oversized_expected() {
+        let (dir, _store) = temp_store("sidecar-fingerprint-expected-oversized");
+        let path = dir.join("oversized");
+        let oversized_len = SIDECAR_FINGERPRINT_MAX_BYTES + 1;
+        {
+            let file = fs::File::create(&path).expect("oversized sidecar");
+            file.set_len(oversized_len).expect("set sparse length");
+        }
+        let expected = SidecarFingerprint {
+            len: oversized_len,
+            hash: fnv1a_hash(&vec![0u8; oversized_len as usize]),
+        };
+        assert!(
+            !sidecar_fingerprint_matches(&path, expected)
+                .expect("oversized expected fingerprint must not error"),
+            "a marker demanding an oversized read must not match"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
     struct CountingReader {
         inner: std::io::Cursor<Vec<u8>>,
         bytes_read: std::cell::Cell<usize>,
@@ -8422,6 +8509,46 @@ mod tests {
         };
         assert!(reader_fingerprint_matches(&mut exact, expected).expect("exact match"));
         assert_eq!(exact.bytes_read.get(), 4);
+    }
+
+    struct EndlessReader {
+        bytes_read: std::cell::Cell<usize>,
+    }
+
+    impl Read for EndlessReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let limit = SIDECAR_FINGERPRINT_MAX_BYTES as usize;
+            let read = self.bytes_read.get();
+            assert!(
+                read <= limit,
+                "reader_fingerprint must not read beyond limit + 1 bytes"
+            );
+            let want = buf.len().min(limit + 1 - read);
+            for byte in &mut buf[..want] {
+                *byte = 0;
+            }
+            self.bytes_read.set(read + want);
+            Ok(want)
+        }
+    }
+
+    #[test]
+    fn reader_fingerprint_bounds_reads_at_sidecar_limit() {
+        let mut endless = EndlessReader {
+            bytes_read: std::cell::Cell::new(0),
+        };
+        let err = reader_fingerprint(&mut endless).expect_err("oversized stream must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let message = err.to_string();
+        assert!(
+            message.contains("too large") && message.contains("fingerprint limit"),
+            "error must name the size bound: {message}"
+        );
+        assert_eq!(
+            endless.bytes_read.get(),
+            SIDECAR_FINGERPRINT_MAX_BYTES as usize + 1,
+            "reader_fingerprint must read at most limit + 1 bytes"
+        );
     }
 
     #[cfg(unix)]

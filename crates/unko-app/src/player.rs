@@ -22,7 +22,7 @@ use crate::settings::Settings;
 use crate::slots::{
     create_restricted_dir, create_restricted_new, default_slot_name, now_unix, path_name_hash,
     read_regular_file, retarget_cleanup_marker_payload, sanitize_slot_name, write_slot_sidecar,
-    SlotInfo, SlotMeta, SlotStore, SLOT_COUNT,
+    SlotInfo, SlotMeta, SlotStore, SIDECAR_FINGERPRINT_MAX_BYTES, SLOT_COUNT,
 };
 #[cfg(target_os = "linux")]
 use crate::slots::{
@@ -5024,14 +5024,34 @@ impl Player {
         let mut sidecars: Vec<(PathBuf, EntryIdentity)> = Vec::new();
         for sidecar in [store.thumb_path(self.slot), store.meta_path(self.slot)] {
             match fs::symlink_metadata(&sidecar) {
-                Ok(_) => match capture_entry(&sidecar) {
-                    Ok(identity) => sidecars.push((sidecar, identity)),
-                    Err(err) => {
+                Ok(metadata) => {
+                    // Bound the legacy sidecar fingerprint read before any
+                    // backup or marker is created: an oversized or sparse
+                    // sidecar must fail here while the legacy state and
+                    // sidecars are still intact, not while the marker
+                    // fingerprints it under all slot writer locks.
+                    if metadata.file_type().is_file()
+                        && metadata.len() > SIDECAR_FINGERPRINT_MAX_BYTES
+                    {
                         remove_exit_temp(&temp_path);
-                        self.message = format!("legacy state backup check: {err}");
+                        self.message = format!(
+                            "slot {} legacy state kept: legacy sidecar too large ({} bytes exceeds the {}-byte fingerprint limit): {}",
+                            self.slot,
+                            metadata.len(),
+                            SIDECAR_FINGERPRINT_MAX_BYTES,
+                            sidecar.display()
+                        );
                         return false;
                     }
-                },
+                    match capture_entry(&sidecar) {
+                        Ok(identity) => sidecars.push((sidecar, identity)),
+                        Err(err) => {
+                            remove_exit_temp(&temp_path);
+                            self.message = format!("legacy state backup check: {err}");
+                            return false;
+                        }
+                    }
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
                     remove_exit_temp(&temp_path);
@@ -8804,6 +8824,89 @@ mod tests {
             assert!(!legacy_backup_path(&store.meta_path(0), attempt).exists());
             assert!(exit_temp_absent(&state_path, attempt));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_checkpoint_refuses_oversized_legacy_sidecar_before_backups() {
+        let (dir, mut player) = debug_player("exit-evict-oversized-sidecar");
+        let (legacy, _thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let state_path = store.state_path(0);
+        let thumb_path = store.thumb_path(0);
+        let meta_path = store.meta_path(0);
+        {
+            let file = fs::File::create(&thumb_path).expect("oversized thumb");
+            file.set_len(SIDECAR_FINGERPRINT_MAX_BYTES + 1)
+                .expect("set sparse oversized thumb length");
+        }
+
+        assert!(
+            !player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "oversized sidecar must abort takeover"
+        );
+        assert!(
+            player.message.contains("legacy sidecar too large")
+                && player.message.contains("fingerprint limit"),
+            "message: {}",
+            player.message
+        );
+        assert_eq!(fs::read(&state_path).expect("legacy state intact"), legacy);
+        assert_eq!(
+            fs::metadata(&thumb_path).expect("thumb metadata").len(),
+            SIDECAR_FINGERPRINT_MAX_BYTES + 1,
+            "oversized legacy thumb must remain untouched"
+        );
+        assert_eq!(fs::read(&meta_path).expect("meta intact"), meta);
+        assert!(
+            !store.has_cleanup_marker(0),
+            "oversized sidecar must not publish a cleanup marker"
+        );
+        for attempt in 0..4 {
+            assert!(!legacy_backup_path(&state_path, attempt).exists());
+            assert!(!legacy_backup_path(&thumb_path, attempt).exists());
+            assert!(!legacy_backup_path(&meta_path, attempt).exists());
+            assert!(exit_temp_absent(&state_path, attempt));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_checkpoint_accepts_ordinary_thumbnail_sidecar() {
+        let (dir, mut player) = debug_player("exit-evict-ordinary-thumb");
+        let (legacy, _thumb, meta) = fill_slots_with_legacy_active(&mut player);
+        let store = player.slots();
+        let thumb = vec![0xA5u8; 64 * 60 * 4];
+        assert_eq!(thumb.len(), 15_360);
+        fs::write(store.thumb_path(0), &thumb).expect("ordinary thumb");
+
+        assert!(
+            player.save_exit_checkpoint_evicting_legacy_active_slot(),
+            "ordinary thumbnail must not block takeover: {}",
+            player.message
+        );
+        assert!(
+            fs::read(store.state_path(0))
+                .expect("state")
+                .starts_with(b"UNKOST25"),
+            "new checkpoint must be published"
+        );
+        assert!(!store.thumb_path(0).exists(), "legacy thumb cleaned");
+        assert!(!store.meta_path(0).exists(), "legacy meta cleaned");
+        assert!(!store.has_cleanup_marker(0));
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.state_path(0), 0)).expect("state backup"),
+            legacy
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.thumb_path(0), 0)).expect("thumb backup"),
+            thumb
+        );
+        assert_eq!(
+            fs::read(legacy_backup_path(&store.meta_path(0), 0)).expect("meta backup"),
+            meta
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

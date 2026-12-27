@@ -589,7 +589,13 @@ identity checks pass, it stages a pending-cleanup marker
 `.unko-slot-<hash>.cleanup` in the slot directory containing the new
 checkpoint magic together with a recorded raw state basename identity, plus a
 fingerprint (length and FNV-1a hash) and presence flag for each legacy
-`.thumb`/`.meta` sidecar as it exists before publish. The state identity is
+`.thumb`/`.meta` sidecar as it exists before publish. A legacy
+`.thumb`/`.meta` sidecar larger than 64 KiB (four times a normal 64x60
+RGBA thumbnail) is refused before backups with an explicit
+legacy-sidecar-too-large error, keeping the legacy state and sidecars intact
+without publishing; fingerprint capture and reconciliation bound reads to the
+same limit, and a recorded fingerprint longer than the limit does not match.
+The state identity is
 the ASCII-case-folded basename hash, flagged as folded, when the state exists
 on a case-insensitive filesystem, the unfolded canonical stored basename hash
 when it exists on a case-sensitive filesystem, and the non-folded caller
