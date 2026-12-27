@@ -6175,11 +6175,13 @@ magic/version check. The current core reads both `UNKOST24` and `UNKOST25`
 states (still writing only `UNKOST25`), so legacy `UNKOST24` save files resume
 after the upgrade; `UNKOST22`/`UNKOST23` and unknown magics remain rejected.
 `Coolboy` keeps the pre-`$A001` fields as the serialized prefix and appends
-the two flags. `Coolboy::load_state` retries a two-byte-short legacy mapper
-payload with the missing flags defaulted to enabled/unprotected using
-`reject_trailing_bytes`, so an exact `UNKOST24` Coolboy payload loads with
-PRG-RAM enabled and writable while a one-byte-short `UNKOST25` payload still
-fails without replacing live state. Tests
+the two flags. `System::load_state` selects `load_legacy_state` for
+`UNKOST24`, where `Coolboy::load_legacy_state` appends the two missing
+default flag bytes (enabled/unprotected) before decoding with
+`reject_trailing_bytes`; `Coolboy::load_state` does not retry short payloads
+and current-format loads have no fallback, so an exact `UNKOST24` Coolboy
+payload loads with PRG-RAM enabled and writable while a one-byte-short
+`UNKOST25` payload still fails without replacing live state. Tests
 `coolboy_state_loads_pre_a001_layout_with_defaults`,
 `coolboy_state_rejects_one_byte_short_payload_without_replacing_live_state`,
 `coolboy_state_preserves_a001_prg_ram_gating`,

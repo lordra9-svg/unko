@@ -1686,6 +1686,76 @@ pub(crate) fn copy_windows_dacl_between_handles(
     result
 }
 
+/// Applies a captured Windows DACL snapshot onto an open `target` handle.
+///
+/// Applying through the open target handle keeps the DACL bound to the same
+/// inode even after the staged temp has been renamed to its published name.
+/// A captured null DACL is rejected with the same diagnostic used when copying
+/// a live source DACL.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn apply_windows_dacl_snapshot_handle(
+    target: &fs::File,
+    snapshot: &WindowsDaclSnapshot,
+) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Dword = u32;
+    const SE_FILE_OBJECT: Dword = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> Dword;
+    }
+
+    let Some(bytes) = snapshot.bytes.as_ref() else {
+        let message = windows_null_dacl_copy_error(true)
+            .expect("null DACL snapshot always has a copy error message");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            message,
+        ));
+    };
+    // DACLs must be 4-byte aligned; copy into aligned storage for the call.
+    let mut aligned = vec![0u32; bytes.len().div_ceil(4)];
+    // SAFETY: aligned has ceil(len/4)*4 >= len bytes and is properly aligned,
+    // and bytes is readable for its length.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            aligned.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    let info = windows_dacl_copy_info(snapshot.protected);
+    // SAFETY: target handle is live for the call and aligned holds the DACL
+    // bytes for their full length until the call returns.
+    let status = unsafe {
+        SetSecurityInfo(
+            target.as_raw_handle().cast(),
+            SE_FILE_OBJECT,
+            info,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            aligned.as_mut_ptr().cast::<c_void>(),
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
 /// Creates a new exclusive file with the source file's Windows DACL applied
 /// at creation, before any contents are written.
 ///

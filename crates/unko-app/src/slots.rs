@@ -1369,6 +1369,21 @@ mod windows_marker_security {
     /// Creates `path` exclusively owned by the current process user SID with
     /// a protected DACL granting access only to that SID.
     pub(super) fn create_restricted_new(path: &Path) -> io::Result<std::fs::File> {
+        create_restricted_new_with_share(path, 0)
+    }
+
+    /// Like `create_restricted_new`, but the open handle allows rename while
+    /// it stays open (`FILE_SHARE_DELETE`); other opens requesting read or
+    /// write access are still denied by the share mode.
+    pub(super) fn create_restricted_new_share_delete(path: &Path) -> io::Result<std::fs::File> {
+        const FILE_SHARE_DELETE: Dword = 0x0000_0004;
+        create_restricted_new_with_share(path, FILE_SHARE_DELETE)
+    }
+
+    fn create_restricted_new_with_share(
+        path: &Path,
+        share_mode: Dword,
+    ) -> io::Result<std::fs::File> {
         with_restricted_attributes(path, |wide, attributes| {
             // SAFETY: wide is NUL-terminated and attributes references a valid
             // security descriptor for the duration of this call.
@@ -1376,7 +1391,7 @@ mod windows_marker_security {
                 CreateFileW(
                     wide.as_ptr(),
                     GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
-                    0,
+                    share_mode,
                     attributes,
                     CREATE_NEW,
                     FILE_ATTRIBUTE_NORMAL,
@@ -2337,7 +2352,14 @@ pub(crate) fn create_restricted_dir(path: &Path) -> io::Result<()> {
 }
 
 fn create_restricted_sidecar_temp(path: &Path) -> io::Result<fs::File> {
-    create_restricted_new(path)
+    #[cfg(windows)]
+    {
+        windows_marker_security::create_restricted_new_share_delete(path)
+    }
+    #[cfg(not(windows))]
+    {
+        create_restricted_new(path)
+    }
 }
 
 /// Opens an existing sidecar once for the write-permission check and policy
@@ -2861,6 +2883,41 @@ fn adopt_late_sidecar_policy(
     result.map_err(|err| sidecar_policy_adoption_error(path, err))
 }
 
+/// Applies the captured sidecar policy to the published Windows sidecar
+/// through the still-open handle used to stage and rename it.
+///
+/// For an existing sidecar this applies the captured `policy.dacl` snapshot
+/// rather than re-reading the live source handle, so a late DACL change on the
+/// source is detected after publish instead of being silently adopted here.
+/// For a new-sidecar probe (`policy.dacl` is `None`) it copies the probe
+/// DACL through the open handles.
+#[cfg(windows)]
+fn apply_windows_published_sidecar_policy(
+    file: &fs::File,
+    policy: &ExistingSidecarPolicy,
+) -> io::Result<()> {
+    if let Some(permissions) = policy.permissions.as_ref() {
+        file.set_permissions(permissions.clone())?;
+    }
+    if let Some(dacl) = policy.dacl.as_ref() {
+        crate::player::apply_windows_dacl_snapshot_handle(file, dacl)?;
+    } else if let Some(source) = policy.source.as_ref() {
+        crate::player::copy_windows_dacl_between_handles(source, file)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sidecar_published_policy_error(path: &Path, err: io::Error) -> io::Error {
+    io::Error::new(
+        err.kind(),
+        format!(
+            "sidecar {} contents were published, but the captured policy could not be applied: {err} (contents published, owner-only DACL remains, no data loss)",
+            path.display()
+        ),
+    )
+}
+
 /// Removes a staged sidecar temp and its private staging directory.
 fn remove_sidecar_stage(temp: &Path, stage_dir: &Path) {
     let _ = fs::remove_file(temp);
@@ -2956,7 +3013,7 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         None
     };
     #[cfg(target_os = "macos")]
-    let existing_macos_acl = if let Some(source) = policy.source.as_ref() {
+    let mut existing_macos_acl = if let Some(source) = policy.source.as_ref() {
         match macos_acl::extended_acl_bytes_fd(source) {
             Ok(acl) => acl,
             Err(err) => {
@@ -2981,6 +3038,11 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 None => linux_acl::read_access_acl_fd(&probe_file),
             };
             existing_access_acl = read.map_err(wrap_sidecar_acl_error)?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            existing_macos_acl =
+                macos_acl::extended_acl_bytes_fd(&probe_file).map_err(wrap_sidecar_acl_error)?;
         }
         policy = ExistingSidecarPolicy::capture_new_file_probe(probe_file)?;
         #[cfg(any(windows, target_os = "macos"))]
@@ -3027,10 +3089,13 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             #[cfg(target_os = "macos")]
             macos_acl::clear_extended_acl(&file).map_err(wrap_sidecar_acl_error)?;
             file.write_all(bytes)?;
-            // Keep the staged temp owner-only while applying ownership, then
-            // copy the source ACL, and restore the source mode last. Applying
-            // the source mode before the ACL copy would briefly grant the
-            // owning group access that the copied ACL then removes.
+            // On Unix keep the staged temp owner-only while applying
+            // ownership, then copy the source ACL, and restore the source mode
+            // last. Applying the source mode before the ACL copy would briefly
+            // grant the owning group access that the copied ACL then removes.
+            // Windows keeps the creation-time owner-only DACL through write,
+            // revalidation and rename; its captured policy is applied after
+            // publish through the still-open handle.
             #[cfg(unix)]
             if let Some(hook) = policy_hook {
                 hook(&file)?;
@@ -3040,9 +3105,10 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             #[cfg(not(unix))]
             {
                 let _ = policy_hook;
-                if let Some(permissions) = policy.permissions.as_ref() {
-                    file.set_permissions(permissions.clone())?;
-                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            if let Some(permissions) = policy.permissions.as_ref() {
+                file.set_permissions(permissions.clone())?;
             }
             #[cfg(target_os = "linux")]
             if let Some(acl) = existing_access_acl.as_deref() {
@@ -3067,14 +3133,13 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             if let Some((_, _, permissions)) = policy.unix_policy.as_ref() {
                 file.set_permissions(permissions.clone())?;
             }
-            #[cfg(windows)]
-            if let Some(source) = policy.source.as_ref() {
-                crate::player::copy_windows_dacl_between_handles(source, &file)?;
-            }
             Ok(())
         })();
+        #[cfg(not(windows))]
         drop(file);
         if let Err(err) = write_result {
+            #[cfg(windows)]
+            drop(file);
             remove_sidecar_stage(&temp, &stage_dir);
             #[cfg(unix)]
             if is_sidecar_ownership_policy_failure(&err) && policy.can_write_in_place() {
@@ -3097,6 +3162,8 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let captured_acl: Option<&[u8]> = None;
         if let Err(err) = revalidate_sidecar_policy(path, &policy, captured_acl) {
+            #[cfg(windows)]
+            drop(file);
             remove_sidecar_stage(&temp, &stage_dir);
             return Err(err);
         }
@@ -3109,6 +3176,12 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 // harmless, so a removal failure is not reported as a failed
                 // publish.
                 let _ = fs::remove_dir(&stage_dir);
+                #[cfg(windows)]
+                {
+                    let apply = apply_windows_published_sidecar_policy(&file, &policy);
+                    drop(file);
+                    apply.map_err(|err| sidecar_published_policy_error(path, err))?;
+                }
                 // POSIX rename has no compare-and-swap: an external chmod,
                 // setfacl or chgrp between revalidation and rename lands on
                 // the old inode. Detect that late change through the still-open
@@ -3123,6 +3196,8 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 }
             }
             Err(err) => {
+                #[cfg(windows)]
+                drop(file);
                 remove_sidecar_stage(&temp, &stage_dir);
                 if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() {
                     return write_slot_sidecar_in_place(path, bytes);
@@ -4012,25 +4087,7 @@ impl SlotStore {
     /// granting access only to the current user SID so no other principal can
     /// modify a marker record it does not own.
     pub(crate) fn create_marker_file_new(path: &Path) -> io::Result<fs::File> {
-        #[cfg(windows)]
-        {
-            windows_marker_security::create_restricted_new(path)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos_acl::create_restricted_new(path)
-        }
-        #[cfg(all(not(windows), not(target_os = "macos")))]
-        {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(path)
-        }
+        create_restricted_new(path)
     }
 
     /// Temporary path used to stage a cleanup marker before installing it.

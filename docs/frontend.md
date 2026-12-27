@@ -302,9 +302,15 @@ On macOS the temp is created through `openx_np` with mode `0o600` and an
 empty ACL carrying `ACL_FLAG_NO_INHERIT`, so the parent directory's
 inheritable ACL entries are never applied and no descriptor can be opened
 before the file is restricted; the later ACL clear remains a no-op safeguard.
-Because the staged copy is written and carries its captured policy only inside
-the owner-only staging directory, other users cannot open the populated staged
-copy before publication.
+On Unix and macOS the staged copy is written and receives its captured policy
+only inside the owner-only staging directory, so other users cannot open the
+populated staged copy before publication. On Windows the staged temp keeps its
+creation-time owner-only protected DACL through write, revalidation and
+rename; its handle shares only delete access so other opens requesting read or
+write are denied, and the rename succeeds while the handle stays open. The
+captured read-only attribute and DACL are applied through that still-open
+published handle after publish, before it closes, so unpublished staged
+contents never carry the source DACL.
 For an existing sidecar the replacement applies
 Unix owner and group first while the temp remains owner-only (`fchown` may be
 denied and then use the in-place fallback below), then copies the Linux
@@ -312,25 +318,33 @@ denied and then use the in-place fallback below), then copies the Linux
 (`fsetxattr`, with no path lookup for applying the ACL) or the macOS extended
 access ACL through the libSystem ACL APIs, and restores the source mode last
 before rename, so the staged temp never briefly regains owning-group access
-that the copied ACL removes. On Windows it copies
-the source DACL through the open temp handle before it is closed, and sets the
+that the copied ACL removes. On Windows the captured read-only attribute and
+DACL are applied after publish through the still-open handle, and set the
 replacement's DACL protection state to match the source (so an unprotected
 source clears the creation-time protection and inherits later parent updates
 like the source; a Windows source with a null DACL is rejected rather than
-silently replaced with a restricted temp DACL, leaving the old sidecar
-unchanged). Failure to copy an existing Unix access ACL
+silently replaced with a restricted temp DACL). If applying the captured
+Windows policy through the published handle fails (including a null-DACL
+source), the published sidecar is kept with its owner-only DACL and the error
+reports that contents were published but the captured policy could not be
+applied (contents published, owner-only DACL remains, no data loss).
+Failure to copy an existing Unix access ACL
 fails the replacement (or selects the safe in-place fallback below) rather
 than silently revoking access; other Unix ACL mechanisms and extended
 attributes are not copied. When an existing source sidecar has no Linux access
 ACL, any access ACL inherited from the directory's default ACL is removed from
 the temp through its open descriptor before the source mode is restored, so a
 named user granted access by that default ACL cannot be unmasked on the
-replacement sidecar. New sidecars stay owner-only while staged, then before
-rename receive the policy a normal new file would receive from directory and
-process creation defaults (Unix umask and any parent default ACL; Windows
-inherited parent DACL), matching normal file creation behavior. An existing
-sidecar must also be writable by the current process before replacement is
-staged: directory rename permission alone does not replace a read-only
+replacement sidecar. New sidecars stay owner-only while staged. On Unix and
+macOS they receive before rename the policy a normal new file would receive
+from directory and process creation defaults (Unix umask and any parent
+default ACL), and on Windows the captured inherited parent DACL and read-only
+attribute are applied through the published handle after rename, matching
+normal file creation behavior. On macOS the new-sidecar probe's inherited
+extended ACL is captured through the probe handle before staging so
+revalidation compares against the ACL that was copied to the staged temp. An
+existing sidecar must also be writable by the current process before
+replacement is staged: directory rename permission alone does not replace a read-only
 sidecar, and the check opens the old file without truncating it and leaves it
 unchanged on failure. The existing sidecar is opened once for that writability
 check, and its owner, group, mode, link count and Linux access ACL, macOS
@@ -349,9 +363,9 @@ revalidation and before the rename is detected through the still-open source
 handle after publish: when the old inode's owner, group, mode or ACL/DACL
 changed in that window, the published sidecar is reopened, verified to still
 carry the staged captured policy, and given the late ownership, ACL and mode
-(or Windows DACL) in the same order used while staging; a failure reports that
-the sidecar contents were published but the updated live policy could not be
-preserved. If the published path no longer carries the staged policy, adoption
+(or Windows DACL) in the same order used for the published policy; a failure
+reports that the sidecar contents were published but the updated live policy
+could not be preserved. If the published path no longer carries the staged policy, adoption
 refuses to overwrite that concurrent change and reports the same diagnostic.
 The microsecond check-then-rename window itself is accepted as a residual risk.
 A successful rename removes the now-empty staging directory best-effort
