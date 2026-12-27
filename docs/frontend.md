@@ -899,12 +899,12 @@ from the session load, so a later image may not match the checkpoint's recorded
 disk fingerprint. If the
 original disk image is unavailable the checkpoint may not load, so rollback
 also requires that same disk image and FDS BIOS. Checkpoints created by older
-builds from a headerless image recorded the unnormalized fingerprint; after
-the current build normalizes startup input they still fail with a
-"belongs to a different ROM" error even when the original headerless image is
-restored, so rolling those back requires a compatible pre-normalization build
-unless identity migration is added (startup normalization fixes newly created
-checkpoints only). `flush_persistent` writes the `.fds` disk image on every flush whenever the
+builds from a headerless image recorded the unnormalized raw-input fingerprint;
+the current build also accepts that legacy raw-input fingerprint for the loaded
+FDS image, so restoring the original headerless image together with the same
+FDS BIOS lets those checkpoints load as well. New checkpoints record the
+canonical fingerprint; a genuinely different disk image or BIOS still fails
+with a "belongs to a different ROM" error. `flush_persistent` writes the `.fds` disk image on every flush whenever the
 supplied image is nonempty, whether or not its contents changed (a plain file
 write, best-effort on the shared disk). Exit legacy active-slot
 eviction is refused entirely for FDS sessions: the checkpoint's validity

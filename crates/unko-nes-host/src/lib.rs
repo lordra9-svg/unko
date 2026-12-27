@@ -539,6 +539,12 @@ impl NesCore for AccuracyCore {
         self.configure_system(system, options)
     }
 
+    fn add_legacy_state_fingerprint(&mut self, fingerprint: u64) {
+        if let Some(system) = self.system.as_mut() {
+            system.add_legacy_state_fingerprint(fingerprint);
+        }
+    }
+
     fn disk_sides(&self) -> usize {
         self.system.as_ref().map_or(0, System::disk_side_count)
     }

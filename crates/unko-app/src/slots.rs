@@ -201,6 +201,7 @@ pub(crate) mod macos_acl {
         fn acl_get_file(path: *const c_char, acl_type: c_int) -> *mut c_void;
         fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
         fn acl_set_fd_np(fd: c_int, acl: *mut c_void, acl_type: c_int) -> c_int;
+        fn acl_from_text(text: *const c_char) -> *mut c_void;
         fn acl_to_text(acl: *mut c_void, len_p: *mut isize) -> *mut c_char;
         fn acl_init(count: c_int) -> *mut c_void;
         fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int;
@@ -460,13 +461,50 @@ pub(crate) mod macos_acl {
         result.map(Some)
     }
 
+    /// Parses Darwin canonical ACL text bytes and applies the ACL through
+    /// `target`'s open descriptor.
+    ///
+    /// Applying through the target descriptor keeps the ACL bound to the same
+    /// inode whose ownership and mode were captured, even if the temp path
+    /// name is swapped in a shared directory.
+    pub(crate) fn write_access_acl_fd(target: &std::fs::File, text: &[u8]) -> io::Result<()> {
+        let text = CString::new(text).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "captured ACL text contains an interior NUL",
+            )
+        })?;
+        // SAFETY: text is NUL-terminated and acl_from_text returns either null
+        // or an acl_t owned by us.
+        #[allow(unsafe_code)]
+        let acl = unsafe { acl_from_text(text.as_ptr()) };
+        if acl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: target.as_raw_fd() is a live descriptor owned by the caller
+        // for the duration of this call, acl is a valid acl_t until freed
+        // below, and acl_set_fd_np does not take ownership.
+        #[allow(unsafe_code)]
+        let rc = unsafe { acl_set_fd_np(target.as_raw_fd(), acl, ACL_TYPE_EXTENDED) };
+        let result = if rc == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        // SAFETY: acl was returned by acl_from_text above and has not been
+        // freed.
+        #[allow(unsafe_code)]
+        let _ = unsafe { acl_free(acl) };
+        result
+    }
+
     /// Clears a file's extended ACL through its open file descriptor.
     ///
     /// Darwin's `acl_get_fd_np` returns null when the file has no extended
     /// ACL (with errno 0 or ENOENT/ENOTSUP/EOPNOTSUPP), which is already the
     /// desired state. When an ACL exists it is replaced with an empty ACL,
     /// which APFS treats as removing the extended ACL.
-    pub(super) fn clear_extended_acl(file: &std::fs::File) -> io::Result<()> {
+    pub(crate) fn clear_extended_acl(file: &std::fs::File) -> io::Result<()> {
         let fd = file.as_raw_fd();
         // SAFETY: fd is a live descriptor owned by the caller for the
         // duration of this call and acl_get_fd_np returns either null or an
@@ -2387,6 +2425,15 @@ fn windows_sidecar_write_access(options: &mut fs::OpenOptions) {
     options.access_mode(GENERIC_WRITE | READ_CONTROL);
 }
 
+#[cfg(windows)]
+fn windows_sidecar_policy_adoption_access(options: &mut fs::OpenOptions) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    options.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC);
+}
+
 fn sidecar_atomic_fallback_allowed(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -2670,6 +2717,8 @@ struct LateSidecarPolicy {
     access_acl: Option<Vec<u8>>,
     #[cfg(target_os = "macos")]
     extended_acl: Option<Vec<u8>>,
+    #[cfg(windows)]
+    dacl: Option<crate::player::WindowsDaclSnapshot>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -2724,12 +2773,15 @@ fn capture_late_sidecar_policy(
         current
     };
     #[cfg(windows)]
-    if let Some(captured_dacl) = policy.dacl.as_ref() {
+    let dacl = if let Some(captured_dacl) = policy.dacl.as_ref() {
         let current = crate::player::capture_windows_dacl_handle(source)?;
         if &current != captured_dacl {
             changed = true;
         }
-    }
+        Some(current)
+    } else {
+        None
+    };
     if !changed {
         return Ok(None);
     }
@@ -2742,6 +2794,8 @@ fn capture_late_sidecar_policy(
         access_acl,
         #[cfg(target_os = "macos")]
         extended_acl,
+        #[cfg(windows)]
+        dacl,
     }))
 }
 
@@ -2831,8 +2885,8 @@ fn adopt_late_sidecar_policy(
     captured_acl: Option<&[u8]>,
     late: &LateSidecarPolicy,
 ) -> io::Result<()> {
-    let file =
-        open_existing_sidecar(path).map_err(|err| sidecar_policy_adoption_error(path, err))?;
+    let file = open_published_sidecar_for_policy_adoption(path)
+        .map_err(|err| sidecar_policy_adoption_error(path, err))?;
     let matches = open_sidecar_matches_staged_policy(&file, policy, captured_acl)
         .map_err(|err| sidecar_policy_adoption_error(path, err))?;
     if !matches {
@@ -2874,13 +2928,34 @@ fn adopt_late_sidecar_policy(
         {
             file.set_permissions(late.permissions.clone())?;
             #[cfg(windows)]
-            if let Some(source) = policy.source.as_ref() {
+            if let Some(dacl) = late.dacl.as_ref() {
+                crate::player::apply_windows_dacl_snapshot_handle(&file, dacl)?;
+            } else if let Some(source) = policy.source.as_ref() {
                 crate::player::copy_windows_dacl_between_handles(source, &file)?;
             }
         }
         Ok(())
     })();
     result.map_err(|err| sidecar_policy_adoption_error(path, err))
+}
+
+/// Opens the published sidecar for late policy adoption.
+///
+/// On Windows the handle requests `WRITE_DAC` as well as write access so the
+/// captured late DACL snapshot can be applied; the staged handle has already
+/// closed by this point.
+fn open_published_sidecar_for_policy_adoption(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true);
+        windows_sidecar_policy_adoption_access(&mut options);
+        options.open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        open_existing_sidecar(path)
+    }
 }
 
 /// Applies the captured sidecar policy to the published Windows sidecar
@@ -5206,9 +5281,7 @@ impl SlotStore {
         F: Fn(&Path) -> io::Result<()>,
     {
         sync(tombstone)?;
-        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)
-            .ok()
-            .flatten()
+        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)?
             .unwrap_or_default();
         let removed = match fs::remove_file(tombstone) {
             Ok(()) => true,
@@ -5412,9 +5485,7 @@ impl SlotStore {
             }
         }
         sync(marker)?;
-        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)
-            .ok()
-            .flatten()
+        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)?
             .unwrap_or_default();
         let removed = match fs::remove_file(tombstone) {
             Ok(()) => true,
@@ -5512,9 +5583,7 @@ impl SlotStore {
             }
         }
         sync(marker)?;
-        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)
-            .ok()
-            .flatten()
+        let bytes = read_regular_file_bounded(tombstone, RETIREMENT_PENDING_RECORD_MAX_LEN)?
             .unwrap_or_default();
         let removed = match fs::remove_file(tombstone) {
             Ok(()) => true,
@@ -10894,6 +10963,29 @@ mod tests {
             valid,
             "complete valid pending record payload must be restored"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tombstone_read_error_leaves_tombstone_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("tombstone-read-error");
+        let pending = retirement_pending_record_path_for_marker(&store.cleanup_marker_path(0));
+        write_restricted_fixture(&pending, b"UNKOST25 payload");
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        if fs::File::open(&pending).is_ok() {
+            let _ = fs::set_permissions(&pending, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(dir);
+            return;
+        }
+        let err = store
+            .clear_retirement_tombstone(0, &pending, &|_| Ok(()))
+            .expect_err("tombstone read error must be reported");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(pending.exists(), "tombstone must remain after read failure");
+        let _ = fs::set_permissions(&pending, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(dir);
     }
 

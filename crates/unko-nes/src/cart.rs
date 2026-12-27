@@ -1162,6 +1162,10 @@ pub struct Cartridge {
     /// table gated by the cartridge's declared RAM.
     work_ram: WorkRam,
     fingerprint: u64,
+    /// Legacy raw-input fingerprint accepted for state loading, when a
+    /// pre-normalization build hashed different FDS input bytes.
+    #[cfg_attr(not(feature = "save-states"), allow(dead_code))]
+    legacy_fingerprint: Option<u64>,
     audio_present: bool,
     needs_cpu_address: bool,
     needs_cpu_clock: bool,
@@ -1247,6 +1251,20 @@ impl Cartridge {
                 actual: bios.len(),
             });
         }
+        // Hash the canonical header-normalized image that restarting from the
+        // flushed .fds file loads, and keep the raw-input fingerprint older
+        // builds hashed for headerless inputs as a state-loading alias.
+        let canonical = canonical_fds_image(disk);
+        let fingerprint = fnv1a(&[canonical.as_slice(), bios].concat());
+        let raw_fingerprint = fnv1a(&[disk, bios].concat());
+        let headerless_fingerprint = fnv1a(&[&canonical[16..], bios].concat());
+        let legacy_fingerprint = if raw_fingerprint != fingerprint {
+            Some(raw_fingerprint)
+        } else if headerless_fingerprint != fingerprint {
+            Some(headerless_fingerprint)
+        } else {
+            None
+        };
         Ok(Self {
             chr_is_ram: true,
             audio_present: true,
@@ -1255,7 +1273,8 @@ impl Cartridge {
             irq_possible: true,
             mapper: Box::new(Fds::new(disk, bios)),
             work_ram: WorkRam::None,
-            fingerprint: fnv1a(&[disk, bios].concat()),
+            fingerprint,
+            legacy_fingerprint,
             header: Header {
                 mapper: 20,
                 submapper: 0,
@@ -1673,6 +1692,7 @@ impl Cartridge {
             header,
             work_ram,
             fingerprint: fnv1a(bytes),
+            legacy_fingerprint: None,
         })
     }
 
@@ -1686,6 +1706,21 @@ impl Cartridge {
     #[must_use]
     pub const fn fingerprint(&self) -> u64 {
         self.fingerprint
+    }
+
+    /// Whether `fingerprint` is the current image identity or its retained
+    /// legacy raw-input alias.
+    #[cfg(feature = "save-states")]
+    #[must_use]
+    pub(crate) fn accepts_fingerprint(&self, fingerprint: u64) -> bool {
+        fingerprint == self.fingerprint || self.legacy_fingerprint == Some(fingerprint)
+    }
+
+    /// Retains a legacy state fingerprint alias for the loaded image.
+    pub(crate) fn add_legacy_fingerprint(&mut self, fingerprint: u64) {
+        if fingerprint != self.fingerprint {
+            self.legacy_fingerprint = Some(fingerprint);
+        }
     }
 
     /// Whether the board can contribute expansion audio.
@@ -36207,6 +36242,32 @@ pub struct Fds {
     cpu_access: Option<u16>,
     /// A refresh-counter overflow reloads the timer on the following cycle.
     watchdog_reload_pending: bool,
+}
+
+/// Builds the canonical header-normalized `.fds` image for `disk`, matching
+/// `Fds::new` parsing and `Fds::disk_image` side padding without mutating a
+/// mapper.
+fn canonical_fds_image(disk: &[u8]) -> Vec<u8> {
+    let (sides, body) = if disk.len() >= 16 && &disk[0..4] == b"FDS\x1a" {
+        (usize::from(disk[4]).max(1), &disk[16..])
+    } else {
+        ((disk.len() / 65_500).max(1), disk)
+    };
+    let mut out = Vec::with_capacity(16 + sides.saturating_mul(65_500));
+    out.extend_from_slice(b"FDS\x1a");
+    out.push(sides.min(255) as u8);
+    out.extend(std::iter::repeat_n(0, 11));
+    for side in 0..sides {
+        let start = side * 65_500;
+        if start < body.len() {
+            let end = (start + 65_500).min(body.len());
+            out.extend_from_slice(&body[start..end]);
+            out.extend(std::iter::repeat_n(0, 65_500 - (end - start)));
+        } else {
+            out.extend(std::iter::repeat_n(0, 65_500));
+        }
+    }
+    out
 }
 
 impl Fds {

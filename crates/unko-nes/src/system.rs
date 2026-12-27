@@ -2134,6 +2134,13 @@ impl System {
         )
     }
 
+    /// Retains a legacy state fingerprint alias for the loaded cartridge, so
+    /// states created before FDS input normalization still load when the
+    /// original input bytes are supplied.
+    pub fn add_legacy_state_fingerprint(&mut self, fingerprint: u64) {
+        self.cart.add_legacy_fingerprint(fingerprint);
+    }
+
     /// Serializes the whole console state (mapper state included).
     #[cfg(feature = "save-states")]
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
@@ -2202,7 +2209,7 @@ impl System {
                 .try_into()
                 .map_err(|_| "truncated state fingerprint".to_string())?,
         );
-        if fingerprint != self.cart.fingerprint() {
+        if !self.cart.accepts_fingerprint(fingerprint) {
             return Err("state belongs to a different ROM".into());
         }
         let cart_len = u32::from_le_bytes(
@@ -6399,6 +6406,49 @@ mod tests {
         // Re-saving a legacy load writes the current magic with the same
         // payload.
         assert_eq!(restored.save_state().expect("resave"), current);
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
+    fn load_state_accepts_base_era_headerless_fds_fingerprint() {
+        fn fnv1a(disk: &[u8], bios: &[u8]) -> u64 {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for &byte in disk.iter().chain(bios) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        }
+
+        let bios = vec![0xEAu8; 0x2000];
+        let headerless = vec![0u8; 65_500];
+        let mut raw = System::from_fds(&headerless, &bios).expect("raw fds");
+        let canonical = raw.save_disk_image();
+        let base_era_fingerprint = fnv1a(&headerless, &bios);
+
+        let mut source = System::from_fds(&canonical, &bios).expect("canonical fds");
+        source.ram[0x0123] = 0xA5;
+        let mut state = source.save_state().expect("state");
+        state[8..16].copy_from_slice(&base_era_fingerprint.to_le_bytes());
+
+        let mut target = System::from_fds(&canonical, &bios).expect("canonical target");
+        target
+            .load_state(&state)
+            .expect("base-era headerless FDS state must load");
+        assert_eq!(target.ram[0x0123], 0xA5);
+
+        let canonical_state = target.save_state().expect("canonical state");
+        let mut resumed = System::from_fds(&canonical, &bios).expect("resumed");
+        resumed
+            .load_state(&canonical_state)
+            .expect("new canonical checkpoint must load");
+        assert_eq!(resumed.ram[0x0123], 0xA5);
+
+        let mut other = System::from_fds(&vec![0x55u8; 65_500], &bios).expect("other fds");
+        let err = other
+            .load_state(&state)
+            .expect_err("different FDS disk must still be rejected");
+        assert!(err.contains("different ROM"), "err: {err}");
     }
 
     #[cfg(feature = "save-states")]

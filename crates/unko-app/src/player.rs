@@ -383,10 +383,6 @@ struct EntryIdentity {
     /// capture.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     access_acl: Option<Vec<u8>>,
-    /// macOS opened legacy-state source handle, kept alive so its extended
-    /// ACL can be copied onto the staged temp inode descriptor.
-    #[cfg(target_os = "macos")]
-    source_acl: Option<std::sync::Arc<fs::File>>,
     /// Whether the source ACL was captured from the opened legacy-state
     /// handle. Sidecar identities captured by `capture_entry` do not capture
     /// an ACL and skip ACL revalidation during the post-backup refresh.
@@ -424,8 +420,6 @@ impl EntryIdentity {
             permissions: metadata.permissions(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             access_acl: None,
-            #[cfg(target_os = "macos")]
-            source_acl: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             acl_captured: false,
         }
@@ -662,12 +656,6 @@ fn read_unko_state(path: &Path) -> Result<([u8; 16], EntryIdentity), LegacyState
             let mut identity = identity;
             identity.access_acl = access_acl;
             identity.acl_captured = true;
-            identity
-        };
-        #[cfg(target_os = "macos")]
-        let identity = {
-            let mut identity = identity;
-            identity.source_acl = Some(std::sync::Arc::new(file));
             identity
         };
         Ok((header, identity))
@@ -1956,14 +1944,9 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
             remove_linux_access_acl_fd(file)?;
         }
         #[cfg(target_os = "macos")]
-        {
-            let source_acl = source.source_acl.as_deref().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "preserving legacy state ACL: opened source handle unavailable",
-                )
-            })?;
-            crate::slots::macos_acl::copy_access_acl_from_fd(source_acl, file)?;
+        match source.access_acl.as_deref() {
+            Some(acl) => crate::slots::macos_acl::write_access_acl_fd(file, acl)?,
+            None => crate::slots::macos_acl::clear_extended_acl(file)?,
         }
         file.set_permissions(source.permissions.clone())
     }
@@ -2005,17 +1988,25 @@ fn create_exit_temp_state(
             Err(err) => return Err(format!("state temp create: {err}")),
         }
         let path = exit_temp_path(state_path, attempt);
-        #[cfg(windows)]
-        let opened = open_new_file_with_source_dacl(state_path, &path);
-        #[cfg(not(windows))]
         let opened = create_restricted_new(&path);
         match opened {
             Ok(mut file) => {
                 #[cfg(windows)]
-                if let Err(err) = copy_windows_dacl(state_path, &path) {
-                    drop(file);
-                    remove_exit_temp(&path);
-                    return Err(format!("state temp security: {err}"));
+                match source.dacl.as_ref() {
+                    Some(dacl) => {
+                        if let Err(err) = apply_windows_dacl_snapshot_handle(&file, dacl) {
+                            drop(file);
+                            remove_exit_temp(&path);
+                            return Err(format!("state temp security: {err}"));
+                        }
+                    }
+                    None => {
+                        drop(file);
+                        remove_exit_temp(&path);
+                        return Err(
+                            "state temp security: captured legacy state DACL unavailable".into(),
+                        );
+                    }
                 }
                 if let Err(err) = file.write_all(state) {
                     drop(file);
@@ -2951,11 +2942,17 @@ impl Player {
             // input was headerless or otherwise non-canonical, so the core's
             // cartridge identity (hashed from the loaded bytes and embedded in
             // saved checkpoints) matches a restart that loads the flushed
-            // canonical FDS file.
+            // canonical FDS file. Keep the raw-input fingerprint older builds
+            // recorded for headerless images as a legacy state alias.
             let canonical = core.disk_image();
             if canonical != disk {
+                let mut legacy_input = Vec::with_capacity(disk.len() + bios.len());
+                legacy_input.extend_from_slice(&disk);
+                legacy_input.extend_from_slice(&bios);
+                let legacy_fingerprint = rom_fingerprint(&legacy_input);
                 core.load_fds(&canonical, &bios, &options)
                     .map_err(|err| err.to_string())?;
+                core.add_legacy_state_fingerprint(legacy_fingerprint);
             }
             Some(disk_path)
         } else {
@@ -10211,6 +10208,25 @@ mod tests {
         );
         assert!(restarted.load_state(0), "message: {}", restarted.message);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_era_headerless_fds_checkpoint_loads_after_canonical_reload() {
+        let (dir, mut player) = fds_debug_player("fds-base-era-alias");
+        assert!(player.save_state(0), "message: {}", player.message);
+        let state_path = player.state_path(0);
+        let mut state = fs::read(&state_path).expect("saved state");
+        let mut legacy_input = vec![0u8; 65_500];
+        legacy_input.extend_from_slice(&[0u8; 8192]);
+        let base_era_fingerprint = rom_fingerprint(&legacy_input);
+        state[8..16].copy_from_slice(&base_era_fingerprint.to_le_bytes());
+        fs::write(&state_path, &state).expect("rewrite state");
+        assert!(
+            player.load_state(0),
+            "base-era headerless FDS checkpoint must load: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
