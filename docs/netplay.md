@@ -59,7 +59,14 @@ The legacy engine remains as a library fallback and for
   save state in 1024-byte chunks (`StateChunk`, frame + length + FNV-1a
   checksum), sends the newest fully-known buffered state
   (`transfer_snapshot`), and the receiver reassembles it, loads it, discards
-  its history (`RollbackSession::resync`) and acknowledges (`StateAck`).
+  its history (`RollbackSession::resync`), clears its wait state and
+  acknowledges (`StateAck`). `StateChunk` carries raw state bytes with only
+  an FNV-1a transfer checksum, so a snapshot that fails to load (for example
+  from a different build or state format) leaves both peers unrepaired: the
+  receiver reports the load error and stops waiting, and the sender keeps
+  retransmitting until the session is restarted. Both legacy peers must
+  therefore run the same build and state format for in-session repair. The
+  desktop GGRS path does not use this repair protocol: it is pause-and-restart.
 
 ## Trust boundary
 

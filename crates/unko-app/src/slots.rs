@@ -1041,8 +1041,11 @@ pub(crate) fn normalize_windows_extended_wide(path: &[u16]) -> Vec<u16> {
 /// Markers are created with an explicit, non-inherited DACL that grants access
 /// only to the creating user's SID, and are trusted on read only when they are
 /// owned by the current process user SID and their DACL grants no write-class
-/// access to any other principal. The access check is fail-closed: any failure
-/// to read the token, owner, DACL or ACEs makes the marker untrusted.
+/// access to any other principal. The pre-open metadata check queries owner
+/// and DACL by path; once the marker is opened, content trust reads owner and
+/// DACL from that same open handle (`GetSecurityInfo`), never by path again.
+/// The access check is fail-closed: any failure to read the token, owner, DACL
+/// or ACEs makes the marker untrusted.
 #[cfg(windows)]
 mod windows_marker_security {
     #![allow(unsafe_code)]
@@ -1050,7 +1053,7 @@ mod windows_marker_security {
     use std::ffi::c_void;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
     use std::path::Path;
 
     type Dword = u32;
@@ -1092,6 +1095,16 @@ mod windows_marker_security {
     extern "system" {
         fn GetNamedSecurityInfoW(
             object_name: *const u16,
+            object_type: Dword,
+            security_info: Dword,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> Dword;
+        fn GetSecurityInfo(
+            handle: Handle,
             object_type: Dword,
             security_info: Dword,
             owner: *mut *mut c_void,
@@ -1283,9 +1296,28 @@ mod windows_marker_security {
         true
     }
 
+    /// Shared owner/DACL policy: the descriptor's owner must equal the
+    /// current process user SID and its DACL must grant no write-class access
+    /// to another principal. A null owner or DACL is rejected.
+    fn owner_dacl_trusted(
+        owner: *mut c_void,
+        dacl: *mut c_void,
+        user_sid_ptr: *mut c_void,
+    ) -> bool {
+        if owner.is_null() || dacl.is_null() {
+            return false;
+        }
+        // A null DACL grants everyone access, so it is rejected above.
+        // SAFETY: owner and dacl are valid for the lifetime of the descriptor
+        // they came from.
+        let same_owner = unsafe { EqualSid(owner, user_sid_ptr) } != 0;
+        same_owner && dacl_grants_owner_only_write(dacl, user_sid_ptr)
+    }
+
     /// Whether the Windows file at `path` is owned by the current process
     /// user SID and its DACL grants no write-class access to another
-    /// principal. Fail-closed on any query or parse failure.
+    /// principal. Used for metadata-only checks before any open; fail-closed
+    /// on any query or parse failure.
     pub(super) fn marker_security_trusted(path: &Path) -> bool {
         let Some(user_sid) = current_user_sid() else {
             return false;
@@ -1314,15 +1346,45 @@ mod windows_marker_security {
                 &mut descriptor,
             )
         };
-        let mut trusted = false;
-        if status == 0 && !owner.is_null() && !dacl.is_null() {
-            // A null DACL grants everyone access, so it is rejected above.
-            // SAFETY: owner and dacl are valid for the lifetime of descriptor.
-            trusted = unsafe { EqualSid(owner, user_sid_ptr) } != 0
-                && dacl_grants_owner_only_write(dacl, user_sid_ptr);
-        }
+        let trusted = status == 0 && owner_dacl_trusted(owner, dacl, user_sid_ptr);
         if !descriptor.is_null() {
             // SAFETY: descriptor was allocated by GetNamedSecurityInfoW.
+            unsafe {
+                LocalFree(descriptor);
+            }
+        }
+        trusted
+    }
+
+    /// Whether the open file `file` is owned by the current process user SID
+    /// and its DACL grants no write-class access to another principal, read
+    /// from that handle (`GetSecurityInfo`) rather than by path. Fail-closed
+    /// on any query or parse failure.
+    pub(super) fn marker_security_trusted_handle(file: &std::fs::File) -> bool {
+        let Some(user_sid) = current_user_sid() else {
+            return false;
+        };
+        let user_sid_ptr = user_sid.as_ptr().cast_mut().cast::<c_void>();
+        let mut owner: *mut c_void = std::ptr::null_mut();
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the file handle is live for the call and the output pointers
+        // refer to valid local storage.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle().cast(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        let trusted = status == 0 && owner_dacl_trusted(owner, dacl, user_sid_ptr);
+        if !descriptor.is_null() {
+            // SAFETY: descriptor was allocated by GetSecurityInfo.
             unsafe {
                 LocalFree(descriptor);
             }
@@ -1469,10 +1531,13 @@ mod windows_marker_security {
 ///
 /// On macOS the file's extended ACL must also grant no write-class allow
 /// entry; any ACL read error is untrusted. On Windows ownership is verified
-/// against the current process token's user SID and the file DACL must grant
-/// no write-class access to any other principal. On platforms where ownership
-/// cannot be verified at all, an entry is treated as untrusted so another
-/// principal cannot hide sidecars with an unverifiable marker.
+/// against the current process token's user SID by path and the file DACL
+/// must grant no write-class access to any other principal; this is the
+/// metadata-only check used before opening a marker. Once a marker is opened,
+/// `marker_file_trusted` re-decides trust from that open handle. On platforms
+/// where ownership cannot be verified at all, an entry is treated as
+/// untrusted so another principal cannot hide sidecars with an unverifiable
+/// marker.
 fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     let _ = path;
@@ -1513,13 +1578,37 @@ fn marker_metadata_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
 /// write-class allow entry (any ACL read error is untrusted). On Windows it
 /// requires a regular file owned by
 /// the current process token's user SID whose DACL grants no write-class
-/// access to any other principal. On other platforms ownership cannot be
-/// verified, so entries are untrusted.
+/// access to any other principal, queried by path before the open. On other
+/// platforms ownership cannot be verified, so entries are untrusted. Once a
+/// marker is opened, content trust is re-decided from the open handle with
+/// `marker_file_trusted`.
 fn marker_entry_trusted(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(marker_metadata_trusted(path, &metadata)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
+    }
+}
+
+/// Whether the cleanup marker opened as `file` with `metadata` (`fstat` on
+/// that open handle) is trusted.
+///
+/// On Unix and macOS this is `marker_metadata_trusted` on the open handle's
+/// metadata and path (the macOS extended ACL is still read by path, unchanged).
+/// On Windows owner and DACL trust is read from the same open `file` handle
+/// (`GetSecurityInfo`), so a path swap between the pre-open metadata check and
+/// the open cannot substitute another file's policy.
+fn marker_file_trusted(path: &Path, file: &fs::File, metadata: &fs::Metadata) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        marker_metadata_trusted(path, metadata)
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        metadata.file_type().is_file()
+            && windows_marker_security::marker_security_trusted_handle(file)
     }
 }
 
@@ -5507,7 +5596,7 @@ impl SlotStore {
         }
         let file = open_regular_file(path).ok().flatten()?;
         let metadata = file.metadata().ok()?;
-        if !marker_metadata_trusted(path, &metadata) {
+        if !marker_file_trusted(path, &file, &metadata) {
             return None;
         }
         let modified = metadata.modified().ok();
@@ -5904,7 +5993,7 @@ impl SlotStore {
             Err(_) if !ownership_verifiable => return Ok(false),
             Err(err) => return Err(err),
         };
-        if !marker_metadata_trusted(marker, &metadata) {
+        if !marker_file_trusted(marker, &file, &metadata) {
             // Untrusted entries (another principal's symlink, directory,
             // foreign-owned or permissive file) are not ours to obey; only a
             // stale marker over a legible pre-publish state is retired.
@@ -6129,7 +6218,7 @@ impl SlotStore {
                 }
                 Err(err) => return Err(err),
             };
-            if !marker_metadata_trusted(&marker, &metadata) {
+            if !marker_file_trusted(&marker, &file, &metadata) {
                 if is_primary && self.remove_untrusted_marker_over_legacy_state(slot, &marker)? {
                     reconciled = true;
                 }
@@ -6730,7 +6819,7 @@ impl SlotStore {
         let Some(file) = open_entry(path)? else {
             return Ok(CleanupEntryState::Untrusted);
         };
-        if !marker_metadata_trusted(path, &file.metadata()?) {
+        if !marker_file_trusted(path, &file, &file.metadata()?) {
             return Ok(CleanupEntryState::Untrusted);
         }
         let mut limited = file.take((CLEANUP_MARKER_LEN + 512) as u64);

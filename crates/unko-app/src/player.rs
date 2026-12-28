@@ -3210,6 +3210,10 @@ impl Netplay {
     }
 
     /// Loads a reassembled snapshot and acknowledges it.
+    ///
+    /// A snapshot the core rejects is neither acknowledged nor applied; the
+    /// receiver clears its wait state so the UI shows the load error instead
+    /// of a stuck transfer.
     fn accept_state(
         &mut self,
         core: &mut dyn NesCore,
@@ -3218,7 +3222,10 @@ impl Netplay {
         checksum: u64,
         player: u8,
     ) -> Result<(), String> {
-        core.load_state(state).map_err(|err| err.to_string())?;
+        if let Err(err) = core.load_state(state) {
+            self.awaiting_state = false;
+            return Err(err.to_string());
+        }
         self.session.resync(frame);
         self.monitor.reset();
         self.desync = None;
@@ -10979,6 +10986,44 @@ mod tests {
         player.stop_netplay();
         assert!(!player.netplay_active());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_state_snapshot_stops_waiting_for_transfer() {
+        let rom = minimal_nrom();
+        let mut core = unko_nes_host::AccuracyCore::new();
+        core.load(&rom, &unko_core::LoadOptions::default())
+            .expect("load");
+        let mut state = Vec::new();
+        core.save_state(&mut state).expect("save state");
+        // A snapshot from another build or state format fails to load.
+        state[..8].copy_from_slice(b"UNKOSTXX");
+        let (transport, mut peer) = unko_netplay::channel_pair();
+        let mut netplay = Netplay {
+            session: RollbackSession::with_config(SessionConfig {
+                local_player: 1,
+                ..SessionConfig::default()
+            }),
+            transport: Box::new(transport),
+            sent: 0,
+            received: 0,
+            rollbacks: 0,
+            monitor: DesyncMonitor::default(),
+            desync: None,
+            last_hash_sent: None,
+            reassembler: StateReassembler::default(),
+            state_sender: None,
+            awaiting_state: true,
+            last_error: None,
+        };
+        assert!(netplay.resyncing());
+        assert!(netplay
+            .accept_state(&mut core, &state, 12, 0xfeed, 1)
+            .is_err());
+        assert!(!netplay.awaiting_state);
+        assert!(!netplay.resyncing(), "failed load must stop waiting");
+        assert_eq!(netplay.frame(), 0, "failed load must not resync history");
+        assert!(peer.recv().expect("recv").is_none(), "no ack on failure");
     }
 
     fn minimal_nrom() -> Vec<u8> {

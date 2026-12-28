@@ -424,13 +424,17 @@ interrupted before publish leaves only the owner-only staging directory and
 its staged temp behind: on Unix and macOS other users cannot open or traverse
 that staging directory or staged temp; on Windows the staged temp is
 created with a protected DACL granting access only to the creating user SID
-and keeps it through write and revalidation, so an interruption before the
-policy apply leaves a temp readable only by that user, while an interruption
-after the apply but before rename leaves a temp carrying the captured source
-owner SID and DACL, readable only where that DACL already grants read access
-to the live sidecar (the open handle's share mode denies data read or write
-opens at both interruption points). A
-hard-linked legacy backup is never modified through
+and keeps it through write and revalidation. While the staged handle remains
+open (process running, through write, revalidation, policy apply and
+rename), its share mode (`FILE_SHARE_DELETE` only) denies other opens
+requesting read or write data access. If the process terminates before
+rename, that handle is closed and the share mode no longer applies; the
+temp's own DACL inside the owner-only protected staging directory then
+governs access: an interruption before the policy apply leaves a temp readable
+only by the creating user, while an interruption after the apply but before
+rename leaves a temp carrying the captured source owner SID and DACL,
+readable only where that DACL already grants read access to the live sidecar.
+A hard-linked legacy backup is never modified through
 the live sidecar name. If the save
 directory refuses temp creation or rename (or a Unix `fchown` to the existing
 owner/group is denied) and the existing sidecar is a regular single-link file,
@@ -711,7 +715,10 @@ principal (no non-owner allow ACE carrying write, delete, `WRITE_DAC`,
 `WRITE_OWNER`, generic write or generic all; a null DACL or any token, owner,
 DACL or ACE read/parse failure is untrusted); markers are created with a
 protected non-inherited DACL so parent directory permissions cannot silently
-restore broader write authority. Marker authority is decided from metadata
+restore broader write authority. Once a marker is opened, Windows owner and
+DACL trust for its contents is read from that opened handle rather than
+re-queried by path, so a path swap between the pre-open metadata check and the
+open cannot substitute another file. Marker authority is decided from metadata
 (and ownership/type/mode or owner/DACL) before
 opening or reading marker contents, so a foreign owner-only marker's open or
 read error cannot block save/rename; untrusted markers are ignored when
