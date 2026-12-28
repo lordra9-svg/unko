@@ -11271,7 +11271,10 @@ mod tests {
     /// it and silently collapsing to 255 sides on the canonical reload.
     #[test]
     fn fds_entry_with_more_than_255_sides_is_rejected() {
-        let dir = std::env::temp_dir().join("unko-fds-too-many-sides-player-test");
+        let dir = std::env::temp_dir().join(format!(
+            "unko-fds-too-many-sides-player-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let disk = dir.join("game.fds");
@@ -11296,7 +11299,10 @@ mod tests {
 
     #[test]
     fn truncated_fds_entry_starts_without_panicking() {
-        let dir = std::env::temp_dir().join("unko-fds-truncated-player-test");
+        let dir = std::env::temp_dir().join(format!(
+            "unko-fds-truncated-player-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let disk = dir.join("game.fds");
