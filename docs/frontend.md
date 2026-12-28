@@ -376,10 +376,17 @@ protection and inherits later parent updates like the source; a Windows source
 with a null DACL is rejected rather than silently replaced with a restricted
 temp DACL; the owner SID is restored so the replacement is owned by the same
 principal as the source rather than the current account). If applying the
-captured Windows policy fails before rename (including a null-DACL source or
-an owner SID that cannot be restored), the staged temp and staging directory
-are removed, the error is returned, and the existing sidecar is left
-untouched; nothing is published.
+captured Windows read-only attribute fails before rename, the staged temp and
+staging directory are removed, the error is returned, and the existing
+sidecar is left untouched; nothing is published. When applying the captured
+owner SID or DACL to the staged temp is denied (for example a foreign sidecar
+owner or DACL that cannot be restored) and the existing sidecar is a regular
+single-link file, the staged temp and staging directory are removed and the
+sidecar is rewritten in place preserving its owner and DACL, the same
+in-place fallback Unix uses for owner/ACL failures; multi-link or non-regular
+sidecars are never modified in place, so the error is returned with the
+existing sidecar untouched. Runtime Windows behavior is not exercised on the
+Linux test host; Windows changes are compile-checked only.
 Failure to copy an existing Unix access ACL
 fails the replacement (or selects the safe in-place fallback below) rather
 than silently revoking access; other Unix ACL mechanisms and extended
@@ -614,7 +621,19 @@ legacy state's group and mode
 where permitted (adopting the source group with `fchown` when it differs; if
 the group cannot be preserved the temp file is removed and recovery refuses
 rather than silently dropping collaborator group access; permissions are
-applied before the write is flushed and synced); on Windows the exit temp file
+applied before the write is flushed and synced).
+The foreign-group setgid staging limitation described above also applies to
+exit-checkpoint takeover: when the caller is not a member of the save
+directory's setgid group and a restrictive umask makes the staging directory
+require the owner write/search repair (which clears `S_ISGID` on Linux and
+Apple targets when the caller lacks `CAP_FSETID`), the staged temp is created
+in the caller's group, checkpoint group restoration is refused rather than
+silently dropping collaborator group access, the staged temp is removed, and
+exit takeover leaves the legacy state intact with no exit checkpoint in the
+active slot (unlike sidecars, an older-format checkpoint has no in-place
+fallback). The workaround is setgid directory group membership for the caller
+or a umask that leaves the created staging directory owner-rwx so no repair
+chmod is needed. On Windows the exit temp file
 is created owner-only through `create_restricted_new` and then the captured
 owner SID and DACL (`source.dacl`) snapshot is applied once through the temp
 handle before any contents are written, refusing recovery when the captured
@@ -643,7 +662,13 @@ handle after creation, both before any contents are written, with no
 path-based re-read of the source owner or DACL (runtime Windows behavior is
 not exercised on the Linux test host; Windows changes are compile-checked
 only); other non-Unix platforms apply the source permissions after creation.
-File contents
+The fallback copy is bounded to the source length captured in the legacy
+identity before backups start: the opened source handle must be a regular file
+of exactly that length, the copy reads at most the captured length plus one
+byte, and a source that is shorter or has grown beyond the captured length is
+refused with the backup removed, so a changed source cannot force an unbounded
+copy while every slot writer lock is held. The hard-link path is unchanged and
+needs no length re-check because it shares the captured inode. File contents
 are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
@@ -858,10 +883,16 @@ existing tombstone. Reconciliation converts those failures to `Ok(false)`,
 retains the trusted marker, tombstone or pending record and any unremoved
 sidecars for a later retry, and leaves saves and renames unblocked. All other
 cleanup I/O errors still block.
-The marker is therefore retired before the caller can write fresh
-sidecars, so a power loss cannot restore the marker over later saves; on Unix
-the parent-directory syncs make retirement durable. On platforms without
-directory sync (Windows), reconciliation does not remove sidecars, clear
+When reconciliation retires the marker successfully, it is therefore retired
+before the caller can write fresh sidecars, so a power loss cannot restore the
+marker over later saves; on Unix the parent-directory syncs make retirement
+durable. This does not hold when reconciliation returns `Ok(false)`: a
+deferred permission or read-only filesystem cleanup error leaves the trusted
+marker, tombstone or pending record and any unremoved sidecars in place while
+saves and renames proceed, and a later power loss may then leave that
+marker or tombstone beside newer sidecars (later reconciliation removes only
+marker-matching legacy sidecars, so successor sidecars stay untouched). On
+platforms without directory sync (Windows), reconciliation does not remove sidecars, clear
 tombstones or retire a published marker: it leaves the cleanup records and
 legacy sidecars untouched, continues hiding matching legacy sidecars through
 the trusted marker, and reports no reconciliation so ordinary saves and renames

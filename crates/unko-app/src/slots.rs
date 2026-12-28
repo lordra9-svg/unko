@@ -2429,6 +2429,40 @@ fn is_sidecar_ownership_policy_failure(err: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<SidecarOwnershipPolicyFailure>())
 }
 
+/// Marker error for a Windows staged-sidecar policy failure: applying the
+/// captured owner SID or DACL snapshot to the staged temp was refused (for
+/// example a foreign sidecar owner the caller cannot restore). The existing
+/// sidecar keeps its owner and DACL, so a regular single-link sidecar can be
+/// rewritten in place instead of failing the replacement.
+#[cfg(windows)]
+#[derive(Debug)]
+struct WindowsSidecarPolicyFailure(io::Error);
+
+#[cfg(windows)]
+impl std::fmt::Display for WindowsSidecarPolicyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for WindowsSidecarPolicyFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[cfg(windows)]
+fn wrap_windows_sidecar_policy_error(err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), WindowsSidecarPolicyFailure(err))
+}
+
+#[cfg(windows)]
+fn is_windows_sidecar_policy_failure(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<WindowsSidecarPolicyFailure>())
+}
+
 #[cfg(unix)]
 fn apply_unix_sidecar_ownership(file: &fs::File, uid: u32, gid: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -4009,11 +4043,19 @@ fn apply_windows_staged_sidecar_policy(
     if let Some(permissions) = policy.permissions.as_ref() {
         file.set_permissions(permissions.clone())?;
     }
-    if let Some(dacl) = policy.dacl.as_ref() {
-        crate::player::apply_windows_dacl_snapshot_handle(file, dacl)?;
+    // A denied owner or DACL restore is marked so the caller can fall back to
+    // an in-place rewrite of a regular single-link existing sidecar, which
+    // keeps the live file's owner and DACL. The read-only attribute set above
+    // is left unmarked: a refusal there is not specific to the captured
+    // owner/DACL snapshot and keeps the existing hard failure.
+    let dacl_result = if let Some(dacl) = policy.dacl.as_ref() {
+        crate::player::apply_windows_dacl_snapshot_handle(file, dacl)
     } else if let Some(source) = policy.source.as_ref() {
-        crate::player::copy_windows_dacl_between_handles(source, file)?;
-    }
+        crate::player::copy_windows_dacl_between_handles(source, file)
+    } else {
+        Ok(())
+    };
+    dacl_result.map_err(wrap_windows_sidecar_policy_error)?;
     Ok(())
 }
 
@@ -4418,6 +4460,9 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
         if let Err(err) = apply_windows_staged_sidecar_policy(&file, &policy) {
             drop(file);
             remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
+            if is_windows_sidecar_policy_failure(&err) && policy.can_write_in_place() {
+                return write_slot_sidecar_in_place(path, bytes);
+            }
             return Err(err);
         }
         match publish_staged_sidecar(staged_dir.as_ref(), staged_identity, &temp, path) {
@@ -14104,5 +14149,34 @@ mod tests {
         assert!(normalized.contains(&0));
         let prefix: Vec<u16> = "\\\\?\\C:\\".encode_utf16().collect();
         assert!(normalized.starts_with(&prefix));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sidecar_policy_failure_marker_classifies_for_in_place_fallback() {
+        let wrapped = wrap_windows_sidecar_policy_error(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "simulated owner/DACL restore denial",
+        ));
+        assert!(
+            is_windows_sidecar_policy_failure(&wrapped),
+            "wrapped owner/DACL restore failure must be classified as the policy marker"
+        );
+        assert_eq!(wrapped.kind(), io::ErrorKind::PermissionDenied);
+        assert!(wrapped
+            .to_string()
+            .contains("simulated owner/DACL restore denial"));
+
+        let unmarked = io::Error::new(io::ErrorKind::PermissionDenied, "plain denial");
+        assert!(
+            !is_windows_sidecar_policy_failure(&unmarked),
+            "an unmarked permission error must not trigger the in-place fallback"
+        );
+        let other = wrap_windows_sidecar_policy_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "null DACL",
+        ));
+        assert!(is_windows_sidecar_policy_failure(&other));
+        assert_eq!(other.kind(), io::ErrorKind::InvalidInput);
     }
 }

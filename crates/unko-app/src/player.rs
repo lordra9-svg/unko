@@ -2425,8 +2425,10 @@ fn sync_backup_source_contents(source: &Path) -> std::io::Result<()> {
 /// backup is accepted, so the rollback copy is durable before the live file is
 /// removed. If the sync fails the new link is removed and the backup fails. If
 /// hard links are unsupported or cross-device, falls back to copying into a new
-/// file created restrictively on Unix.
-fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
+/// file created restrictively on Unix. `expected_len` is the source length
+/// captured before the backup started; the fallback copy refuses a source whose
+/// opened handle length differs from it.
+fn copy_new_backup(source: &Path, backup: &Path, expected_len: u64) -> Result<(), BackupCopyError> {
     match fs::hard_link(source, backup) {
         Ok(()) => {
             if let Err(err) = sync_backup_source_contents(source) {
@@ -2440,7 +2442,7 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
         }
         Err(_) => {}
     }
-    copy_new_backup_fallback(source, backup)
+    copy_new_backup_fallback(source, backup, expected_len)
 }
 
 /// Fallback copy used when an exclusive hard link cannot be made.
@@ -2457,10 +2459,30 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
 /// re-read of the source owner or DACL; if the owner or DACL cannot be
 /// restored the backup is removed and the copy fails; other non-Unix platforms
 /// apply the source permissions after creation.
-fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
-    let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
-    #[cfg(not(unix))]
+fn copy_new_backup_fallback(
+    source: &Path,
+    backup: &Path,
+    expected_len: u64,
+) -> Result<(), BackupCopyError> {
+    let source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
     let source_metadata = source_file.metadata().map_err(BackupCopyError::Io)?;
+    if !source_metadata.is_file() {
+        return Err(BackupCopyError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "backup source is not a regular file",
+        )));
+    }
+    if source_metadata.len() != expected_len {
+        return Err(BackupCopyError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "backup source length {} differs from the captured {expected_len} bytes",
+                source_metadata.len()
+            ),
+        )));
+    }
+    #[cfg(not(unix))]
+    let source_permissions = source_metadata.permissions();
     #[cfg(windows)]
     let source_dacl = {
         let dacl = capture_windows_dacl_handle(&source_file).map_err(BackupCopyError::Io)?;
@@ -2500,14 +2522,36 @@ fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCo
             return Err(BackupCopyError::Io(err));
         }
     }
-    if let Err(err) = std::io::copy(&mut source_file, &mut backup_file) {
+    // Copy at most the captured length plus one byte: the extra byte proves
+    // the source grew after preflight, so a changed source can never force an
+    // unbounded copy while the slot writer locks are held.
+    let copied = match std::io::copy(
+        &mut source_file.take(expected_len.saturating_add(1)),
+        &mut backup_file,
+    ) {
+        Ok(copied) => copied,
+        Err(err) => {
+            drop(backup_file);
+            let _ = fs::remove_file(backup);
+            return Err(BackupCopyError::Io(err));
+        }
+    };
+    if copied != expected_len {
         drop(backup_file);
         let _ = fs::remove_file(backup);
-        return Err(BackupCopyError::Io(err));
+        let message = if copied < expected_len {
+            format!("backup source ended after {copied} of the captured {expected_len} bytes")
+        } else {
+            format!("backup source grew beyond the captured {expected_len} bytes")
+        };
+        return Err(BackupCopyError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        )));
     }
     #[cfg(not(unix))]
     {
-        if let Err(err) = backup_file.set_permissions(source_metadata.permissions()) {
+        if let Err(err) = backup_file.set_permissions(source_permissions) {
             drop(backup_file);
             let _ = fs::remove_file(backup);
             return Err(BackupCopyError::Io(err));
@@ -2530,16 +2574,16 @@ fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCo
 /// group, retrying with a new suffix group on collision and rolling back any
 /// already-created backups on error.
 fn create_backup_group(
-    sources: &[PathBuf],
-    backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
+    sources: &[(PathBuf, u64)],
+    backup_fn: &dyn Fn(&Path, &Path, u64) -> Result<(), BackupCopyError>,
 ) -> Result<Vec<PathBuf>, BackupCopyError> {
     let mut attempt = 0usize;
     loop {
         let mut created = Vec::with_capacity(sources.len());
         let mut collision = false;
-        for source in sources {
+        for (source, expected_len) in sources {
             let backup = legacy_backup_path(source, attempt);
-            match backup_fn(source, &backup) {
+            match backup_fn(source, &backup, *expected_len) {
                 Ok(()) => created.push(backup),
                 Err(BackupCopyError::Collision) => {
                     remove_created_files(&created);
@@ -4994,7 +5038,7 @@ impl Player {
         &mut self,
         before_sidecar_cleanup: &dyn Fn(&Path),
         before_publish: &dyn Fn(&Path),
-        backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
+        backup_fn: &dyn Fn(&Path, &Path, u64) -> Result<(), BackupCopyError>,
     ) -> bool {
         self.save_exit_checkpoint_evicting_legacy_active_slot_with_hooks_and_backup_and_support(
             before_sidecar_cleanup,
@@ -5009,7 +5053,7 @@ impl Player {
         &mut self,
         before_sidecar_cleanup: &dyn Fn(&Path),
         before_publish: &dyn Fn(&Path),
-        backup_fn: &dyn Fn(&Path, &Path) -> Result<(), BackupCopyError>,
+        backup_fn: &dyn Fn(&Path, &Path, u64) -> Result<(), BackupCopyError>,
         dir_sync_supported: bool,
         stage_dir_hook: Option<&dyn Fn(&Path)>,
     ) -> bool {
@@ -5201,8 +5245,12 @@ impl Player {
             }
         }
 
-        let mut sources = vec![state_path.clone()];
-        sources.extend(sidecars.iter().map(|(path, _)| path.clone()));
+        let mut sources = vec![(state_path.clone(), original_identity.len)];
+        sources.extend(
+            sidecars
+                .iter()
+                .map(|(path, identity)| (path.clone(), identity.len)),
+        );
         let backups = match create_backup_group(&sources, backup_fn) {
             Ok(backups) => backups,
             Err(BackupCopyError::Io(err)) => {
@@ -8206,13 +8254,13 @@ mod tests {
         // Hard-linking the state backup succeeds; fail the thumbnail backup
         // through the injected backup function so the state backup created
         // first must be rolled back by cleanup.
-        let backup_fn = |source: &Path, backup: &Path| {
+        let backup_fn = |source: &Path, backup: &Path, expected_len: u64| {
             if source == thumb_path {
                 Err(BackupCopyError::Io(std::io::Error::other(
                     "simulated thumb backup failure",
                 )))
             } else {
-                copy_new_backup(source, backup)
+                copy_new_backup(source, backup, expected_len)
             }
         };
         assert!(
@@ -8252,7 +8300,8 @@ mod tests {
         fs::write(&source, b"backup payload").expect("write source");
         fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).expect("chmod source");
         let backup = dir.join("source.state.legacy");
-        copy_new_backup_fallback(&source, &backup).expect("fallback copy");
+        let source_len = fs::metadata(&source).expect("source metadata").len();
+        copy_new_backup_fallback(&source, &backup, source_len).expect("fallback copy");
         assert_eq!(fs::read(&backup).expect("backup"), b"backup payload");
         let mode = fs::metadata(&backup)
             .expect("backup metadata")
@@ -8274,13 +8323,72 @@ mod tests {
             return;
         }
         let failed = dir.join("unreadable.state.legacy");
-        match copy_new_backup_fallback(&unreadable, &failed) {
+        let unreadable_len = fs::metadata(&unreadable).expect("metadata").len();
+        match copy_new_backup_fallback(&unreadable, &failed, unreadable_len) {
             Err(BackupCopyError::Io(_)) => {}
             Ok(()) => panic!("unreadable source fallback must fail"),
             Err(BackupCopyError::Collision) => panic!("fresh backup path must not collide"),
         }
         assert!(!failed.exists(), "failed fallback must not leave a backup");
         let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_fallback_copy_refuses_source_that_differs_from_captured_length() {
+        let dir =
+            std::env::temp_dir().join(format!("unko-backup-fallback-len-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let source = dir.join("source.state");
+        fs::write(&source, b"backup payload").expect("write source");
+        let captured_len = fs::metadata(&source).expect("metadata").len();
+
+        // A source longer than the captured identity (grown after preflight)
+        // must fail the fallback copy and leave no partial backup, instead of
+        // copying the whole oversized content.
+        let grown = dir.join("grown.state");
+        fs::write(&grown, b"backup payload plus growth beyond capture")
+            .expect("write grown source");
+        assert!(
+            fs::metadata(&grown).expect("metadata").len() > captured_len,
+            "test source must exceed the captured length"
+        );
+        let grown_backup = dir.join("grown.state.legacy");
+        match copy_new_backup_fallback(&grown, &grown_backup, captured_len) {
+            Err(BackupCopyError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            }
+            Ok(()) => panic!("grown source must fail the fallback copy"),
+            Err(BackupCopyError::Collision) => panic!("fresh backup path must not collide"),
+        }
+        assert!(
+            !grown_backup.exists(),
+            "rejected grown source must not leave a backup"
+        );
+
+        // A source shorter than the captured identity must fail too.
+        let short_backup = dir.join("short.state.legacy");
+        match copy_new_backup_fallback(&source, &short_backup, captured_len + 4) {
+            Err(BackupCopyError::Io(_)) => {}
+            Ok(()) => panic!("shorter source must fail the fallback copy"),
+            Err(BackupCopyError::Collision) => panic!("fresh backup path must not collide"),
+        }
+        assert!(
+            !short_backup.exists(),
+            "rejected short source must not leave a backup"
+        );
+
+        // The exact captured length still succeeds.
+        let exact_backup = dir.join("exact.state.legacy");
+        copy_new_backup_fallback(&source, &exact_backup, captured_len)
+            .expect("exact captured length must copy");
+        assert_eq!(
+            fs::read(&exact_backup).expect("exact backup"),
+            b"backup payload"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8315,7 +8423,8 @@ mod tests {
             return;
         }
         let backup = dir.join("source.state.legacy");
-        copy_new_backup_fallback(&source, &backup).expect("fallback copy");
+        let source_len = fs::metadata(&source).expect("source metadata").len();
+        copy_new_backup_fallback(&source, &backup, source_len).expect("fallback copy");
         assert_eq!(fs::read(&backup).expect("backup"), b"backup payload");
         assert_eq!(
             read_linux_acl(&backup),
@@ -8344,7 +8453,9 @@ mod tests {
         fs::write(&read_only, b"read-only payload").expect("write readonly");
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o400)).expect("chmod readonly");
         let read_only_backup = dir.join("readonly.state.legacy");
-        copy_new_backup(&read_only, &read_only_backup).expect("read-only source hard link");
+        let read_only_len = fs::metadata(&read_only).expect("metadata").len();
+        copy_new_backup(&read_only, &read_only_backup, read_only_len)
+            .expect("read-only source hard link");
         assert_eq!(
             fs::read(&read_only_backup).expect("readonly backup"),
             b"read-only payload"
@@ -8362,7 +8473,8 @@ mod tests {
             .expect("chmod unreadable");
         if fs::File::open(&unreadable).is_err() {
             let failed = dir.join("unreadable.state.legacy");
-            match copy_new_backup(&unreadable, &failed) {
+            let unreadable_len = fs::metadata(&unreadable).expect("metadata").len();
+            match copy_new_backup(&unreadable, &failed, unreadable_len) {
                 Err(BackupCopyError::Io(_)) => {}
                 Ok(()) => panic!("unreadable source hard link must not skip content sync"),
                 Err(BackupCopyError::Collision) => panic!("fresh backup path must not collide"),
