@@ -307,21 +307,30 @@ such as `0477` still opens; the descriptor is verified to be a directory owned
 by the current effective uid with no group/other permission bits. After that
 verification, if the umask narrowed the directory below owner write+search
 (for example `0577` leaves `0o200`), the missing owner write/search bits are
-added through the pinned descriptor itself (`(mode & 0o700) | 0o300`, never
-through a mutable path, so a replaced staging-directory path cannot redirect
-the chmod), owner read stays as the umask left it (so a `0477` mode `0o300`
-is already owner write+search and is left as is), group/other bits are never
-added, and the descriptor is re-verified to be this euid's owner-only directory
-with owner write+search before the temp is created. On Apple targets the
+added through the pinned descriptor itself (`(mode & 0o2700) | 0o300`: the
+verified owner bits and any inherited setgid bit, never through a mutable
+path, so a replaced staging-directory path cannot redirect the chmod), owner
+read stays as the umask left it (so a `0477` mode `0o300` is already owner
+write+search and is left as is), group/other rwx bits are never added, and
+the descriptor is re-verified to be this euid's owner-only directory with
+owner write+search before the temp is created. On Linux and Apple targets the
+kernel clears `S_ISGID` on chmod when the caller is not a member of the
+staging directory's group and lacks `CAP_FSETID`, so a setgid save directory
+whose group the caller reaches only through an ACL cannot retain the inherited
+group on a newly staged sidecar; existing sidecars can still fall back to
+in-place writes. On Apple targets the
 `O_SEARCH` open itself is authorized with owner search, so a directory narrowed
 to `0o200` or `0o000` fails to open before that descriptor-based repair can
 run; when the open fails there, the missing owner write/search bits are
 restored through the parent directory (`fstatat`/`fchmodat` with
 `AT_SYMLINK_NOFOLLOW`, never following a final symlink, requiring the current
-euid's owner-only directory, and adding only `(mode & 0o700) | 0o300`), and
+euid's owner-only directory, adding only the missing owner write/search bits
+while preserving any inherited setgid (`(mode & 0o2700) | 0o300`), and
+confirming the post-restore mode including the setgid bit), and
 the `O_SEARCH` open is retried and then confirmed by device/inode, owner and
 mode to be the same owned owner-only directory with owner write+search (a
-directory replaced by a group-accessible one or by a symlink stays rejected).
+directory replaced by a group-accessible one or by a symlink stays rejected,
+and a target that strips the setgid bit fails cleanly as unusable).
 Apple target behavior is compile-checked only on the Linux test host; it is
 not exercised at runtime. The temp is created with
 `openat` mode `0o600`, so replacing the staging directory path between
@@ -566,16 +575,29 @@ such as `0477` still opens; the descriptor is verified to be a directory owned
 by the current effective uid with no group/other permission bits. After that
 verification, if the umask narrowed the directory below owner write+search
 (for example `0577` leaves `0o200`), the missing owner write/search bits are
-added through the pinned descriptor itself (`(mode & 0o700) | 0o300`, never
+added through the pinned descriptor itself (`(mode & 0o2700) | 0o300`: the
+verified owner bits and any inherited setgid bit, never
 through a mutable path), owner read stays as the umask left it, group/other
-bits are never added, and the descriptor is re-verified through the descriptor
+rwx bits are never added, and the descriptor is re-verified through the descriptor
 to be this euid's owner-only directory with owner write+search before the temp
 is created, so replacing the staging-directory path between creation and temp
 creation cannot redirect the temp; a failed open, verification or owner
 write/search restore removes that path entry without following symlinks and
 retries the next attempt, and the descriptor stays pinned through publication
 (which confirms the staged entry identity and renames relative to it) and
-cleanup. The temp file itself
+cleanup. On Apple targets the `O_SEARCH` open itself requires owner search, so
+a staging directory narrowed to `0o200` or `0o000` is repaired through the
+parent directory (`fstatat`/`fchmodat` with `AT_SYMLINK_NOFOLLOW`, requiring
+an owned owner-only directory, adding only the missing owner write/search bits
+while preserving any inherited setgid, and confirming the post-restore mode
+including the setgid bit), then the `O_SEARCH` open is retried and its
+device/inode, owner and directory type confirmed to be the same directory (a
+target that strips the setgid bit fails cleanly as unusable). On Linux and
+Apple targets the kernel clears `S_ISGID` on chmod when the caller is not a
+member of the staging directory's group and lacks `CAP_FSETID`, so a setgid
+save directory whose group the caller reaches only through an ACL cannot
+retain the inherited group on a newly staged sidecar; existing sidecars can
+still fall back to in-place writes. The temp file itself
 is created owner-only `0o600` on Unix, and on macOS with a non-inheriting
 ACL so parent inheritable ACL entries are not applied; on Unix a legacy state
 owned by a different uid is refused before backups or publication because the staged

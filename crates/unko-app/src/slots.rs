@@ -2482,6 +2482,28 @@ pub(crate) fn create_restricted_new(path: &Path) -> io::Result<fs::File> {
     }
 }
 
+/// Restores owner read+write on a just-created restricted file through the
+/// open handle.
+///
+/// The creation mode passed to `open`/`openx_np` is masked by the process
+/// umask, so a umask such as `0477` or `0577` leaves the new file `0o200`
+/// (write only). Applying `0o600` through the open handle restores owner
+/// read+write without touching any other path, and sets no group/other bits
+/// (on macOS the non-inheriting ACL created at open time is unchanged).
+/// Windows creates the file from a protected DACL, so it needs nothing here.
+pub(crate) fn restore_restricted_owner_access(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
 /// Exclusively creates a new owner-only directory.
 ///
 /// On Unix the directory is created mode `0o700` (subject only to a
@@ -2755,11 +2777,13 @@ pub(crate) mod anchored_stage {
     /// (`AT_SYMLINK_NOFOLLOW`) and requires a directory owned by the current
     /// effective uid with no group/other bits and at least owner write+search
     /// after the restore; it records `(dev, ino)`, adds only the missing owner
-    /// write/search bits (`(mode & 0o700) | 0o300`, never group/other bits and
-    /// never owner read) with `fchmodat(AT_SYMLINK_NOFOLLOW)` when they are
-    /// missing, and returns the identity so the caller can confirm the opened
-    /// descriptor is the same inode. Any failure is returned and the caller
-    /// maps it to the unusable-stage-dir error.
+    /// write/search bits while preserving an inherited setgid bit
+    /// (`(mode & 0o2700) | 0o300`, never group/other rwx bits and never owner
+    /// read) with `fchmodat(AT_SYMLINK_NOFOLLOW)` when they are missing, and
+    /// returns the identity so the caller can confirm the opened descriptor is
+    /// the same inode. The post-restore comparison includes the setgid bit, so
+    /// an Apple target that strips it fails cleanly as unusable. Any failure is
+    /// returned and the caller maps it to the unusable-stage-dir error.
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -2801,7 +2825,7 @@ pub(crate) mod anchored_stage {
                 "staging directory ownership or mode is not owner-only",
             ));
         }
-        let verified_mode = u32::from(metadata.st_mode) & 0o700;
+        let verified_mode = u32::from(metadata.st_mode) & 0o2700;
         let target_mode = verified_mode | 0o300;
         if verified_mode != target_mode {
             // `fchmodat` with `AT_SYMLINK_NOFOLLOW` acts on the entry in the
@@ -2828,7 +2852,7 @@ pub(crate) mod anchored_stage {
         let restored = stat_at(parent_fd, &name)?;
         if restored.st_mode & 0o170000 != 0o040000
             || restored.st_uid != super::current_euid()
-            || u32::from(restored.st_mode) & 0o777 != target_mode
+            || u32::from(restored.st_mode) & 0o7777 != target_mode
             || restored.st_dev != metadata.st_dev
             || restored.st_ino != metadata.st_ino
         {
@@ -2912,10 +2936,11 @@ pub(crate) mod anchored_stage {
     /// the descriptor is verified to be this uid's owner-only directory, any
     /// missing owner write/search bits are added through the pinned descriptor
     /// itself (never a mutable path, so a replaced staging-directory path
-    /// cannot redirect the chmod) while owner read stays as the umask left it,
-    /// and the descriptor is re-verified to be owner-only with owner
-    /// write+search. If the owner bits cannot be restored the unusable-stage-dir
-    /// error is returned so the caller removes the entry and retries/cleans up.
+    /// cannot redirect the chmod) while owner read stays as the umask left it
+    /// and any inherited setgid bit is preserved, and the descriptor is
+    /// re-verified to be owner-only with owner write+search. If the owner bits
+    /// cannot be restored the unusable-stage-dir error is returned so the
+    /// caller removes the entry and retries/cleans up.
     ///
     /// On Apple targets the lookup-only `O_SEARCH` open itself needs owner
     /// search (XNU authorizes it as `KAUTH_VNODE_SEARCH`), so a directory
@@ -2923,10 +2948,17 @@ pub(crate) mod anchored_stage {
     /// descriptor-based repair could run. When that open fails there, the
     /// missing owner write/search bits are restored through the parent
     /// directory (`fstatat`/`fchmodat` with `AT_SYMLINK_NOFOLLOW`, requiring
-    /// an owned owner-only directory), and the `O_SEARCH` open is retried and
-    /// then confirmed to be the same owned owner-only directory with the
-    /// restored mode. Linux/Android `O_PATH` does not authorize the open, so
-    /// their path is unchanged.
+    /// an owned owner-only directory, adding only the missing owner
+    /// write/search bits and preserving any inherited setgid), and the
+    /// `O_SEARCH` open is retried and then confirmed to be the same owned
+    /// owner-only directory with the restored mode. Linux/Android `O_PATH`
+    /// does not authorize the open, so their path is unchanged.
+    ///
+    /// On both Linux and Apple targets the kernel clears `S_ISGID` on chmod
+    /// when the caller is not a member of the staging directory's group and
+    /// lacks `CAP_FSETID`, so a setgid staging directory whose group the
+    /// caller cannot claim loses the inherited setgid bit (and fails the
+    /// post-restore check on Apple) rather than keeping it.
     pub(crate) fn open_verified_stage_dir(stage_dir: &Path) -> io::Result<fs::File> {
         let dir = match open_search_only_dir(stage_dir) {
             Ok(dir) => dir,
@@ -3011,9 +3043,11 @@ pub(crate) mod anchored_stage {
     /// by `dir` without touching owner read, group or other bits.
     ///
     /// `openat`, `renameat` and `unlinkat` through the pinned descriptor need
-    /// owner write+search; owner read is not required. The new mode is the
-    /// verified descriptor's owner bits with write+search set:
-    /// `(mode & 0o700) | 0o300`. On Linux/Android the pinned `O_PATH`
+    /// owner write+search; owner read is not required. The new mode takes the
+    /// verified descriptor's owner bits plus any inherited setgid bit with
+    /// write+search set: `(mode & 0o2700) | 0o300`. The kernel may still clear
+    /// `S_ISGID` on chmod when the caller is not a member of the directory's
+    /// group and lacks `CAP_FSETID`. On Linux/Android the pinned `O_PATH`
     /// descriptor cannot be chmod'ed directly (`fchmod` fails with `EBADF`),
     /// so the request goes through the kernel's stable `/proc/self/fd/<fd>`
     /// link, which resolves to the pinned inode even when the original path
@@ -3027,7 +3061,10 @@ pub(crate) mod anchored_stage {
     /// error so the existing retry/cleanup logic runs.
     fn ensure_owner_write_search_through_descriptor(dir: &fs::File) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let verified_mode = dir.metadata()?.mode() & 0o700;
+        // Keep any inherited setgid bit (a staging directory created inside a
+        // setgid save directory inherits it); only owner write/search are
+        // added.
+        let verified_mode = dir.metadata()?.mode() & 0o2700;
         let target_mode = verified_mode | 0o300;
         let fd = dir.as_raw_fd();
         let proc_fd_link = if cfg!(any(target_os = "linux", target_os = "android")) {
@@ -5317,8 +5354,17 @@ impl SlotStore {
     /// applied at open time. On Windows it is created with a protected DACL
     /// granting access only to the current user SID so no other principal can
     /// modify a marker record it does not own.
+    ///
+    /// On Unix the creation mode is subject to the process umask: under a
+    /// umask such as `0477` or `0577` the new file lands `0o200`, which the
+    /// owner read/write trust check would reject. The owner read+write bits
+    /// are therefore restored as `0o600` through the open handle before the
+    /// handle is returned (never a mutable path, and no group/other bits are
+    /// added).
     pub(crate) fn create_marker_file_new(path: &Path) -> io::Result<fs::File> {
-        create_restricted_new(path)
+        let file = create_restricted_new(path)?;
+        restore_restricted_owner_access(&file)?;
+        Ok(file)
     }
 
     /// Temporary path used to stage a cleanup marker before installing it.
@@ -7333,6 +7379,47 @@ mod tests {
         file.sync_all().expect("restricted fixture sync");
     }
 
+    /// A restricted marker created under umask `0477` or `0577` lands
+    /// `0o200` (owner write only): `0o600 & !0477 == 0o200`, which the owner
+    /// read/write trust check rejects. Restoring `0o600` through the open
+    /// handle makes the created marker trusted again without adding any
+    /// group/other bits.
+    #[cfg(unix)]
+    #[test]
+    fn marker_creation_restores_owner_access_under_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, _store) = temp_store("marker-umask-restore");
+        let marker = dir.join("marker");
+        let file = create_restricted_new(&marker).expect("restricted create");
+        // Simulate the post-umask mode left by `0o600` under umask `0477`.
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o200))
+            .expect("simulate umask-narrowed creation mode");
+        let narrowed = fs::symlink_metadata(&marker).expect("narrowed marker metadata");
+        assert_eq!(narrowed.permissions().mode() & 0o777, 0o200);
+        assert!(
+            !marker_metadata_trusted(&marker, &narrowed),
+            "write-only marker must be untrusted before the restore"
+        );
+        assert!(!marker_entry_trusted(&marker).expect("narrowed marker trust"));
+
+        restore_restricted_owner_access(&file).expect("restore owner read+write");
+
+        let restored = file.metadata().expect("open-handle metadata");
+        assert_eq!(
+            restored.permissions().mode() & 0o777,
+            0o600,
+            "restore must leave owner read+write only"
+        );
+        assert!(
+            marker_metadata_trusted(&marker, &restored),
+            "restored marker must pass the metadata trust check"
+        );
+        assert!(marker_entry_trusted(&marker).expect("restored marker trust"));
+        drop(file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Sets a fixture file's modification time to `secs_ago` seconds before
     /// now so marker/sidecar authorship ordering is deterministic even on
     /// filesystems with coarse timestamp resolution.
@@ -7850,6 +7937,42 @@ mod tests {
     fn sidecar_staging_restores_owner_write_search_under_umask_0477() {
         // 0o700 & !0477 == 0o300: owner write+search, no owner read.
         assert_restrictive_umask_stage_dir_mode(0o300, "0477");
+    }
+
+    /// A staging directory created inside a setgid save directory inherits
+    /// `S_ISGID`. The owner write/search repair must preserve that inherited
+    /// setgid bit while adding only owner write+search: `0o2200 -> 0o2300`.
+    /// The directory belongs to the caller's own group here, which is the case
+    /// where Linux keeps `S_ISGID` on chmod; a foreign-group directory needs
+    /// `CAP_FSETID` and is not asserted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_verified_stage_dir_preserves_inherited_setgid() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("unko-stage-setgid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("base dir");
+        let stage = base.join("stage");
+        fs::create_dir(&stage).expect("stage dir");
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o2200))
+            .expect("chmod setgid stage dir");
+        let dir =
+            anchored_stage::open_verified_stage_dir(&stage).expect("setgid stage dir must open");
+        let got = dir
+            .metadata()
+            .expect("pinned stage metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            got, 0o2300,
+            "inherited setgid must be preserved with owner write+search"
+        );
+        drop(dir);
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))
+            .expect("restore for cleanup");
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// Checks the mode computation of `open_verified_stage_dir` for each

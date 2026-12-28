@@ -63,8 +63,11 @@ The legacy engine remains as a library fallback and for
   acknowledges (`StateAck`). `StateChunk` carries raw state bytes with only
   an FNV-1a transfer checksum, so a snapshot that fails to load (for example
   from a different build or state format) leaves both peers unrepaired: the
-  receiver reports the load error and stops waiting, and the sender keeps
-  retransmitting until the session is restarted. Both legacy peers must
+  receiver reports the load error and stops waiting, while the player sender
+  keeps retransmitting the snapshot until the session is restarted. In
+  `netplay_harness --engine legacy` the receiver exits on a snapshot load
+  failure and the sender stops waiting with `state transfer timed out` after
+  30 seconds. Both legacy peers must
   therefore run the same build and state format for in-session repair. The
   desktop GGRS path does not use this repair protocol: it is pause-and-restart.
 
