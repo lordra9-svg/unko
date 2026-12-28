@@ -1068,6 +1068,7 @@ mod windows_marker_security {
     const GENERIC_WRITE: Dword = 0x4000_0000;
     const READ_CONTROL: Dword = 0x0002_0000;
     const WRITE_DAC: Dword = 0x0004_0000;
+    const WRITE_OWNER: Dword = 0x0008_0000;
     const CREATE_NEW: Dword = 1;
     const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
     const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
@@ -1423,12 +1424,16 @@ mod windows_marker_security {
         share_mode: Dword,
     ) -> io::Result<std::fs::File> {
         with_restricted_attributes(path, |wide, attributes| {
+            // WRITE_OWNER is requested alongside WRITE_DAC so a caller that
+            // applies a captured owner SID and DACL through this handle (for
+            // example a sidecar replacement preserving the source owner) can
+            // restore the owner as well as the DACL.
             // SAFETY: wide is NUL-terminated and attributes references a valid
             // security descriptor for the duration of this call.
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
-                    GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
+                    GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
                     share_mode,
                     attributes,
                     CREATE_NEW,
@@ -1993,11 +1998,13 @@ struct ExistingSidecarPolicy {
     #[cfg(windows)]
     file_identity: Option<WindowsFileIdentity>,
     /// Open handle to the captured source (existing sidecar or new-file
-    /// probe). It stays alive until the replacement's ACL/DACL has been
-    /// applied so every policy attribute comes from the same opened inode.
+    /// probe). It stays alive until the replacement's ACL/DACL and Windows
+    /// owner have been applied so every policy attribute comes from the same
+    /// opened inode.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     source: Option<fs::File>,
-    /// Captured Windows DACL snapshot from the opened source handle.
+    /// Captured Windows owner SID and DACL snapshot from the opened source
+    /// handle.
     #[cfg(windows)]
     dacl: Option<crate::player::WindowsDaclSnapshot>,
 }
@@ -2589,6 +2596,17 @@ pub(crate) mod anchored_stage {
     /// still opens), and verifies through the descriptor that it is a
     /// directory owned by the current effective uid with no group or other
     /// permission bits.
+    ///
+    /// A restrictive process umask can also narrow the just-created `0o700`
+    /// staging directory below owner write+search (for example umask `0577`
+    /// leaves `0o200`, which cannot create a temp entry with `openat`). Once
+    /// the descriptor is verified to be this uid's owner-only directory, any
+    /// missing owner write/search bits are added through the pinned descriptor
+    /// itself (never a mutable path, so a replaced staging-directory path
+    /// cannot redirect the chmod) while owner read stays as the umask left it,
+    /// and the descriptor is re-verified to be owner-only with owner
+    /// write+search. If the owner bits cannot be restored the unusable-stage-dir
+    /// error is returned so the caller removes the entry and retries/cleans up.
     pub(crate) fn open_verified_stage_dir(stage_dir: &Path) -> io::Result<fs::File> {
         let mut options = fs::OpenOptions::new();
         // OpenOptions requires an access mode, but O_PATH/O_SEARCH makes the
@@ -2607,7 +2625,53 @@ pub(crate) mod anchored_stage {
                 "staging directory ownership or mode is not owner-only",
             )));
         }
+        if metadata.mode() & 0o300 != 0o300 {
+            ensure_owner_write_search_through_descriptor(&dir).map_err(unusable_error)?;
+            let verified = dir.metadata().map_err(unusable_error)?;
+            if !verified.file_type().is_dir()
+                || verified.uid() != super::current_euid()
+                || verified.mode() & 0o077 != 0
+                || verified.mode() & 0o300 != 0o300
+            {
+                return Err(unusable_error(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "staging directory ownership or mode is not owner-only",
+                )));
+            }
+        }
         Ok(dir)
+    }
+
+    /// Adds the missing owner write and search bits to the directory pinned
+    /// by `dir` without touching owner read, group or other bits.
+    ///
+    /// `openat`, `renameat` and `unlinkat` through the pinned descriptor need
+    /// owner write+search; owner read is not required. The new mode is the
+    /// verified descriptor's owner bits with write+search set:
+    /// `(mode & 0o700) | 0o300`. On Linux/Android the pinned `O_PATH`
+    /// descriptor cannot be chmod'ed directly (`fchmod` fails with `EBADF`),
+    /// so the request goes through the kernel's stable `/proc/self/fd/<fd>`
+    /// link, which resolves to the pinned inode even when the original path
+    /// was renamed, replaced by a symlink or unlinked; verified on Linux. On
+    /// Apple targets the descriptor is opened with `O_SEARCH`, which the BSD
+    /// kernel rejects for `fchmod` unless the caller has file-descriptor read
+    /// access, so the same `/dev/fd/<fd>` path is used; Apple targets are
+    /// compile-checked only on this host.
+    ///
+    /// Any failure is returned; callers convert it into the unusable-stage-dir
+    /// error so the existing retry/cleanup logic runs.
+    fn ensure_owner_write_search_through_descriptor(dir: &fs::File) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let verified_mode = dir.metadata()?.mode() & 0o700;
+        let target_mode = verified_mode | 0o300;
+        let fd = dir.as_raw_fd();
+        let proc_fd_link = if cfg!(any(target_os = "linux", target_os = "android")) {
+            format!("/proc/self/fd/{fd}")
+        } else {
+            format!("/dev/fd/{fd}")
+        };
+        fs::set_permissions(&proc_fd_link, fs::Permissions::from_mode(target_mode))?;
+        Ok(())
     }
 
     fn entry_name(temp: &Path) -> io::Result<CString> {
@@ -2860,7 +2924,8 @@ fn publish_staged_sidecar(
 /// Opens an existing sidecar once for the write-permission check and policy
 /// capture. On Unix the open uses the same no-follow, non-blocking flags as
 /// the former verification open; on Windows it requests `READ_CONTROL` in
-/// addition to write access so the same handle can supply the source DACL.
+/// addition to write access so the same handle can supply the source owner
+/// SID and DACL.
 fn open_existing_sidecar(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true);
@@ -3142,11 +3207,16 @@ fn revalidate_sidecar_policy(
                 return Err(sidecar_policy_changed(path, "identity changed"));
             }
             let Some(captured_dacl) = policy.dacl.as_ref() else {
-                return Err(sidecar_policy_changed(path, "captured DACL missing"));
+                return Err(sidecar_policy_changed(
+                    path,
+                    "captured owner and DACL missing",
+                ));
             };
             match crate::player::capture_windows_dacl_handle(&live_file) {
                 Ok(current) if &current == captured_dacl => {}
-                _ => return Err(sidecar_policy_changed(path, "DACL changed")),
+                _ => {
+                    return Err(sidecar_policy_changed(path, "owner or DACL changed"));
+                }
             }
         }
     }
@@ -3508,9 +3578,9 @@ fn adopt_late_sidecar_policy(
     result.map_err(|err| sidecar_policy_adoption_error(path, err))
 }
 
-/// Opens the published Windows sidecar for a read-only identity, attribute
-/// and DACL check before late-policy adoption; the late policy itself is
-/// applied through the staged handle kept open across the rename.
+/// Opens the published Windows sidecar for a read-only identity, attribute,
+/// owner and DACL check before late-policy adoption; the late policy itself
+/// is applied through the staged handle kept open across the rename.
 #[cfg(windows)]
 fn open_published_sidecar_for_policy_adoption(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
@@ -3525,10 +3595,10 @@ fn open_published_sidecar_for_policy_adoption(path: &Path) -> io::Result<fs::Fil
 /// The handle shares only delete access, so other opens requesting data read
 /// or write stay denied while the staged temp carries the captured policy.
 /// For an existing sidecar this applies the captured `policy.dacl` snapshot
-/// rather than re-reading the live source handle, so a late DACL change on the
-/// source is detected after publish instead of being silently adopted here.
-/// For a new-sidecar probe (`policy.dacl` is `None`) it copies the probe
-/// DACL through the open handles.
+/// (owner SID and DACL) rather than re-reading the live source handle, so a
+/// late owner or DACL change on the source is detected after publish instead
+/// of being silently adopted here. For a new-sidecar probe (`policy.dacl` is
+/// `None`) it copies the probe owner and DACL through the open handles.
 #[cfg(windows)]
 fn apply_windows_staged_sidecar_policy(
     file: &fs::File,
@@ -7266,6 +7336,195 @@ mod tests {
             "probe, staging dir and temp must be cleaned up"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Verifies that a staging directory narrowed by a restrictive umask
+    /// below owner write+search (umask 0577 leaves 0o200, umask 0477 leaves
+    /// 0o300) is still usable: the verified owner-only descriptor is used to
+    /// restore owner write/search before the staged temp is created, so a new
+    /// sidecar and an existing sidecar both succeed, the published result is
+    /// intact, the staging directory is removed and no group/other bits are
+    /// ever left on it.
+    ///
+    /// The hook sets the mode the kernel would have applied under that umask
+    /// rather than changing the process-global umask, which would race other
+    /// tests in this parallel test binary.
+    #[cfg(target_os = "linux")]
+    fn assert_restrictive_umask_stage_dir_mode(mode: u32, name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // New sidecar: no existing sidecar, so no in-place fallback exists
+        // and a failed temp create would lose the sidecar.
+        let (dir, store) = temp_store(&format!("umask-{name}-new-sidecar"));
+        let probe = dir.join("ordinary-probe");
+        fs::write(&probe, b"ordinary").expect("ordinary probe");
+        let ordinary_mode = fs::metadata(&probe)
+            .expect("ordinary metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = fs::remove_file(&probe);
+        let meta = store.meta_path(0);
+        let attempts = std::cell::Cell::new(0u32);
+        let hooked: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+        let hook = |stage_dir: &Path| {
+            attempts.set(attempts.get() + 1);
+            fs::set_permissions(stage_dir, fs::Permissions::from_mode(mode))
+                .expect("chmod staging dir to post-umask mode");
+            assert_eq!(
+                fs::metadata(stage_dir)
+                    .expect("stage metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                mode,
+                "hook must leave the staging dir {mode:o}"
+            );
+            *hooked.borrow_mut() = Some(stage_dir.to_path_buf());
+        };
+
+        write_slot_sidecar_with_stage_dir_hook(&meta, b"new meta", &hook)
+            .unwrap_or_else(|err| panic!("new sidecar must stage under umask {name}: {err}"));
+        assert_eq!(
+            attempts.get(),
+            1,
+            "staging must succeed on the first attempt without retrying"
+        );
+        assert_eq!(fs::read(&meta).expect("new sidecar"), b"new meta");
+        let published_mode = fs::metadata(&meta)
+            .expect("new sidecar metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        if ordinary_mode != 0o600 {
+            assert_eq!(
+                published_mode, ordinary_mode,
+                "new sidecar must use ordinary new-file creation mode"
+            );
+        } else {
+            assert_eq!(published_mode, 0o600);
+        }
+        assert!(
+            !hooked.borrow().as_ref().expect("hook ran").exists(),
+            "staging dir must be removed after publishing the new sidecar"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "probe, staging dir and temp must be cleaned up"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Existing sidecar: the replacement must keep the source mode and
+        // never leave group/other bits on the staging directory.
+        let (dir, store) = temp_store(&format!("umask-{name}-existing-sidecar"));
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("old mode");
+        let attempts = std::cell::Cell::new(0u32);
+        let hooked: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+        let hook = |stage_dir: &Path| {
+            attempts.set(attempts.get() + 1);
+            fs::set_permissions(stage_dir, fs::Permissions::from_mode(mode))
+                .expect("chmod staging dir to post-umask mode");
+            *hooked.borrow_mut() = Some(stage_dir.to_path_buf());
+        };
+
+        write_slot_sidecar_with_stage_dir_hook(&meta, b"new meta", &hook)
+            .unwrap_or_else(|err| panic!("existing sidecar must stage under umask {name}: {err}"));
+        assert_eq!(
+            attempts.get(),
+            1,
+            "existing sidecar must not retry under umask {name}"
+        );
+        assert_eq!(fs::read(&meta).expect("new meta"), b"new meta");
+        assert_eq!(
+            fs::metadata(&meta)
+                .expect("meta metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640,
+            "replacement must preserve the existing sidecar mode"
+        );
+        assert!(
+            !hooked.borrow().as_ref().expect("hook ran").exists(),
+            "staging dir must be removed after replacing the existing sidecar"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "staging dir and temp must be cleaned up"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_staging_restores_owner_write_search_under_umask_0577() {
+        // 0o700 & !0577 == 0o200: owner write only, no owner search.
+        assert_restrictive_umask_stage_dir_mode(0o200, "0577");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_staging_restores_owner_write_search_under_umask_0477() {
+        // 0o700 & !0477 == 0o300: owner write+search, no owner read.
+        assert_restrictive_umask_stage_dir_mode(0o300, "0477");
+    }
+
+    /// Checks the mode computation of `open_verified_stage_dir` for each
+    /// possible post-umask narrowing of the created `0o700` staging
+    /// directory: only the missing owner write+search bits are added
+    /// (`(mode & 0o700) | 0o300`), owner read removed by the umask stays
+    /// removed, owner read retained by the umask stays, and no group/other
+    /// bits are ever added.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_verified_stage_dir_restores_only_owner_write_search() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("unko-stage-mode-compute-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("base dir");
+        for created in [0o000u32, 0o100, 0o200, 0o300, 0o500, 0o600, 0o700] {
+            let stage = base.join(format!("stage-{created:o}"));
+            fs::create_dir(&stage).expect("stage dir");
+            fs::set_permissions(&stage, fs::Permissions::from_mode(created))
+                .expect("chmod created stage dir");
+            let dir = anchored_stage::open_verified_stage_dir(&stage)
+                .unwrap_or_else(|err| panic!("stage dir mode {created:o} must open: {err}"));
+            let got = dir
+                .metadata()
+                .expect("pinned stage metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                got,
+                (created & 0o700) | 0o300,
+                "stage dir created {created:o} must end with owner write+search only"
+            );
+            drop(dir);
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))
+                .expect("restore for cleanup");
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

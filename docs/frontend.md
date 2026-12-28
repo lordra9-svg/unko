@@ -304,10 +304,19 @@ without following a final symlink using lookup/search-only flags
 `O_SEARCH | O_NOFOLLOW | O_CLOEXEC` on Apple targets), so directory read
 permission is not required and a `0o300` directory left by a restrictive umask
 such as `0477` still opens; the descriptor is verified to be a directory owned
-by the current effective uid with no group/other permission bits, and the temp
-is created with `openat` mode `0o600`, so replacing the staging directory path
-between directory creation and temp creation cannot redirect the temp into
-another directory; a failed open or verification is cleaned up and retried. On
+by the current effective uid with no group/other permission bits. After that
+verification, if the umask narrowed the directory below owner write+search
+(for example `0577` leaves `0o200`), the missing owner write/search bits are
+added through the pinned descriptor itself (`(mode & 0o700) | 0o300`, never
+through a mutable path, so a replaced staging-directory path cannot redirect
+the chmod), owner read stays as the umask left it (so a `0477` mode `0o300`
+is already owner write+search and is left as is), group/other bits are never
+added, and the descriptor is re-verified to be this euid's owner-only directory
+with owner write+search before the temp is created. The temp is created with
+`openat` mode `0o600`, so replacing the staging directory path between
+directory creation and temp creation cannot redirect the temp into another
+directory; a failed open, verification or owner write/search restore is cleaned
+up and retried. On
 macOS
 the stage directory's empty non-inheriting ACL means the temp inherits no
 parent ACL entries and no descriptor can be opened before the file is
@@ -319,12 +328,12 @@ staging directory, so other users cannot open the populated staged copy before
 publication. On Windows the staged temp keeps its creation-time owner-only
 protected DACL through write and revalidation; its handle shares only delete
 access so other opens requesting read or write are denied. After revalidation
-and before rename, the captured read-only attribute and DACL are applied
-through that still-open staged handle while its share mode still denies data
-read or write opens, and the rename succeeds while the handle stays open, so
-publication atomically exposes the final policy; while the staged temp carries
-the source DACL between the apply and rename, the open handle's share mode
-denies data read or write opens.
+and before rename, the captured read-only attribute, owner SID and DACL are
+applied through that still-open staged handle while its share mode still denies
+data read or write opens, and the rename succeeds while the handle stays open,
+so publication atomically exposes the final policy; while the staged temp
+carries the source owner SID and DACL between the apply and rename, the open
+handle's share mode denies data read or write opens.
 On all platforms the staged descriptor stays pinned open across the publish
 rename through late-policy adoption. On Linux/Android and macOS/iOS the
 verified staging-directory descriptor is also kept pinned from temp creation
@@ -340,16 +349,18 @@ denied and then use the in-place fallback below), then copies the Linux
 (`fsetxattr`, with no path lookup for applying the ACL) or the macOS extended
 access ACL through the libSystem ACL APIs, and restores the source mode last
 before rename, so the staged temp never briefly regains owning-group access
-that the copied ACL removes. On Windows the captured read-only attribute and
-DACL are applied through the still-open staged handle after revalidation and
-before rename, and set the replacement's DACL protection state to match the
-source (so an unprotected source clears the creation-time protection and
-inherits later parent updates like the source; a Windows source with a null
-DACL is rejected rather than silently replaced with a restricted temp DACL).
-If applying the captured Windows policy fails before rename (including a
-null-DACL source), the staged temp and staging directory are removed, the
-error is returned, and the existing sidecar is left untouched; nothing is
-published.
+that the copied ACL removes. On Windows the captured read-only attribute, owner
+SID and DACL are applied through the still-open staged handle after
+revalidation and before rename, and set the replacement's DACL protection
+state to match the source (so an unprotected source clears the creation-time
+protection and inherits later parent updates like the source; a Windows source
+with a null DACL is rejected rather than silently replaced with a restricted
+temp DACL; the owner SID is restored so the replacement is owned by the same
+principal as the source rather than the current account). If applying the
+captured Windows policy fails before rename (including a null-DACL source or
+an owner SID that cannot be restored), the staged temp and staging directory
+are removed, the error is returned, and the existing sidecar is left
+untouched; nothing is published.
 Failure to copy an existing Unix access ACL
 fails the replacement (or selects the safe in-place fallback below) rather
 than silently revoking access; other Unix ACL mechanisms and extended
@@ -360,9 +371,10 @@ named user granted access by that default ACL cannot be unmasked on the
 replacement sidecar. New sidecars stay owner-only while staged. On Unix and
 macOS they receive before rename the policy a normal new file would receive
 from directory and process creation defaults (Unix umask and any parent
-default ACL), and on Windows the captured inherited parent DACL and read-only
-attribute are applied through the still-open staged handle after revalidation
-and before rename, matching normal file creation behavior. On macOS the
+default ACL), and on Windows the captured owner SID, inherited parent DACL and
+read-only attribute (captured from the probe) are applied through the
+still-open staged handle after revalidation and before rename, matching normal
+file creation behavior. On macOS the
 new-sidecar probe's inherited extended ACL is captured through the probe
 handle before staging so
 revalidation compares against the ACL that was copied to the staged temp. An
@@ -371,26 +383,27 @@ replacement is staged: directory rename permission alone does not replace a read
 sidecar, and the check opens the old file without truncating it and leaves it
 unchanged on failure. The existing sidecar is opened once for that writability
 check, and its owner, group, mode, link count and Linux access ACL, macOS
-extended ACL or Windows DACL are captured through that same opened source
-handle rather than re-opened by path, so a shared-directory path replacement
-between capture and replacement cannot donate another file's access policy;
-the handle stays open until the replacement's policy has been applied and
-after publication. Before rename the live sidecar path is re-read and checked
-against the captured policy (regular file, Unix device/inode/owner/group/mode/link
-count and ACL bytes or Windows file identity/DACL); if it disappeared, changed
-inode, stopped being a regular file or changed policy, the staged temp and its
-staging directory are removed and the replacement is refused instead of
-overwriting the newer sidecar. POSIX rename has no compare-and-swap, so an
-external chmod, setfacl or chgrp that lands on the old inode after this
-revalidation and before the rename is detected through the still-open source
-handle after publish: when the old inode's owner, group, mode or ACL/DACL
-changed in that window, the published path is checked to still refer to the
-staged file's device/inode (on Windows the published path is opened and
-compared by file identity and DACL), the pinned staged descriptor is checked
-to still carry the staged captured policy, and the late ownership, ACL and
-mode (or Windows DACL) is applied through that bound staged descriptor in the
-same order used before rename; a failure reports that the sidecar contents
-were published but the updated live policy could not be preserved.
+extended ACL or Windows owner SID and DACL are captured through that same
+opened source handle rather than re-opened by path, so a shared-directory path
+replacement between capture and replacement cannot donate another file's
+access policy; the handle stays open until the replacement's policy has been
+applied and after publication. Before rename the live sidecar path is re-read
+and checked against the captured policy (regular file, Unix
+device/inode/owner/group/mode/link count and ACL bytes, or Windows file
+identity, owner SID and DACL); if it disappeared, changed inode, stopped being
+a regular file or changed policy, the staged temp and its staging directory
+are removed and the replacement is refused instead of overwriting the newer
+sidecar. POSIX rename has no compare-and-swap, so an external chmod, setfacl
+or chgrp that lands on the old inode after this revalidation and before the
+rename is detected through the still-open source handle after publish: when
+the old inode's owner, group, mode or ACL/DACL changed in that window, the
+published path is checked to still refer to the staged file's device/inode
+(on Windows the published path is opened and compared by file identity, owner
+SID and DACL), the pinned staged descriptor is checked to still carry the
+staged captured policy, and the late ownership, ACL and mode (or Windows owner
+SID and DACL) is applied through that bound staged descriptor in the same
+order used before rename; a failure reports that the sidecar contents were
+published but the updated live policy could not be preserved.
 If the published path no longer carries the staged policy or is a different
 file, adoption refuses to overwrite that concurrent change and reports the
 same diagnostic.
@@ -400,8 +413,8 @@ A successful rename removes the now-empty staging directory best-effort
 interrupted before publish leaves only the owner-only staging directory and
 its staged temp behind: on Unix and macOS other users cannot open or traverse
 that staging directory or staged temp; on Windows the staged temp keeps the
-captured source DACL, so a principal can read it only where that DACL already
-grants read access to the live sidecar. A
+captured source owner SID and DACL, so a principal can read it only where that
+DACL already grants read access to the live sidecar. A
 hard-linked legacy backup is never modified through
 the live sidecar name. If the save
 directory refuses temp creation or rename (or a Unix `fchown` to the existing
@@ -531,13 +544,19 @@ symlink using lookup/search-only flags
 `O_SEARCH | O_NOFOLLOW | O_CLOEXEC` on Apple targets), so directory read
 permission is not required and a `0o300` directory left by a restrictive umask
 such as `0477` still opens; the descriptor is verified to be a directory owned
-by the current effective uid with no group/other permission bits, so replacing
-the staging-directory path between creation and temp creation cannot redirect
-the
-temp; a failed open or verification removes that path entry without following
-symlinks and retries the next attempt, and the descriptor stays pinned through
-publication (which confirms the staged entry identity and renames relative to
-it) and cleanup. The temp file itself
+by the current effective uid with no group/other permission bits. After that
+verification, if the umask narrowed the directory below owner write+search
+(for example `0577` leaves `0o200`), the missing owner write/search bits are
+added through the pinned descriptor itself (`(mode & 0o700) | 0o300`, never
+through a mutable path), owner read stays as the umask left it, group/other
+bits are never added, and the descriptor is re-verified through the descriptor
+to be this euid's owner-only directory with owner write+search before the temp
+is created, so replacing the staging-directory path between creation and temp
+creation cannot redirect the temp; a failed open, verification or owner
+write/search restore removes that path entry without following symlinks and
+retries the next attempt, and the descriptor stays pinned through publication
+(which confirms the staged entry identity and renames relative to it) and
+cleanup. The temp file itself
 is created owner-only `0o600` on Unix, and on macOS with a non-inheriting
 ACL so parent inheritable ACL entries are not applied; on Unix a legacy state
 owned by a different uid is refused before backups or publication because the staged
@@ -556,8 +575,9 @@ the group cannot be preserved the temp file is removed and recovery refuses
 rather than silently dropping collaborator group access; permissions are
 applied before the write is flushed and synced); on Windows the exit temp file
 is created owner-only through `create_restricted_new` and then the captured
-`source.dacl` snapshot is applied once through the temp handle before any
-contents are written, refusing recovery when the captured DACL is absent),
+owner SID and DACL (`source.dacl`) snapshot is applied once through the temp
+handle before any contents are written, refusing recovery when the captured
+owner SID or DACL is absent),
 creates exclusive
 backups of the legacy
 state and any `.thumb`/`.meta` sidecars using one `.legacy` suffix group
@@ -575,13 +595,14 @@ with a non-inheriting ACL on macOS and any inherited Linux POSIX access ACL
 cleared through the new backup descriptor on Linux before the payload is
 copied, so parent inheritable ACL entries are not applied (source mode bits
 and ACLs are not copied; the hard-link path preserves them);
-on Windows the fallback captures the source DACL once from the opened source
-handle, applies it at backup creation through the creation security
-descriptor, and applies the same snapshot again through the backup handle
-after creation, both before any contents are written, with no path-based
-re-read of the source DACL (runtime Windows behavior is not exercised on the
-Linux test host); other non-Unix platforms apply the source permissions after
-creation. File contents
+on Windows the fallback captures the source owner SID and DACL once from the
+opened source handle, applies them at backup creation through the creation
+security descriptor, and applies the same snapshot again through the backup
+handle after creation, both before any contents are written, with no
+path-based re-read of the source owner or DACL (runtime Windows behavior is
+not exercised on the Linux test host; Windows changes are compile-checked
+only); other non-Unix platforms apply the source permissions after creation.
+File contents
 are synced on all platforms; the slot
 directory is fsynced as well on platforms that support directory fsync
 (Unix), while Windows syncs file contents only and cannot confirm
@@ -694,12 +715,16 @@ directory onto the state path (after the legacy state's captured identity is
 re-verified at publish); the now-empty staging directory is then removed
 best-effort, since leaving an empty owner-only directory behind is harmless.
 The directory is fsynced on platforms that support directory fsync. A process
-interrupted before publish leaves the legacy state and sidecars live and only
-an owner-only staging directory containing the staged temp: on Unix and macOS
-other users cannot open or traverse that staging directory or staged temp; on
-Windows the staged exit temp keeps the captured legacy-state DACL, so a
-principal can open it only where that DACL already grants read access to the
-live legacy state. If that publish directory sync fails, the sidecars and marker are kept
+interrupted before publish leaves the legacy state and sidecars live, and may
+also leave the exclusive backup group (`.legacy`/`.legacy.N` backups of the
+legacy state and its sidecars), the pending-cleanup marker
+(`.unko-slot-<hash>.cleanup`, written and synced before publish), and the
+owner-only staging directory containing the staged temp: the backup group is
+created and the marker installed before publish, so both can remain; on Unix
+and macOS other users cannot open or traverse the staging directory or staged
+temp; on Windows the staged exit temp keeps the captured legacy-state owner
+SID and DACL, so a principal can open it only where that DACL already grants
+read access to the live legacy state. If that publish directory sync fails, the sidecars and marker are kept
 so power loss cannot restore the legacy state without its sidecars, and the
 result reports the publish sync diagnostic with the preserved backup while
 counting the live checkpoint as saved. Only after the publish sync succeeds
@@ -863,18 +888,19 @@ publish fails, no existing file is overwritten: the prior legacy state stays
 live with its sidecars. Publication requires the live state's captured
 identity unchanged since capture: on Unix device, inode, length, mtime, owner,
 group, mode and metadata change time; on non-Unix platforms the captured bytes,
-length and mtime, plus on Windows the captured DACL snapshot (including the
-protected-DACL flag and null-DACL state). A Windows DACL that cannot be read or
-parsed refuses recovery rather than skipping the check. This operation's own hard-link backup bumps the source
+length and mtime, plus on Windows the captured owner SID and DACL snapshot
+(including the protected-DACL flag and null-DACL state). A Windows owner SID or
+DACL that cannot be read or parsed refuses recovery rather than skipping the
+check. This operation's own hard-link backup bumps the source
 inode's metadata change time; that ctime bump is accounted for by re-verifying
 every other captured field (including Linux access ACL or macOS extended ACL
 bytes) before adopting only the ctime change. If publication returns `Occupied`
 because another writer replaced or removed the active state, or an external
-permission, ACL, ownership or Windows DACL change altered that identity before
-publication, the current path is preserved (possibly that successor or
-absence), the legacy state is preserved in its exclusive backup rather than
-guaranteed live, the staged checkpoint temp and its staging directory are
-removed, and the backup location is reported. An exclusive backup
+permission, ACL, ownership or Windows owner SID/DACL change altered that
+identity before publication, the current path is preserved (possibly that
+successor or absence), the legacy state is preserved in its exclusive backup
+rather than guaranteed live, the staged checkpoint temp and its staging
+directory are removed, and the backup location is reported. An exclusive backup
 group remains intact for failures after the group was created; a failure while
 creating the backup group attempts best-effort removal of any partial group
 (see the exclusive backup step above), but cleanup ignores removal errors, so

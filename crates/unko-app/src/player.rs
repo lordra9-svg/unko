@@ -571,8 +571,8 @@ struct EntryIdentity {
     len: u64,
     modified: Option<std::time::SystemTime>,
     permissions: fs::Permissions,
-    /// Captured Windows DACL snapshot, or `None` for identities captured
-    /// without DACL capture (sidecars).
+    /// Captured Windows owner SID and DACL snapshot, or `None` for identities
+    /// captured without DACL capture (sidecars).
     #[cfg(windows)]
     dacl: Option<WindowsDaclSnapshot>,
 }
@@ -790,8 +790,9 @@ enum LegacyStateReadError {
     /// widen access.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     AccessAclUnreadable,
-    /// The Windows DACL of the legacy state could not be read from the opened
-    /// source handle; recovery refuses rather than skip checking the DACL.
+    /// The Windows owner SID or DACL of the legacy state could not be read
+    /// from the opened source handle; recovery refuses rather than skip
+    /// checking the DACL or owner.
     #[cfg(windows)]
     DaclUnreadable,
 }
@@ -1460,35 +1461,75 @@ fn windows_wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
 }
 
 /// Returns the `SetNamedSecurityInfoW` security-information flags that apply
-/// the source DACL and set the target's DACL protection state to match the
-/// source, so an unprotected source also clears the creation-time
+/// the source owner SID and DACL and set the target's DACL protection state to
+/// match the source, so an unprotected source also clears the creation-time
 /// `SE_DACL_PROTECTED` on the replacement.
 #[cfg(any(windows, test))]
 fn windows_dacl_copy_info(dacl_protected: bool) -> u32 {
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
     if dacl_protected {
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
     } else {
-        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+        OWNER_SECURITY_INFORMATION
+            | DACL_SECURITY_INFORMATION
+            | UNPROTECTED_DACL_SECURITY_INFORMATION
     }
 }
 
-/// Captured Windows DACL snapshot from an open file handle: the raw DACL
-/// bytes plus whether the DACL is protected, or `bytes: None` for a null DACL.
+/// Captured Windows security snapshot from an open file handle: the raw owner
+/// SID, the raw DACL bytes plus whether the DACL is protected, or
+/// `bytes: None` for a null DACL.
 #[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WindowsDaclSnapshot {
+    /// Raw owner SID bytes in 4-byte aligned storage.
+    owner: Vec<u32>,
     bytes: Option<Vec<u8>>,
     protected: bool,
 }
 
-/// Captures the DACL and protection state of an open Windows file handle.
+/// Copies a SID into 4-byte aligned storage using `GetLengthSid`.
+///
+/// A null SID or an unreadable length fails closed.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn copy_windows_sid(
+    sid: *mut std::ffi::c_void,
+    get_length: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+) -> std::io::Result<Vec<u32>> {
+    if sid.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "security descriptor owner SID missing",
+        ));
+    }
+    // SAFETY: sid is a valid SID from the security descriptor being copied.
+    let len = unsafe { get_length(sid) } as usize;
+    if len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "security descriptor owner SID length unreadable",
+        ));
+    }
+    let mut copy = vec![0u32; len.div_ceil(4)];
+    // SAFETY: copy has ceil(len / 4) * 4 >= len bytes, is 4-byte aligned, and
+    // sid is valid for len bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(sid.cast::<u8>(), copy.as_mut_ptr().cast::<u8>(), len);
+    }
+    Ok(copy)
+}
+
+/// Captures the owner SID, DACL and protection state of an open Windows file
+/// handle.
 ///
 /// A null DACL is recorded as `bytes: None` rather than treated as missing so
-/// callers can distinguish it from an unreadable security descriptor. Any
-/// security API failure is returned so callers fail closed.
+/// callers can distinguish it from an unreadable security descriptor. A
+/// missing or unreadable owner SID and any other security API failure is
+/// returned so callers fail closed.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<WindowsDaclSnapshot> {
@@ -1497,6 +1538,7 @@ pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<Wi
 
     type Dword = u32;
     const SE_FILE_OBJECT: Dword = 1;
+    const OWNER_SECURITY_INFORMATION: Dword = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
     const SE_DACL_PROTECTED: u16 = 0x1000;
     const ACL_SIZE_INFORMATION_CLASS: Dword = 2;
@@ -1531,12 +1573,14 @@ pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<Wi
             info_len: Dword,
             info_class: Dword,
         ) -> i32;
+        fn GetLengthSid(sid: *mut c_void) -> Dword;
     }
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
+    let mut owner: *mut c_void = std::ptr::null_mut();
     let mut dacl: *mut c_void = std::ptr::null_mut();
     let mut descriptor: *mut c_void = std::ptr::null_mut();
     // SAFETY: file handle is live for the call and the output pointers refer
@@ -1545,8 +1589,8 @@ pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<Wi
         GetSecurityInfo(
             file.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
             std::ptr::null_mut(),
             &mut dacl,
             std::ptr::null_mut(),
@@ -1563,6 +1607,7 @@ pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<Wi
                 "security descriptor missing",
             ));
         }
+        let owner = copy_windows_sid(owner, GetLengthSid)?;
         let mut control: u16 = 0;
         let mut revision: Dword = 0;
         // SAFETY: descriptor is a valid security descriptor owned here and
@@ -1573,6 +1618,7 @@ pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<Wi
         let protected = control & SE_DACL_PROTECTED != 0;
         if dacl.is_null() {
             return Ok(WindowsDaclSnapshot {
+                owner,
                 bytes: None,
                 protected,
             });
@@ -1599,6 +1645,7 @@ pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<Wi
         // SAFETY: dacl is a valid ACL with acl_bytes_in_use readable bytes.
         let bytes = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), len) }.to_vec();
         Ok(WindowsDaclSnapshot {
+            owner,
             bytes: Some(bytes),
             protected,
         })
@@ -1613,17 +1660,19 @@ pub(crate) fn capture_windows_dacl_handle(file: &fs::File) -> std::io::Result<Wi
     result
 }
 
-/// Applies a captured Windows security descriptor's DACL to `target_wide`.
+/// Applies a captured Windows security descriptor's owner SID and DACL to
+/// `target_wide`.
 ///
 /// The target's DACL protection state is set to match the source: a protected
 /// source DACL keeps `SE_DACL_PROTECTED`, while an unprotected source DACL
 /// clears the creation-time protection so later parent updates inherit as
-/// they would on the source. The descriptor stays owned by the caller, which
-/// frees it after this returns.
+/// they would on the source. The descriptor and owner SID stay owned by the
+/// caller, which frees the descriptor after this returns.
 #[cfg(all(windows, test))]
 #[allow(unsafe_code)]
 fn apply_windows_dacl_descriptor(
     descriptor: *mut std::ffi::c_void,
+    owner: *mut std::ffi::c_void,
     dacl: *mut std::ffi::c_void,
     target_wide: &mut [u16],
 ) -> std::io::Result<()> {
@@ -1651,6 +1700,12 @@ fn apply_windows_dacl_descriptor(
         ) -> i32;
     }
 
+    if owner.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "security descriptor owner SID missing",
+        ));
+    }
     if let Some(message) = windows_null_dacl_copy_error(dacl.is_null()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -1667,14 +1722,14 @@ fn apply_windows_dacl_descriptor(
         return Err(std::io::Error::last_os_error());
     }
     let info = windows_dacl_copy_info(control & SE_DACL_PROTECTED != 0);
-    // SAFETY: target_wide is NUL terminated and dacl points into the valid
-    // descriptor, which stays alive until the caller frees it.
+    // SAFETY: target_wide is NUL terminated, and owner and dacl point into the
+    // valid descriptor, which stays alive until the caller frees it.
     let status = unsafe {
         SetNamedSecurityInfoW(
             target_wide.as_mut_ptr(),
             SE_FILE_OBJECT,
             info,
-            std::ptr::null_mut(),
+            owner,
             std::ptr::null_mut(),
             dacl,
             std::ptr::null_mut(),
@@ -1686,10 +1741,10 @@ fn apply_windows_dacl_descriptor(
     Ok(())
 }
 
-/// Copies the source file's Windows DACL onto `target` before any contents
-/// are written so a restrictive legacy state's access control is not replaced
-/// by the save directory's inheritable DACL. The target's DACL protection
-/// state is set to match the source.
+/// Copies the source file's Windows owner SID and DACL onto `target` before
+/// any contents are written so a restrictive legacy state's access control is
+/// not replaced by the save directory's inheritable DACL. The target's DACL
+/// protection state is set to match the source.
 #[cfg(all(windows, test))]
 #[allow(unsafe_code)]
 pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
@@ -1697,6 +1752,7 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
 
     type Dword = u32;
     const SE_FILE_OBJECT: Dword = 1;
+    const OWNER_SECURITY_INFORMATION: Dword = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
 
     #[link(name = "advapi32")]
@@ -1719,6 +1775,7 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
 
     let source_wide = windows_wide_path(source)?;
     let mut target_wide = windows_wide_path(target)?;
+    let mut owner: *mut c_void = std::ptr::null_mut();
     let mut dacl: *mut c_void = std::ptr::null_mut();
     let mut descriptor: *mut c_void = std::ptr::null_mut();
     // SAFETY: source_wide is NUL terminated and outlives the call; the output
@@ -1727,8 +1784,8 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
         GetNamedSecurityInfoW(
             source_wide.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
             std::ptr::null_mut(),
             &mut dacl,
             std::ptr::null_mut(),
@@ -1738,7 +1795,7 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
-    let result = apply_windows_dacl_descriptor(descriptor, dacl, &mut target_wide);
+    let result = apply_windows_dacl_descriptor(descriptor, owner, dacl, &mut target_wide);
     // SAFETY: descriptor was allocated by GetNamedSecurityInfoW and has not
     // been freed yet.
     if !descriptor.is_null() {
@@ -1749,13 +1806,14 @@ pub(crate) fn copy_windows_dacl(source: &Path, target: &Path) -> std::io::Result
     result
 }
 
-/// Copies the DACL captured from an open source handle onto the open
-/// `target` handle. The target's DACL protection state is set to match the
-/// source.
+/// Copies the owner SID and DACL captured from an open source handle onto the
+/// open `target` handle. The target's DACL protection state is set to match
+/// the source.
 ///
-/// Applying through the open target handle keeps the DACL bound to the same
-/// inode whose ownership and mode were captured, even if the temp path name is
-/// swapped, and avoids a path-based security call after the handle is closed.
+/// Applying through the open target handle keeps the owner and DACL bound to
+/// the same inode whose ownership and mode were captured, even if the temp
+/// path name is swapped, and avoids a path-based security call after the
+/// handle is closed.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) fn copy_windows_dacl_between_handles(
@@ -1767,6 +1825,7 @@ pub(crate) fn copy_windows_dacl_between_handles(
 
     type Dword = u32;
     const SE_FILE_OBJECT: Dword = 1;
+    const OWNER_SECURITY_INFORMATION: Dword = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
     const SE_DACL_PROTECTED: u16 = 0x1000;
 
@@ -1802,6 +1861,7 @@ pub(crate) fn copy_windows_dacl_between_handles(
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
+    let mut owner: *mut c_void = std::ptr::null_mut();
     let mut dacl: *mut c_void = std::ptr::null_mut();
     let mut descriptor: *mut c_void = std::ptr::null_mut();
     // SAFETY: source handle is live for the call and the output pointers refer
@@ -1810,8 +1870,8 @@ pub(crate) fn copy_windows_dacl_between_handles(
         GetSecurityInfo(
             source.as_raw_handle().cast(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
             std::ptr::null_mut(),
             &mut dacl,
             std::ptr::null_mut(),
@@ -1822,6 +1882,12 @@ pub(crate) fn copy_windows_dacl_between_handles(
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
     let result = (|| -> std::io::Result<()> {
+        if owner.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "security descriptor owner SID missing",
+            ));
+        }
         if let Some(message) = windows_null_dacl_copy_error(dacl.is_null()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1836,14 +1902,14 @@ pub(crate) fn copy_windows_dacl_between_handles(
             return Err(std::io::Error::last_os_error());
         }
         let info = windows_dacl_copy_info(control & SE_DACL_PROTECTED != 0);
-        // SAFETY: target handle is live for the call and dacl points into the
-        // valid descriptor, which stays alive until freed below.
+        // SAFETY: target handle is live for the call and owner and dacl point
+        // into the valid descriptor, which stays alive until freed below.
         let status = unsafe {
             SetSecurityInfo(
                 target.as_raw_handle().cast(),
                 SE_FILE_OBJECT,
                 info,
-                std::ptr::null_mut(),
+                owner,
                 std::ptr::null_mut(),
                 dacl,
                 std::ptr::null_mut(),
@@ -1864,12 +1930,17 @@ pub(crate) fn copy_windows_dacl_between_handles(
     result
 }
 
-/// Applies a captured Windows DACL snapshot onto an open `target` handle.
+/// Applies a captured Windows owner SID and DACL snapshot onto an open
+/// `target` handle.
 ///
-/// Applying through the open target handle keeps the DACL bound to the same
-/// inode even after the staged temp has been renamed to its published name.
-/// A captured null DACL is rejected with the same diagnostic used when copying
-/// a live source DACL.
+/// Applying through the open target handle keeps the owner and DACL bound to
+/// the same inode even after the staged temp has been renamed to its published
+/// name. If the owner SID cannot be restored (for example an unprivileged
+/// process cannot assign another owner) the call fails so the caller removes
+/// the temp and publishes nothing. A captured null DACL is rejected with the
+/// same diagnostic used when copying a live source DACL.
+///
+/// The target handle must allow `WRITE_OWNER` as well as `WRITE_DAC`.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) fn apply_windows_dacl_snapshot_handle(
@@ -1903,6 +1974,12 @@ pub(crate) fn apply_windows_dacl_snapshot_handle(
             message,
         ));
     };
+    if snapshot.owner.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "security descriptor owner SID missing",
+        ));
+    }
     // DACLs must be 4-byte aligned; copy into aligned storage for the call.
     let mut aligned = vec![0u32; bytes.len().div_ceil(4)];
     // SAFETY: aligned has ceil(len/4)*4 >= len bytes and is properly aligned,
@@ -1914,15 +1991,16 @@ pub(crate) fn apply_windows_dacl_snapshot_handle(
             bytes.len(),
         );
     }
+    let mut owner = snapshot.owner.clone();
     let info = windows_dacl_copy_info(snapshot.protected);
-    // SAFETY: target handle is live for the call and aligned holds the DACL
-    // bytes for their full length until the call returns.
+    // SAFETY: target handle is live for the call and aligned and owner hold
+    // the DACL and SID bytes for their full length until the call returns.
     let status = unsafe {
         SetSecurityInfo(
             target.as_raw_handle().cast(),
             SE_FILE_OBJECT,
             info,
-            std::ptr::null_mut(),
+            owner.as_mut_ptr().cast::<c_void>(),
             std::ptr::null_mut(),
             aligned.as_mut_ptr().cast::<c_void>(),
             std::ptr::null_mut(),
@@ -1934,16 +2012,17 @@ pub(crate) fn apply_windows_dacl_snapshot_handle(
     Ok(())
 }
 
-/// Creates a new exclusive file with a captured Windows DACL snapshot applied
-/// at creation, before any contents are written.
+/// Creates a new exclusive file with a captured Windows owner SID and DACL
+/// snapshot applied at creation, before any contents are written.
 ///
-/// The snapshot's ACL bytes are copied into 4-byte-aligned storage and wrapped
-/// in a creation security descriptor with `SE_DACL_PROTECTED` set so the
-/// destination directory's inheritable ACEs cannot widen access between
-/// `CreateFileW` and the handle-based snapshot apply that follows. Returns the
-/// opened handle with `WRITE_DAC` access so the caller can apply the snapshot
-/// through the handle without an intermediate window where the new file
-/// carries the directory's inheritable DACL.
+/// The snapshot's owner SID and ACL bytes are copied into 4-byte-aligned
+/// storage and wrapped in a creation security descriptor with
+/// `SE_DACL_PROTECTED` set so the destination directory's inheritable ACEs
+/// cannot widen access between `CreateFileW` and the handle-based snapshot
+/// apply that follows. Returns the opened handle with `WRITE_DAC` and
+/// `WRITE_OWNER` access so the caller can apply the snapshot through the
+/// handle without an intermediate window where the new file carries the
+/// directory's inheritable DACL or the current user as owner.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn open_new_file_with_source_dacl(
@@ -1959,6 +2038,7 @@ fn open_new_file_with_source_dacl(
     const GENERIC_WRITE: Dword = 0x4000_0000;
     const READ_CONTROL: Dword = 0x0002_0000;
     const WRITE_DAC: Dword = 0x0004_0000;
+    const WRITE_OWNER: Dword = 0x0008_0000;
     const FILE_SHARE_ALL: Dword = 0x0000_0007;
     const CREATE_NEW: Dword = 1;
     const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
@@ -1973,6 +2053,11 @@ fn open_new_file_with_source_dacl(
     #[link(name = "advapi32")]
     extern "system" {
         fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: Dword) -> i32;
+        fn SetSecurityDescriptorOwner(
+            descriptor: *mut c_void,
+            owner: *mut c_void,
+            owner_defaulted: i32,
+        ) -> i32;
         fn SetSecurityDescriptorDacl(
             descriptor: *mut c_void,
             dacl_present: i32,
@@ -2006,6 +2091,12 @@ fn open_new_file_with_source_dacl(
             message,
         ));
     };
+    if snapshot.owner.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "security descriptor owner SID missing",
+        ));
+    }
     let target_wide = windows_wide_path(target)?;
     // DACLs must be 4-byte aligned; copy into aligned storage for the call.
     let mut aligned = vec![0u32; bytes.len().div_ceil(4)];
@@ -2018,13 +2109,18 @@ fn open_new_file_with_source_dacl(
             bytes.len(),
         );
     }
+    let mut owner = snapshot.owner.clone();
     let mut descriptor_storage =
         std::mem::MaybeUninit::<crate::slots::SecurityDescriptor>::zeroed();
     let descriptor = descriptor_storage.as_mut_ptr().cast::<c_void>();
     // SAFETY: descriptor points to pointer-aligned SECURITY_DESCRIPTOR storage
-    // and aligned holds the DACL bytes for the duration of the call.
+    // and aligned and owner hold the DACL and SID bytes for the duration of
+    // the call.
     unsafe {
         if InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if SetSecurityDescriptorOwner(descriptor, owner.as_mut_ptr().cast::<c_void>(), 0) == 0 {
             return Err(std::io::Error::last_os_error());
         }
         if SetSecurityDescriptorDacl(descriptor, 1, aligned.as_mut_ptr().cast::<c_void>(), 0) == 0 {
@@ -2048,7 +2144,7 @@ fn open_new_file_with_source_dacl(
     let handle = unsafe {
         CreateFileW(
             target_wide.as_ptr(),
-            GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
+            GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
             FILE_SHARE_ALL,
             &attributes,
             CREATE_NEW,
@@ -2139,9 +2235,11 @@ fn apply_exit_temp_permissions(file: &fs::File, source: &EntryIdentity) -> std::
 /// macOS the captured extended ACL bytes are applied through the temp
 /// descriptor, or any extended ACL is cleared when the source has none,
 /// before the source mode is restored. On Windows the temp file is created
-/// owner-only and the captured legacy state DACL snapshot is applied through
-/// the temp handle before any contents are written; a checkpoint whose legacy
-/// state identity has no captured DACL is refused.
+/// owner-only and the captured legacy state owner SID and DACL snapshot is
+/// applied through the temp handle (which allows `WRITE_DAC` and
+/// `WRITE_OWNER`) before any contents are written; if the owner SID or DACL
+/// cannot be restored the temp is removed and recovery refuses. A checkpoint
+/// whose legacy state identity has no captured snapshot is refused.
 fn create_exit_temp_state(
     state_path: &Path,
     state: &[u8],
@@ -2260,7 +2358,9 @@ fn create_exit_temp_state(
             None => {
                 drop(file);
                 remove_exit_temp(&staged);
-                return Err("state temp security: captured legacy state DACL unavailable".into());
+                return Err(
+                    "state temp security: captured legacy state owner and DACL unavailable".into(),
+                );
             }
         }
         if let Err(err) = file.write_all(state) {
@@ -2350,12 +2450,13 @@ fn copy_new_backup(source: &Path, backup: &Path) -> Result<(), BackupCopyError> 
 /// inheritable ACL entries are not applied, and on Linux any inherited POSIX
 /// access ACL is cleared through the new backup descriptor before the payload
 /// is copied, and source mode bits and ACLs are not copied (the hard-link path
-/// preserves them). On Windows the source DACL is captured once from the
-/// opened source handle, applied at backup creation through the creation
-/// security descriptor, and applied again through the backup handle after
-/// creation, both before any contents are copied, with no path-based re-read
-/// of the source DACL; other non-Unix platforms apply the source permissions
-/// after creation.
+/// preserves them). On Windows the source owner SID and DACL are captured
+/// once from the opened source handle, applied at backup creation through the
+/// creation security descriptor, and applied again through the backup handle
+/// after creation, both before any contents are copied, with no path-based
+/// re-read of the source owner or DACL; if the owner or DACL cannot be
+/// restored the backup is removed and the copy fails; other non-Unix platforms
+/// apply the source permissions after creation.
 fn copy_new_backup_fallback(source: &Path, backup: &Path) -> Result<(), BackupCopyError> {
     let mut source_file = fs::File::open(source).map_err(BackupCopyError::Io)?;
     #[cfg(not(unix))]
@@ -5003,7 +5104,10 @@ impl Player {
             }
             #[cfg(windows)]
             Err(LegacyStateReadError::DaclUnreadable) => {
-                self.message = format!("slot {} legacy state DACL could not be read", self.slot);
+                self.message = format!(
+                    "slot {} legacy state owner or DACL could not be read",
+                    self.slot
+                );
                 return false;
             }
         };
@@ -5827,10 +5931,12 @@ mod tests {
 
     #[test]
     fn windows_dacl_copy_info_matches_source_protection_state() {
-        // DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
-        assert_eq!(windows_dacl_copy_info(true), 0x8000_0004);
-        // DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
-        assert_eq!(windows_dacl_copy_info(false), 0x2000_0004);
+        // OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+        // PROTECTED_DACL_SECURITY_INFORMATION
+        assert_eq!(windows_dacl_copy_info(true), 0x8000_0005);
+        // OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+        // UNPROTECTED_DACL_SECURITY_INFORMATION
+        assert_eq!(windows_dacl_copy_info(false), 0x2000_0005);
     }
 
     #[test]
@@ -6741,6 +6847,80 @@ mod tests {
             "no staging directory may remain after cleanup: {leftovers:?}"
         );
         assert_eq!(fs::read(&state_path).expect("source state"), legacy_state());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exit_temp_stage_dir_without_owner_search_succeeds_under_umask_0577() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("unko-exit-stage-umask-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let state_path = dir.join("game.nes.slot0.state");
+        fs::write(&state_path, legacy_state()).expect("source state");
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o640))
+            .expect("chmod source state");
+        let (_, identity) = read_unko_state(&state_path).expect("read legacy state");
+
+        let attempts = std::cell::Cell::new(0u32);
+        let hooked: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+        let hook = |stage_dir: &Path| {
+            attempts.set(attempts.get() + 1);
+            // Emulate umask 0577 narrowing the 0o700 staging directory to
+            // owner write only: the lookup-only open still succeeds, but temp
+            // creation needs owner write and search, so the verified
+            // descriptor must add owner search (0o200 -> 0o300) without
+            // adding owner read or group/other bits.
+            fs::set_permissions(stage_dir, fs::Permissions::from_mode(0o200))
+                .expect("chmod staging dir 0200");
+            *hooked.borrow_mut() = Some(stage_dir.to_path_buf());
+        };
+        let temp =
+            create_exit_temp_state(&state_path, b"UNKOST25replacement", &identity, Some(&hook))
+                .expect("staging dir narrowed by umask 0577 must still be usable");
+
+        assert_eq!(
+            attempts.get(),
+            1,
+            "staging must succeed on the first attempt without retrying"
+        );
+        let parent = temp.parent().expect("temp parent").to_path_buf();
+        let parent_mode = fs::metadata(&parent)
+            .expect("stage metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            parent_mode, 0o300,
+            "verified staging dir must restore owner write+search (0o300) after the hook narrowed it to 0o200"
+        );
+        assert_eq!(
+            fs::metadata(&temp)
+                .expect("temp metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640,
+            "staged temp must carry the legacy state policy"
+        );
+        remove_exit_temp(&temp);
+        assert!(
+            !hooked.borrow().as_ref().expect("hook ran").exists(),
+            "staging directory must be removed after cleanup"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmpdir"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging directory may remain after cleanup: {leftovers:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
