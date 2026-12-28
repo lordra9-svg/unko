@@ -11221,6 +11221,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A headerless FDS image that resolves to 256 sides cannot be represented
+    /// by the one-byte fwNES side count; startup must fail instead of loading
+    /// it and silently collapsing to 255 sides on the canonical reload.
+    #[test]
+    fn fds_entry_with_more_than_255_sides_is_rejected() {
+        let dir = std::env::temp_dir().join("unko-fds-too-many-sides-player-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let disk = dir.join("game.fds");
+        std::fs::write(&disk, vec![0u8; 256 * 65_500]).expect("disk");
+        let bios = dir.join("disksys.rom");
+        std::fs::write(&bios, vec![0u8; 8192]).expect("bios");
+        let entries = unko_rom::probe_path(&disk).expect("probe");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            fds_bios: bios,
+            ..Settings::default()
+        };
+        let err = Player::start_with(&entries[0], &settings, GameProperties::default())
+            .err()
+            .expect("256-side FDS must be rejected at startup");
+        assert!(
+            err.contains("more than 255 sides"),
+            "error must name the 255-side limit: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn truncated_fds_entry_starts_without_panicking() {
         let dir = std::env::temp_dir().join("unko-fds-truncated-player-test");

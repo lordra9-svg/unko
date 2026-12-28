@@ -312,7 +312,18 @@ through a mutable path, so a replaced staging-directory path cannot redirect
 the chmod), owner read stays as the umask left it (so a `0477` mode `0o300`
 is already owner write+search and is left as is), group/other bits are never
 added, and the descriptor is re-verified to be this euid's owner-only directory
-with owner write+search before the temp is created. The temp is created with
+with owner write+search before the temp is created. On Apple targets the
+`O_SEARCH` open itself is authorized with owner search, so a directory narrowed
+to `0o200` or `0o000` fails to open before that descriptor-based repair can
+run; when the open fails there, the missing owner write/search bits are
+restored through the parent directory (`fstatat`/`fchmodat` with
+`AT_SYMLINK_NOFOLLOW`, never following a final symlink, requiring the current
+euid's owner-only directory, and adding only `(mode & 0o700) | 0o300`), and
+the `O_SEARCH` open is retried and then confirmed by device/inode, owner and
+mode to be the same owned owner-only directory with owner write+search (a
+directory replaced by a group-accessible one or by a symlink stays rejected).
+Apple target behavior is compile-checked only on the Linux test host; it is
+not exercised at runtime. The temp is created with
 `openat` mode `0o600`, so replacing the staging directory path between
 directory creation and temp creation cannot redirect the temp into another
 directory; a failed open, verification or owner write/search restore is cleaned
@@ -325,15 +336,14 @@ keeps the protected-DACL creation path, created inside the protected staging
 directory with an owner-only restricted DACL. On Unix and macOS the staged
 copy is written and receives its captured policy only inside the owner-only
 staging directory, so other users cannot open the populated staged copy before
-publication. On Windows the staged temp keeps its creation-time owner-only
-protected DACL through write and revalidation; its handle shares only delete
-access so other opens requesting read or write are denied. After revalidation
-and before rename, the captured read-only attribute, owner SID and DACL are
-applied through that still-open staged handle while its share mode still denies
-data read or write opens, and the rename succeeds while the handle stays open,
-so publication atomically exposes the final policy; while the staged temp
-carries the source owner SID and DACL between the apply and rename, the open
-handle's share mode denies data read or write opens.
+publication. On Windows the staged temp is created with a protected DACL that
+grants access only to the creating user SID (its owner) and keeps that DACL
+through write and revalidation; its handle shares only delete access so other
+opens requesting read or write are denied. After revalidation and before
+rename, the captured read-only attribute, owner SID and DACL are applied
+through that still-open staged handle while its share mode still denies data
+read or write opens, and the rename succeeds while the handle stays open, so
+publication atomically exposes the final policy.
 On all platforms the staged descriptor stays pinned open across the publish
 rename through late-policy adoption. On Linux/Android and macOS/iOS the
 verified staging-directory descriptor is also kept pinned from temp creation
@@ -412,9 +422,14 @@ A successful rename removes the now-empty staging directory best-effort
 (leaving an empty owner-only directory behind is harmless); a process
 interrupted before publish leaves only the owner-only staging directory and
 its staged temp behind: on Unix and macOS other users cannot open or traverse
-that staging directory or staged temp; on Windows the staged temp keeps the
-captured source owner SID and DACL, so a principal can read it only where that
-DACL already grants read access to the live sidecar. A
+that staging directory or staged temp; on Windows the staged temp is
+created with a protected DACL granting access only to the creating user SID
+and keeps it through write and revalidation, so an interruption before the
+policy apply leaves a temp readable only by that user, while an interruption
+after the apply but before rename leaves a temp carrying the captured source
+owner SID and DACL, readable only where that DACL already grants read access
+to the live sidecar (the open handle's share mode denies data read or write
+opens at both interruption points). A
 hard-linked legacy backup is never modified through
 the live sidecar name. If the save
 directory refuses temp creation or rename (or a Unix `fchown` to the existing

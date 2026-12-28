@@ -2551,6 +2551,60 @@ pub(crate) mod anchored_stage {
         target_os = "visionos"
     ))]
     const AT_FDCWD: c_int = -2;
+    /// Do not follow a symlink at the final path component.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const AT_SYMLINK_NOFOLLOW: c_int = 0x0020;
+
+    /// Darwin's 64-bit `struct stat`, matching libc's Apple layout on every
+    /// Apple target. Only the device, inode, mode and uid fields are read, and
+    /// the size is asserted below so a layout drift cannot pass silently.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    #[repr(C)]
+    struct DarwinStat {
+        st_dev: i32,
+        st_mode: u16,
+        st_nlink: u16,
+        st_ino: u64,
+        st_uid: u32,
+        st_gid: u32,
+        st_rdev: i32,
+        st_atime: i64,
+        st_atime_nsec: i64,
+        st_mtime: i64,
+        st_mtime_nsec: i64,
+        st_ctime: i64,
+        st_ctime_nsec: i64,
+        st_birthtime: i64,
+        st_birthtime_nsec: i64,
+        st_size: i64,
+        st_blocks: i64,
+        st_blksize: i32,
+        st_flags: u32,
+        st_gen: u32,
+        st_lspare: i32,
+        st_qspare: [i64; 2],
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    const _: [(); 144] = [(); std::mem::size_of::<DarwinStat>()];
 
     extern "C" {
         fn openat(dirfd: c_int, pathname: *const c_char, oflags: c_int, ...) -> c_int;
@@ -2561,6 +2615,172 @@ pub(crate) mod anchored_stage {
             newpath: *const c_char,
         ) -> c_int;
         fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    extern "C" {
+        // On macOS x86/x86_64 the 64-bit-inode export is suffixed; on arm64 and
+        // iOS the plain symbol already uses the 64-bit stat layout.
+        #[cfg_attr(
+            all(target_os = "macos", any(target_arch = "x86", target_arch = "x86_64")),
+            link_name = "fstatat$INODE64"
+        )]
+        fn fstatat(
+            dirfd: c_int,
+            pathname: *const c_char,
+            buf: *mut DarwinStat,
+            flags: c_int,
+        ) -> c_int;
+        fn fchmodat(dirfd: c_int, pathname: *const c_char, mode: u16, flags: c_int) -> c_int;
+    }
+
+    /// What the parent-anchored pre-open check found for an Apple staging
+    /// directory.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    struct AppleStageIdentity {
+        dev: i32,
+        ino: u64,
+    }
+
+    /// Apple targets only: restores the owner write/search bits of a private
+    /// staging directory through its parent directory descriptor, without
+    /// following a symlink at the final component, before the search-only
+    /// open.
+    ///
+    /// XNU authorizes `O_SEARCH` (mapped to `FEXEC`) with
+    /// `KAUTH_VNODE_SEARCH`, so a staging directory narrowed by a restrictive
+    /// umask to mode `0o200` or `0o000` cannot be opened before owner search
+    /// exists. This helper stats the entry relative to the opened parent
+    /// (`AT_SYMLINK_NOFOLLOW`) and requires a directory owned by the current
+    /// effective uid with no group/other bits and at least owner write+search
+    /// after the restore; it records `(dev, ino)`, adds only the missing owner
+    /// write/search bits (`(mode & 0o700) | 0o300`, never group/other bits and
+    /// never owner read) with `fchmodat(AT_SYMLINK_NOFOLLOW)` when they are
+    /// missing, and returns the identity so the caller can confirm the opened
+    /// descriptor is the same inode. Any failure is returned and the caller
+    /// maps it to the unusable-stage-dir error.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    fn prepare_apple_stage_dir(stage_dir: &Path) -> io::Result<AppleStageIdentity> {
+        let (Some(parent), Some(name)) = (stage_dir.parent(), stage_dir.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging directory path has no parent or file name",
+            ));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging directory name contains interior NUL",
+            )
+        })?;
+        // O_SEARCH opens the parent without requiring read permission on it
+        // (a save directory may be write+search only); the descriptor is used
+        // solely to anchor `fstatat`/`fchmodat` on the entry.
+        let parent_file = open_search_only_dir(parent)?;
+        let parent_fd = parent_file.as_raw_fd();
+        let metadata = stat_at(parent_fd, &name)?;
+        let file_type = metadata.st_mode & 0o170000;
+        if file_type != 0o040000
+            || metadata.st_uid != super::current_euid()
+            || metadata.st_mode & 0o077 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staging directory ownership or mode is not owner-only",
+            ));
+        }
+        let verified_mode = u32::from(metadata.st_mode) & 0o700;
+        let target_mode = verified_mode | 0o300;
+        if verified_mode != target_mode {
+            // `fchmodat` with `AT_SYMLINK_NOFOLLOW` acts on the entry in the
+            // parent and fails rather than following a symlink that replaced
+            // the staging directory name.
+            // SAFETY: parent_fd is a live directory descriptor, name is
+            // NUL-terminated, and target_mode fits mode_t's u16.
+            #[allow(unsafe_code)]
+            let rc = unsafe {
+                fchmodat(
+                    parent_fd,
+                    name.as_ptr(),
+                    target_mode as u16,
+                    AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // Re-read through the same parent descriptor and confirm the entry is
+        // still the same owned owner-only directory now carrying exactly the
+        // owner write/search mode.
+        let restored = stat_at(parent_fd, &name)?;
+        if restored.st_mode & 0o170000 != 0o040000
+            || restored.st_uid != super::current_euid()
+            || u32::from(restored.st_mode) & 0o777 != target_mode
+            || restored.st_dev != metadata.st_dev
+            || restored.st_ino != metadata.st_ino
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staging directory changed while restoring owner write/search",
+            ));
+        }
+        Ok(AppleStageIdentity {
+            dev: metadata.st_dev,
+            ino: metadata.st_ino,
+        })
+    }
+
+    /// `fstatat(parent_fd, name, AT_SYMLINK_NOFOLLOW)` into a Darwin `stat`.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    fn stat_at(parent_fd: c_int, name: &CString) -> io::Result<DarwinStat> {
+        let mut raw = std::mem::MaybeUninit::<DarwinStat>::zeroed();
+        // SAFETY: parent_fd is a live directory descriptor, name is
+        // NUL-terminated, and raw is a valid DarwinStat buffer.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            fstatat(
+                parent_fd,
+                name.as_ptr(),
+                raw.as_mut_ptr(),
+                AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstatat returned 0, so raw was initialized.
+        #[allow(unsafe_code)]
+        Ok(unsafe { raw.assume_init() })
     }
 
     /// Error marker for a staging directory that did not open as the private
@@ -2607,14 +2827,55 @@ pub(crate) mod anchored_stage {
     /// and the descriptor is re-verified to be owner-only with owner
     /// write+search. If the owner bits cannot be restored the unusable-stage-dir
     /// error is returned so the caller removes the entry and retries/cleans up.
+    ///
+    /// On Apple targets the lookup-only `O_SEARCH` open itself needs owner
+    /// search (XNU authorizes it as `KAUTH_VNODE_SEARCH`), so a directory
+    /// narrowed to `0o200` or `0o000` would fail to open before the
+    /// descriptor-based repair could run. When that open fails there, the
+    /// missing owner write/search bits are restored through the parent
+    /// directory (`fstatat`/`fchmodat` with `AT_SYMLINK_NOFOLLOW`, requiring
+    /// an owned owner-only directory), and the `O_SEARCH` open is retried and
+    /// then confirmed to be the same owned owner-only directory with the
+    /// restored mode. Linux/Android `O_PATH` does not authorize the open, so
+    /// their path is unchanged.
     pub(crate) fn open_verified_stage_dir(stage_dir: &Path) -> io::Result<fs::File> {
-        let mut options = fs::OpenOptions::new();
-        // OpenOptions requires an access mode, but O_PATH/O_SEARCH makes the
-        // descriptor lookup-only, so the O_RDONLY access bits do not require
-        // read permission on the directory.
-        options.read(true);
-        options.custom_flags(O_SEARCH_DIR | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        let dir = options.open(stage_dir).map_err(unusable_error)?;
+        let dir = match open_search_only_dir(stage_dir) {
+            Ok(dir) => dir,
+            Err(err) => {
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "watchos",
+                    target_os = "visionos"
+                ))]
+                {
+                    // The search-only open itself failed; `err` is replaced by
+                    // the parent-anchored restore error if that fails too.
+                    let _ = err;
+                    let expected = prepare_apple_stage_dir(stage_dir).map_err(unusable_error)?;
+                    let dir = open_search_only_dir(stage_dir).map_err(unusable_error)?;
+                    let metadata = dir.metadata().map_err(unusable_error)?;
+                    if metadata.dev() != expected.dev as u64 || metadata.ino() != expected.ino {
+                        return Err(unusable_error(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "staging directory changed before it was opened",
+                        )));
+                    }
+                    dir
+                }
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "watchos",
+                    target_os = "visionos"
+                )))]
+                {
+                    return Err(unusable_error(err));
+                }
+            }
+        };
         let metadata = dir.metadata().map_err(unusable_error)?;
         if !metadata.file_type().is_dir()
             || metadata.uid() != super::current_euid()
@@ -2626,6 +2887,10 @@ pub(crate) mod anchored_stage {
             )));
         }
         if metadata.mode() & 0o300 != 0o300 {
+            // `ensure_owner_write_search_through_descriptor` covers
+            // Linux/Android (O_PATH) and Apple (`/dev/fd`). On Apple this is
+            // reached only if a concurrent chmod removed owner write/search
+            // again after the pre-open restore.
             ensure_owner_write_search_through_descriptor(&dir).map_err(unusable_error)?;
             let verified = dir.metadata().map_err(unusable_error)?;
             if !verified.file_type().is_dir()
@@ -2640,6 +2905,17 @@ pub(crate) mod anchored_stage {
             }
         }
         Ok(dir)
+    }
+
+    /// Opens `stage_dir` read-only with the lookup/search-only flags.
+    fn open_search_only_dir(stage_dir: &Path) -> io::Result<fs::File> {
+        let mut options = fs::OpenOptions::new();
+        // OpenOptions requires an access mode, but O_PATH/O_SEARCH makes the
+        // descriptor lookup-only, so the O_RDONLY access bits do not require
+        // read permission on the directory.
+        options.read(true);
+        options.custom_flags(O_SEARCH_DIR | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        options.open(stage_dir)
     }
 
     /// Adds the missing owner write and search bits to the directory pinned
@@ -7524,6 +7800,104 @@ mod tests {
             fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))
                 .expect("restore for cleanup");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Apple targets authorize the `O_SEARCH` open with owner search, so a
+    /// stage directory narrowed by a restrictive umask to `0o200` or `0o000`
+    /// must have its owner write/search bits restored through the parent
+    /// directory before that open. macOS/iOS runtime is not exercised on the
+    /// Linux test host; this test compiles for the Apple targets only.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    #[test]
+    fn open_verified_stage_dir_restores_apple_stage_before_search_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("unko-apple-stage-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("base dir");
+        for created in [0o000u32, 0o100, 0o200, 0o300, 0o500, 0o600, 0o700] {
+            let stage = base.join(format!("stage-{created:o}"));
+            fs::create_dir(&stage).expect("stage dir");
+            fs::set_permissions(&stage, fs::Permissions::from_mode(created))
+                .expect("chmod created stage dir");
+            let dir = anchored_stage::open_verified_stage_dir(&stage)
+                .unwrap_or_else(|err| panic!("stage dir mode {created:o} must open: {err}"));
+            let got = dir
+                .metadata()
+                .expect("pinned stage metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                got,
+                (created & 0o700) | 0o300,
+                "stage dir created {created:o} must end with owner write+search only"
+            );
+            assert_eq!(got & 0o077, 0, "no group/other bits may be added");
+            drop(dir);
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))
+                .expect("restore for cleanup");
+
+            // A private directory replaced by a group-accessible directory is
+            // rejected and the group-accessible directory is left untouched.
+            let group = base.join(format!("group-{created:o}"));
+            fs::create_dir(&group).expect("group dir");
+            fs::set_permissions(&group, fs::Permissions::from_mode(0o755))
+                .expect("chmod group dir");
+            let err = match anchored_stage::open_verified_stage_dir(&group) {
+                Ok(_) => panic!("group-accessible stage dir must be rejected"),
+                Err(err) => err,
+            };
+            assert!(anchored_stage::is_unusable_error(&err), "{err}");
+            assert_eq!(
+                fs::metadata(&group)
+                    .expect("group metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "a group-accessible directory must not be chmod'ed"
+            );
+            let _ = fs::remove_dir_all(&group);
+        }
+        // A symlink at the stage-directory path is never followed or chmod'ed.
+        let target = base.join("symlink-target");
+        fs::create_dir(&target).expect("symlink target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o200))
+            .expect("chmod symlink target");
+        let link = base.join("stage-link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink stage dir");
+        let err = match anchored_stage::open_verified_stage_dir(&link) {
+            Ok(_) => panic!("symlinked stage dir must be rejected"),
+            Err(err) => err,
+        };
+        assert!(anchored_stage::is_unusable_error(&err), "{err}");
+        assert_eq!(
+            fs::symlink_metadata(&link)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            true,
+            "the symlink must be left in place"
+        );
+        assert_eq!(
+            fs::metadata(&target)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o200,
+            "the symlink target must not be chmod'ed"
+        );
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("restore target");
         let _ = fs::remove_dir_all(&base);
     }
 

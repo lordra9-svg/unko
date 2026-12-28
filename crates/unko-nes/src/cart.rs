@@ -1251,6 +1251,15 @@ impl Cartridge {
                 actual: bios.len(),
             });
         }
+        // A fwNES header stores the side count in one byte, and the flushed
+        // canonical image is reloaded through that header, so an image that
+        // resolves to more than 255 sides cannot round-trip: a canonical reload
+        // would silently drop every side past the 255th.
+        if fds_side_count(disk) > usize::from(u8::MAX) {
+            return Err(CartError::InvalidHeader {
+                reason: "FDS image has more than 255 sides",
+            });
+        }
         // Hash the canonical header-normalized image that restarting from the
         // flushed .fds file loads, and keep the raw-input fingerprint older
         // builds hashed for headerless inputs as a state-loading alias.
@@ -36270,18 +36279,33 @@ pub struct Fds {
     watchdog_reload_pending: bool,
 }
 
+/// Number of disk sides `disk` resolves to: the fwNES header's side-count
+/// byte (at least one) for a header image, or the whole-side count of a
+/// headerless image (at least one). The player boundary rejects counts above
+/// 255 because the fwNES header cannot represent them and the canonical reload
+/// would silently shorten the disk.
+fn fds_side_count(disk: &[u8]) -> usize {
+    if disk.len() >= 16 && &disk[0..4] == b"FDS\x1a" {
+        usize::from(disk[4]).max(1)
+    } else {
+        (disk.len() / 65_500).max(1)
+    }
+}
+
 /// Builds the canonical header-normalized `.fds` image for `disk`, matching
 /// `Fds::new` parsing and `Fds::disk_image` side padding without mutating a
-/// mapper.
+/// mapper. Callers accept only images with at most 255 sides, so the side-count
+/// byte is exact.
 fn canonical_fds_image(disk: &[u8]) -> Vec<u8> {
-    let (sides, body) = if disk.len() >= 16 && &disk[0..4] == b"FDS\x1a" {
-        (usize::from(disk[4]).max(1), &disk[16..])
+    let sides = fds_side_count(disk);
+    let body = if disk.len() >= 16 && &disk[0..4] == b"FDS\x1a" {
+        &disk[16..]
     } else {
-        ((disk.len() / 65_500).max(1), disk)
+        disk
     };
     let mut out = Vec::with_capacity(16 + sides.saturating_mul(65_500));
     out.extend_from_slice(b"FDS\x1a");
-    out.push(sides.min(255) as u8);
+    out.push(sides as u8);
     out.extend(std::iter::repeat_n(0, 11));
     for side in 0..sides {
         let start = side * 65_500;
@@ -36298,10 +36322,11 @@ fn canonical_fds_image(disk: &[u8]) -> Vec<u8> {
 
 impl Fds {
     fn new(disk: &[u8], bios: &[u8]) -> Self {
-        let (sides, body) = if disk.len() >= 16 && &disk[0..4] == b"FDS\x1a" {
-            (usize::from(disk[4]).max(1), &disk[16..])
+        let sides = fds_side_count(disk);
+        let body = if disk.len() >= 16 && &disk[0..4] == b"FDS\x1a" {
+            &disk[16..]
         } else {
-            ((disk.len() / 65500).max(1), disk)
+            disk
         };
         let mut fds = Self {
             bios: bios.to_vec(),
@@ -49801,6 +49826,50 @@ pub(crate) mod tests {
             .iter()
             .all(|&byte| byte == 0));
         assert!(image[16 + 2 * 65_500..].iter().all(|&byte| byte == 0));
+    }
+
+    /// A headerless FDS image whose length resolves to more than 255 sides
+    /// cannot be represented in a one-byte fwNES side count, so it is rejected
+    /// instead of loading with a clamped header that a canonical reload would
+    /// silently shorten.
+    #[test]
+    fn fds_headerless_image_with_more_than_255_sides_is_rejected() {
+        let bios = vec![0xEAu8; 0x2000];
+        let oversized = vec![0u8; 256 * 65_500];
+        assert_eq!(oversized.len(), 16_768_000);
+        let err = match Cartridge::from_fds(&oversized, &bios) {
+            Ok(_) => panic!("256 headerless sides must not load"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, CartError::InvalidHeader { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("more than 255 sides"),
+            "message must name the 255-side limit: {err}"
+        );
+        // A trailing partial side that still resolves to 256 sides is rejected
+        // as well rather than truncated.
+        let with_trailing = vec![0xAAu8; 256 * 65_500 + 123];
+        assert!(Cartridge::from_fds(&with_trailing, &bios).is_err());
+    }
+
+    #[test]
+    fn fds_headerless_255_side_image_round_trips_through_canonical_reload() {
+        let bios = vec![0xEAu8; 0x2000];
+        let disk = vec![0u8; 255 * 65_500];
+        assert_eq!(disk.len(), 16_702_500);
+        let mut cart = Cartridge::from_fds(&disk, &bios).expect("255 headerless sides load");
+        assert_eq!(cart.disk_side_count(), 255);
+        let image = cart.save_disk_image();
+        assert_eq!(image.len(), 16 + 255 * 65_500);
+        assert_eq!(&image[0..4], b"FDS\x1a");
+        assert_eq!(image[4], 255);
+        let mut reloaded =
+            Cartridge::from_fds(&image, &bios).expect("canonical 255-side image reloads");
+        assert_eq!(reloaded.disk_side_count(), 255);
+        assert_eq!(reloaded.save_disk_image(), image);
     }
 
     #[test]
