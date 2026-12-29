@@ -783,13 +783,23 @@ pub trait Mapper: fmt::Debug + MapperState {
     fn prg_write(&mut self, address: u16, value: u8);
     /// Writes a PRG address and reports whether the board accepted the write.
     ///
+    /// This is the debugger's acceptance check (see `System::debug_poke`,
+    /// which only forwards `$6000-$7FFF`) and does not gate ordinary CPU
+    /// writes: those call [`Mapper::prg_write`] directly through
+    /// [`Cartridge::cpu_write`] and ignore this result.
+    ///
     /// The default only accepts a write inside the backed `$6000-$7FFF`
     /// PRG-RAM window: the address must be in `$6000-$7FFF` and
     /// [`Mapper::prg_ram`] must be non-empty. The table in [`Mapper::work_ram`]
     /// describes the board capability, not whether this image populated the
     /// buffer, so a board whose image declares no PRG-RAM reports rejection
-    /// without calling [`Mapper::prg_write`]. Boards whose RAM is not exposed
-    /// through [`Mapper::prg_ram`], that silently discard some writes, or that
+    /// without calling [`Mapper::prg_write`]. For any other address the
+    /// default likewise returns `false` without calling
+    /// [`Mapper::prg_write`], so register handlers in other windows are not
+    /// reached through it; a board with registers elsewhere, or that needs
+    /// debugger acceptance outside `$6000-$7FFF`, must override
+    /// `prg_write_accepted`. Boards whose RAM is not exposed through
+    /// [`Mapper::prg_ram`], that silently discard some writes, or that
     /// implement register writes in the `$6000-$7FFF` window (for example,
     /// bank-select registers such as Coolboy, mapper 140 or mapper 193) override
     /// this for the debugger's acceptance result.
@@ -1826,7 +1836,10 @@ impl Cartridge {
     }
 
     /// CPU write in `$4020..=$FFFF` that reports whether the mapper
-    /// accepted the edit (used by the debugger).
+    /// accepted the edit (used by the debugger). Only `System::debug_poke`
+    /// calls this, for `$6000-$7FFF`, and the default rejects anything else
+    /// without calling [`Mapper::prg_write`]; ordinary CPU writes go through
+    /// [`Cartridge::cpu_write`] instead.
     pub fn cpu_write_accepted(&mut self, address: u16, value: u8) -> bool {
         self.mapper.prg_write_accepted(address, value)
     }
