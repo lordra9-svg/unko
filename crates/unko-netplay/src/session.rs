@@ -200,16 +200,20 @@ impl RollbackSession {
         self.stats.frame = frame;
     }
 
-    /// Like [`Self::resync`], but keeps remote peer inputs that still belong
-    /// to the resumed timeline starting at simulation frame `frame`.
+    /// Like [`Self::resync`], but keeps the local and remote peer inputs
+    /// that still belong to the resumed timeline starting at simulation frame
+    /// `frame`.
     ///
-    /// A peer input is relevant only when its input frame maps to a
-    /// simulation frame at or after `frame` (input frame `>=` `frame -
-    /// input_delay`); earlier peer inputs describe the abandoned timeline and
-    /// are dropped.
+    /// An input is relevant only when its input frame maps to a simulation
+    /// frame at or after `frame` (input frame `>=` `frame - input_delay`);
+    /// earlier local and peer inputs describe the abandoned timeline and are
+    /// dropped. Keeping the local inputs alongside the remote ones lets every
+    /// peer merge the same frame from the resumed snapshot instead of
+    /// predicting one port's input.
     pub fn resync_preserving_remote_inputs(&mut self, frame: u32) {
         let keep_from = frame.saturating_sub(self.config.input_delay);
         let kept = std::mem::take(&mut self.peers);
+        let mut kept_local = std::mem::take(&mut self.local_inputs);
         self.clear_history();
         for (player, inputs) in kept {
             let mut retained = inputs;
@@ -218,6 +222,8 @@ impl RollbackSession {
                 self.peers.insert(player, retained);
             }
         }
+        kept_local.retain(|input_frame, _| *input_frame >= keep_from);
+        self.local_inputs = kept_local;
         self.stats.frame = frame;
     }
 
@@ -680,6 +686,87 @@ mod tests {
         session.step(&mut core, [1, 0, 0, 0]).expect("step");
         assert_eq!(session.stats().predicted, predicted, "no prediction");
         assert_eq!(core.inputs[1], 91, "received future input is used");
+    }
+
+    #[test]
+    fn resync_preserving_remote_inputs_keeps_both_peers_aligned() {
+        let config = |local_player| SessionConfig {
+            buffer_frames: 8,
+            input_delay: 1,
+            players: 2,
+            local_player,
+            prediction: PredictionMode::Neutral,
+            hash_states: false,
+        };
+        let mut core_a = FakeCore::default();
+        let mut core_b = FakeCore::default();
+        let mut peer_a = RollbackSession::with_config(config(0));
+        let mut peer_b = RollbackSession::with_config(config(1));
+        let local_a = |input_frame: u32| [10 + input_frame as u16, 0, 0, 0];
+        let local_b = |input_frame: u32| [0, 20 + input_frame as u16, 0, 0];
+        // Both peers simulate frames 0..=10 with every input exchanged.
+        for frame in 0..=10u32 {
+            peer_a
+                .receive_remote(&mut core_a, 1, frame, 20 + frame as u16)
+                .expect("a remote");
+            peer_b
+                .receive_remote(&mut core_b, 0, frame, 10 + frame as u16)
+                .expect("b remote");
+            peer_a.step(&mut core_a, local_a(frame)).expect("a step");
+            peer_b.step(&mut core_b, local_b(frame)).expect("b step");
+        }
+        assert_eq!(
+            core_a.state(),
+            core_b.state(),
+            "peers simulated the same timeline before the snapshot"
+        );
+
+        // Pre-frame-10 snapshot: simulation frame 0 uses the neutral delayed
+        // input, and frame `n` (1..=9) uses input frame `n - 1`.
+        let mut pre_frame_10 = vec![[0u16; 4]];
+        pre_frame_10.extend(
+            (0..9u32).map(|input_frame| [10 + input_frame as u16, 20 + input_frame as u16, 0, 0]),
+        );
+        let snapshot = expected(&pre_frame_10);
+        core_a.load_state(&snapshot).expect("load a");
+        core_b.load_state(&snapshot).expect("load b");
+        peer_a.resync_preserving_remote_inputs(10);
+        peer_b.resync_preserving_remote_inputs(10);
+        let predicted_a = peer_a.stats().predicted;
+        let predicted_b = peer_b.stats().predicted;
+
+        // Frame 10 maps to input frame 9, which both peers keep for their own
+        // port and for the remote peer.
+        peer_a.step(&mut core_a, local_a(10)).expect("a step 10");
+        peer_b.step(&mut core_b, local_b(10)).expect("b step 10");
+        assert_eq!(core_a.inputs, [19, 29, 0, 0], "peer 0 merged inputs");
+        assert_eq!(core_b.inputs, [19, 29, 0, 0], "peer 1 merged inputs");
+        assert_eq!(
+            core_a.state(),
+            core_b.state(),
+            "both peers agree at frame 10"
+        );
+        assert_eq!(peer_a.stats().predicted, predicted_a, "a no prediction");
+        assert_eq!(peer_b.stats().predicted, predicted_b, "b no prediction");
+
+        // Exchange input frame 10 and continue on frame 11.
+        peer_a
+            .receive_remote(&mut core_a, 1, 10, 30)
+            .expect("a remote 10");
+        peer_b
+            .receive_remote(&mut core_b, 0, 10, 20)
+            .expect("b remote 10");
+        peer_a.step(&mut core_a, local_a(11)).expect("a step 11");
+        peer_b.step(&mut core_b, local_b(11)).expect("b step 11");
+        assert_eq!(core_a.inputs, [20, 30, 0, 0], "peer 0 merged inputs");
+        assert_eq!(core_b.inputs, [20, 30, 0, 0], "peer 1 merged inputs");
+        assert_eq!(
+            core_a.state(),
+            core_b.state(),
+            "both peers agree at frame 11"
+        );
+        assert_eq!(peer_a.stats().predicted, predicted_a, "a no prediction");
+        assert_eq!(peer_b.stats().predicted, predicted_b, "b no prediction");
     }
 
     #[test]

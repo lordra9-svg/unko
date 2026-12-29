@@ -627,11 +627,15 @@ exit-checkpoint takeover: when the caller is not a member of the save
 directory's setgid group and a restrictive umask makes the staging directory
 require the owner write/search repair (which clears `S_ISGID` on Linux and
 Apple targets when the caller lacks `CAP_FSETID`), the staged temp is created
-in the caller's group, checkpoint group restoration is refused rather than
-silently dropping collaborator group access, the staged temp is removed, and
-exit takeover leaves the legacy state intact with no exit checkpoint in the
-active slot (unlike sidecars, an older-format checkpoint has no in-place
-fallback). The workaround is setgid directory group membership for the caller
+in the caller's group. When the legacy state's group differs from that temp's
+group, checkpoint group restoration is attempted with `fchown`, and if the
+group cannot be restored takeover is refused rather than silently dropping
+collaborator group access, the staged temp is removed, and exit takeover
+leaves the legacy state intact with no exit checkpoint in the active slot
+(unlike sidecars, an older-format checkpoint has no in-place fallback). When
+the legacy state's group already equals the caller's group, no `fchown` is
+needed and takeover proceeds even though `S_ISGID` was lost on the staging
+directory. The workaround is setgid directory group membership for the caller
 or a umask that leaves the created staging directory owner-rwx so no repair
 chmod is needed. On Windows the exit temp file
 is created owner-only through `create_restricted_new` and then the captured

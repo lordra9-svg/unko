@@ -1889,10 +1889,66 @@ enum CleanupEntryState {
     Parsed(CleanupMarker),
 }
 
+/// Linux/Android `O_DIRECTORY` and `O_NOFOLLOW` for target architectures
+/// whose asm-generic flag layout applies (`O_DIRECTORY` = 0o40000 and
+/// `O_NOFOLLOW` = 0o100000); the x86-style layout uses 0o200000 and
+/// 0o400000 instead.
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const LINUX_O_DIRECTORY: i32 = 0o40_000;
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const LINUX_O_NOFOLLOW: i32 = 0o100_000;
+/// Linux/Android `O_DIRECTORY` and `O_NOFOLLOW` for the remaining
+/// architectures (x86, x86_64, riscv, s390x, mips, loongarch, sparc, csky and
+/// hexagon), which use the 0o200000 and 0o400000 values.
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const LINUX_O_DIRECTORY: i32 = 0o200_000;
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const LINUX_O_NOFOLLOW: i32 = 0o400_000;
+
 /// Flags opening a sidecar or marker read-only without blocking on a
 /// non-regular entry and without following a final symlink.
 #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
-const OPEN_READ_SAFE_FLAGS: i32 = 0o4000 | 0o400_000;
+const OPEN_READ_SAFE_FLAGS: i32 = 0o4000 | LINUX_O_NOFOLLOW;
 #[cfg(all(
     unix,
     any(
@@ -2596,15 +2652,14 @@ pub(crate) mod anchored_stage {
     use std::path::Path;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    use super::{LINUX_O_DIRECTORY as O_DIRECTORY, LINUX_O_NOFOLLOW as O_NOFOLLOW};
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const O_WRONLY: c_int = 0o1;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const O_CREAT: c_int = 0o100;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const O_EXCL: c_int = 0o200;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_NOFOLLOW: c_int = 0o400_000;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_DIRECTORY: c_int = 0o200_000;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const O_CLOEXEC: c_int = 0o200_0000;
     /// Lookup-only open flag for re-checking a staged entry's identity without
