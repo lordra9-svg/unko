@@ -959,9 +959,12 @@ or sidecar; a reconciliation failure refuses the operation with the diagnostic
 instead of writing fresh files that the marker would later delete. On
 success it reports the backup location on stderr; other slots are
 untouched. If the active slot is unreadable, not writable, foreign or
-current-format, or lock, backup, backup sync, sidecar identity check or I/O
-publish fails, no existing file is overwritten: the prior legacy state stays
-live with its sidecars. Publication requires the live state's captured
+current-format, or lock, backup, backup sync or I/O publish fails, no existing
+file is overwritten: the prior legacy state stays live with its sidecars. If
+the sidecar identity check fails because another writer replaced the state and
+its sidecars before publish, publication aborts with the successor files live
+and the legacy files preserved in the exclusive backup (as below).
+Publication requires the live state's captured
 identity unchanged since capture: on Unix device, inode, length, mtime, owner,
 group, mode and metadata change time; on non-Unix platforms the captured bytes,
 length and mtime, plus on Windows the captured owner SID and DACL snapshot

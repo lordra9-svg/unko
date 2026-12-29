@@ -196,11 +196,36 @@ impl RollbackSession {
     /// peer inputs describe the old, diverged timeline and must not be used for
     /// rollback or prediction. Counters are kept apart from the frame number.
     pub fn resync(&mut self, frame: u32) {
+        self.clear_history();
+        self.stats.frame = frame;
+    }
+
+    /// Like [`Self::resync`], but keeps remote peer inputs that still belong
+    /// to the resumed timeline starting at simulation frame `frame`.
+    ///
+    /// A peer input is relevant only when its input frame maps to a
+    /// simulation frame at or after `frame` (input frame `>=` `frame -
+    /// input_delay`); earlier peer inputs describe the abandoned timeline and
+    /// are dropped.
+    pub fn resync_preserving_remote_inputs(&mut self, frame: u32) {
+        let keep_from = frame.saturating_sub(self.config.input_delay);
+        let kept = std::mem::take(&mut self.peers);
+        self.clear_history();
+        for (player, inputs) in kept {
+            let mut retained = inputs;
+            retained.retain(|input_frame, _| *input_frame >= keep_from);
+            if !retained.is_empty() {
+                self.peers.insert(player, retained);
+            }
+        }
+        self.stats.frame = frame;
+    }
+
+    fn clear_history(&mut self) {
         self.buffer.clear();
         self.peers.clear();
         self.local_inputs.clear();
         self.hashes.clear();
-        self.stats.frame = frame;
     }
 
     /// Whether every remote port has supplied the input for simulation frame
@@ -612,6 +637,49 @@ mod tests {
         session.step(&mut core, [1, 0, 0, 0]).expect("step");
         assert_eq!(session.frame(), 101);
         assert!(!session.remote_inputs_through(100));
+    }
+
+    #[test]
+    fn resync_preserving_remote_inputs_keeps_resumed_timeline_inputs() {
+        let mut core = FakeCore::default();
+        let mut session = RollbackSession::with_config(SessionConfig {
+            buffer_frames: 8,
+            input_delay: 1,
+            prediction: PredictionMode::Neutral,
+            ..SessionConfig::default()
+        });
+        for frame in 0..4u32 {
+            session
+                .receive_remote(&mut core, 1, frame, 70 + frame as u16)
+                .expect("old remote");
+            session
+                .step(&mut core, [frame as u16, 0, 0, 0])
+                .expect("step");
+        }
+        // Future-timeline inputs for simulation frames 10 and 11 arrive before
+        // the snapshot is adopted (delay 1 maps them to input frames 9 and 10).
+        session
+            .receive_remote(&mut core, 1, 9, 91)
+            .expect("future remote");
+        session
+            .receive_remote(&mut core, 1, 10, 92)
+            .expect("future remote");
+        session.resync_preserving_remote_inputs(10);
+        assert_eq!(session.frame(), 10);
+        assert!(session.remote_inputs_through(10), "input frame 9 kept");
+        assert!(session.remote_inputs_through(11), "input frame 10 kept");
+        assert!(
+            !session.remote_inputs_through(9),
+            "input frame 8 (older than frame - delay) must be dropped"
+        );
+        assert!(
+            !session.remote_inputs_through(2),
+            "old-timeline inputs must be dropped"
+        );
+        let predicted = session.stats().predicted;
+        session.step(&mut core, [1, 0, 0, 0]).expect("step");
+        assert_eq!(session.stats().predicted, predicted, "no prediction");
+        assert_eq!(core.inputs[1], 91, "received future input is used");
     }
 
     #[test]

@@ -3403,11 +3403,93 @@ fn sidecar_atomic_fallback_allowed(err: &io::Error) -> bool {
     )
 }
 
+/// Captured identity of the existing sidecar an in-place fallback may modify.
+///
+/// The fallback reopens the path after the policy was captured, so it must
+/// confirm the opened handle is still the captured file before truncating it.
+struct InPlaceSidecarIdentity {
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+    #[cfg(windows)]
+    file_identity: Option<WindowsFileIdentity>,
+}
+
+impl InPlaceSidecarIdentity {
+    fn from_policy(policy: &ExistingSidecarPolicy) -> Self {
+        Self {
+            #[cfg(unix)]
+            dev_ino: policy.dev_ino,
+            #[cfg(windows)]
+            file_identity: policy.file_identity,
+        }
+    }
+
+    fn verify(&self, path: &Path, file: &fs::File, metadata: &fs::Metadata) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = file;
+            let Some((dev, ino)) = self.dev_ino else {
+                return Err(sidecar_policy_changed(
+                    path,
+                    "captured identity missing for in-place update",
+                ));
+            };
+            if (metadata.dev(), metadata.ino()) != (dev, ino) {
+                return Err(sidecar_policy_changed(
+                    path,
+                    "inode changed before in-place update",
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = metadata;
+            let Some(captured) = self.file_identity else {
+                return Err(sidecar_policy_changed(
+                    path,
+                    "captured identity missing for in-place update",
+                ));
+            };
+            let Ok((live, _)) = windows_file_info(file) else {
+                return Err(sidecar_policy_changed(
+                    path,
+                    "identity unreadable for in-place update",
+                ));
+            };
+            if live != captured {
+                return Err(sidecar_policy_changed(
+                    path,
+                    "identity changed before in-place update",
+                ));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (file, metadata);
+            return Err(sidecar_policy_changed(
+                path,
+                "identity cannot be verified for in-place update",
+            ));
+        }
+        #[allow(unreachable_code)]
+        Ok(())
+    }
+}
+
 /// Falls back to an in-place rewrite only for a regular, single-link existing
 /// sidecar when the directory refuses temp-create or rename. Multi-link files
 /// may be preserved hard-link backups and must never be modified in place.
-fn write_slot_sidecar_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_slot_sidecar_in_place_with_writer(path, bytes, |file, bytes| file.write_all(bytes))
+/// The opened handle must also still be the sidecar identity captured before
+/// the fallback, so a replacement at the same path is never truncated.
+fn write_slot_sidecar_in_place(
+    path: &Path,
+    bytes: &[u8],
+    identity: &InPlaceSidecarIdentity,
+) -> io::Result<()> {
+    write_slot_sidecar_in_place_with_writer(path, bytes, identity, |file, bytes| {
+        file.write_all(bytes)
+    })
 }
 
 /// Maximum sidecar size snapshotted before an in-place rewrite. Normal
@@ -3427,6 +3509,7 @@ pub(crate) const SIDECAR_FINGERPRINT_MAX_BYTES: u64 = 64 * 1024;
 fn write_slot_sidecar_in_place_with_writer<W>(
     path: &Path,
     bytes: &[u8],
+    identity: &InPlaceSidecarIdentity,
     writer: W,
 ) -> io::Result<()>
 where
@@ -3465,6 +3548,7 @@ where
             ),
         ));
     }
+    identity.verify(path, &file, &metadata)?;
     let previous_contents =
         if can_snapshot && metadata.len() <= IN_PLACE_SIDECAR_SNAPSHOT_MAX_BYTES as u64 {
             let mut old = Vec::new();
@@ -4249,7 +4333,11 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             Err(err) => {
                 let err = wrap_sidecar_acl_error(err);
                 if policy.can_write_in_place() {
-                    return write_slot_sidecar_in_place(path, bytes);
+                    return write_slot_sidecar_in_place(
+                        path,
+                        bytes,
+                        &InPlaceSidecarIdentity::from_policy(&policy),
+                    );
                 }
                 return Err(err);
             }
@@ -4264,7 +4352,11 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             Err(err) => {
                 let err = wrap_sidecar_acl_error(err);
                 if policy.can_write_in_place() {
-                    return write_slot_sidecar_in_place(path, bytes);
+                    return write_slot_sidecar_in_place(
+                        path,
+                        bytes,
+                        &InPlaceSidecarIdentity::from_policy(&policy),
+                    );
                 }
                 return Err(err);
             }
@@ -4322,7 +4414,11 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 continue;
             }
             Err(err) if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() => {
-                return write_slot_sidecar_in_place(path, bytes);
+                return write_slot_sidecar_in_place(
+                    path,
+                    bytes,
+                    &InPlaceSidecarIdentity::from_policy(&policy),
+                );
             }
             Err(err) => return Err(err),
         }
@@ -4350,7 +4446,11 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                     continue;
                 }
                 if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() {
-                    return write_slot_sidecar_in_place(path, bytes);
+                    return write_slot_sidecar_in_place(
+                        path,
+                        bytes,
+                        &InPlaceSidecarIdentity::from_policy(&policy),
+                    );
                 }
                 return Err(err);
             }
@@ -4422,11 +4522,19 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
             #[cfg(unix)]
             if is_sidecar_ownership_policy_failure(&err) && policy.can_write_in_place() {
-                return write_slot_sidecar_in_place(path, bytes);
+                return write_slot_sidecar_in_place(
+                    path,
+                    bytes,
+                    &InPlaceSidecarIdentity::from_policy(&policy),
+                );
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if is_sidecar_acl_policy_failure(&err) && policy.can_write_in_place() {
-                return write_slot_sidecar_in_place(path, bytes);
+                return write_slot_sidecar_in_place(
+                    path,
+                    bytes,
+                    &InPlaceSidecarIdentity::from_policy(&policy),
+                );
             }
             return Err(err);
         }
@@ -4461,7 +4569,11 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
             drop(file);
             remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
             if is_windows_sidecar_policy_failure(&err) && policy.can_write_in_place() {
-                return write_slot_sidecar_in_place(path, bytes);
+                return write_slot_sidecar_in_place(
+                    path,
+                    bytes,
+                    &InPlaceSidecarIdentity::from_policy(&policy),
+                );
             }
             return Err(err);
         }
@@ -4499,7 +4611,11 @@ fn write_slot_sidecar_with_hooks_and_acl_inner(
                 drop(file);
                 remove_sidecar_stage(staged_dir.as_ref(), &temp, &stage_dir);
                 if sidecar_atomic_fallback_allowed(&err) && policy.can_write_in_place() {
-                    return write_slot_sidecar_in_place(path, bytes);
+                    return write_slot_sidecar_in_place(
+                        path,
+                        bytes,
+                        &InPlaceSidecarIdentity::from_policy(&policy),
+                    );
                 }
                 return Err(err);
             }
@@ -8956,6 +9072,92 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn sidecar_in_place_fallback_refuses_replaced_sidecar_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = temp_store("sidecar-in-place-identity");
+        let meta = store.meta_path(0);
+        fs::write(&meta, b"old meta").expect("old meta");
+        fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).expect("mode 0640");
+
+        let replacement = dir.join("replacement-meta");
+        fs::write(&replacement, b"replacement meta payload").expect("replacement meta");
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600))
+            .expect("replacement mode 0600");
+        let replacement_acl = {
+            let status = std::process::Command::new("setfacl")
+                .arg("-m")
+                .arg("u:12346:r--")
+                .arg(&replacement)
+                .status();
+            matches!(status, Ok(status) if status.success())
+                .then(|| linux_acl::read_access_acl(&replacement).expect("read replacement ACL"))
+                .flatten()
+        };
+        let replacement_mode = fs::metadata(&replacement)
+            .expect("replacement metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let swapped = std::cell::Cell::new(false);
+        let read_hook = |file: &fs::File| -> io::Result<Option<Vec<u8>>> {
+            if !swapped.replace(true) {
+                // Atomically replace the sidecar path with a different inode
+                // after the policy captured the original, then force the
+                // in-place fallback through an ACL read failure.
+                fs::rename(&replacement, &meta)?;
+                return Err(io::Error::other("injected ACL read failure"));
+            }
+            linux_acl::read_access_acl_fd(file)
+        };
+
+        let err = write_slot_sidecar_with_hooks_and_acl(
+            &meta,
+            b"new meta",
+            &|_| {},
+            None,
+            Some(&read_hook),
+            None,
+        )
+        .expect_err("in-place fallback must refuse a replaced sidecar inode");
+        assert!(
+            err.to_string().contains("changed before replacement"),
+            "err: {err}"
+        );
+        assert!(swapped.get(), "read hook must have swapped the path");
+        assert_eq!(
+            fs::read(&meta).expect("replacement stays live"),
+            b"replacement meta payload",
+            "replacement contents must not be truncated"
+        );
+        let mode = fs::metadata(&meta)
+            .expect("replacement metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, replacement_mode, "replacement mode must be preserved");
+        assert_eq!(
+            linux_acl::read_access_acl(&meta).expect("read replacement ACL"),
+            replacement_acl,
+            "replacement ACL must be preserved"
+        );
+        assert!(
+            !fs::read_dir(&dir)
+                .expect("read dir")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".unko-sidecar-")
+                }),
+            "no sidecar temp may remain"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sidecar_acl_apply_failure_falls_back_in_place_and_preserves_acl() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -9526,9 +9728,12 @@ mod tests {
         let original = b"original metadata payload".to_vec();
         fs::write(&meta, &original).expect("original meta");
 
+        let captured = ExistingSidecarPolicy::capture(&meta).expect("capture policy");
+        let identity = InPlaceSidecarIdentity::from_policy(&captured);
         let err = write_slot_sidecar_in_place_with_writer(
             &meta,
             b"replacement contents",
+            &identity,
             |file, bytes| {
                 file.write_all(&bytes[..4])?;
                 Err(io::Error::other("injected in-place write failure"))
@@ -9561,9 +9766,14 @@ mod tests {
             let file = fs::File::create(&meta).expect("oversized meta");
             file.set_len(oversized_len).expect("set oversized length");
         }
-        write_slot_sidecar_in_place_with_writer(&meta, b"replacement contents", |file, bytes| {
-            file.write_all(bytes)
-        })
+        let captured = ExistingSidecarPolicy::capture(&meta).expect("capture policy");
+        let identity = InPlaceSidecarIdentity::from_policy(&captured);
+        write_slot_sidecar_in_place_with_writer(
+            &meta,
+            b"replacement contents",
+            &identity,
+            |file, bytes| file.write_all(bytes),
+        )
         .expect("oversized in-place rewrite must succeed");
         assert_eq!(
             fs::read(&meta).expect("rewritten meta"),
@@ -9574,9 +9784,12 @@ mod tests {
             let file = fs::File::create(&meta).expect("oversized meta again");
             file.set_len(oversized_len).expect("set oversized length");
         }
+        let captured = ExistingSidecarPolicy::capture(&meta).expect("capture policy");
+        let identity = InPlaceSidecarIdentity::from_policy(&captured);
         let err = write_slot_sidecar_in_place_with_writer(
             &meta,
             b"replacement contents",
+            &identity,
             |file, bytes| {
                 file.write_all(&bytes[..4])?;
                 Err(io::Error::other(

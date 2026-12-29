@@ -3272,7 +3272,7 @@ impl Netplay {
             self.awaiting_state = false;
             return Err(err.to_string());
         }
-        self.session.resync(frame);
+        self.session.resync_preserving_remote_inputs(frame);
         self.pending_state = None;
         self.monitor.reset();
         self.desync = None;
@@ -3311,7 +3311,7 @@ impl Netplay {
             self.state_sender = None;
             return Err(err);
         }
-        self.session.resync(frame);
+        self.session.resync_preserving_remote_inputs(frame);
         self.finish_resync();
         Ok(true)
     }
@@ -11241,6 +11241,74 @@ mod tests {
         assert!(netplay.state_sender.is_none());
         assert!(netplay.pending_state.is_none());
         assert!(!netplay.resyncing());
+    }
+
+    #[test]
+    fn state_ack_keeps_remote_input_received_on_the_resumed_timeline() {
+        let rom = minimal_nrom();
+        let mut core = unko_nes_host::AccuracyCore::new();
+        core.load(&rom, &unko_core::LoadOptions::default())
+            .expect("load");
+        let (transport, _peer) = unko_netplay::channel_pair();
+        let mut netplay = Netplay {
+            session: RollbackSession::with_config(SessionConfig::default()),
+            transport: Box::new(transport),
+            sent: 0,
+            received: 0,
+            rollbacks: 0,
+            monitor: DesyncMonitor::default(),
+            desync: None,
+            last_hash_sent: None,
+            reassembler: StateReassembler::default(),
+            state_sender: None,
+            pending_state: None,
+            awaiting_state: false,
+            last_error: None,
+        };
+        for frame in 0..3u32 {
+            netplay
+                .session
+                .receive_remote(&mut core, 1, frame, 0)
+                .expect("remote");
+            netplay.session.step(&mut core, [0; 4]).expect("step");
+        }
+        assert!(netplay
+            .start_state_transfer(&mut core)
+            .expect("start transfer"));
+        let (snapshot_frame, _) = netplay.pending_state.as_ref().expect("pending snapshot");
+        let snapshot_frame = *snapshot_frame;
+        assert_eq!(snapshot_frame, 2);
+        let checksum = netplay.state_sender.as_ref().expect("sender").checksum();
+
+        // A remote InputFrame for the resumed timeline arrives before the ack.
+        netplay
+            .session
+            .receive_remote(&mut core, 1, snapshot_frame, 0x40)
+            .expect("receive remote");
+        assert!(netplay.session.remote_inputs_through(snapshot_frame));
+
+        let ack = StateAck {
+            frame: snapshot_frame,
+            checksum,
+            player: 1,
+        };
+        assert!(netplay.handle_ack(&mut core, ack).expect("ack"));
+        assert_eq!(netplay.frame(), snapshot_frame);
+        assert!(
+            netplay.session.remote_inputs_through(snapshot_frame),
+            "received remote input must survive ack-time adoption"
+        );
+        assert!(
+            !netplay.session.remote_inputs_through(snapshot_frame - 1),
+            "old-timeline remote inputs are dropped"
+        );
+        let predicted = netplay.session.stats().predicted;
+        netplay.session.step(&mut core, [1, 0, 0, 0]).expect("step");
+        assert_eq!(
+            netplay.session.stats().predicted,
+            predicted,
+            "no extra prediction for the received input"
+        );
     }
 
     fn minimal_nrom() -> Vec<u8> {
