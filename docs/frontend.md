@@ -679,8 +679,9 @@ matching legacy sidecars, and the result reports that sidecar cleanup is
 deferred. Before publishing it
 re-verifies the captured sidecar identities; a changed sidecar or state
 identity aborts the takeover, removes the staged temp checkpoint and its
-staging directory, and leaves
-the legacy state and sidecars live. Once backups and these
+staging directory, and preserves the current path (possibly another
+writer's successor or absence) while the legacy state and sidecars are
+preserved in their exclusive backup rather than guaranteed live. Once backups and these
 identity checks pass, it stages a pending-cleanup marker
 `.unko-slot-<hash>.cleanup` in the slot directory containing the new
 checkpoint magic together with a recorded raw state basename identity, plus a

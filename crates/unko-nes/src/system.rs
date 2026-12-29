@@ -6453,6 +6453,30 @@ mod tests {
 
     #[cfg(feature = "save-states")]
     #[test]
+    fn load_state_accepts_fds_state_across_headerless_and_canonical_construction() {
+        let bios = vec![0xEAu8; 0x2000];
+        let headerless = vec![0u8; 65_500];
+        let mut raw = System::from_fds(&headerless, &bios).expect("raw fds");
+        let canonical = raw.save_disk_image();
+        let mut source = System::from_fds(&canonical, &bios).expect("canonical fds");
+        source.ram[0x0123] = 0xA5;
+        let state = source.save_state().expect("state");
+
+        let mut direct = System::from_fds(&headerless, &bios).expect("direct fds");
+        direct
+            .load_state(&state)
+            .expect("state saved by canonical FDS image must load on headerless system");
+        assert_eq!(direct.ram[0x0123], 0xA5);
+
+        let mut other = System::from_fds(&vec![0x55u8; 65_500], &bios).expect("other fds");
+        let err = other
+            .load_state(&state)
+            .expect_err("different FDS disk must be rejected");
+        assert!(err.contains("different ROM"), "err: {err}");
+    }
+
+    #[cfg(feature = "save-states")]
+    #[test]
     fn load_state_rejects_unknown_magic_and_leaves_live_system_unchanged() {
         let rom = synthetic_nrom(0);
         let mut source = System::from_ines(&rom).expect("source");

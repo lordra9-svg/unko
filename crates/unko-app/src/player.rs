@@ -3176,6 +3176,8 @@ pub struct Netplay {
     /// In-seam state transfer used to repair a diverged peer.
     reassembler: StateReassembler,
     state_sender: Option<StateSender>,
+    /// Snapshot of the in-flight send, loaded only once a peer acknowledges it.
+    pending_state: Option<(u32, Vec<u8>)>,
     awaiting_state: bool,
     last_error: Option<String>,
 }
@@ -3222,16 +3224,16 @@ impl Netplay {
     /// predicted remote input, which a later rollback would normally correct
     /// (and cannot after the history is discarded), so the transfer uses a
     /// buffered pre-frame state instead.
-    fn start_state_transfer(&mut self, core: &mut dyn NesCore) -> Result<bool, CoreError> {
+    ///
+    /// The sender's session and live core stay untouched while the chunks
+    /// are in flight; the snapshot is loaded only when a matching
+    /// `StateAck` arrives, so a lost or ignored transfer changes nothing.
+    fn start_state_transfer(&mut self, _core: &mut dyn NesCore) -> Result<bool, CoreError> {
         let Some((frame, state)) = self.session.transfer_snapshot() else {
             return Ok(false);
         };
-        core.load_state(&state)?;
-        self.session.resync(frame);
         self.state_sender = Some(StateSender::new(frame, &state));
-        self.monitor.reset();
-        self.desync = None;
-        self.last_hash_sent = None;
+        self.pending_state = Some((frame, state));
         Ok(true)
     }
 
@@ -3271,6 +3273,7 @@ impl Netplay {
             return Err(err.to_string());
         }
         self.session.resync(frame);
+        self.pending_state = None;
         self.monitor.reset();
         self.desync = None;
         self.last_hash_sent = None;
@@ -3288,12 +3291,38 @@ impl Netplay {
         Ok(())
     }
 
+    /// Applies a peer's acknowledgement of the in-flight state transfer.
+    ///
+    /// Returns `true` when `ack` accepted it: the pending snapshot is loaded,
+    /// the session timeline restarts at its frame and the monitor is reset.
+    /// Any other acknowledgement leaves the sender waiting.
+    fn handle_ack(&mut self, core: &mut dyn NesCore, ack: StateAck) -> Result<bool, CoreError> {
+        if !self
+            .state_sender
+            .as_ref()
+            .is_some_and(|sender| sender.acknowledged(ack))
+        {
+            return Ok(false);
+        }
+        let Some((frame, state)) = self.pending_state.take() else {
+            return Ok(false);
+        };
+        if let Err(err) = core.load_state(&state) {
+            self.state_sender = None;
+            return Err(err);
+        }
+        self.session.resync(frame);
+        self.finish_resync();
+        Ok(true)
+    }
+
     /// Clears the failure state once both sides agree again.
     fn finish_resync(&mut self) {
         self.monitor.reset();
         self.desync = None;
         self.last_hash_sent = None;
         self.state_sender = None;
+        self.pending_state = None;
         self.awaiting_state = false;
     }
 
@@ -4216,6 +4245,7 @@ impl Player {
             last_hash_sent: None,
             reassembler: StateReassembler::default(),
             state_sender: None,
+            pending_state: None,
             awaiting_state: false,
             last_error: None,
         });
@@ -4339,13 +4369,10 @@ impl Player {
                 Ok(Some(bytes)) => {
                     netplay.received += 1;
                     if let Some(ack) = StateAck::decode(&bytes) {
-                        if netplay
-                            .state_sender
-                            .as_ref()
-                            .is_some_and(|sender| sender.acknowledged(ack))
-                        {
-                            netplay.finish_resync();
-                            resolved = true;
+                        match netplay.handle_ack(self.core.as_mut(), ack) {
+                            Ok(true) => resolved = true,
+                            Ok(false) => {}
+                            Err(err) => netplay.last_error = Some(err.to_string()),
                         }
                         continue;
                     }
@@ -11125,6 +11152,7 @@ mod tests {
             last_hash_sent: None,
             reassembler: StateReassembler::default(),
             state_sender: None,
+            pending_state: None,
             awaiting_state: true,
             last_error: None,
         };
@@ -11136,6 +11164,83 @@ mod tests {
         assert!(!netplay.resyncing(), "failed load must stop waiting");
         assert_eq!(netplay.frame(), 0, "failed load must not resync history");
         assert!(peer.recv().expect("recv").is_none(), "no ack on failure");
+    }
+
+    #[test]
+    fn state_transfer_keeps_sender_timeline_until_matching_ack() {
+        let rom = minimal_nrom();
+        let mut core = unko_nes_host::AccuracyCore::new();
+        core.load(&rom, &unko_core::LoadOptions::default())
+            .expect("load");
+        let (transport, _peer) = unko_netplay::channel_pair();
+        let mut netplay = Netplay {
+            session: RollbackSession::with_config(SessionConfig::default()),
+            transport: Box::new(transport),
+            sent: 0,
+            received: 0,
+            rollbacks: 0,
+            monitor: DesyncMonitor::default(),
+            desync: None,
+            last_hash_sent: None,
+            reassembler: StateReassembler::default(),
+            state_sender: None,
+            pending_state: None,
+            awaiting_state: false,
+            last_error: None,
+        };
+        for _ in 0..3 {
+            netplay.session.step(&mut core, [0; 4]).expect("step");
+        }
+        let frame_before = netplay.frame();
+        assert_eq!(frame_before, 3);
+        let mut live_before = Vec::new();
+        core.save_state(&mut live_before).expect("save live");
+        let (snapshot_frame, snapshot) = netplay.session.transfer_snapshot().expect("snapshot");
+        assert!(snapshot_frame < frame_before);
+
+        assert!(netplay
+            .start_state_transfer(&mut core)
+            .expect("start transfer"));
+        assert_eq!(netplay.frame(), frame_before, "sender timeline untouched");
+        let mut live_after = Vec::new();
+        core.save_state(&mut live_after).expect("save live");
+        assert_eq!(live_after, live_before, "live core state untouched");
+        let checksum = netplay.state_sender.as_ref().expect("sender").checksum();
+        assert!(netplay.resyncing());
+        assert_eq!(
+            netplay.pending_state.as_ref().map(|(f, _)| *f),
+            Some(snapshot_frame)
+        );
+
+        // A mismatched acknowledgement must change nothing.
+        let wrong = StateAck {
+            frame: snapshot_frame,
+            checksum: checksum ^ 1,
+            player: 1,
+        };
+        assert!(!netplay.handle_ack(&mut core, wrong).expect("ack"));
+        assert_eq!(netplay.frame(), frame_before);
+        assert!(netplay.state_sender.is_some());
+        assert!(netplay.resyncing());
+
+        // The matching acknowledgement applies the snapshot and clears the send.
+        let ack = StateAck {
+            frame: snapshot_frame,
+            checksum,
+            player: 1,
+        };
+        assert!(netplay.handle_ack(&mut core, ack).expect("ack"));
+        assert_eq!(
+            netplay.frame(),
+            snapshot_frame,
+            "timeline resumes at snapshot"
+        );
+        let mut restored = Vec::new();
+        core.save_state(&mut restored).expect("save restored");
+        assert_eq!(restored, snapshot, "snapshot loaded into the core");
+        assert!(netplay.state_sender.is_none());
+        assert!(netplay.pending_state.is_none());
+        assert!(!netplay.resyncing());
     }
 
     fn minimal_nrom() -> Vec<u8> {
