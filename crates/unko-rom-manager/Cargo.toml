@@ -15,7 +15,7 @@ crc32fast = "1"
 sha1 = "0.11"
 sha2 = "0.10"
 md-5 = "0.11"
-sevenz-rust2 = { version = "0.25", default-features = false, features = ["bzip2", "ppmd", "compress", "util"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["bzip2", "ppmd", "compress", "util"] }
 rars = { version = "0.13", default-features = false }
 
 
