@@ -206,17 +206,17 @@ pub fn window(
         }
         let mut closed = false;
         let mut captured = None;
-        ctx.show_viewport_immediate(id, builder, |ctx, _class| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.show_viewport_immediate(id, builder, |ui, _class| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.add_space(6.0);
                 body(ui);
             });
-            let info = ctx.input(|input| input.viewport().clone());
+            let info = ui.ctx().input(|input| input.viewport().clone());
             if let Some(outer) = info.outer_rect {
                 let size = info.inner_rect.map_or(outer.size(), |rect| rect.size());
                 captured = Some([outer.min.x, outer.min.y, size.x, size.y]);
             }
-            if ctx.input(|input| input.viewport().close_requested()) {
+            if ui.ctx().input(|input| input.viewport().close_requested()) {
                 closed = true;
             }
         });
@@ -721,12 +721,13 @@ mod tests {
         debug.breakpoints.push(0x8000);
         for tab in DebugTab::ALL {
             debug.tab = tab;
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut shown = false;
-                let actions = window(&mut debug, ctx, &view, false, 0, &mut None, &mut shown);
+                let actions = window(&mut debug, ui.ctx(), &view, false, 0, &mut None, &mut shown);
                 assert!(actions.is_empty(), "no pointer input means no actions");
             });
             assert!(!output.shapes.is_empty(), "{tab:?} produced no shapes");
+            output.drop_without_applying_deltas();
         }
     }
 

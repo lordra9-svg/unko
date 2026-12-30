@@ -31,20 +31,20 @@ unko-n64 = { path = "../unko-n64" }
 unko-n64-host = { path = "../unko-n64-host" }
 unko-rom-manager = { path = "../unko-rom-manager" }
 unko-rom = { path = "../unko-rom" }
-eframe = { version = "0.33.3", default-features = false, features = ["default_fonts"] }
-egui = "0.33.3"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
+egui = "0.38.1"
 cpal = "0.18.2"
 rtrb = "0.4.1"
 hound = "3.5.1"
 png = "0.18.0"
 gif = "0.14.2"
 directories = "6.0.0"
-# Must match the wgpu that eframe 0.33.3 depends on (27.x): two semver
+# Must match the wgpu that eframe 0.38.1 depends on (30.x): two semver
 # majors make two packages, and the feature unification that used to give the
 # `eframe/wgpu` renderer a backend disappears. docs/vulkan.md promises Vulkan
-# on Linux, so enable only that backend (plus std/wgsl); wgpu 27's defaults
+# on Linux, so enable only that backend (plus std/wgsl); wgpu 30's defaults
 # (dx12, metal, gles, webgpu) stay off.
-wgpu = { version = "27", optional = true, default-features = false, features = [
+wgpu = { version = "30", optional = true, default-features = false, features = [
     "std",
     "vulkan",
     "wgsl",
@@ -52,7 +52,7 @@ wgpu = { version = "27", optional = true, default-features = false, features = [
 pollster = { version = "1.0", optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-eframe = { version = "0.33.3", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     # accesskit is omitted until its zbus/quick-xml 0.30 chain is upgraded
     # to quick-xml >= 0.41 (RUSTSEC-2026-0194/0195).
     "default_fonts",
@@ -64,7 +64,7 @@ rfd = "0.18.0"
 sdl3 = { version = "0.23.0", features = ["build-from-source-static"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-eframe = { version = "0.33.3", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     "android-native-activity",
     "default_fonts",
     "glow",
@@ -72,7 +72,7 @@ eframe = { version = "0.33.3", default-features = false, features = [
 winit = "0.30"
 
 [target.'cfg(target_os = "ios")'.dependencies]
-eframe = { version = "0.33.3", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     "default_fonts",
     "wgpu",
 ] }

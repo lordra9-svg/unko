@@ -34,14 +34,15 @@ impl VulkanRenderer {
         if width == 0 || height == 0 {
             return Err("frame size must be non-zero".into());
         }
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .map_err(|err| format!("no Vulkan adapter available: {err}"))?;
         let info = adapter.get_info();
@@ -83,8 +84,8 @@ impl VulkanRenderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unko-vulkan-pipeline-layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("unko-vulkan-pipeline"),
@@ -108,7 +109,7 @@ impl VulkanRenderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -243,6 +244,7 @@ impl VulkanRenderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
@@ -283,7 +285,9 @@ impl VulkanRenderer {
             .recv()
             .map_err(|err| format!("readback channel: {err}"))?
             .map_err(|err| format!("readback map: {err}"))?;
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|err| format!("readback mapped range: {err}"))?;
         let row_bytes = self.width as usize * 4;
         let mut out = Vec::with_capacity(row_bytes * self.height as usize);
         for row in 0..self.height as usize {

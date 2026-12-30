@@ -210,7 +210,8 @@ impl RomManager {
 
     /// Draws the detached OS window contents.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub fn show_contents(&mut self, ctx: &egui::Context) {
+    pub fn show_contents(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if self.focus_pending || self.focus_frames > 0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.focus_pending = false;
@@ -219,7 +220,7 @@ impl RomManager {
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        egui::CentralPanel::default().show(ctx, |ui| self.body(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.body(ui));
     }
 
     /// Draws an embedded window for mobile and non-desktop targets.
