@@ -79,7 +79,9 @@ impl Mmc2Chr {
     }
 }
 
-/// Default for [`Ppu::chr_ram_writable`], including older serialized states.
+/// Standalone deserialize default for `Ppu::chr_ram_writable`: pre-change
+/// generic CHR-RAM was writable, and `System::load_state` overrides it from
+/// the cartridge.
 fn default_chr_ram_writable() -> bool {
     true
 }
@@ -182,7 +184,14 @@ pub struct Ppu {
     /// Whether CHR is writable RAM.
     pub chr_ram: bool,
     /// Whether generic CHR-RAM accepts writes (write-protect boards clear it).
-    #[serde(default = "default_chr_ram_writable")]
+    ///
+    /// Derived from the cartridge on load, so it stays out of the save-state
+    /// layout (which matches states written before the field existed).
+    #[serde(
+        skip_serializing,
+        skip_deserializing,
+        default = "default_chr_ram_writable"
+    )]
     pub chr_ram_writable: bool,
     /// Nametable mirroring.
     pub mirroring: Mirroring,
@@ -3775,6 +3784,22 @@ mod tests {
         let mut ppu = Ppu::new(Timing::NTSC, vec![0; 0x2000], true, false);
         ppu.end_warmup();
         ppu
+    }
+
+    #[test]
+    fn state_serialization_ignores_chr_ram_writable() {
+        let mut enabled = ppu();
+        let mut disabled = enabled.clone();
+        enabled.chr_ram_writable = true;
+        disabled.chr_ram_writable = false;
+        assert_eq!(
+            bincode::serialize(&enabled).expect("serialize enabled"),
+            bincode::serialize(&disabled).expect("serialize disabled")
+        );
+        let restored: Ppu =
+            bincode::deserialize(&bincode::serialize(&disabled).expect("serialize disabled"))
+                .expect("deserialize");
+        assert!(restored.chr_ram_writable, "missing field defaults writable");
     }
 
     #[test]

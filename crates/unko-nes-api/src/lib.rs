@@ -155,6 +155,10 @@ pub trait NesCore: Core {
         ))
     }
 
+    /// Retains a legacy state fingerprint alias for the loaded image, so
+    /// checkpoints recorded before FDS input normalization still load.
+    fn add_legacy_state_fingerprint(&mut self, _fingerprint: u64) {}
+
     /// Number of disk sides in the loaded FDS image (0 for cartridges).
     fn disk_sides(&self) -> usize {
         0

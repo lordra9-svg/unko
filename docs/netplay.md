@@ -22,6 +22,13 @@ states.
 - `AdvanceFrame` applies every player's input to its controller port and runs
   one core frame.
 
+Both peers must run the same build and core state format because GGRS
+checksums the raw serialized state; mixed formats (such as `UNKOST24` versus
+`UNKOST25`) produce desync reports when desync detection is enabled
+(`SessionConfig::hash_states`). `SessionConfig::default()` disables desync
+detection (`hash_states: false`), while the desktop app enables it
+(`hash_states: true`).
+
 The app resets the core when a GGRS session starts and does not advance frames
 until the handshake reaches `Running`, so both peers begin at frame 0 from the
 same power-on state. GGRS handles input exchange, repeat-last prediction,
@@ -52,7 +59,17 @@ The legacy engine remains as a library fallback and for
   save state in 1024-byte chunks (`StateChunk`, frame + length + FNV-1a
   checksum), sends the newest fully-known buffered state
   (`transfer_snapshot`), and the receiver reassembles it, loads it, discards
-  its history (`RollbackSession::resync`) and acknowledges (`StateAck`).
+  its history (`RollbackSession::resync`), clears its wait state and
+  acknowledges (`StateAck`). `StateChunk` carries raw state bytes with only
+  an FNV-1a transfer checksum, so a snapshot that fails to load (for example
+  from a different build or state format) leaves both peers unrepaired: the
+  receiver reports the load error and stops waiting, while the player sender
+  keeps retransmitting the snapshot until the session is restarted. In
+  `netplay_harness --engine legacy` the receiver exits on a snapshot load
+  failure and the sender stops waiting with `state transfer timed out` after
+  30 seconds. Both legacy peers must
+  therefore run the same build and state format for in-session repair. The
+  desktop GGRS path does not use this repair protocol: it is pause-and-restart.
 
 ## Trust boundary
 
