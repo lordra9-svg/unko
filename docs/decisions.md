@@ -16,7 +16,7 @@ The project is MIT. Consequences:
 
 ## ADR-0002 — Rust
 
-Rust 2021, MSRV 1.88 (driven by the current NES backend). The core API is a Rust
+Rust 2021, MSRV 1.95 (driven by egui/eframe 0.38.1). The core API is a Rust
 trait; a C ABI can be added later for plugins without changing the trait.
 
 ## ADR-0003 — core ABI is a trait, not libretro (yet)

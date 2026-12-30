@@ -724,13 +724,11 @@ impl App {
         self.status_until = Some(Instant::now() + Duration::from_secs(6));
     }
 
-    fn handle_drop(&mut self, files: Vec<egui::DroppedFile>) {
+    fn handle_drop(&mut self, files: Vec<egui::DroppedFileHandle>) {
         let mut directories = Vec::new();
         let mut first_file = None;
         for file in files {
-            let Some(path) = file.path else {
-                continue;
-            };
+            let path = file.path().to_path_buf();
             if path.is_dir() {
                 directories.push(path);
             } else if path.is_file() {
@@ -1120,7 +1118,7 @@ impl App {
                 player.apply_debug(Action::StepFrame, ctx);
             }
         }
-        if ctx.wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
         let keys = self.settings.hotkeys;
@@ -1179,8 +1177,10 @@ impl App {
         }
     }
 
-    fn menu(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("menu-bar").show(ctx, |ui| {
+    fn menu(&mut self, ui: &mut egui::Ui) {
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
+        egui::Panel::top("menu-bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open ROM...").clicked() {
@@ -1711,84 +1711,84 @@ impl App {
         });
     }
 
-    fn toolbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar")
-            .exact_height(38.0)
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if ui.button("Open").clicked() {
-                        self.open_rom_open = true;
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
+        egui::Panel::top("toolbar").exact_size(38.0).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                if ui.button("Open").clicked() {
+                    self.open_rom_open = true;
+                }
+                if ui.button("Refresh").clicked() {
+                    self.scan();
+                }
+                ui.separator();
+                let has_game = self.player.is_some();
+                let paused = self.player.as_ref().is_some_and(|p| p.paused);
+                if ui
+                    .add_enabled(
+                        has_game,
+                        egui::Button::new(if paused { "Resume" } else { "Pause" }),
+                    )
+                    .clicked()
+                {
+                    if let Some(player) = &mut self.player {
+                        player.toggle_pause();
                     }
-                    if ui.button("Refresh").clicked() {
-                        self.scan();
+                }
+                if ui
+                    .add_enabled(has_game, egui::Button::new("Stop"))
+                    .clicked()
+                {
+                    let _ = self.stop_game(true, false);
+                }
+                if ui
+                    .add_enabled(has_game, egui::Button::new("Reset"))
+                    .clicked()
+                {
+                    if let Some(player) = &mut self.player {
+                        player.reset();
                     }
-                    ui.separator();
-                    let has_game = self.player.is_some();
-                    let paused = self.player.as_ref().is_some_and(|p| p.paused);
-                    if ui
-                        .add_enabled(
-                            has_game,
-                            egui::Button::new(if paused { "Resume" } else { "Pause" }),
-                        )
-                        .clicked()
-                    {
-                        if let Some(player) = &mut self.player {
-                            player.toggle_pause();
-                        }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_game, egui::Button::new("Fullscreen"))
+                    .clicked()
+                {
+                    self.fullscreen = !self.fullscreen;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                }
+                if ui
+                    .add_enabled(has_game, egui::Button::new("Screenshot"))
+                    .clicked()
+                {
+                    if let Some(player) = &mut self.player {
+                        player.screenshot();
                     }
-                    if ui
-                        .add_enabled(has_game, egui::Button::new("Stop"))
-                        .clicked()
-                    {
-                        let _ = self.stop_game(true, false);
+                }
+                ui.separator();
+                if ui.button("Config").clicked() {
+                    self.settings_open = true;
+                }
+                if ui.button("Graphics").clicked() {
+                    self.tab = Tab::Graphics;
+                    self.settings_open = true;
+                }
+                if ui.button("Controllers").clicked() {
+                    self.tab = Tab::Controllers;
+                    self.settings_open = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(player) = &self.player {
+                        ui.label(RichText::new(&player.title).strong());
                     }
-                    if ui
-                        .add_enabled(has_game, egui::Button::new("Reset"))
-                        .clicked()
-                    {
-                        if let Some(player) = &mut self.player {
-                            player.reset();
-                        }
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(has_game, egui::Button::new("Fullscreen"))
-                        .clicked()
-                    {
-                        self.fullscreen = !self.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                    }
-                    if ui
-                        .add_enabled(has_game, egui::Button::new("Screenshot"))
-                        .clicked()
-                    {
-                        if let Some(player) = &mut self.player {
-                            player.screenshot();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Config").clicked() {
-                        self.settings_open = true;
-                    }
-                    if ui.button("Graphics").clicked() {
-                        self.tab = Tab::Graphics;
-                        self.settings_open = true;
-                    }
-                    if ui.button("Controllers").clicked() {
-                        self.tab = Tab::Controllers;
-                        self.settings_open = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(player) = &self.player {
-                            ui.label(RichText::new(&player.title).strong());
-                        }
-                    });
                 });
             });
+        });
     }
 
-    fn status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status-bar").show(ctx, |ui| {
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status-bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 match &self.player {
                     Some(player) => {
@@ -1865,8 +1865,8 @@ impl App {
         });
     }
 
-    fn library(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn library(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(6.0);
             let before = (self.settings.grid_columns, self.settings.list_columns);
             ui.horizontal(|ui| {
@@ -2161,10 +2161,12 @@ impl App {
         self.settings.detachable_windows && !cfg!(any(target_os = "android", target_os = "ios"))
     }
 
-    fn rom_manager_window(&mut self, ctx: &egui::Context) {
+    fn rom_manager_window(&mut self, ui: &mut egui::Ui) {
         if !self.rom_manager.open {
             return;
         }
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let id = egui::ViewportId::from_hash_of(("unko-rom-manager", self.window_generation));
@@ -2185,14 +2187,14 @@ impl App {
             }
             let mut closed = false;
             let mut layout = None;
-            ctx.show_viewport_immediate(id, builder, |ctx, _class| {
-                self.rom_manager.show_contents(ctx);
-                let info = ctx.input(|input| input.viewport().clone());
+            ctx.show_viewport_immediate(id, builder, |ui, _class| {
+                self.rom_manager.show_contents(ui);
+                let info = ui.ctx().input(|input| input.viewport().clone());
                 if let Some(outer) = info.outer_rect {
                     let size = info.inner_rect.map_or(outer.size(), |rect| rect.size());
                     layout = Some([outer.min.x, outer.min.y, size.x, size.y]);
                 }
-                if ctx.input(|input| input.viewport().close_requested()) {
+                if ui.ctx().input(|input| input.viewport().close_requested()) {
                     closed = true;
                 }
             });
@@ -2214,10 +2216,12 @@ impl App {
         }
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context) {
+    fn settings_window(&mut self, ui: &mut egui::Ui) {
         if !self.settings_open {
             return;
         }
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
         let mut open = self.settings_open;
         if self.detached_windows() {
             let id = egui::ViewportId::from_hash_of(("unko-settings", self.window_generation));
@@ -2236,14 +2240,14 @@ impl App {
             }
             let mut closed = false;
             let mut layout = None;
-            ctx.show_viewport_immediate(id, builder, |ctx, _class| {
-                self.settings_frame(ctx, &mut open, false);
-                let info = ctx.input(|input| input.viewport().clone());
+            ctx.show_viewport_immediate(id, builder, |ui, _class| {
+                self.settings_frame(ui, &mut open, false);
+                let info = ui.ctx().input(|input| input.viewport().clone());
                 if let Some(outer) = info.outer_rect {
                     let size = info.inner_rect.map_or(outer.size(), |rect| rect.size());
                     layout = Some([outer.min.x, outer.min.y, size.x, size.y]);
                 }
-                if ctx.input(|input| input.viewport().close_requested()) {
+                if ui.ctx().input(|input| input.viewport().close_requested()) {
                     closed = true;
                 }
             });
@@ -2257,12 +2261,14 @@ impl App {
                 let _ = self.settings.save(&Settings::path());
             }
         } else {
-            self.settings_frame(ctx, &mut open, true);
+            self.settings_frame(ui, &mut open, true);
         }
         self.settings_open = open;
     }
 
-    fn settings_frame(&mut self, ctx: &egui::Context, open: &mut bool, embedded: bool) {
+    fn settings_frame(&mut self, ui: &mut egui::Ui, open: &mut bool, embedded: bool) {
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
         let mut settings = self.settings.clone();
         let mut tab = self.tab;
         let selected_entry = self
@@ -2335,7 +2341,7 @@ impl App {
                 .resizable(true)
                 .show(ctx, |ui| body(ui));
         } else {
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.add_space(6.0);
                 body(ui);
             });
@@ -2366,10 +2372,12 @@ impl App {
         }
     }
 
-    fn cheats_window(&mut self, ctx: &egui::Context) {
+    fn cheats_window(&mut self, ui: &mut egui::Ui) {
         if !self.cheats_open {
             return;
         }
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
         let mut open = self.cheats_open;
         if self.detached_windows() {
             let id = egui::ViewportId::from_hash_of(("unko-cheats", self.window_generation));
@@ -2388,14 +2396,14 @@ impl App {
             }
             let mut closed = false;
             let mut layout = None;
-            ctx.show_viewport_immediate(id, builder, |ctx, _class| {
-                self.cheats_frame(ctx, false);
-                let info = ctx.input(|input| input.viewport().clone());
+            ctx.show_viewport_immediate(id, builder, |ui, _class| {
+                self.cheats_frame(ui, false);
+                let info = ui.ctx().input(|input| input.viewport().clone());
                 if let Some(outer) = info.outer_rect {
                     let size = info.inner_rect.map_or(outer.size(), |rect| rect.size());
                     layout = Some([outer.min.x, outer.min.y, size.x, size.y]);
                 }
-                if ctx.input(|input| input.viewport().close_requested()) {
+                if ui.ctx().input(|input| input.viewport().close_requested()) {
                     closed = true;
                 }
             });
@@ -2409,12 +2417,14 @@ impl App {
                 let _ = self.settings.save(&Settings::path());
             }
         } else {
-            self.cheats_frame(ctx, true);
+            self.cheats_frame(ui, true);
         }
         self.cheats_open = open;
     }
 
-    fn cheats_frame(&mut self, ctx: &egui::Context, embedded: bool) {
+    fn cheats_frame(&mut self, ui: &mut egui::Ui, embedded: bool) {
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
         if self.player.is_none() {
             if embedded {
                 egui::Window::new("Cheats")
@@ -2512,7 +2522,7 @@ impl App {
                 .resizable(true)
                 .show(ctx, |ui| body(ui));
         } else {
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.add_space(6.0);
                 body(ui);
             });
@@ -2576,10 +2586,12 @@ impl App {
         }
     }
 
-    fn devices_window(&mut self, ctx: &egui::Context) {
+    fn devices_window(&mut self, ui: &mut egui::Ui) {
         if !self.devices_open {
             return;
         }
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
         let mut open = self.devices_open;
         if self.detached_windows() {
             let id = egui::ViewportId::from_hash_of(("unko-devices", self.window_generation));
@@ -2598,14 +2610,14 @@ impl App {
             }
             let mut closed = false;
             let mut layout = None;
-            ctx.show_viewport_immediate(id, builder, |ctx, _class| {
-                self.devices_frame(ctx, false);
-                let info = ctx.input(|input| input.viewport().clone());
+            ctx.show_viewport_immediate(id, builder, |ui, _class| {
+                self.devices_frame(ui, false);
+                let info = ui.ctx().input(|input| input.viewport().clone());
                 if let Some(outer) = info.outer_rect {
                     let size = info.inner_rect.map_or(outer.size(), |rect| rect.size());
                     layout = Some([outer.min.x, outer.min.y, size.x, size.y]);
                 }
-                if ctx.input(|input| input.viewport().close_requested()) {
+                if ui.ctx().input(|input| input.viewport().close_requested()) {
                     closed = true;
                 }
             });
@@ -2632,12 +2644,14 @@ impl App {
                 let _ = self.settings.save(&Settings::path());
             }
         } else {
-            self.devices_frame(ctx, true);
+            self.devices_frame(ui, true);
         }
         self.devices_open = open;
     }
 
-    fn devices_frame(&mut self, ctx: &egui::Context, embedded: bool) {
+    fn devices_frame(&mut self, ui: &mut egui::Ui, embedded: bool) {
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
         let names = self.gamepads.as_ref().map(Gamepads::names);
         let empty_names = [None, None, None, None];
         let pad_names = names.as_ref().unwrap_or(&empty_names);
@@ -2934,7 +2948,7 @@ impl App {
                 .resizable(true)
                 .show(ctx, |ui| body(ui));
         } else {
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.add_space(6.0);
                 body(ui);
             });
@@ -2960,7 +2974,7 @@ impl App {
         let piano_selected = settings.port1_device == PortDevice::MiraclePiano
             || settings.port2_device == PortDevice::MiraclePiano;
         let mut key_events = Vec::new();
-        if piano_selected && settings.piano_keyboard && !ctx.wants_keyboard_input() {
+        if piano_selected && settings.piano_keyboard && !ctx.egui_wants_keyboard_input() {
             for (key, note) in crate::piano::KEY_NOTES {
                 let down = ctx.input(|input| input.key_down(*key));
                 if down != self.piano_key_held[usize::from(*note)] {
@@ -4145,7 +4159,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx_handle = ui.ctx().clone();
+        let ctx = &ctx_handle;
         let play_now = Instant::now();
         let play_dt = self.play_tick.map_or(Duration::ZERO, |last| {
             play_now
@@ -4159,10 +4175,10 @@ impl eframe::App for App {
             self.handle_drop(dropped);
         }
         self.shortcuts(ctx);
-        self.menu(ctx);
-        self.toolbar(ctx);
+        self.menu(ui);
+        self.toolbar(ui);
         if self.settings.show_status_bar {
-            self.status_bar(ctx);
+            self.status_bar(ui);
         }
 
         // Save power when the window is inactive, without overwriting the
@@ -4347,7 +4363,7 @@ impl eframe::App for App {
                 player.set_subor_keyboard(subor_keyboard_matrix(ctx));
             }
             let view = viewport(
-                ctx,
+                ui,
                 player,
                 &ViewportOptions {
                     integer_scale: self.settings.integer_scale,
@@ -4463,7 +4479,7 @@ impl eframe::App for App {
                 }
             }
         } else {
-            self.library(ctx);
+            self.library(ui);
         }
 
         let desired_title = match &self.player {
@@ -4475,13 +4491,13 @@ impl eframe::App for App {
             self.window_title = desired_title;
         }
 
-        self.settings_window(ctx);
-        self.devices_window(ctx);
-        self.cheats_window(ctx);
+        self.settings_window(ui);
+        self.devices_window(ui);
+        self.cheats_window(ui);
         self.game_properties_window(ctx);
         self.slot_window(ctx);
         self.netplay_window(ctx);
-        self.rom_manager_window(ctx);
+        self.rom_manager_window(ui);
         self.controller_menu(ctx);
         self.about_window(ctx);
         self.open_rom_window(ctx);
@@ -4970,7 +4986,7 @@ struct ViewportInput {
 }
 
 fn viewport(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     player: &mut Player,
     options: &ViewportOptions,
     #[cfg(not(target_os = "ios"))] gpu: Option<&crate::gpu_shader::Handle>,
@@ -4994,6 +5010,8 @@ fn viewport(
         show_input,
         show_touch,
     } = *options;
+    let ctx_handle = ui.ctx().clone();
+    let ctx = &ctx_handle;
     let mut touch = unko_core::InputState::empty();
     #[cfg(target_os = "ios")]
     let _ = (brightness, sharpness);
@@ -5002,7 +5020,7 @@ fn viewport(
     let mut power_pad = None;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(Color32::BLACK))
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             let available = ui.max_rect();
             let mut target = match aspect.ratio() {
                 Some(ratio) => fit_aspect(available, ratio),
@@ -6898,15 +6916,17 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default();
+        let mut events = events;
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
         let input = egui::RawInput {
-            modifiers,
             events,
             ..egui::RawInput::default()
         };
         let mut keys = [0u8; 9];
-        let _ = ctx.run(input, |ctx| {
-            keys = family_keyboard_matrix(ctx);
+        let output = ctx.run_ui(input, |ui| {
+            keys = family_keyboard_matrix(ui.ctx());
         });
+        output.drop_without_applying_deltas();
         keys
     }
 
