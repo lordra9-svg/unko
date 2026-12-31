@@ -3011,7 +3011,17 @@ impl RewindBuffer {
 
     /// Restores the newest keyframe at or before `target`, replays the
     /// recorded inputs to `target`, and drops the obsolete future states.
-    fn restore(&mut self, core: &mut dyn NesCore, target: u64) -> Option<u64> {
+    ///
+    /// `devices` and `port_enabled` describe the active SNES port layout so a
+    /// replayed frame reaches Super Multitap slots exactly as live input did.
+    fn restore(
+        &mut self,
+        core: &mut dyn NesCore,
+        target: u64,
+        snes: bool,
+        devices: [SnesPortDevice; 2],
+        port_enabled: [bool; 4],
+    ) -> Option<u64> {
         let index = self
             .keyframes
             .iter()
@@ -3021,9 +3031,7 @@ impl RewindBuffer {
         core.load_state(state).ok()?;
         for frame in (start + 1)..=target {
             if let Some((_, input)) = self.inputs.iter().find(|(at, _)| *at == frame) {
-                for (port, state) in input.iter().enumerate() {
-                    core.set_input(port, *state);
-                }
+                apply_logical_input(core, input, snes, devices, port_enabled);
             }
             core.run_frame().ok()?;
         }
@@ -3811,15 +3819,39 @@ impl Player {
         *index += 1;
         for (port, bits) in input.iter().enumerate() {
             self.last_input[port] = InputState::from_bits(*bits);
-            self.core.set_input(port, self.last_input[port]);
         }
+        let snes = self.is_snes();
+        let devices = self.snes_port_devices;
+        let port_enabled = self.port_enabled;
+        apply_logical_input(
+            self.core.as_mut(),
+            &self.last_input,
+            snes,
+            devices,
+            port_enabled,
+        );
         true
+    }
+
+    /// Whether an active SNES peripheral records input that the movie and
+    /// rewind masks cannot reconstruct.
+    fn peripheral_active(&self) -> bool {
+        self.is_snes()
+            && self
+                .snes_port_devices
+                .iter()
+                .any(|device| matches!(device, SnesPortDevice::Mouse | SnesPortDevice::SuperScope))
     }
 
     /// Starts recording an input movie from the current machine state.
     pub fn start_movie_recording(&mut self) -> Result<(), String> {
         if self.movie_playback.is_some() {
             return Err("stop movie playback first".into());
+        }
+        if self.peripheral_active() {
+            return Err(
+                "Movie recording is unavailable while a SNES Mouse or Super Scope is active".into(),
+            );
         }
         let mut state = Vec::new();
         self.core
@@ -3857,6 +3889,11 @@ impl Player {
         }
         if movie.stem != self.stem {
             return Err("movie belongs to another game".into());
+        }
+        if self.peripheral_active() {
+            return Err(
+                "Movie playback is unavailable while a SNES Mouse or Super Scope is active".into(),
+            );
         }
         self.core
             .load_state(&movie.state)
@@ -3904,7 +3941,8 @@ impl Player {
             && !self.fast_forward
             && !self.recording()
             && self.movie_record.is_none()
-            && self.movie_playback.is_none();
+            && self.movie_playback.is_none()
+            && !self.peripheral_active();
         if enabled == self.rewind_enabled {
             return;
         }
@@ -3983,7 +4021,14 @@ impl Player {
             return false;
         }
         self.paused = true;
-        if self.rewind.restore(self.core.as_mut(), target).is_some() {
+        let snes = self.is_snes();
+        let devices = self.snes_port_devices;
+        let port_enabled = self.port_enabled;
+        if self
+            .rewind
+            .restore(self.core.as_mut(), target, snes, devices, port_enabled)
+            .is_some()
+        {
             self.frames = target;
             self.pacer.reset();
             self.next_repaint = Duration::from_millis(250);
@@ -4184,43 +4229,38 @@ impl Player {
     /// Applies the logical player inputs to the active device on each physical
     /// SNES controller port.
     fn apply_snes_input(&mut self, pads: &[InputState; 4], keyboard: InputState) {
+        apply_snes_logical_input(
+            self.core.as_mut(),
+            pads,
+            self.snes_port_devices,
+            self.port_enabled,
+        );
         let devices = self.snes_port_devices;
         for (port, device) in devices.into_iter().enumerate() {
-            match device {
-                SnesPortDevice::Gamepad => {
-                    self.core.set_input(port, pads[port]);
-                }
-                SnesPortDevice::SuperMultitap => {
-                    let slots = multitap_slot_bits(pads);
-                    for (slot, buttons) in slots.into_iter().enumerate() {
-                        self.set_snes_multitap_joypad(port, slot, buttons);
-                    }
-                }
-                SnesPortDevice::Mouse => {}
-                SnesPortDevice::SuperScope => {
-                    let pad_controls = pads[port];
-                    let keyboard_controls = if self.port_enabled[port] {
-                        keyboard
-                    } else {
-                        InputState::empty()
-                    };
-                    let stored = self.snes_scope[port];
-                    let input = SuperScopeInput {
-                        pause: pad_controls.is_pressed(InputState::START)
-                            || keyboard_controls.is_pressed(InputState::START),
-                        turbo: pad_controls.is_pressed(InputState::SELECT)
-                            || keyboard_controls.is_pressed(InputState::SELECT),
-                        ..stored
-                    };
-                    self.snes_scope[port] = input;
-                    if let Some(adapter) = self
-                        .core
-                        .as_any_mut()
-                        .downcast_mut::<crate::snes::SnesAdapter>()
-                    {
-                        adapter.snes_set_super_scope(port, input);
-                    }
-                }
+            if device != SnesPortDevice::SuperScope {
+                continue;
+            }
+            let pad_controls = pads[port];
+            let keyboard_controls = if self.port_enabled[port] {
+                keyboard
+            } else {
+                InputState::empty()
+            };
+            let stored = self.snes_scope[port];
+            let input = SuperScopeInput {
+                pause: pad_controls.is_pressed(InputState::START)
+                    || keyboard_controls.is_pressed(InputState::START),
+                turbo: pad_controls.is_pressed(InputState::SELECT)
+                    || keyboard_controls.is_pressed(InputState::SELECT),
+                ..stored
+            };
+            self.snes_scope[port] = input;
+            if let Some(adapter) = self
+                .core
+                .as_any_mut()
+                .downcast_mut::<crate::snes::SnesAdapter>()
+            {
+                adapter.snes_set_super_scope(port, input);
             }
         }
     }
@@ -4249,6 +4289,7 @@ impl Player {
         peers: &[String],
         config: SessionConfig,
     ) -> Result<(), String> {
+        self.validate_snes_netplay_devices()?;
         let fps = self.frame_rate().round().clamp(1.0, 240.0) as u32;
         let session = GgrsNetplay::start_with_fps(bind_port, peers, config, fps)?;
         self.begin_ggrs(session);
@@ -4262,6 +4303,7 @@ impl Player {
         peers: &[String],
         config: SessionConfig,
     ) -> Result<(), String> {
+        self.validate_snes_netplay_devices()?;
         let fps = self.frame_rate().round().clamp(1.0, 240.0) as u32;
         let session = GgrsNetplay::start_punch_with_fps(transport, peers, config, fps)?;
         self.begin_ggrs(session);
@@ -4274,9 +4316,31 @@ impl Player {
         transport: RelayTransport,
         config: SessionConfig,
     ) -> Result<(), String> {
+        self.validate_snes_netplay_devices()?;
         let fps = self.frame_rate().round().clamp(1.0, 240.0) as u32;
         let session = GgrsNetplay::start_relay_with_fps(transport, config, fps)?;
         self.begin_ggrs(session);
+        Ok(())
+    }
+
+    /// Rejects SNES peripheral devices that cannot be transmitted by the
+    /// netplay input path (standard gamepads only).
+    fn validate_snes_netplay_devices(&self) -> Result<(), String> {
+        if !self.is_snes() {
+            return Ok(());
+        }
+        for (port, device) in self.snes_port_devices.iter().enumerate() {
+            let name = match device {
+                SnesPortDevice::Gamepad => continue,
+                SnesPortDevice::SuperMultitap => "Super Multitap",
+                SnesPortDevice::Mouse => "SNES Mouse",
+                SnesPortDevice::SuperScope => "Super Scope",
+            };
+            return Err(format!(
+                "Netplay only supports SNES gamepads; port {} has a {name}",
+                port + 1
+            ));
+        }
         Ok(())
     }
 
@@ -4534,6 +4598,25 @@ impl Player {
         if let Some(slot) = self.port_enabled.get_mut(port) {
             *slot = enabled;
         }
+        if enabled || !self.is_snes() || port >= 2 {
+            return;
+        }
+        // A disabled SNES port must release held peripheral input instead of
+        // leaving the last Mouse buttons or Super Scope trigger on the core.
+        if !matches!(
+            self.snes_port_devices[port],
+            SnesPortDevice::Mouse | SnesPortDevice::SuperScope
+        ) {
+            return;
+        }
+        self.snes_scope[port] = SuperScopeInput::default();
+        if let Some(adapter) = self
+            .core
+            .as_any_mut()
+            .downcast_mut::<crate::snes::SnesAdapter>()
+        {
+            adapter.snes_reset_host_input(port);
+        }
     }
 
     fn upload(&mut self, ctx: &egui::Context) {
@@ -4701,13 +4784,39 @@ impl Player {
     ///
     /// Switching a port resets that device's host-held input to neutral so a
     /// later switch starts clean; repeating the current selection is a no-op.
+    /// While netplay is active only standard gamepads are accepted: peripheral
+    /// reports do not travel through the rollback input stream, so a switch
+    /// to one is refused and reported to the user.
     pub fn set_snes_port_devices(&mut self, port1: SnesPortDevice, port2: SnesPortDevice) {
-        for (port, device) in [port1, port2].into_iter().enumerate() {
-            if self.snes_port_devices[port] == device {
+        let mut next = [port1, port2];
+        if self.netplay_active() {
+            for device in &mut next {
+                if *device != SnesPortDevice::Gamepad {
+                    self.message = "Netplay only supports SNES gamepads; peripheral switch ignored"
+                        .to_string();
+                    *device = SnesPortDevice::Gamepad;
+                }
+            }
+        }
+        self.push_snes_devices(next, false);
+    }
+
+    /// Pushes `devices` into the core and updates the cache.
+    ///
+    /// With `force` every port is reapplied even when the cache already
+    /// matches; a user-initiated state load needs that because the snapshot
+    /// restored an older device. Each push also releases the port's held
+    /// host input so a pending mouse displacement or Super Scope state from
+    /// the previous device cannot leak into the new one.
+    fn push_snes_devices(&mut self, devices: [SnesPortDevice; 2], force: bool) {
+        for (port, device) in devices.into_iter().enumerate() {
+            if !force && self.snes_port_devices[port] == device {
                 continue;
             }
             self.snes_port_devices[port] = device;
             self.snes_scope[port] = SuperScopeInput::default();
+            // Replayed history belongs to the previous device layout.
+            self.rewind.clear();
             let sensitivity = self.snes_mouse_sensitivity[port];
             if let Some(adapter) = self
                 .core
@@ -4721,11 +4830,13 @@ impl Player {
                 adapter.snes_set_mouse(port, 0, 0, false, false);
                 adapter.snes_set_super_scope(port, SuperScopeInput::default());
                 adapter.snes_set_mouse_sensitivity(port, sensitivity);
+                adapter.snes_reset_host_input(port);
             }
         }
     }
 
     /// Sets one Super Multitap internal gamepad on the active SNES device.
+    #[cfg(test)]
     pub fn set_snes_multitap_joypad(&mut self, port: usize, slot: usize, buttons: u16) {
         if self.snes_port_devices.get(port).copied() != Some(SnesPortDevice::SuperMultitap) {
             return;
@@ -5809,6 +5920,9 @@ impl Player {
                     self.pacer.reset();
                     self.next_repaint = Duration::ZERO;
                     self.rewind.clear();
+                    // The snapshot restored the devices it was saved with;
+                    // reapply the configured ones so cache and core agree.
+                    self.push_snes_devices(self.snes_port_devices, true);
                     self.push_rewind_keyframe();
                     self.message = format!("Loaded state slot {slot}");
                     true
@@ -6108,6 +6222,61 @@ impl Player {
             self.snes_debug_step()?;
         }
         None
+    }
+}
+
+/// Routes one recorded frame to the core, using the SNES device layout only
+/// for a SNES core and the plain four-port mask for every other system.
+fn apply_logical_input(
+    core: &mut dyn NesCore,
+    pads: &[InputState; 4],
+    snes: bool,
+    devices: [SnesPortDevice; 2],
+    port_enabled: [bool; 4],
+) {
+    if snes {
+        apply_snes_logical_input(core, pads, devices, port_enabled);
+    } else {
+        for (port, state) in pads.iter().enumerate() {
+            core.set_input(port, *state);
+        }
+    }
+}
+
+/// Routes one frame of logical player inputs to the active device on each
+/// physical SNES port.
+///
+/// Live input, movie playback and rewind replay all go through this helper so
+/// a replayed frame updates Super Multitap slots exactly as live input did.
+/// Disabled logical ports contribute no buttons. Mouse and Super Scope state
+/// is not part of the recorded logical mask and is applied separately by the
+/// live input path.
+fn apply_snes_logical_input(
+    core: &mut dyn NesCore,
+    pads: &[InputState; 4],
+    devices: [SnesPortDevice; 2],
+    port_enabled: [bool; 4],
+) {
+    let mut gated = *pads;
+    for (port, state) in gated.iter_mut().enumerate() {
+        if !port_enabled.get(port).copied().unwrap_or(true) {
+            *state = InputState::empty();
+        }
+    }
+    for (port, device) in devices.into_iter().enumerate() {
+        match device {
+            SnesPortDevice::Gamepad => core.set_input(port, gated[port]),
+            SnesPortDevice::SuperMultitap => {
+                let slots = multitap_slot_bits(&gated);
+                if let Some(adapter) = core.as_any_mut().downcast_mut::<crate::snes::SnesAdapter>()
+                {
+                    for (slot, buttons) in slots.into_iter().enumerate() {
+                        adapter.snes_set_multitap_joypad(port, slot, buttons);
+                    }
+                }
+            }
+            SnesPortDevice::Mouse | SnesPortDevice::SuperScope => {}
+        }
     }
 }
 
@@ -11619,7 +11788,16 @@ mod tests {
             }
         }
 
-        assert_eq!(rewind.restore(&mut core, 45), Some(45));
+        assert_eq!(
+            rewind.restore(
+                &mut core,
+                45,
+                false,
+                [SnesPortDevice::Gamepad; 2],
+                [true; 4]
+            ),
+            Some(45)
+        );
         let mut restored = Vec::new();
         core.save_state(&mut restored).expect("restored state");
         assert_eq!(restored, state_at_45, "rewind replay must be exact");
@@ -12117,6 +12295,396 @@ mod tests {
         }
         assert_eq!(state(&mut player), applied);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn snes_test_player(
+        name: &str,
+        port1: SnesPortDevice,
+        port2: SnesPortDevice,
+    ) -> (PathBuf, Player) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let rom_path = dir.join("Snes.sfc");
+        fs::write(&rom_path, snes_lorom()).expect("rom");
+        let ipl_path = dir.join("ipl.rom");
+        fs::write(&ipl_path, [0u8; 64]).expect("ipl");
+        let entries = crate::library::probe_path_any(&rom_path).expect("probe");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            snes_ipl: ipl_path,
+            snes_port1_device: port1,
+            snes_port2_device: port2,
+            ..Settings::default()
+        };
+        let player = Player::start_with(&entries[0], &settings, GameProperties::default())
+            .expect("start SNES title");
+        (dir, player)
+    }
+
+    fn snes_state(player: &mut Player) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        player.core.save_state(&mut bytes).expect("state");
+        bytes
+    }
+
+    #[test]
+    fn movie_playback_routes_multitap_slot_inputs() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-movie-multitap",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::Gamepad,
+        );
+        use unko_nes_api::NesButtons;
+        let start = snes_state(&mut player);
+        let mut inputs = vec![[InputState::empty().bits(); 4]];
+        inputs[0][1] = InputState::B;
+        let movie = crate::movie::Movie {
+            stem: player.stem.clone(),
+            state: start.clone(),
+            inputs,
+        };
+        player.start_movie_playback(movie).expect("playback");
+        let ctx = egui::Context::default();
+        player.advance_frame(&ctx);
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &start).expect("state");
+        expected.snes_set_multitap_joypad(
+            0,
+            1,
+            crate::snes::logical_to_snes_bits(InputState::from_bits(InputState::B)),
+        );
+        // Player 2 also feeds the physical port 2 gamepad.
+        expected.set_input(1, InputState::from_bits(InputState::B));
+        Core::run_frame(&mut expected).expect("frame");
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+
+        assert_eq!(
+            snes_state(&mut player),
+            expected_bytes,
+            "movie playback must route player 2's B into multitap slot 1"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewind_replay_routes_multitap_slot_inputs() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-rewind-multitap",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::Mouse,
+        );
+        use unko_nes_api::NesButtons;
+        let state0 = snes_state(&mut player);
+        player.rewind.push_keyframe(0, state0);
+        let mut input1 = [InputState::empty(); 4];
+        input1[1] = InputState::from_bits(InputState::B);
+        player.apply_snes_input(&input1, InputState::empty());
+        player.rewind.push_input(1, input1);
+        player.core.run_frame().expect("frame 1");
+        let state1 = snes_state(&mut player);
+
+        player.apply_snes_input(&[InputState::empty(); 4], InputState::empty());
+        player.rewind.push_input(2, [InputState::empty(); 4]);
+        player.core.run_frame().expect("frame 2");
+        player.frames = 2;
+
+        let ctx = egui::Context::default();
+        assert!(player.rewind_step(&ctx), "{}", player.message);
+        assert_eq!(
+            snes_state(&mut player),
+            state1,
+            "rewind replay must route player 2's B into multitap slot 1"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_state_reapplies_configured_snes_devices() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-load-reconcile",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        let saved = snes_state(&mut player);
+        assert!(player.save_state(0), "message: {}", player.message);
+        player.set_snes_port_devices(SnesPortDevice::Mouse, SnesPortDevice::Gamepad);
+        assert!(player.load_state(0), "message: {}", player.message);
+        assert_eq!(
+            player.snes_port_devices,
+            [SnesPortDevice::Mouse, SnesPortDevice::Gamepad],
+            "cache keeps the configured devices"
+        );
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &saved).expect("state");
+        expected.snes_set_port_device(0, SnesPortDevice::Mouse);
+        expected.snes_reset_host_input(0);
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert_eq!(
+            snes_state(&mut player),
+            expected_bytes,
+            "core must carry the configured Mouse device after a state load"
+        );
+
+        let before_mouse = snes_state(&mut player);
+        player.set_snes_mouse(0, 8, 0, true, false);
+        assert_ne!(
+            snes_state(&mut player),
+            before_mouse,
+            "mouse routing works after the load"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn movie_workflows_reject_snes_peripherals() {
+        let (dir, mut mouse) = snes_test_player(
+            "unko-snes-movie-mouse",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::Gamepad,
+        );
+        let err = mouse
+            .start_movie_recording()
+            .expect_err("mouse recording rejected");
+        assert!(
+            err.to_lowercase().contains("mouse") || err.contains("peripheral"),
+            "{err}"
+        );
+        let state = snes_state(&mut mouse);
+        let movie = crate::movie::Movie {
+            stem: mouse.stem.clone(),
+            state,
+            inputs: Vec::new(),
+        };
+        let err = mouse
+            .start_movie_playback(movie.clone())
+            .expect_err("mouse playback rejected");
+        assert!(
+            err.to_lowercase().contains("mouse") || err.contains("peripheral"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, mut scope) = snes_test_player(
+            "unko-snes-movie-scope",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::SuperScope,
+        );
+        let err = scope
+            .start_movie_recording()
+            .expect_err("scope recording rejected");
+        assert!(
+            err.to_lowercase().contains("scope") || err.contains("peripheral"),
+            "{err}"
+        );
+        let state = snes_state(&mut scope);
+        let movie = crate::movie::Movie {
+            stem: scope.stem.clone(),
+            state,
+            inputs: Vec::new(),
+        };
+        let err = scope
+            .start_movie_playback(movie)
+            .expect_err("scope playback rejected");
+        assert!(
+            err.to_lowercase().contains("scope") || err.contains("peripheral"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, mut pad) = snes_test_player(
+            "unko-snes-movie-pad",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::SuperMultitap,
+        );
+        assert!(pad.start_movie_recording().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewind_suspends_while_snes_peripherals_are_active() {
+        let (dir, mut mouse) = snes_test_player(
+            "unko-snes-rewind-mouse",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::Gamepad,
+        );
+        mouse.update_rewind_enabled();
+        assert!(!mouse.rewind_enabled, "rewind must be off with a Mouse");
+        mouse.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::Gamepad);
+        mouse.update_rewind_enabled();
+        assert!(mouse.rewind_enabled, "rewind returns with gamepads");
+        mouse.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::SuperScope);
+        mouse.update_rewind_enabled();
+        assert!(
+            !mouse.rewind_enabled,
+            "rewind must be off with a Super Scope"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabling_a_port_releases_held_mouse_and_scope_input() {
+        let (dir, mut active) = snes_test_player(
+            "unko-snes-disable-release",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::SuperScope,
+        );
+        let (dir_base, mut baseline) = snes_test_player(
+            "unko-snes-disable-baseline",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::SuperScope,
+        );
+        let baseline_bytes = snes_state(&mut baseline);
+        active.set_snes_mouse(0, 0, 0, true, true);
+        active.set_snes_super_scope(
+            1,
+            SuperScopeInput {
+                x: 64,
+                y: 56,
+                trigger: true,
+                cursor: true,
+                turbo: false,
+                pause: false,
+            },
+        );
+        assert_ne!(snes_state(&mut active), baseline_bytes);
+        active.set_port_enabled(0, false);
+        active.set_port_enabled(1, false);
+        assert_eq!(
+            snes_state(&mut active),
+            baseline_bytes,
+            "disabling a port releases held mouse buttons and scope input"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_base);
+    }
+
+    #[test]
+    fn netplay_validation_rejects_snes_peripherals() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-netplay-validate",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        assert!(player.validate_snes_netplay_devices().is_ok());
+        for device in [
+            SnesPortDevice::Mouse,
+            SnesPortDevice::SuperScope,
+            SnesPortDevice::SuperMultitap,
+        ] {
+            player.set_snes_port_devices(device, SnesPortDevice::Gamepad);
+            assert!(
+                player.validate_snes_netplay_devices().is_err(),
+                "port 1 {device:?} must be rejected"
+            );
+            player.set_snes_port_devices(SnesPortDevice::Gamepad, device);
+            assert!(
+                player.validate_snes_netplay_devices().is_err(),
+                "port 2 {device:?} must be rejected"
+            );
+            player.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::Gamepad);
+        }
+
+        // The start methods report the device error before any bind error.
+        player.set_snes_port_devices(SnesPortDevice::Mouse, SnesPortDevice::Gamepad);
+        let err = player
+            .start_ggrs_netplay(0, &[], SessionConfig::default())
+            .expect_err("mouse must be rejected before binding");
+        assert!(err.to_lowercase().contains("mouse"), "{err}");
+        player.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::Gamepad);
+        let err = player
+            .start_ggrs_netplay(0, &[], SessionConfig::default())
+            .expect_err("gamepads reach the bind check");
+        assert!(err.contains("bind port"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_netplay_refuses_peripheral_switches() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-netplay-switch",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        let (transport, _peer) = unko_netplay::channel_pair();
+        player.start_netplay(Box::new(transport), 8);
+        assert!(player.netplay_active());
+        player.set_snes_port_devices(SnesPortDevice::Mouse, SnesPortDevice::Gamepad);
+        assert_eq!(
+            player.snes_port_devices,
+            [SnesPortDevice::Gamepad, SnesPortDevice::Gamepad],
+            "switch to Mouse must be ignored during netplay"
+        );
+        assert!(
+            player.message.to_lowercase().contains("netplay"),
+            "message explains the refusal: {}",
+            player.message
+        );
+        player.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::SuperMultitap);
+        assert_eq!(
+            player.snes_port_devices,
+            [SnesPortDevice::Gamepad, SnesPortDevice::Gamepad]
+        );
+        player.stop_netplay();
+        player.set_snes_port_devices(SnesPortDevice::Mouse, SnesPortDevice::Gamepad);
+        assert_eq!(
+            player.snes_port_devices,
+            [SnesPortDevice::Mouse, SnesPortDevice::Gamepad]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snes_device_switch_clears_the_rewind_buffer() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-device-rewind-clear",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        player.push_rewind_keyframe();
+        assert!(player.rewind.oldest().is_some(), "keyframe recorded");
+        player.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::Gamepad);
+        assert!(
+            player.rewind.oldest().is_some(),
+            "unchanged devices keep it"
+        );
+        player.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::Mouse);
+        assert!(
+            player.rewind.oldest().is_none(),
+            "device change clears replayed history"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snes_player_device_switch_releases_pending_mouse_delta() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-switch-delta",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::Gamepad,
+        );
+        player.set_snes_mouse(0, 40, 0, true, false);
+        player.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::Gamepad);
+        player.set_snes_port_devices(SnesPortDevice::Mouse, SnesPortDevice::Gamepad);
+        let after = snes_state(&mut player);
+        let (dir_fresh, mut fresh) = snes_test_player(
+            "unko-snes-switch-fresh",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::Gamepad,
+        );
+        let fresh_bytes = snes_state(&mut fresh);
+        assert_eq!(
+            after, fresh_bytes,
+            "switching away and back must not carry the old displacement"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_fresh);
     }
 
     #[test]
