@@ -308,6 +308,17 @@ impl MouseState {
         self.right = right;
     }
 
+    fn clear_host_input(&mut self) {
+        self.reset_runtime();
+        self.pending_dx = 0;
+        self.pending_dy = 0;
+        self.axis_dx = 0;
+        self.axis_dy = 0;
+        self.left = false;
+        self.right = false;
+        self.compute_report();
+    }
+
     fn latch(&mut self, level: bool) {
         if self.latched == level {
             return;
@@ -427,6 +438,11 @@ impl SuperScopeState {
         }
     }
 
+    fn clear_host_input(&mut self) {
+        self.input = SuperScopeInput::DEFAULT;
+        self.reset_runtime();
+    }
+
     fn is_offscreen(&self, vdisp: u16) -> bool {
         let x = i32::from(self.input.x);
         let y = i32::from(self.input.y);
@@ -535,6 +551,12 @@ impl ControllerPort {
         self.multitap.reset_runtime();
         self.mouse.reset_runtime();
         self.scope.reset_runtime();
+    }
+
+    fn clear_host_input(&mut self) {
+        self.mouse.clear_host_input();
+        self.scope.clear_host_input();
+        self.reset_runtime();
     }
 
     fn apply_latch(&mut self, combined: bool) {
@@ -661,6 +683,18 @@ impl CpuIo {
         if port < self.ports.len() && self.ports[port].device != device {
             self.ports[port].device = device;
             self.ports[port].reset_runtime();
+        }
+    }
+
+    /// Clears host-held input on physical port `port` (`0` or `1`).
+    ///
+    /// Used when the host switches the port's device or reloads a state: the
+    /// accumulated mouse motion and held mouse buttons are cleared and the
+    /// Super Scope returns to its neutral position/buttons, while the attached
+    /// device and the mouse sensitivity are kept.
+    pub fn reset_host_input(&mut self, port: usize) {
+        if let Some(port) = self.ports.get_mut(port) {
+            port.clear_host_input();
         }
     }
 
@@ -1502,6 +1536,45 @@ mod tests {
             "WRIO bit 7 clear means the iobit edge does not latch counters"
         );
         assert_eq!(disabled.pio() & 0x80, 0x80, "iobit ends high");
+    }
+
+    #[test]
+    fn device_switch_clears_pending_mouse_motion_and_buttons() {
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::Mouse);
+        io.set_mouse(0, 40, -25, true, true);
+        // Move to Gamepad and back to Mouse before any latch consumed it.
+        io.set_port_device(0, PortDevice::Gamepad);
+        io.reset_host_input(0);
+        io.set_port_device(0, PortDevice::Mouse);
+        io.reset_host_input(0);
+        strobe(&mut io);
+        let report = read_serial_bits(&mut io, 0x4016, 32);
+        assert_eq!(report, 0x0001_0000, "no motion or buttons carried over");
+
+        // An ordinary mouse report still accumulates while a latch is pending.
+        io.set_mouse(0, 10, 0, false, false);
+        io.set_mouse(0, 5, 0, false, false);
+        strobe(&mut io);
+        assert_eq!(read_serial_bits(&mut io, 0x4016, 32), 0x0001_000F);
+
+        // A Super Scope keeps its sensitivity-free state but drops held
+        // trigger and cursor on a host reset.
+        let mut scope = CpuIo::new();
+        scope.set_port_device(1, PortDevice::SuperScope);
+        scope.set_super_scope_position(1, 64, 48);
+        scope.set_super_scope_trigger(1, true);
+        scope.set_super_scope_cursor(1, true);
+        scope.set_super_scope_pause(1, true);
+        scope.reset_host_input(1);
+        let input = scope.super_scope(1);
+        assert!(!input.trigger && !input.cursor && !input.pause);
+        assert_eq!(
+            (input.x, input.y),
+            (SuperScopeInput::DEFAULT.x, SuperScopeInput::DEFAULT.y)
+        );
+        strobe(&mut scope);
+        assert_eq!(read_serial_bits(&mut scope, 0x4017, 8) as u8, 0x00);
     }
 
     #[test]

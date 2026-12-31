@@ -163,6 +163,17 @@ impl SnesCore {
         Ok(())
     }
 
+    /// Clears host-held input on physical SNES controller port `port`.
+    ///
+    /// Part of the host-side adapter rather than the `SnesCore` trait so the
+    /// cross-system input contract stays unchanged. Used when the desktop
+    /// shell switches devices or reloads a state.
+    pub fn reset_host_input(&mut self, port: usize) {
+        if let Some(system) = self.system.as_mut() {
+            system.reset_host_input(port);
+        }
+    }
+
     fn machine(&mut self) -> Result<&mut Snes, CoreError> {
         self.system
             .as_mut()

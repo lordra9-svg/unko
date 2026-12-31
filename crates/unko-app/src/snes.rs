@@ -131,6 +131,12 @@ impl SnesAdapter {
         self.inner.set_multitap_joypad(port, slot, buttons);
     }
 
+    /// Clears host-held input (pending mouse motion/buttons and Super Scope
+    /// state) on physical SNES controller port `port`.
+    pub fn snes_reset_host_input(&mut self, port: usize) {
+        self.inner.reset_host_input(port);
+    }
+
     /// Adds SNES Mouse motion and buttons (`dx` right, `dy` down).
     pub fn snes_set_mouse(&mut self, port: usize, dx: i32, dy: i32, left: bool, right: bool) {
         use unko_snes_api::SnesCore as _;

@@ -1053,6 +1053,15 @@ impl Snes {
         self.io.port_device(port)
     }
 
+    /// Clears host-held input on physical controller port `port`.
+    ///
+    /// Used when the host switches devices or reloads a saved state, so a
+    /// pending mouse delta or held peripheral button cannot leak across the
+    /// change. The attached device and mouse sensitivity are kept.
+    pub fn reset_host_input(&mut self, port: usize) {
+        self.io.reset_host_input(port);
+    }
+
     /// Sets one of a Super Multitap's four internal gamepads.
     ///
     /// `port` is the physical port holding the multitap and `slot` is
