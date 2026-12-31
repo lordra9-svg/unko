@@ -4206,47 +4206,17 @@ impl eframe::App for App {
             .and_then(|gamepads| gamepads.names().iter().position(Option::is_some))
             .map_or(unko_core::InputState::empty(), |slot| polled[slot]);
         self.handle_controller_ui(ctx, ui_pad);
-        let mut routed = [unko_core::InputState::empty(); 4];
-        let mut keyboard_ports = [false; 4];
-        let mut explicit_slots = [false; 4];
-        for (port, input) in inputs.iter().enumerate() {
-            match input {
-                PortInput::Auto => keyboard_ports[port] = port == 0,
-                PortInput::None
-                | PortInput::MouseZapper
-                | PortInput::MousePaddle
-                | PortInput::Mouse => {}
-                PortInput::Keyboard => keyboard_ports[port] = true,
-                PortInput::Gamepad(slot) => {
-                    let slot = (*slot).min(3);
-                    explicit_slots[slot] = true;
-                    if !self.settings.pad_disabled[slot] {
-                        routed[port] = unko_core::InputState::from_bits(
-                            routed[port].bits() | polled[slot].bits(),
-                        );
-                    }
-                }
-            }
-        }
-        // Auto keeps the legacy gamepad matrix; explicit port choices win.
-        for (slot, state) in polled.iter().enumerate() {
-            if self.settings.pad_disabled[slot] || explicit_slots[slot] {
-                continue;
-            }
-            let port = usize::from(self.settings.pad_ports[slot].min(3));
-            if inputs
-                .get(port)
-                .is_some_and(|input| *input == PortInput::Auto)
-            {
-                routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
-            }
-        }
+        let routing = route_inputs(
+            inputs,
+            &polled,
+            self.settings.pad_ports,
+            self.settings.pad_disabled,
+            self.settings.port_disabled,
+        );
+        let routed = routing.routed;
+        let keyboard_ports = routing.keyboard_ports;
         self.input_states = routed;
-        let mut enabled = [true; 4];
-        for port in 0..2 {
-            enabled[port] = !self.settings.port_disabled[port] && inputs[port] != PortInput::None;
-            enabled[port + 2] = enabled[port];
-        }
+        let enabled = routing.enabled;
         if let Some(audio) = &self.audio {
             let running = self.player.as_ref().is_some_and(|player| {
                 !player.paused && player.speed_percent() == 100 && !player.fast_forward()
@@ -6547,6 +6517,73 @@ fn apply_port_input(settings: &mut Settings, port: usize) {
     }
 }
 
+/// Input routing result for one frame.
+struct InputRouting {
+    routed: [unko_core::InputState; 4],
+    keyboard_ports: [bool; 4],
+    enabled: [bool; 4],
+}
+
+/// Routes the host inputs to the four logical players.
+///
+/// `inputs` holds the two physical port settings; `pad_ports[slot]` maps a
+/// physical gamepad to a logical player (`0..=3`). The legacy NES behaviour is
+/// preserved: a destination 2/3 only exists when a gamepad is mapped there
+/// (NES Four Score or SNES Super Multitap), and its enabled bit follows the
+/// physical port that carries that logical player.
+fn route_inputs(
+    inputs: [PortInput; 2],
+    polled: &[unko_core::InputState; 4],
+    pad_ports: [u8; 4],
+    pad_disabled: [bool; 4],
+    port_disabled: [bool; 2],
+) -> InputRouting {
+    let mut routed = [unko_core::InputState::empty(); 4];
+    let mut keyboard_ports = [false; 4];
+    let mut explicit_slots = [false; 4];
+    for (port, input) in inputs.iter().enumerate() {
+        match input {
+            PortInput::Auto => keyboard_ports[port] = port == 0,
+            PortInput::None
+            | PortInput::MouseZapper
+            | PortInput::MousePaddle
+            | PortInput::Mouse => {}
+            PortInput::Keyboard => keyboard_ports[port] = true,
+            PortInput::Gamepad(slot) => {
+                let slot = (*slot).min(3);
+                explicit_slots[slot] = true;
+                if !pad_disabled[slot] {
+                    routed[port] =
+                        unko_core::InputState::from_bits(routed[port].bits() | polled[slot].bits());
+                }
+            }
+        }
+    }
+    // Auto keeps the legacy gamepad matrix; explicit port choices win.
+    // Destinations 2/3 exist for the Four Score / Super Multitap and are
+    // gated by the physical port that owns them (2 rides port 0, 3 rides
+    // port 1), mirroring `enabled[port + 2] = enabled[port]`.
+    for (slot, state) in polled.iter().enumerate() {
+        if pad_disabled[slot] || explicit_slots[slot] {
+            continue;
+        }
+        let port = usize::from(pad_ports[slot].min(3));
+        if inputs[port % 2] == PortInput::Auto {
+            routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
+        }
+    }
+    let mut enabled = [true; 4];
+    for port in 0..2 {
+        enabled[port] = !port_disabled[port] && inputs[port] != PortInput::None;
+        enabled[port + 2] = enabled[port];
+    }
+    InputRouting {
+        routed,
+        keyboard_ports,
+        enabled,
+    }
+}
+
 fn device_label(device: PortDevice) -> &'static str {
     match device {
         PortDevice::Gamepad => "Gamepad",
@@ -7116,6 +7153,81 @@ fn column_cell(entry: &crate::library::GameEntry, bit: u8, played_seconds: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pad(bits: u16) -> unko_core::InputState {
+        unko_core::InputState::from_bits(bits)
+    }
+
+    #[test]
+    fn four_pads_route_to_four_distinct_logical_destinations() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+        );
+        assert_eq!(routing.routed, polled, "each pad reaches its own player");
+        assert!(routing.enabled.iter().all(|enabled| *enabled));
+
+        // Two pads mapped to the same destination merge (documented behaviour).
+        let merged = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 0, 1, 1],
+            [false; 4],
+            [false; 2],
+        );
+        assert_eq!(merged.routed[0], pad(0x03));
+        assert_eq!(merged.routed[1], pad(0x0C));
+        assert_eq!(merged.routed[2], pad(0x00));
+        assert_eq!(merged.routed[3], pad(0x00));
+
+        // A disabled physical pad contributes nothing.
+        let disabled = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false, true, false, false],
+            [false; 2],
+        );
+        assert_eq!(disabled.routed[0], pad(0x01));
+        assert_eq!(disabled.routed[1], pad(0x00));
+        assert_eq!(disabled.routed[2], pad(0x04));
+        assert_eq!(disabled.routed[3], pad(0x08));
+
+        // A disabled physical port silences the destinations that ride it:
+        // destination 0 and 2 follow physical port 1, 1 and 3 follow port 2.
+        let port_off = route_inputs(
+            [PortInput::None, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+        );
+        assert!(!port_off.enabled[0]);
+        assert!(port_off.enabled[1]);
+        assert!(!port_off.enabled[2], "player 3 rides physical port 1");
+        assert!(port_off.enabled[3], "player 4 rides physical port 2");
+    }
+
+    #[test]
+    fn explicit_port_gamepad_choices_keep_two_port_nes_routing() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        let routing = route_inputs(
+            [PortInput::Gamepad(2), PortInput::Gamepad(3)],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+        );
+        assert_eq!(routing.routed[0], pad(0x04), "explicit port 1 picks pad 3");
+        assert_eq!(routing.routed[1], pad(0x08), "explicit port 2 picks pad 4");
+        assert_eq!(routing.routed[2], pad(0x00));
+        assert_eq!(routing.routed[3], pad(0x00));
+        assert!(!routing.keyboard_ports.iter().any(|port| *port));
+    }
 
     fn matrix_with(events: Vec<egui::Event>) -> [u8; 9] {
         let ctx = egui::Context::default();
