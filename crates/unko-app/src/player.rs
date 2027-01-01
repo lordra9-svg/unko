@@ -3170,6 +3170,8 @@ pub struct Player {
     pub debug: Debugger,
     /// Which logical controller ports accept input.
     port_enabled: [bool; 4],
+    /// Which physical SNES controller ports accept input.
+    physical_port_enabled: [bool; 2],
     /// Output supersampling factor (1 = off).
     supersample: u32,
     /// Famicom 3D field cache and anaglyph composition.
@@ -3541,6 +3543,7 @@ impl Player {
             recorder: Recorder::default(),
             debug: Debugger::default(),
             port_enabled: [true; 4],
+            physical_port_enabled: [true; 2],
             supersample: settings.supersample,
             stereo: StereoDisplay::new(settings.famicom_3d),
             last_display: None,
@@ -4050,14 +4053,13 @@ impl Player {
 
     /// Steps one frame back while paused. Returns whether the frame changed.
     pub fn rewind_step(&mut self, ctx: &egui::Context) -> bool {
-        if !self.rewind_enabled {
-            self.message =
-                "Rewind is unavailable while a peripheral or movie is active".to_string();
-            return false;
-        }
         if self.peripheral_active() {
             self.message =
                 "Rewind is unavailable while a SNES Mouse or Super Scope is active".to_string();
+            return false;
+        }
+        if !self.rewind_enabled {
+            self.message = "Rewind is unavailable".to_string();
             return false;
         }
         let Some(oldest) = self.rewind.oldest() else {
@@ -4265,7 +4267,8 @@ impl Player {
         }
         self.last_input = pads;
         if self.is_snes() {
-            self.apply_snes_input(&pads, keyboard);
+            let physical_pads = self.physical_pads(keyboard);
+            self.apply_snes_input(&pads, &physical_pads, keyboard);
             return;
         }
         for (port, state) in pads.iter().enumerate() {
@@ -4273,17 +4276,70 @@ impl Player {
         }
     }
 
+    /// Physically-gated pad view for the SNES devices on ports 0 and 1.
+    ///
+    /// A single Super Multitap makes all four logical players follow its
+    /// owning port, so the other physical port's Gamepad and Super Scope
+    /// controls read from this view instead of the logical masks.
+    fn physical_pads(&self, keyboard: InputState) -> [InputState; 4] {
+        let mut pads = [InputState::empty(); 4];
+        for (port, state) in pads.iter_mut().take(2).enumerate() {
+            if !self.physical_device_enabled(port) {
+                continue;
+            }
+            let mut value = self.gamepad[port];
+            if self.keyboard_ports[port] {
+                value = InputState::from_bits(value.bits() | keyboard.bits());
+            }
+            if port == 0 {
+                value = InputState::from_bits(value.bits() | self.touch.bits());
+            }
+            *state = value;
+        }
+        pads
+    }
+
+    /// Whether the device on physical SNES port `port` may use its host input.
+    ///
+    /// A single Super Multitap makes all four logical players follow its
+    /// owning port, so the other port's own device is gated only by that
+    /// physical port. Otherwise the logical port gate also applies.
+    fn physical_device_enabled(&self, port: usize) -> bool {
+        if !self.physical_port_enabled[port] {
+            return false;
+        }
+        if self.snes_port_devices[1 - port] == SnesPortDevice::SuperMultitap {
+            return true;
+        }
+        self.port_enabled[port]
+    }
+
     /// Applies the logical player inputs to the active device on each physical
     /// SNES controller port.
-    fn apply_snes_input(&mut self, pads: &[InputState; 4], keyboard: InputState) {
-        apply_snes_logical_input(self.core.as_mut(), pads, self.snes_port_devices);
+    fn apply_snes_input(
+        &mut self,
+        pads: &[InputState; 4],
+        physical_pads: &[InputState; 4],
+        keyboard: InputState,
+    ) {
+        apply_snes_logical_input(
+            self.core.as_mut(),
+            pads,
+            physical_pads,
+            self.snes_port_devices,
+            self.physical_port_enabled,
+        );
         let devices = self.snes_port_devices;
+        let physical = [
+            self.physical_device_enabled(0),
+            self.physical_device_enabled(1),
+        ];
         for (port, device) in devices.into_iter().enumerate() {
             if device != SnesPortDevice::SuperScope {
                 continue;
             }
-            let pad_controls = pads[port];
-            let keyboard_controls = if self.port_enabled[port] {
+            let pad_controls = physical_pads[port];
+            let keyboard_controls = if physical[port] {
                 keyboard
             } else {
                 InputState::empty()
@@ -4640,11 +4696,22 @@ impl Player {
         if let Some(slot) = self.port_enabled.get_mut(port) {
             *slot = enabled;
         }
-        if enabled || !self.is_snes() || port >= 2 {
+    }
+
+    /// Enables or disables physical SNES controller port `port`.
+    ///
+    /// Unlike [`Self::set_port_enabled`], which gates the four logical
+    /// players, this follows the physical port so a single Super Multitap's
+    /// owner state does not stand in for the other port. Disabling a port
+    /// releases held SNES Mouse or Super Scope host input.
+    pub fn set_physical_port_enabled(&mut self, port: usize, enabled: bool) {
+        let Some(slot) = self.physical_port_enabled.get_mut(port) else {
+            return;
+        };
+        *slot = enabled;
+        if enabled || !self.is_snes() {
             return;
         }
-        // A disabled SNES port must release held peripheral input instead of
-        // leaving the last Mouse buttons or Super Scope trigger on the core.
         if !matches!(
             self.snes_port_devices[port],
             SnesPortDevice::Mouse | SnesPortDevice::SuperScope
@@ -4862,11 +4929,15 @@ impl Player {
     /// matches; a user-initiated state load needs that because the snapshot
     /// restored an older device. Each push also releases the port's held
     /// host input so a pending mouse displacement or Super Scope state from
-    /// the previous device cannot leak into the new one.
+    /// the previous device cannot leak into the new one. The cached mouse
+    /// sensitivity is only pushed on an actual device change, so a forced
+    /// reapply with the same device keeps the sensitivity the snapshot
+    /// restored.
     fn push_snes_devices(&mut self, devices: [SnesPortDevice; 2], force: bool) {
         let mut changed = false;
         for (port, device) in devices.into_iter().enumerate() {
-            if !force && self.snes_port_devices[port] == device {
+            let device_changed = self.snes_port_devices[port] != device;
+            if !force && !device_changed {
                 continue;
             }
             changed = true;
@@ -4886,7 +4957,9 @@ impl Player {
                 }
                 adapter.snes_set_mouse(port, 0, 0, false, false);
                 adapter.snes_set_super_scope(port, SuperScopeInput::default());
-                adapter.snes_set_mouse_sensitivity(port, sensitivity);
+                if device_changed {
+                    adapter.snes_set_mouse_sensitivity(port, sensitivity);
+                }
                 adapter.snes_reset_host_input(port);
             }
         }
@@ -6300,7 +6373,10 @@ fn apply_logical_input(
     devices: [SnesPortDevice; 2],
 ) {
     if snes {
-        apply_snes_logical_input(core, pads, devices);
+        // Recorded masks were already gated by the live path, so replay
+        // routes them unchanged as both the logical and physical view
+        // regardless of the current physical ports.
+        apply_snes_logical_input(core, pads, pads, devices, [true; 2]);
     } else {
         for (port, state) in pads.iter().enumerate() {
             core.set_input(port, *state);
@@ -6320,13 +6396,26 @@ fn apply_logical_input(
 fn apply_snes_logical_input(
     core: &mut dyn NesCore,
     pads: &[InputState; 4],
+    physical_pads: &[InputState; 4],
     devices: [SnesPortDevice; 2],
+    physical_ports: [bool; 2],
 ) {
     for (port, device) in devices.into_iter().enumerate() {
         match device {
-            SnesPortDevice::Gamepad => core.set_input(port, pads[port]),
+            SnesPortDevice::Gamepad => {
+                let state = if physical_ports[port] {
+                    physical_pads[port]
+                } else {
+                    InputState::empty()
+                };
+                core.set_input(port, state);
+            }
             SnesPortDevice::SuperMultitap => {
-                let slots = multitap_slot_bits(pads);
+                let slots = if physical_ports[port] {
+                    multitap_slot_bits(pads)
+                } else {
+                    [0; 4]
+                };
                 if let Some(adapter) = core.as_any_mut().downcast_mut::<crate::snes::SnesAdapter>()
                 {
                     for (slot, buttons) in slots.into_iter().enumerate() {
@@ -11857,6 +11946,27 @@ mod tests {
     }
 
     #[test]
+    fn rewind_message_does_not_blame_a_peripheral_when_rewind_is_off_for_speed() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-rewind-message-speed",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        player.set_speed(50);
+        player.update_rewind_enabled();
+        assert!(!player.rewind_enabled);
+        let ctx = egui::Context::default();
+        assert!(!player.rewind_step(&ctx));
+        let message = player.message.to_lowercase();
+        assert!(
+            !message.contains("peripheral") && !message.contains("movie"),
+            "a speed restriction must not blame a peripheral or movie: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore]
     fn bench_state_and_frame_cost() {
         let rom = minimal_nrom();
@@ -12278,10 +12388,10 @@ mod tests {
         player.set_snes_super_scope(1, scope_input);
         assert!(!player.snes_scope[1].pause);
         let pads = [InputState::empty(); 4];
-        player.apply_snes_input(&pads, InputState::from_bits(InputState::START));
+        player.apply_snes_input(&pads, &pads, InputState::from_bits(InputState::START));
         assert!(player.snes_scope[1].pause);
         assert!(!player.snes_scope[1].turbo);
-        player.apply_snes_input(&pads, InputState::from_bits(InputState::SELECT));
+        player.apply_snes_input(&pads, &pads, InputState::from_bits(InputState::SELECT));
         assert!(!player.snes_scope[1].pause);
         assert!(player.snes_scope[1].turbo);
 
@@ -12330,7 +12440,7 @@ mod tests {
             InputState::from_bits(InputState::LEFT),
             InputState::from_bits(InputState::RIGHT),
         ];
-        player.apply_snes_input(&logical, InputState::empty());
+        player.apply_snes_input(&logical, &logical, InputState::empty());
         let applied = state(&mut player);
         assert_ne!(applied, baseline);
 
@@ -12435,12 +12545,16 @@ mod tests {
         player.rewind.push_keyframe(0, state0);
         let mut input1 = [InputState::empty(); 4];
         input1[1] = InputState::from_bits(InputState::B);
-        player.apply_snes_input(&input1, InputState::empty());
+        player.apply_snes_input(&input1, &input1, InputState::empty());
         player.rewind.push_input(1, input1);
         player.core.run_frame().expect("frame 1");
         let state1 = snes_state(&mut player);
 
-        player.apply_snes_input(&[InputState::empty(); 4], InputState::empty());
+        player.apply_snes_input(
+            &[InputState::empty(); 4],
+            &[InputState::empty(); 4],
+            InputState::empty(),
+        );
         player.rewind.push_input(2, [InputState::empty(); 4]);
         player.core.run_frame().expect("frame 2");
         player.frames = 2;
@@ -12491,6 +12605,52 @@ mod tests {
             snes_state(&mut player),
             before_mouse,
             "mouse routing works after the load"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_state_preserves_restored_snes_mouse_sensitivity() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-load-sensitivity",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::Gamepad,
+        );
+        // Cached app sensitivity stays at the default Slow; the core value is
+        // changed to Fast (as a game latch cycle would) and then saved.
+        let adapter = player
+            .core
+            .as_any_mut()
+            .downcast_mut::<crate::snes::SnesAdapter>()
+            .expect("SNES adapter");
+        adapter.snes_set_mouse_sensitivity(0, SnesMouseSensitivity::Fast);
+        let saved = snes_state(&mut player);
+        assert!(player.save_state(0), "message: {}", player.message);
+        assert!(player.load_state(0), "message: {}", player.message);
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &saved).expect("state");
+        expected.snes_set_port_device(0, SnesPortDevice::Mouse);
+        expected.snes_reset_host_input(0);
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut player) == expected_bytes,
+            "state load must keep the sensitivity restored by the snapshot"
+        );
+
+        let mut slow = crate::snes::SnesAdapter::new();
+        Core::load(&mut slow, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut slow, &saved).expect("state");
+        slow.snes_set_port_device(0, SnesPortDevice::Mouse);
+        slow.snes_reset_host_input(0);
+        slow.snes_set_mouse_sensitivity(0, SnesMouseSensitivity::Slow);
+        let mut slow_bytes = Vec::new();
+        Core::save_state(&mut slow, &mut slow_bytes).expect("save");
+        assert!(
+            snes_state(&mut player) != slow_bytes,
+            "the cached Slow sensitivity must not overwrite the restored Fast value"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -12607,15 +12767,136 @@ mod tests {
             },
         );
         assert_ne!(snes_state(&mut active), baseline_bytes);
-        active.set_port_enabled(0, false);
-        active.set_port_enabled(1, false);
+        active.set_physical_port_enabled(0, false);
+        active.set_physical_port_enabled(1, false);
         assert_eq!(
             snes_state(&mut active),
             baseline_bytes,
-            "disabling a port releases held mouse buttons and scope input"
+            "disabling a physical port releases held mouse buttons and scope input"
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_base);
+    }
+
+    #[test]
+    fn multitap_owner_off_keeps_the_other_ports_gamepad() {
+        let (dir, mut active) = snes_test_player(
+            "unko-snes-multitap-other-gamepad",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::Gamepad,
+        );
+        let baseline = snes_state(&mut active);
+        // App routing with the multitap owner's port disabled: all four
+        // logical players are off, but physical port 1 stays enabled.
+        for port in 0..4 {
+            active.set_port_enabled(port, false);
+        }
+        active.set_physical_port_enabled(0, false);
+        active.set_physical_port_enabled(1, true);
+        active.set_gamepad(1, InputState::from_bits(InputState::B));
+        let ctx = egui::Context::default();
+        active.apply_input(&ctx);
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("state");
+        expected.set_input(1, InputState::from_bits(InputState::B));
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "the other port's Gamepad must still reach the core"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multitap_pads_ignore_a_disabled_other_port_gamepad() {
+        let (dir, mut active) = snes_test_player(
+            "unko-snes-multitap-disabled-gamepad",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::Gamepad,
+        );
+        let baseline = snes_state(&mut active);
+        // App routing with the Super Multitap owner on and the other physical
+        // port disabled: all four logical players stay enabled for the
+        // multitap, while physical port 1's Gamepad is off.
+        for port in 0..4 {
+            active.set_port_enabled(port, true);
+        }
+        active.set_physical_port_enabled(0, true);
+        active.set_physical_port_enabled(1, false);
+        let logical = [
+            InputState::from_bits(InputState::B),
+            InputState::from_bits(InputState::A),
+            InputState::from_bits(InputState::START),
+            InputState::from_bits(InputState::SELECT),
+        ];
+        for (port, state) in logical.into_iter().enumerate() {
+            active.set_gamepad(port, state);
+        }
+        let ctx = egui::Context::default();
+        active.apply_input(&ctx);
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("state");
+        for (slot, state) in logical.into_iter().enumerate() {
+            expected.snes_set_multitap_joypad(0, slot, crate::snes::logical_to_snes_bits(state));
+        }
+        expected.set_input(1, InputState::empty());
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "all four multitap slots must stay live and the disabled Gamepad ignored"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabling_the_mouse_port_keeps_the_multitap_pads() {
+        let (dir, mut active) = snes_test_player(
+            "unko-snes-multitap-mouse-off",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::Mouse,
+        );
+        let baseline = snes_state(&mut active);
+        active.set_snes_mouse(1, 0, 0, true, true);
+        assert!(
+            snes_state(&mut active) != baseline,
+            "held mouse input changes the core state"
+        );
+        active.set_physical_port_enabled(1, false);
+        assert!(
+            snes_state(&mut active) == baseline,
+            "disabling the Mouse port releases its held input"
+        );
+        // The multitap's four logical pads stay enabled because its own port
+        // is still on.
+        for port in 0..4 {
+            active.set_port_enabled(port, true);
+        }
+        let pads = [
+            InputState::from_bits(InputState::B),
+            InputState::from_bits(InputState::A),
+            InputState::from_bits(InputState::START),
+            InputState::from_bits(InputState::SELECT),
+        ];
+        active.apply_snes_input(&pads, &pads, InputState::empty());
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("state");
+        for (slot, state) in pads.iter().enumerate() {
+            expected.snes_set_multitap_joypad(0, slot, crate::snes::logical_to_snes_bits(*state));
+        }
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "the multitap's four pads still work with the other port disabled"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12864,12 +13145,16 @@ mod tests {
         player.rewind.push_keyframe(0, state0);
         let mut input1 = [InputState::empty(); 4];
         input1[0] = InputState::from_bits(InputState::B);
-        player.apply_snes_input(&input1, InputState::empty());
+        player.apply_snes_input(&input1, &input1, InputState::empty());
         player.rewind.push_input(1, input1);
         player.core.run_frame().expect("frame 1");
         let state1 = snes_state(&mut player);
 
-        player.apply_snes_input(&[InputState::empty(); 4], InputState::empty());
+        player.apply_snes_input(
+            &[InputState::empty(); 4],
+            &[InputState::empty(); 4],
+            InputState::empty(),
+        );
         player.rewind.push_input(2, [InputState::empty(); 4]);
         player.core.run_frame().expect("frame 2");
         player.frames = 2;
@@ -12955,17 +13240,25 @@ mod tests {
             SnesPortDevice::SuperMultitap,
         );
         let fresh_state = snes_state(&mut fresh);
-        // The app routes an all-disabled layout when the multitap's port is off.
+        // The app routes an all-disabled logical layout and disables the
+        // multitap owner's physical port when it is off.
         for port in 0..4 {
             active.set_gamepad(port, InputState::from_bits(InputState::B));
             active.set_port_enabled(port, false);
         }
+        active.set_physical_port_enabled(1, false);
         let ctx = egui::Context::default();
         active.apply_input(&ctx);
-        assert_eq!(
-            snes_state(&mut active),
-            fresh_state,
-            "all four multitap slots stay neutral while the port is disabled"
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &fresh_state).expect("state");
+        expected.set_input(0, InputState::from_bits(InputState::B));
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "all four multitap slots stay neutral while the other port's gamepad stays live"
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_fresh);

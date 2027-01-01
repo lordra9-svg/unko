@@ -4230,6 +4230,7 @@ impl eframe::App for App {
         let keyboard_ports = routing.keyboard_ports;
         self.input_states = routed;
         let enabled = routing.enabled;
+        let physical_ports = routing.ports;
         if let Some(audio) = &self.audio {
             let running = self.player.as_ref().is_some_and(|player| {
                 !player.paused && player.speed_percent() == 100 && !player.fast_forward()
@@ -4249,6 +4250,9 @@ impl eframe::App for App {
             // the extra players 3/4 that ride the same ports.
             for (port, enabled) in enabled.iter().enumerate() {
                 player.set_port_enabled(port, *enabled);
+            }
+            for (port, enabled) in physical_ports.iter().enumerate() {
+                player.set_physical_port_enabled(port, *enabled);
             }
             let microphone = self
                 .microphone_input
@@ -4304,23 +4308,23 @@ impl eframe::App for App {
                     (port1, port2)
                 };
             player.set_port_devices(device1, device2);
-            let zapper_port = if enabled[0] && port1 == PortDevice::Zapper {
+            let zapper_port = if physical_ports[0] && port1 == PortDevice::Zapper {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Zapper {
+            } else if physical_ports[1] && port2 == PortDevice::Zapper {
                 Some(1)
             } else {
                 None
             };
-            let paddle_port = if enabled[0] && port1 == PortDevice::Paddle {
+            let paddle_port = if physical_ports[0] && port1 == PortDevice::Paddle {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Paddle {
+            } else if physical_ports[1] && port2 == PortDevice::Paddle {
                 Some(1)
             } else {
                 None
             };
-            let mouse_port = if enabled[0] && port1 == PortDevice::Mouse {
+            let mouse_port = if physical_ports[0] && port1 == PortDevice::Mouse {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Mouse {
+            } else if physical_ports[1] && port2 == PortDevice::Mouse {
                 Some(1)
             } else {
                 None
@@ -4330,34 +4334,34 @@ impl eframe::App for App {
                 snes_active,
                 self.settings.snes_port1_device,
                 self.settings.snes_port2_device,
-                enabled,
+                physical_ports,
                 SnesPortDevice::Mouse,
             );
             let snes_scope_ports = snes_pointer_ports(
                 snes_active,
                 self.settings.snes_port1_device,
                 self.settings.snes_port2_device,
-                enabled,
+                physical_ports,
                 SnesPortDevice::SuperScope,
             );
-            let power_pad_port = if enabled[0]
+            let power_pad_port = if physical_ports[0]
                 && (port1 == PortDevice::PowerPad || port1 == PortDevice::FamilyTrainer)
             {
                 Some(0)
-            } else if enabled[1]
+            } else if physical_ports[1]
                 && (port2 == PortDevice::PowerPad || port2 == PortDevice::FamilyTrainer)
             {
                 Some(1)
             } else {
                 None
             };
-            if enabled[0] && port1 == PortDevice::FamilyKeyboard
-                || enabled[1] && port2 == PortDevice::FamilyKeyboard
+            if physical_ports[0] && port1 == PortDevice::FamilyKeyboard
+                || physical_ports[1] && port2 == PortDevice::FamilyKeyboard
             {
                 player.set_family_keyboard(family_keyboard_matrix(ctx));
             }
-            if enabled[0] && port1 == PortDevice::SuborKeyboard
-                || enabled[1] && port2 == PortDevice::SuborKeyboard
+            if physical_ports[0] && port1 == PortDevice::SuborKeyboard
+                || physical_ports[1] && port2 == PortDevice::SuborKeyboard
             {
                 player.set_subor_keyboard(subor_keyboard_matrix(ctx));
             }
@@ -5139,7 +5143,10 @@ fn viewport(
                 let pointer = ctx.pointer_latest_pos();
                 let (primary, secondary) = ctx
                     .input(|input| (input.pointer.primary_down(), input.pointer.secondary_down()));
-                super_scope = Some(snes_scope_pointer(target, pointer, primary, secondary));
+                let resolution = player.resolution();
+                super_scope = Some(snes_scope_pointer(
+                    target, pointer, primary, secondary, overscan, resolution,
+                ));
             }
             player.set_texture_options(if linear_filter || supersample > 1 {
                 egui::TextureOptions::LINEAR
@@ -5325,13 +5332,34 @@ fn viewport(
 }
 
 /// Maps a pointer position within `target` to SNES Super Scope pixels in the
-/// emulated 256x224 display, clamped to the visible range.
-fn snes_scope_position(position: egui::Pos2, target: Rect) -> (i16, i16) {
+/// emulated display, clamped to the logical frame range.
+///
+/// The viewport texture samples `overscan.visible()` through the UV rect in
+/// the 256x240 source space, so the pointer is mapped through that same
+/// rendered source rect. The logical frame is 256 pixels wide and as many
+/// lines as the current frame (224 or 240; interlaced output is halved).
+fn snes_scope_position(
+    position: egui::Pos2,
+    target: Rect,
+    overscan: Overscan,
+    resolution: (u32, u32),
+) -> (i16, i16) {
     let width = target.width().max(1.0);
     let height = target.height().max(1.0);
-    let x = ((position.x - target.min.x) / width * 256.0).clamp(0.0, 255.0) as i16;
-    let y = ((position.y - target.min.y) / height * 224.0).clamp(0.0, 223.0) as i16;
-    (x, y)
+    let (vx, vy, vw, vh) = overscan.visible();
+    let logical_height = match resolution.1 {
+        0 => 224,
+        frame_height if frame_height > 240 => frame_height / 2,
+        frame_height => frame_height,
+    };
+    let relative_x = (position.x - target.min.x) / width;
+    let relative_y = (position.y - target.min.y) / height;
+    let source_x = f32::from(vx) + relative_x * f32::from(vw);
+    let source_y = (f32::from(vy) + relative_y * f32::from(vh)) * logical_height as f32 / 240.0;
+    (
+        source_x.clamp(0.0, 255.0) as i16,
+        source_y.clamp(0.0, logical_height as f32 - 1.0) as i16,
+    )
 }
 
 /// Builds the pointer/button part of one Super Scope report frame.
@@ -5340,14 +5368,19 @@ fn snes_scope_pointer(
     pointer: Option<egui::Pos2>,
     primary: bool,
     secondary: bool,
+    overscan: Overscan,
+    resolution: (u32, u32),
 ) -> (i16, i16, bool, bool) {
     match pointer {
         Some(position) => {
-            let (x, y) = snes_scope_position(position, target);
+            let (x, y) = snes_scope_position(position, target, overscan, resolution);
             let inside = target.contains(position);
             (x, y, inside && primary, inside && secondary)
         }
-        None => (128, 112, false, false),
+        None => {
+            let (x, y) = snes_scope_position(target.center(), target, overscan, resolution);
+            (x, y, false, false)
+        }
     }
 }
 
@@ -6553,6 +6586,9 @@ fn apply_port_input(settings: &mut Settings, port: usize) {
 struct InputRouting {
     routed: [unko_core::InputState; 4],
     keyboard_ports: [bool; 4],
+    /// Physical port enablement: port is not disabled and has an input
+    /// device. Independent of a Super Multitap's logical players.
+    ports: [bool; 2],
     enabled: [bool; 4],
 }
 
@@ -6566,15 +6602,15 @@ fn snes_pointer_ports(
     is_snes: bool,
     device1: SnesPortDevice,
     device2: SnesPortDevice,
-    enabled: [bool; 4],
+    physical_ports: [bool; 2],
     target: SnesPortDevice,
 ) -> [bool; 2] {
     if !is_snes {
         return [false; 2];
     }
     [
-        enabled[0] && device1 == target,
-        enabled[1] && device2 == target,
+        physical_ports[0] && device1 == target,
+        physical_ports[1] && device2 == target,
     ]
 }
 
@@ -6656,22 +6692,24 @@ fn route_inputs(
             routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
         }
     }
+    let ports = [
+        !port_disabled[0] && inputs[0] != PortInput::None,
+        !port_disabled[1] && inputs[1] != PortInput::None,
+    ];
     let mut enabled = [true; 4];
     if let Some(multitap) = snes_multitap_port {
         // A single Super Multitap reads all four logical players through its
         // owning physical port, so all four follow that port's state.
-        let port = multitap.min(1);
-        let e = !port_disabled[port] && inputs[port] != PortInput::None;
+        let e = ports[multitap.min(1)];
         enabled = [e; 4];
     } else {
-        for port in 0..2 {
-            enabled[port] = !port_disabled[port] && inputs[port] != PortInput::None;
-            enabled[port + 2] = enabled[port];
-        }
+        enabled[..2].copy_from_slice(&ports);
+        enabled[2..].copy_from_slice(&ports);
     }
     InputRouting {
         routed,
         keyboard_ports,
+        ports,
         enabled,
     }
 }
@@ -7371,11 +7409,88 @@ mod tests {
     }
 
     #[test]
+    fn snes_multitap_keeps_the_other_ports_physical_state_separate() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Port 0 holds the enabled Super Multitap; port 1 is disabled.
+        let multitap_on = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false, true],
+            Some(0),
+        );
+        assert_eq!(
+            multitap_on.enabled, [true; 4],
+            "the multitap's four logical pads follow its own port"
+        );
+        assert_eq!(
+            multitap_on.ports,
+            [true, false],
+            "physical port enablement is independent of the multitap owner"
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Mouse,
+                multitap_on.ports,
+                SnesPortDevice::Mouse,
+            ),
+            [false, false],
+            "a disabled Mouse on the other port must not receive pointer input"
+        );
+        // Port 0's multitap is disabled; port 1 is enabled.
+        let multitap_off = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            Some(0),
+        );
+        assert_eq!(
+            multitap_off.enabled, [false; 4],
+            "the multitap owner's state still gates its four logical pads"
+        );
+        assert_eq!(
+            multitap_off.ports,
+            [false, true],
+            "the other physical port stays enabled"
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Mouse,
+                multitap_off.ports,
+                SnesPortDevice::Mouse,
+            ),
+            [false, true],
+            "an enabled Mouse on port 1 survives the multitap owner being off"
+        );
+        // The multitap's four logical pads still route and stay enabled when
+        // the other physical port is off.
+        assert_eq!(multitap_on.routed, polled, "all four pads still route");
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::SuperScope,
+                multitap_on.ports,
+                SnesPortDevice::SuperScope,
+            ),
+            [false, false],
+            "a disabled Super Scope on the other port is not selected"
+        );
+    }
+
+    #[test]
     fn snes_pointer_ports_selects_every_matching_enabled_port() {
         let devices = SnesPortDevice::Mouse;
         // (a) Mouse on both ports, both enabled: both selected.
         assert_eq!(
-            snes_pointer_ports(true, devices, devices, [true, true, true, true], devices),
+            snes_pointer_ports(true, devices, devices, [true, true], devices),
             [true, true]
         );
         // (b) Mouse on port 0, Gamepad on port 1.
@@ -7384,7 +7499,7 @@ mod tests {
                 true,
                 devices,
                 SnesPortDevice::Gamepad,
-                [true, true, true, true],
+                [true, true],
                 devices
             ),
             [true, false]
@@ -7395,14 +7510,14 @@ mod tests {
                 true,
                 SnesPortDevice::Gamepad,
                 devices,
-                [true, false, true, true],
+                [true, false],
                 devices
             ),
             [false, false]
         );
         // (d) NES title: no SNES pointer selection.
         assert_eq!(
-            snes_pointer_ports(false, devices, devices, [true; 4], devices),
+            snes_pointer_ports(false, devices, devices, [true; 2], devices),
             [false; 2]
         );
     }
@@ -7411,7 +7526,7 @@ mod tests {
     fn snes_pointer_ports_handles_super_scope_symmetrically() {
         let devices = SnesPortDevice::SuperScope;
         assert_eq!(
-            snes_pointer_ports(true, devices, devices, [true, true, true, true], devices),
+            snes_pointer_ports(true, devices, devices, [true, true], devices),
             [true, true]
         );
         assert_eq!(
@@ -7419,7 +7534,7 @@ mod tests {
                 true,
                 devices,
                 SnesPortDevice::Gamepad,
-                [true, true, true, true],
+                [true, true],
                 devices
             ),
             [true, false]
@@ -7429,7 +7544,7 @@ mod tests {
                 true,
                 SnesPortDevice::Gamepad,
                 devices,
-                [true, false, true, true],
+                [true, false],
                 devices
             ),
             [false, false]
@@ -7439,13 +7554,13 @@ mod tests {
                 true,
                 SnesPortDevice::Gamepad,
                 devices,
-                [false, true, true, true],
+                [false, true],
                 devices
             ),
             [false, true]
         );
         assert_eq!(
-            snes_pointer_ports(false, devices, devices, [true; 4], devices),
+            snes_pointer_ports(false, devices, devices, [true; 2], devices),
             [false; 2]
         );
     }
@@ -7576,15 +7691,26 @@ mod tests {
     #[test]
     fn super_scope_pointer_maps_to_256x224_and_clamps() {
         let target = Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(512.0, 448.0));
-        assert_eq!(snes_scope_position(target.min, target), (0, 0));
-        assert_eq!(snes_scope_position(target.center(), target), (128, 112));
-        assert_eq!(snes_scope_position(target.max, target), (255, 223));
+        let normal = Overscan::Normal;
+        let frame = (256, 224);
         assert_eq!(
-            snes_scope_position(egui::pos2(-10.0, -20.0), target),
+            snes_scope_position(target.min, target, normal, frame),
             (0, 0)
         );
         assert_eq!(
-            snes_scope_position(egui::pos2(900.0, 900.0), target),
+            snes_scope_position(target.center(), target, normal, frame),
+            (128, 112)
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, normal, frame),
+            (255, 223)
+        );
+        assert_eq!(
+            snes_scope_position(egui::pos2(-10.0, -20.0), target, normal, frame),
+            (0, 0)
+        );
+        assert_eq!(
+            snes_scope_position(egui::pos2(900.0, 900.0), target, normal, frame),
             (255, 223)
         );
 
@@ -7594,23 +7720,70 @@ mod tests {
             Rect::from_min_size(egui::pos2(20.0, 30.0), Vec2::new(320.0, 240.0)),
             Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 900.0)),
         ] {
-            assert_eq!(snes_scope_position(target.center(), target), (128, 112));
+            assert_eq!(
+                snes_scope_position(target.center(), target, normal, frame),
+                (128, 112)
+            );
         }
 
         let (x, y, trigger, cursor) =
-            snes_scope_pointer(target, Some(target.center()), true, false);
+            snes_scope_pointer(target, Some(target.center()), true, false, normal, frame);
         assert_eq!((x, y), (128, 112));
         assert!(trigger);
         assert!(!cursor);
-        let (_, _, trigger, cursor) =
-            snes_scope_pointer(target, Some(egui::pos2(-1.0, 10.0)), true, true);
+        let (_, _, trigger, cursor) = snes_scope_pointer(
+            target,
+            Some(egui::pos2(-1.0, 10.0)),
+            true,
+            true,
+            normal,
+            frame,
+        );
         assert!(
             !trigger && !cursor,
             "clicks outside the viewport are ignored"
         );
         assert_eq!(
-            snes_scope_pointer(target, None, true, true),
+            snes_scope_pointer(target, None, true, true, normal, frame),
             (128, 112, false, false)
+        );
+    }
+
+    #[test]
+    fn super_scope_pointer_maps_through_borders_overscan() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(480.0, 448.0));
+        let frame = (256, 224);
+        assert_eq!(
+            snes_scope_position(target.min, target, Overscan::Borders, frame),
+            (8, 0),
+            "Borders crop starts at source X=8"
+        );
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Borders, frame),
+            (128, 112)
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, Overscan::Borders, frame),
+            (248, 223)
+        );
+    }
+
+    #[test]
+    fn super_scope_pointer_uses_the_240_line_frame_height() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(512.0, 480.0));
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Normal, (256, 240)),
+            (128, 120),
+            "a 240-line frame centres on Y=120"
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, Overscan::Normal, (256, 240)),
+            (255, 239)
+        );
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Normal, (256, 480)),
+            (128, 120),
+            "interlaced 480-line output halves to the 240-line logical height"
         );
     }
 
