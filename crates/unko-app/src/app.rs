@@ -5143,7 +5143,10 @@ fn viewport(
                 let pointer = ctx.pointer_latest_pos();
                 let (primary, secondary) = ctx
                     .input(|input| (input.pointer.primary_down(), input.pointer.secondary_down()));
-                super_scope = Some(snes_scope_pointer(target, pointer, primary, secondary));
+                let resolution = player.resolution();
+                super_scope = Some(snes_scope_pointer(
+                    target, pointer, primary, secondary, overscan, resolution,
+                ));
             }
             player.set_texture_options(if linear_filter || supersample > 1 {
                 egui::TextureOptions::LINEAR
@@ -5329,13 +5332,34 @@ fn viewport(
 }
 
 /// Maps a pointer position within `target` to SNES Super Scope pixels in the
-/// emulated 256x224 display, clamped to the visible range.
-fn snes_scope_position(position: egui::Pos2, target: Rect) -> (i16, i16) {
+/// emulated display, clamped to the logical frame range.
+///
+/// The viewport texture samples `overscan.visible()` through the UV rect in
+/// the 256x240 source space, so the pointer is mapped through that same
+/// rendered source rect. The logical frame is 256 pixels wide and as many
+/// lines as the current frame (224 or 240; interlaced output is halved).
+fn snes_scope_position(
+    position: egui::Pos2,
+    target: Rect,
+    overscan: Overscan,
+    resolution: (u32, u32),
+) -> (i16, i16) {
     let width = target.width().max(1.0);
     let height = target.height().max(1.0);
-    let x = ((position.x - target.min.x) / width * 256.0).clamp(0.0, 255.0) as i16;
-    let y = ((position.y - target.min.y) / height * 224.0).clamp(0.0, 223.0) as i16;
-    (x, y)
+    let (vx, vy, vw, vh) = overscan.visible();
+    let logical_height = match resolution.1 {
+        0 => 224,
+        frame_height if frame_height > 240 => frame_height / 2,
+        frame_height => frame_height,
+    };
+    let relative_x = (position.x - target.min.x) / width;
+    let relative_y = (position.y - target.min.y) / height;
+    let source_x = f32::from(vx) + relative_x * f32::from(vw);
+    let source_y = (f32::from(vy) + relative_y * f32::from(vh)) * logical_height as f32 / 240.0;
+    (
+        source_x.clamp(0.0, 255.0) as i16,
+        source_y.clamp(0.0, logical_height as f32 - 1.0) as i16,
+    )
 }
 
 /// Builds the pointer/button part of one Super Scope report frame.
@@ -5344,14 +5368,19 @@ fn snes_scope_pointer(
     pointer: Option<egui::Pos2>,
     primary: bool,
     secondary: bool,
+    overscan: Overscan,
+    resolution: (u32, u32),
 ) -> (i16, i16, bool, bool) {
     match pointer {
         Some(position) => {
-            let (x, y) = snes_scope_position(position, target);
+            let (x, y) = snes_scope_position(position, target, overscan, resolution);
             let inside = target.contains(position);
             (x, y, inside && primary, inside && secondary)
         }
-        None => (128, 112, false, false),
+        None => {
+            let (x, y) = snes_scope_position(target.center(), target, overscan, resolution);
+            (x, y, false, false)
+        }
     }
 }
 
@@ -7662,15 +7691,26 @@ mod tests {
     #[test]
     fn super_scope_pointer_maps_to_256x224_and_clamps() {
         let target = Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(512.0, 448.0));
-        assert_eq!(snes_scope_position(target.min, target), (0, 0));
-        assert_eq!(snes_scope_position(target.center(), target), (128, 112));
-        assert_eq!(snes_scope_position(target.max, target), (255, 223));
+        let normal = Overscan::Normal;
+        let frame = (256, 224);
         assert_eq!(
-            snes_scope_position(egui::pos2(-10.0, -20.0), target),
+            snes_scope_position(target.min, target, normal, frame),
             (0, 0)
         );
         assert_eq!(
-            snes_scope_position(egui::pos2(900.0, 900.0), target),
+            snes_scope_position(target.center(), target, normal, frame),
+            (128, 112)
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, normal, frame),
+            (255, 223)
+        );
+        assert_eq!(
+            snes_scope_position(egui::pos2(-10.0, -20.0), target, normal, frame),
+            (0, 0)
+        );
+        assert_eq!(
+            snes_scope_position(egui::pos2(900.0, 900.0), target, normal, frame),
             (255, 223)
         );
 
@@ -7680,23 +7720,70 @@ mod tests {
             Rect::from_min_size(egui::pos2(20.0, 30.0), Vec2::new(320.0, 240.0)),
             Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 900.0)),
         ] {
-            assert_eq!(snes_scope_position(target.center(), target), (128, 112));
+            assert_eq!(
+                snes_scope_position(target.center(), target, normal, frame),
+                (128, 112)
+            );
         }
 
         let (x, y, trigger, cursor) =
-            snes_scope_pointer(target, Some(target.center()), true, false);
+            snes_scope_pointer(target, Some(target.center()), true, false, normal, frame);
         assert_eq!((x, y), (128, 112));
         assert!(trigger);
         assert!(!cursor);
-        let (_, _, trigger, cursor) =
-            snes_scope_pointer(target, Some(egui::pos2(-1.0, 10.0)), true, true);
+        let (_, _, trigger, cursor) = snes_scope_pointer(
+            target,
+            Some(egui::pos2(-1.0, 10.0)),
+            true,
+            true,
+            normal,
+            frame,
+        );
         assert!(
             !trigger && !cursor,
             "clicks outside the viewport are ignored"
         );
         assert_eq!(
-            snes_scope_pointer(target, None, true, true),
+            snes_scope_pointer(target, None, true, true, normal, frame),
             (128, 112, false, false)
+        );
+    }
+
+    #[test]
+    fn super_scope_pointer_maps_through_borders_overscan() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(480.0, 448.0));
+        let frame = (256, 224);
+        assert_eq!(
+            snes_scope_position(target.min, target, Overscan::Borders, frame),
+            (8, 0),
+            "Borders crop starts at source X=8"
+        );
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Borders, frame),
+            (128, 112)
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, Overscan::Borders, frame),
+            (248, 223)
+        );
+    }
+
+    #[test]
+    fn super_scope_pointer_uses_the_240_line_frame_height() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(512.0, 480.0));
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Normal, (256, 240)),
+            (128, 120),
+            "a 240-line frame centres on Y=120"
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, Overscan::Normal, (256, 240)),
+            (255, 239)
+        );
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Normal, (256, 480)),
+            (128, 120),
+            "interlaced 480-line output halves to the 240-line logical height"
         );
     }
 
