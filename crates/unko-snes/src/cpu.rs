@@ -1934,9 +1934,13 @@ impl Cpu {
             0x09 => self.read_op(bus, ReadOp::Ora, Mode::Immediate),
             0x0A => self.modify_op(bus, ModifyOp::Asl, Mode::Implied),
             0x0B => {
+                // ares `instructionPushD`: `pushN(D.h); L pushN(D.l);` — the
+                // lastCycle between the two pushes, like the push_effective_*
+                // helpers.
                 let d = self.d;
                 self.idle(bus);
                 self.push_n(bus, (d >> 8) as u8);
+                self.last_cycle(bus);
                 self.push_n(bus, d as u8);
                 if self.emulation {
                     self.s = 0x0100 | (self.s & 0x00FF);
@@ -2669,6 +2673,30 @@ mod tests {
         assert!(
             cpu.nmi_pending,
             "PLD's lastCycle must consume the pending NMI transition"
+        );
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000, "the NMI dispatches before fetching NOP");
+    }
+
+    #[test]
+    fn phd_tests_nmi_transition_before_the_final_push() {
+        // ares `instructionPushD`: `pushN(D.h); L pushN(D.l);`. An NMI
+        // transition present at the point between the two pushes is latched
+        // by the PHD itself, so the NMI dispatches at the very next
+        // instruction boundary rather than after the following NOP.
+        let mut cpu = wai_cpu();
+        cpu.d = 0x3412;
+        cpu.s = 0x0024;
+        let mut bus = NmiOnWriteBus::new(&[0x0B, 0xEA]);
+        bus.data[0xFFEA] = 0x00;
+        bus.data[0xFFEB] = 0x90;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8001, "PHD executes before the NMI");
+        assert_eq!(bus.data[0x0024], 0x34, "PHD pushes D high first");
+        assert_eq!(bus.data[0x0023], 0x12, "PHD pushes D low last");
+        assert!(
+            cpu.nmi_pending,
+            "PHD's lastCycle must consume the pending NMI transition"
         );
         cpu.step(&mut bus);
         assert_eq!(cpu.pc, 0x9000, "the NMI dispatches before fetching NOP");
