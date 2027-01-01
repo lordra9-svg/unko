@@ -1298,6 +1298,9 @@ impl Snes {
         self.dma_pause = None;
         self.dma_apu_direct = false;
         self.dma_apu_parked = false;
+        if let Some(competition) = self.cart.competition_mut() {
+            competition.power();
+        }
         self.io.reset();
         self.io.set_vdisp(self.ppu.vdisp());
         self.apu_credit = 0;
@@ -6384,6 +6387,39 @@ mod tests {
         assert_eq!(system.cpu.a, 0x42);
         assert_eq!(instructions, 2);
         assert!(cycles >= 5);
+    }
+
+    #[test]
+    fn reset_clears_competition_runtime_state_and_keeps_the_board() {
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.cart.set_competition(Some(Competition::new(
+            crate::competition::Board::PowerFest94,
+        )));
+        {
+            let competition = system.cart.competition_mut().expect("competition");
+            assert!(competition.write(0x20_6000, 0x09));
+            competition.advance(21_477_272 * 30, 21_477_272);
+        }
+        system.reset();
+        let competition = system.cart.competition_mut().expect("board kept");
+        assert_eq!(competition.board(), crate::competition::Board::PowerFest94);
+        // Select latch, status and timers are cleared.
+        assert_eq!(competition.read(0x10_6000), Some(0));
+        assert_eq!(competition.mcu_rom_offset(0x00_8000, 0x24_0000), Some(0));
+        for _ in 0..180 {
+            competition.advance(21_477_272, 21_477_272);
+        }
+        assert_eq!(
+            competition.read(0x10_6000),
+            Some(0),
+            "the competition timer must be stopped after reset"
+        );
+        // The DIP-switch timer length (180 s) is preserved.
+        assert!(competition.write(0x20_6000, 0x09));
+        for _ in 0..180 {
+            competition.advance(21_477_272, 21_477_272);
+        }
+        assert_eq!(competition.read(0x10_6000), Some(0x02));
     }
 
     #[test]

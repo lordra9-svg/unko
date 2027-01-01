@@ -69,6 +69,21 @@ impl Competition {
         }
     }
 
+    /// Reset the S-CPU-visible volatile state.
+    ///
+    /// The board selection and the DIP-switch timer length are preserved, as
+    /// on hardware reset; the select latch, status, timers and clock credit
+    /// are cleared.
+    pub fn power(&mut self) {
+        self.select = 0;
+        self.status = 0;
+        self.timer_active = false;
+        self.score_active = false;
+        self.timer_seconds_remaining = 0;
+        self.score_seconds_remaining = 0;
+        self.credit = 0;
+    }
+
     /// Which competition board this cartridge carries.
     pub const fn board(&self) -> Board {
         self.board
@@ -356,6 +371,29 @@ mod tests {
             competition.mcu_rom_offset(0xC0_0000, rom_len),
             Some(0x14_0000)
         );
+    }
+
+    #[test]
+    fn power_clears_runtime_state_and_keeps_board_and_dip_timer() {
+        let mut competition = Competition::new(Board::PowerFest94);
+        assert!(competition.write(0x20_6000, 0x09));
+        competition.advance(21_477_272 * 30, 21_477_272);
+        assert!(competition.timer_active);
+        assert_eq!(competition.timer_seconds_remaining, 150);
+        competition.status = 0x02;
+        competition.score_active = true;
+        competition.score_seconds_remaining = 5;
+
+        competition.power();
+        assert_eq!(competition.board(), Board::PowerFest94);
+        assert_eq!(competition.timer, 180);
+        assert_eq!(competition.select, 0);
+        assert_eq!(competition.status, 0);
+        assert!(!competition.timer_active);
+        assert!(!competition.score_active);
+        assert_eq!(competition.timer_seconds_remaining, 0);
+        assert_eq!(competition.score_seconds_remaining, 0);
+        assert_eq!(competition.credit, 0);
     }
 
     #[test]
