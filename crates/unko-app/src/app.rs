@@ -4256,10 +4256,18 @@ impl eframe::App for App {
                 .map_or(self.microphone, MicrophoneInput::active);
             player.set_microphone(microphone);
             if player.is_snes() {
-                player.set_snes_port_devices(
-                    self.settings.snes_port1_device,
-                    self.settings.snes_port2_device,
-                );
+                // A movie owns the SNES device layout until it stops: playback
+                // adopts the layout restored by the movie state, so pushing the
+                // settings cache here would be refused every frame and would
+                // overwrite the playback status message. The combos are already
+                // disabled while a movie runs; the next frame after it stops
+                // pushes the settings again.
+                if !player.movie_recording() && !player.movie_playing() {
+                    player.set_snes_port_devices(
+                        self.settings.snes_port1_device,
+                        self.settings.snes_port2_device,
+                    );
+                }
                 player.set_snes_mouse_sensitivity(0, self.settings.snes_mouse_sensitivity);
                 player.set_snes_mouse_sensitivity(1, self.settings.snes_mouse_sensitivity);
             }
