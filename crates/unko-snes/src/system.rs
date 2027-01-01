@@ -3020,8 +3020,6 @@ impl Snes {
                     counter_line_before + 1
                 };
         }
-        // The Super Scope offscreen test follows the active display height.
-        self.io.set_vdisp(self.ppu.vdisp());
         // One PPU dot is four master clocks in both regions; the PAL frame is
         // longer because it has 312 lines (and one 342-dot line), not because
         // the line clock differs.
@@ -3311,6 +3309,11 @@ impl Snes {
         // ares runs the Super Scope thread at the S-CPU rate: when the raster
         // crosses the crosshair it strobes port 2's iobit to latch the PPU
         // counters. Poll at the end of this slice with the updated position.
+        // The Super Scope offscreen test follows the active display height,
+        // which HDMA can change mid-line via `$2133`, so refresh it here,
+        // after this slice's rendering/HDMA work and immediately before the
+        // poll, rather than once at the top of the slice.
+        self.io.set_vdisp(self.ppu.vdisp());
         let scope_hit = self
             .io
             .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter);
@@ -6094,6 +6097,72 @@ mod tests {
         miss.ppu_credit = 0;
         miss.advance_peripherals(16);
         assert_eq!(miss.ppu.read(0x213F, 0) & 0x40, 0);
+    }
+
+    #[test]
+    fn super_scope_poll_follows_an_hdma_overscan_change_in_the_same_slice() {
+        // HDMA can clear the overscan bit of `$2133` at dot 275 of the
+        // scanline the Super Scope is aimed on. The scope's offscreen test
+        // follows the active display height, so the poll that ends the same
+        // slice must use the height the HDMA write just produced (225), not
+        // the height from the top of the slice (240). Aim at x=253/y=229 so
+        // the crosshair crossing (hcounter 1108) lands after the dot-275
+        // write (hcounter 1104) inside one slice.
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.reset();
+        system.dma.write(0x4300, 0x00); // direct, one byte per line
+        system.dma.write(0x4301, 0x33); // B-bus $2133
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+        system.dma.set_hdma_enable(0x01);
+        system.wram[0x0000] = 0x01; // one-line block
+        system.wram[0x0001] = 0x00; // clears SETINI bit 2 (overscan off)
+        system.wram[0x0002] = 0x00; // end of table
+
+        // Run the line-0 hdma setup so channel 0 has its block loaded.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        let mut guard = 0;
+        while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0x01,
+            "line 0 setup loads the one-line block"
+        );
+        // Start the line with overscan on and the scope inside 240 lines.
+        system.ppu.write(0x2133, 0x04);
+        system.io.set_vdisp(system.ppu.vdisp());
+        assert_eq!(system.ppu.vdisp(), 240);
+        system.set_super_scope_position(1, 253, 229);
+        system.ppu.set_test_position(229, 274);
+        system.ppu_hcounter = 1096;
+        system.ppu_hcounter_line = 229;
+        system.ppu_credit = 0;
+        system.counter_cpu = 0;
+        system.clock = 0;
+        system.hdma_run_done = false;
+        // One slice covers dots 274-277: the dot-275 HDMA write clears
+        // overscan and the crosshair crossing at hcounter 1108 lands after it.
+        system.advance_peripherals(16);
+        assert_eq!(system.ppu.vdisp(), 225, "HDMA cleared the overscan bit");
+        assert_eq!(
+            system.ppu.read(0x213F, 0) & 0x40,
+            0,
+            "the scope poll must use the height the HDMA write produced"
+        );
     }
 
     #[test]
