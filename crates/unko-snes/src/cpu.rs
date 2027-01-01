@@ -83,6 +83,15 @@ pub trait CpuBus {
     fn take_irq_transition(&mut self) -> bool {
         false
     }
+
+    /// Held IRQ pin level from a coprocessor (ares `r.irq`).
+    ///
+    /// Unlike `take_irq_transition`, which samples the PPU IRQ unit's
+    /// transition, this is a level that stays asserted until the coprocessor
+    /// releases it. `lastCycle` re-samples it at every instruction boundary.
+    fn irq_level(&mut self) -> bool {
+        false
+    }
 }
 
 /// Processor status flags.
@@ -149,7 +158,13 @@ pub struct Cpu {
     /// Stopped (`STP`).
     pub stp: bool,
     /// IRQ input line, active low in hardware terms; `true` means asserted.
+    ///
+    /// This is the held pin level (`set_irq`), not the pending request: the
+    /// request is sampled into `irq_pending` at `lastCycle`.
     pub irq_line: bool,
+    /// Latched IRQ request (ares `status.irqPending`), sampled by `lastCycle`
+    /// while I is clear and dispatched at the next instruction boundary.
+    pub irq_pending: bool,
     /// Latched NMI edge.
     pub nmi_pending: bool,
     /// Total master clocks retired.
@@ -195,6 +210,7 @@ impl Cpu {
             wai: false,
             stp: false,
             irq_line: false,
+            irq_pending: false,
             nmi_pending: false,
             cycles: 0,
             nmi_services: 0,
@@ -252,6 +268,7 @@ impl Cpu {
         self.wai = false;
         self.stp = false;
         self.irq_line = false;
+        self.irq_pending = false;
         self.nmi_pending = false;
         self.mdr = 0;
         let start = self.cycles;
@@ -291,11 +308,24 @@ impl Cpu {
             return (self.cycles - start) as u32;
         }
 
-        if self.irq_line && !self.flags.irq_disable {
+        if self.irq_pending {
+            // ares `CPU::main` dispatches on the latched request alone: the
+            // I flag was already tested by `irqTest()` at the lastCycle that
+            // latched it, so it is not re-checked here and the held input
+            // (`irq_line`) is left untouched.
+            self.irq_pending = false;
             self.irq_services += 1;
-            // ares clears `irqPending` when dispatching the interrupt; a held
-            // line only asserts again after a later `lastCycle` transition.
-            self.irq_line = false;
+            let vector = if self.emulation { 0xFFFE } else { 0xFFEE };
+            self.service_interrupt(bus, vector, false);
+            return (self.cycles - start) as u32;
+        }
+
+        if self.irq_line && !self.flags.irq_disable {
+            // Legacy direct `set_irq` fallback for callers that skipped a
+            // `lastCycle`. ares `CPU::main` clears only the pending request,
+            // never the held `r.irq` level, so `irq_line` stays asserted until
+            // the caller releases it.
+            self.irq_services += 1;
             let vector = if self.emulation { 0xFFFE } else { 0xFFEE };
             self.service_interrupt(bus, vector, false);
             return (self.cycles - start) as u32;
@@ -346,7 +376,7 @@ impl Cpu {
     }
 
     fn interrupt_pending(&self) -> bool {
-        self.nmi_pending || (self.irq_line && !self.flags.irq_disable)
+        self.nmi_pending || self.irq_pending || (self.irq_line && !self.flags.irq_disable)
     }
 
     fn normalize_flags(&mut self) {
@@ -407,17 +437,19 @@ impl Cpu {
     /// (ares places `L` before the last read or write), so an edge raised
     /// during that final write waits for the next instruction.
     ///
-    /// Returns whether an IRQ transition was observed, even when masked, so
+    /// Returns whether an IRQ was observed at the test, even when masked, so
     /// `WAI` can wake on a masked IRQ the way ares `irqTest()` clears `r.wai`.
     fn last_cycle(&mut self, bus: &mut impl CpuBus) -> bool {
         if bus.take_nmi_transition() {
             self.nmi_pending = true;
         }
         let irq_transition = bus.take_irq_transition();
-        if irq_transition && !self.flags.irq_disable {
-            self.irq_line = true;
+        let irq_level = bus.irq_level();
+        let irq_now = irq_transition || irq_level || self.irq_line;
+        if irq_now && !self.flags.irq_disable {
+            self.irq_pending = true;
         }
-        irq_transition
+        irq_now
     }
 
     /// One iteration of ares `WDC65816::instructionWait`.
@@ -428,7 +460,7 @@ impl Cpu {
     /// the masked IRQ is not serviced, but execution resumes.
     fn wai_cycle(&mut self, bus: &mut impl CpuBus) {
         let irq_transition = self.last_cycle(bus);
-        let woke = self.nmi_pending || self.irq_line || irq_transition;
+        let woke = self.nmi_pending || self.irq_pending || self.irq_line || irq_transition;
         self.idle(bus);
         if woke {
             self.wai = false;
@@ -1902,9 +1934,13 @@ impl Cpu {
             0x09 => self.read_op(bus, ReadOp::Ora, Mode::Immediate),
             0x0A => self.modify_op(bus, ModifyOp::Asl, Mode::Implied),
             0x0B => {
+                // ares `instructionPushD`: `pushN(D.h); L pushN(D.l);` — the
+                // lastCycle between the two pushes, like the push_effective_*
+                // helpers.
                 let d = self.d;
                 self.idle(bus);
                 self.push_n(bus, (d >> 8) as u8);
+                self.last_cycle(bus);
                 self.push_n(bus, d as u8);
                 if self.emulation {
                     self.s = 0x0100 | (self.s & 0x00FF);
@@ -2642,6 +2678,70 @@ mod tests {
         assert_eq!(cpu.pc, 0x9000, "the NMI dispatches before fetching NOP");
     }
 
+    #[test]
+    fn phd_tests_nmi_transition_before_the_final_push() {
+        // ares `instructionPushD`: `pushN(D.h); L pushN(D.l);`. An NMI
+        // transition present at the point between the two pushes is latched
+        // by the PHD itself, so the NMI dispatches at the very next
+        // instruction boundary rather than after the following NOP.
+        let mut cpu = wai_cpu();
+        cpu.d = 0x3412;
+        cpu.s = 0x0024;
+        let mut bus = NmiOnWriteBus::new(&[0x0B, 0xEA]);
+        bus.data[0xFFEA] = 0x00;
+        bus.data[0xFFEB] = 0x90;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8001, "PHD executes before the NMI");
+        assert_eq!(bus.data[0x0024], 0x34, "PHD pushes D high first");
+        assert_eq!(bus.data[0x0023], 0x12, "PHD pushes D low last");
+        assert!(
+            cpu.nmi_pending,
+            "PHD's lastCycle must consume the pending NMI transition"
+        );
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000, "the NMI dispatches before fetching NOP");
+    }
+
+    #[test]
+    fn irq_transition_at_sei_last_cycle_latches_pending_for_next_step() {
+        // ares `irqTest()` runs at SEI's `idleIRQ` lastCycle, before the
+        // instruction updates P. With I clear at that point, the IRQ request
+        // must be latched and dispatched at the very next instruction
+        // boundary rather than running the following instruction first.
+        let mut cpu = wai_cpu();
+        cpu.flags.irq_disable = false;
+        let mut bus = IrqTransitionBus::new(&[0x78, 0xEA]);
+        cpu.step(&mut bus); // SEI
+        assert_eq!(cpu.pc, 0x8001);
+        assert!(cpu.flags.irq_disable, "SEI sets I");
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000, "the IRQ dispatches before fetching NOP");
+        assert_eq!(cpu.irq_services, 1);
+    }
+
+    #[test]
+    fn held_irq_line_is_serviced_again_after_rti() {
+        // `set_irq(true)` is a held input level. Dispatching the request must
+        // not release the input: once the handler's RTI clears I, the still
+        // asserted IRQ is serviced again.
+        let mut cpu = wai_cpu();
+        cpu.flags.irq_disable = false;
+        let mut bus = Ram::new(&[0xEA]);
+        bus.0[0x9000] = 0x40; // RTI
+        bus.0[0xFFEE] = 0x00;
+        bus.0[0xFFEF] = 0x90;
+        cpu.set_irq(true);
+        cpu.step(&mut bus); // service IRQ -> $9000
+        assert_eq!(cpu.pc, 0x9000);
+        assert_eq!(cpu.irq_services, 1);
+        cpu.step(&mut bus); // RTI returns to $8000 with I clear
+        assert_eq!(cpu.pc, 0x8000);
+        assert!(!cpu.flags.irq_disable, "RTI restores the cleared I flag");
+        cpu.step(&mut bus); // still-asserted IRQ serviced again
+        assert_eq!(cpu.irq_services, 2);
+        assert_eq!(cpu.pc, 0x9000);
+    }
+
     struct IrqTransitionBus {
         data: Vec<u8>,
         transition: bool,
@@ -2694,7 +2794,10 @@ mod tests {
         assert_eq!(cpu.cycles - start, 16);
         assert_eq!(cpu.pc, 0x8001);
         assert_eq!(cpu.x, 0);
-        assert!(cpu.irq_line, "the IRQ transition must latch pending");
+        assert!(
+            cpu.irq_pending,
+            "the IRQ transition must latch a pending request"
+        );
         cpu.step(&mut bus);
         assert_eq!(cpu.pc, 0x9000);
         assert_eq!(cpu.irq_services, 1);

@@ -1512,22 +1512,30 @@ mod tests {
 
     #[test]
     fn rejects_a_header_candidate_whose_reset_vector_is_not_rom() {
-        // A blank HiROM-side table can satisfy the complement relation
-        // ($FF00/$00FF) while its reset vector points at $00:00FF. Bank $00
-        // below $8000 is not ROM, so the vector cannot be a boot address; the
-        // real LoROM header and its SEI start must win.
-        let mut rom = build_rom(Mapping::LoRom, 0x4_0000, "LOROM RESET", 0, 0x20);
-        rom[0] = 0x78;
+        // A HiROM header whose complement/checksum pair ($00FF/$FF00) satisfies
+        // the relation would otherwise be a strong layout candidate, but its
+        // reset vector points at $00:00FF. Bank $00 below $8000 is not ROM, so
+        // the vector cannot be a boot address; with the LoROM side neutralised
+        // this header must be rejected rather than selected.
+        let mut rom = build_rom(Mapping::HiRom, 0x4_0000, "HIROM BAD VEC", 0, 0x21);
         let hi = HIROM_HEADER;
-        rom[hi..hi + 0x20].fill(0xFF);
-        rom[hi + 0x15] = 0x00;
-        rom[hi + 0x16] = 0x00;
         rom[hi + 0x3C..hi + 0x3E].copy_from_slice(&0x00FFu16.to_le_bytes());
         rom[hi + 0x1C..hi + 0x1E].copy_from_slice(&0x00FFu16.to_le_bytes());
         rom[hi + 0x1E..hi + 0x20].copy_from_slice(&0xFF00u16.to_le_bytes());
-        let cartridge = Cartridge::from_bytes(&rom).expect("valid LoROM");
-        assert_eq!(cartridge.header().mapping, Mapping::LoRom);
-        assert_eq!(cartridge.header().reset_vector, 0x8000);
+        // Neutralise the LoROM side so the HiROM candidate is the only one
+        // that can reach MIN_HEADER_SCORE: an empty table over a BRK reset
+        // target scores 2 + 4 - 8 = -2.
+        let lo = LOROM_HEADER;
+        rom[lo..lo + 0x40].fill(0);
+        rom[0] = 0x00; // BRK: implausible boot opcode for the LoROM vector 0
+        let parsed = Cartridge::from_bytes(&rom);
+        assert!(
+            matches!(&parsed, Err(RomError::NoValidHeader)),
+            "a reset vector below $8000 is not ROM and cannot be a boot address: {:?}",
+            parsed
+                .as_ref()
+                .map(|c| (c.header().mapping, c.header().reset_vector))
+        );
     }
 
     #[test]
