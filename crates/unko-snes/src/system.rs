@@ -5653,6 +5653,90 @@ mod tests {
         assert_eq!(system.read(0x00_3030, 0) & 0x20, 0);
     }
 
+    /// Put the GSU into its STOP state with CFGR IRQ enabled, raising the
+    /// coprocessor IRQ line (ares `SuperFX::stop`: `cpu.irq(1)`).
+    fn power_on_superfx_and_raise_irq(system: &mut Snes) {
+        let rom = system.cart.rom().to_vec();
+        let gsu = system.gsu.as_mut().expect("SuperFX");
+        gsu.write_io(0x3034, 0x00); // PBR = 0
+        gsu.write_io(0x3037, 0x00); // CFGR: IRQ enabled
+        gsu.write_io(0x303A, 0x18); // RON | RAN
+        gsu.write_io(0x3039, 0x01); // fast clock
+        gsu.write_io(0x301E, 0x00);
+        gsu.write_io(0x301F, 0x81); // PC = $8100, G = 1
+        for _ in 0..16 {
+            gsu.run_one(&rom);
+            if gsu.irq_line {
+                break;
+            }
+        }
+        assert!(gsu.irq_line, "GSU STOP must assert its IRQ line");
+    }
+
+    fn superfx_irq_cartridge(code: &[u8]) -> Cartridge {
+        let mut bytes = code.to_vec();
+        bytes.resize(0x100, 0xEA);
+        bytes.push(0x00); // STOP at $8100
+        let mut cart = superfx_cartridge(&bytes);
+        // Native IRQ vector ($FFEE) -> $9000.
+        cart.rom_mut()[0x7FEE] = 0x00;
+        cart.rom_mut()[0x7FEF] = 0x90;
+        cart
+    }
+
+    #[test]
+    fn coprocessor_irq_acknowledged_while_masked_does_not_dispatch_after_cli() {
+        // ares `irqTest()` samples the coprocessor IRQ level at `lastCycle`
+        // only; an IRQ acknowledged while I is set must not be captured into
+        // a pending request that a later CLI services.
+        // CLC; XCE; SEI; LDA $3031 (ack GSU); CLI; NOP; JMP $8008
+        let mut system = Snes::new(superfx_irq_cartridge(&[
+            0x18, 0xFB, 0x78, 0xAD, 0x31, 0x30, 0x58, 0xEA, 0x4C, 0x08, 0x80,
+        ]));
+        system.reset();
+        assert!(system.cpu.flags.irq_disable, "reset sets I");
+        power_on_superfx_and_raise_irq(&mut system);
+        system.step(); // CLC
+        system.step(); // XCE -> native mode
+        assert!(!system.cpu.emulation);
+        system.step(); // SEI
+        assert_eq!(system.cpu.pc, 0x8003);
+        system.step(); // LDA $3031: software acknowledges the GSU source
+        assert_eq!(system.cpu.pc, 0x8006);
+        assert!(
+            !system.gsu.as_ref().expect("SuperFX").irq_line,
+            "reading $3031 clears the GSU IRQ source"
+        );
+        system.step(); // CLI at $8006 sets I clear
+        assert_eq!(system.cpu.pc, 0x8007);
+        assert!(!system.cpu.flags.irq_disable);
+        system.step(); // NOP at $8007 must run; no spurious dispatch
+        assert_eq!(
+            system.cpu.pc, 0x8008,
+            "an acknowledged IRQ must not dispatch after CLI"
+        );
+        assert_eq!(system.cpu.irq_services, 0);
+    }
+
+    #[test]
+    fn coprocessor_irq_unmasked_dispatches_from_the_last_cycle_sample() {
+        // CLC; XCE; CLI; NOP; NOP: the still-asserted GSU IRQ is sampled at
+        // the NOP's lastCycle and dispatched at the following boundary.
+        let mut system = Snes::new(superfx_irq_cartridge(&[0x18, 0xFB, 0x58, 0xEA, 0xEA]));
+        system.reset();
+        power_on_superfx_and_raise_irq(&mut system);
+        system.step(); // CLC
+        system.step(); // XCE -> native mode
+        system.step(); // CLI: I set at its lastCycle, so no latch yet
+        assert!(!system.cpu.flags.irq_disable);
+        assert_eq!(system.cpu.irq_services, 0);
+        system.step(); // NOP: lastCycle samples the GSU IRQ level
+        system.step(); // dispatch
+        assert_eq!(system.cpu.irq_services, 1);
+        assert_eq!(system.cpu.pc, 0x9000);
+        assert!(system.cpu.flags.irq_disable);
+    }
+
     #[test]
     fn save_state_round_trips_a_superfx_machine() {
         let mut system = Snes::new(superfx_cartridge(&[0x4C, 0x00, 0x80]));
