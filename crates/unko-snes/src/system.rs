@@ -3330,12 +3330,11 @@ impl Snes {
         // after this slice's rendering/HDMA work and immediately before the
         // poll, rather than once at the top of the slice.
         self.io.set_vdisp(self.ppu.vdisp());
-        let scope_hit = self
+        if let Some((crossing_line, crossing_hcounter)) = self
             .io
-            .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter);
-        if scope_hit {
-            self.ppu
-                .latch_counters_at(self.ppu_hcounter, self.ppu_hcounter_line);
+            .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter)
+        {
+            self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
         }
         // ares `nmiPoll` also clears the visible `$4210` latch at the first
         // poll after vblank ends; that happens in the per-tick poll branch.
@@ -6118,6 +6117,30 @@ mod tests {
         miss.ppu_credit = 0;
         miss.advance_peripherals(16);
         assert_eq!(miss.ppu.read(0x213F, 0) & 0x40, 0);
+    }
+
+    #[test]
+    fn super_scope_latches_the_crossing_position_not_the_slice_end() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.set_super_scope_position(1, 10, 5);
+        system.reset();
+        // Target: line 5, hcounter (10 + 24) * 4 = 136. One slice runs from
+        // hcounter 132 to 148, so the latched counters must be the crossing
+        // (34), not the slice end (37).
+        system.ppu.set_test_position(5, 37);
+        system.ppu_hcounter_line = 5;
+        system.ppu_hcounter = 132;
+        system.ppu_credit = 0;
+        system.advance_peripherals(16);
+        let latched_h = u16::from(system.ppu.read(0x213C, 0))
+            | (u16::from(system.ppu.read(0x213C, 0) & 1) << 8);
+        let latched_v = u16::from(system.ppu.read(0x213D, 0))
+            | (u16::from(system.ppu.read(0x213D, 0) & 1) << 8);
+        assert_eq!(latched_h, 34);
+        assert_eq!(latched_v, 5);
+        assert_eq!(system.ppu.read(0x213F, 0) & 0x40, 0x40);
     }
 
     #[test]
