@@ -604,18 +604,18 @@ window energy.
 | --- | ---: | ---: |
 | rows | 4,317 | 4,317 |
 | scored | 4,299 | 4,299 |
-| exact video | 4,250 | **4,252** |
-| exact audio (all rows) | 4,095 | **4,208** |
-| exact audio (scored) | 4,093 | **4,206** |
-| both exact | 4,050 | **4,165** |
-| below 100 (video) | 49 | **47** |
-| audio rows below 100 | 206 | **93** |
-| audio rows below 100 unique | 204 | **92** |
+| exact video | 4,250 | 4,250 |
+| exact audio (all rows) | 4,095 | **4,187** |
+| exact audio (scored) | 4,093 | **4,185** |
+| both exact | 4,050 | **4,142** |
+| below 100 (video) | 49 | 49 |
+| audio rows below 100 | 206 | **114** |
+| audio rows below 100 unique | 204 | **113** |
 | unscored | 18 | 18 |
 | errors | 0 | 0 |
 | geometry_unsupported | 0 | 0 |
 
-The 4,250 exact-audio target remains 42 rows short (all-rows count 4,208).
+The 4,250 exact-audio target remains 63 rows short (all-rows count 4,187).
 
 **2026-12-21 (WAI cadence + DSP echo `_readonly` full refresh).** The
 corrected full rescan of the final branch (WAI+echo, serial-verified artifact
