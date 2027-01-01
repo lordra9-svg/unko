@@ -3429,6 +3429,7 @@ mod tests {
         ppu.write(0x210B, 0x01); // BG1 characters at $1000
         ppu.write(0x212C, 0x11); // BG1 and objects on the main screen
         ppu.write(0x2101, 0x03); // OBSEL character base $6000
+        ppu.write(0x2100, 0x80); // force blank for OAM access
         ppu.write(0x2102, 0x00); // OAM address
         ppu.write(0x2103, 0x00);
         // Sprite 0: low priority (priority index 0 -> 3). Sprite 1: high
@@ -3453,6 +3454,11 @@ mod tests {
         ppu.write(0x2122, 0x00);
         ppu.write(0x2122, 0x7C);
         ppu.write(0x2100, 0x0F);
+        assert_eq!(
+            ppu.debug_sprite_row(1),
+            vec![(0, 129, 3)],
+            "the fixture must configure the low-priority sprite on line 1"
+        );
         ppu.render_line(1, 0);
         // BG1 (priority 8) must beat the final object pixel (priority 3),
         // even though the earlier high-priority object (12) was replaced.
