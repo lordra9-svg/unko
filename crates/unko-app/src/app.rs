@@ -4230,6 +4230,7 @@ impl eframe::App for App {
         let keyboard_ports = routing.keyboard_ports;
         self.input_states = routed;
         let enabled = routing.enabled;
+        let physical_ports = routing.ports;
         if let Some(audio) = &self.audio {
             let running = self.player.as_ref().is_some_and(|player| {
                 !player.paused && player.speed_percent() == 100 && !player.fast_forward()
@@ -4249,6 +4250,9 @@ impl eframe::App for App {
             // the extra players 3/4 that ride the same ports.
             for (port, enabled) in enabled.iter().enumerate() {
                 player.set_port_enabled(port, *enabled);
+            }
+            for (port, enabled) in physical_ports.iter().enumerate() {
+                player.set_physical_port_enabled(port, *enabled);
             }
             let microphone = self
                 .microphone_input
@@ -4304,23 +4308,23 @@ impl eframe::App for App {
                     (port1, port2)
                 };
             player.set_port_devices(device1, device2);
-            let zapper_port = if enabled[0] && port1 == PortDevice::Zapper {
+            let zapper_port = if physical_ports[0] && port1 == PortDevice::Zapper {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Zapper {
+            } else if physical_ports[1] && port2 == PortDevice::Zapper {
                 Some(1)
             } else {
                 None
             };
-            let paddle_port = if enabled[0] && port1 == PortDevice::Paddle {
+            let paddle_port = if physical_ports[0] && port1 == PortDevice::Paddle {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Paddle {
+            } else if physical_ports[1] && port2 == PortDevice::Paddle {
                 Some(1)
             } else {
                 None
             };
-            let mouse_port = if enabled[0] && port1 == PortDevice::Mouse {
+            let mouse_port = if physical_ports[0] && port1 == PortDevice::Mouse {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Mouse {
+            } else if physical_ports[1] && port2 == PortDevice::Mouse {
                 Some(1)
             } else {
                 None
@@ -4330,34 +4334,34 @@ impl eframe::App for App {
                 snes_active,
                 self.settings.snes_port1_device,
                 self.settings.snes_port2_device,
-                enabled,
+                physical_ports,
                 SnesPortDevice::Mouse,
             );
             let snes_scope_ports = snes_pointer_ports(
                 snes_active,
                 self.settings.snes_port1_device,
                 self.settings.snes_port2_device,
-                enabled,
+                physical_ports,
                 SnesPortDevice::SuperScope,
             );
-            let power_pad_port = if enabled[0]
+            let power_pad_port = if physical_ports[0]
                 && (port1 == PortDevice::PowerPad || port1 == PortDevice::FamilyTrainer)
             {
                 Some(0)
-            } else if enabled[1]
+            } else if physical_ports[1]
                 && (port2 == PortDevice::PowerPad || port2 == PortDevice::FamilyTrainer)
             {
                 Some(1)
             } else {
                 None
             };
-            if enabled[0] && port1 == PortDevice::FamilyKeyboard
-                || enabled[1] && port2 == PortDevice::FamilyKeyboard
+            if physical_ports[0] && port1 == PortDevice::FamilyKeyboard
+                || physical_ports[1] && port2 == PortDevice::FamilyKeyboard
             {
                 player.set_family_keyboard(family_keyboard_matrix(ctx));
             }
-            if enabled[0] && port1 == PortDevice::SuborKeyboard
-                || enabled[1] && port2 == PortDevice::SuborKeyboard
+            if physical_ports[0] && port1 == PortDevice::SuborKeyboard
+                || physical_ports[1] && port2 == PortDevice::SuborKeyboard
             {
                 player.set_subor_keyboard(subor_keyboard_matrix(ctx));
             }
@@ -6553,6 +6557,9 @@ fn apply_port_input(settings: &mut Settings, port: usize) {
 struct InputRouting {
     routed: [unko_core::InputState; 4],
     keyboard_ports: [bool; 4],
+    /// Physical port enablement: port is not disabled and has an input
+    /// device. Independent of a Super Multitap's logical players.
+    ports: [bool; 2],
     enabled: [bool; 4],
 }
 
@@ -6566,15 +6573,15 @@ fn snes_pointer_ports(
     is_snes: bool,
     device1: SnesPortDevice,
     device2: SnesPortDevice,
-    enabled: [bool; 4],
+    physical_ports: [bool; 2],
     target: SnesPortDevice,
 ) -> [bool; 2] {
     if !is_snes {
         return [false; 2];
     }
     [
-        enabled[0] && device1 == target,
-        enabled[1] && device2 == target,
+        physical_ports[0] && device1 == target,
+        physical_ports[1] && device2 == target,
     ]
 }
 
@@ -6656,22 +6663,24 @@ fn route_inputs(
             routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
         }
     }
+    let ports = [
+        !port_disabled[0] && inputs[0] != PortInput::None,
+        !port_disabled[1] && inputs[1] != PortInput::None,
+    ];
     let mut enabled = [true; 4];
     if let Some(multitap) = snes_multitap_port {
         // A single Super Multitap reads all four logical players through its
         // owning physical port, so all four follow that port's state.
-        let port = multitap.min(1);
-        let e = !port_disabled[port] && inputs[port] != PortInput::None;
+        let e = ports[multitap.min(1)];
         enabled = [e; 4];
     } else {
-        for port in 0..2 {
-            enabled[port] = !port_disabled[port] && inputs[port] != PortInput::None;
-            enabled[port + 2] = enabled[port];
-        }
+        enabled[..2].copy_from_slice(&ports);
+        enabled[2..].copy_from_slice(&ports);
     }
     InputRouting {
         routed,
         keyboard_ports,
+        ports,
         enabled,
     }
 }
@@ -7371,11 +7380,88 @@ mod tests {
     }
 
     #[test]
+    fn snes_multitap_keeps_the_other_ports_physical_state_separate() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Port 0 holds the enabled Super Multitap; port 1 is disabled.
+        let multitap_on = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false, true],
+            Some(0),
+        );
+        assert_eq!(
+            multitap_on.enabled, [true; 4],
+            "the multitap's four logical pads follow its own port"
+        );
+        assert_eq!(
+            multitap_on.ports,
+            [true, false],
+            "physical port enablement is independent of the multitap owner"
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Mouse,
+                multitap_on.ports,
+                SnesPortDevice::Mouse,
+            ),
+            [false, false],
+            "a disabled Mouse on the other port must not receive pointer input"
+        );
+        // Port 0's multitap is disabled; port 1 is enabled.
+        let multitap_off = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            Some(0),
+        );
+        assert_eq!(
+            multitap_off.enabled, [false; 4],
+            "the multitap owner's state still gates its four logical pads"
+        );
+        assert_eq!(
+            multitap_off.ports,
+            [false, true],
+            "the other physical port stays enabled"
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Mouse,
+                multitap_off.ports,
+                SnesPortDevice::Mouse,
+            ),
+            [false, true],
+            "an enabled Mouse on port 1 survives the multitap owner being off"
+        );
+        // The multitap's four logical pads still route and stay enabled when
+        // the other physical port is off.
+        assert_eq!(multitap_on.routed, polled, "all four pads still route");
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::SuperScope,
+                multitap_on.ports,
+                SnesPortDevice::SuperScope,
+            ),
+            [false, false],
+            "a disabled Super Scope on the other port is not selected"
+        );
+    }
+
+    #[test]
     fn snes_pointer_ports_selects_every_matching_enabled_port() {
         let devices = SnesPortDevice::Mouse;
         // (a) Mouse on both ports, both enabled: both selected.
         assert_eq!(
-            snes_pointer_ports(true, devices, devices, [true, true, true, true], devices),
+            snes_pointer_ports(true, devices, devices, [true, true], devices),
             [true, true]
         );
         // (b) Mouse on port 0, Gamepad on port 1.
@@ -7384,7 +7470,7 @@ mod tests {
                 true,
                 devices,
                 SnesPortDevice::Gamepad,
-                [true, true, true, true],
+                [true, true],
                 devices
             ),
             [true, false]
@@ -7395,14 +7481,14 @@ mod tests {
                 true,
                 SnesPortDevice::Gamepad,
                 devices,
-                [true, false, true, true],
+                [true, false],
                 devices
             ),
             [false, false]
         );
         // (d) NES title: no SNES pointer selection.
         assert_eq!(
-            snes_pointer_ports(false, devices, devices, [true; 4], devices),
+            snes_pointer_ports(false, devices, devices, [true; 2], devices),
             [false; 2]
         );
     }
@@ -7411,7 +7497,7 @@ mod tests {
     fn snes_pointer_ports_handles_super_scope_symmetrically() {
         let devices = SnesPortDevice::SuperScope;
         assert_eq!(
-            snes_pointer_ports(true, devices, devices, [true, true, true, true], devices),
+            snes_pointer_ports(true, devices, devices, [true, true], devices),
             [true, true]
         );
         assert_eq!(
@@ -7419,7 +7505,7 @@ mod tests {
                 true,
                 devices,
                 SnesPortDevice::Gamepad,
-                [true, true, true, true],
+                [true, true],
                 devices
             ),
             [true, false]
@@ -7429,7 +7515,7 @@ mod tests {
                 true,
                 SnesPortDevice::Gamepad,
                 devices,
-                [true, false, true, true],
+                [true, false],
                 devices
             ),
             [false, false]
@@ -7439,13 +7525,13 @@ mod tests {
                 true,
                 SnesPortDevice::Gamepad,
                 devices,
-                [false, true, true, true],
+                [false, true],
                 devices
             ),
             [false, true]
         );
         assert_eq!(
-            snes_pointer_ports(false, devices, devices, [true; 4], devices),
+            snes_pointer_ports(false, devices, devices, [true; 2], devices),
             [false; 2]
         );
     }
