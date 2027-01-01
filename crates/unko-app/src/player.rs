@@ -4903,11 +4903,15 @@ impl Player {
     /// matches; a user-initiated state load needs that because the snapshot
     /// restored an older device. Each push also releases the port's held
     /// host input so a pending mouse displacement or Super Scope state from
-    /// the previous device cannot leak into the new one.
+    /// the previous device cannot leak into the new one. The cached mouse
+    /// sensitivity is only pushed on an actual device change, so a forced
+    /// reapply with the same device keeps the sensitivity the snapshot
+    /// restored.
     fn push_snes_devices(&mut self, devices: [SnesPortDevice; 2], force: bool) {
         let mut changed = false;
         for (port, device) in devices.into_iter().enumerate() {
-            if !force && self.snes_port_devices[port] == device {
+            let device_changed = self.snes_port_devices[port] != device;
+            if !force && !device_changed {
                 continue;
             }
             changed = true;
@@ -4927,7 +4931,9 @@ impl Player {
                 }
                 adapter.snes_set_mouse(port, 0, 0, false, false);
                 adapter.snes_set_super_scope(port, SuperScopeInput::default());
-                adapter.snes_set_mouse_sensitivity(port, sensitivity);
+                if device_changed {
+                    adapter.snes_set_mouse_sensitivity(port, sensitivity);
+                }
                 adapter.snes_reset_host_input(port);
             }
         }
@@ -12546,6 +12552,52 @@ mod tests {
             snes_state(&mut player),
             before_mouse,
             "mouse routing works after the load"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_state_preserves_restored_snes_mouse_sensitivity() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-load-sensitivity",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::Gamepad,
+        );
+        // Cached app sensitivity stays at the default Slow; the core value is
+        // changed to Fast (as a game latch cycle would) and then saved.
+        let adapter = player
+            .core
+            .as_any_mut()
+            .downcast_mut::<crate::snes::SnesAdapter>()
+            .expect("SNES adapter");
+        adapter.snes_set_mouse_sensitivity(0, SnesMouseSensitivity::Fast);
+        let saved = snes_state(&mut player);
+        assert!(player.save_state(0), "message: {}", player.message);
+        assert!(player.load_state(0), "message: {}", player.message);
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &saved).expect("state");
+        expected.snes_set_port_device(0, SnesPortDevice::Mouse);
+        expected.snes_reset_host_input(0);
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut player) == expected_bytes,
+            "state load must keep the sensitivity restored by the snapshot"
+        );
+
+        let mut slow = crate::snes::SnesAdapter::new();
+        Core::load(&mut slow, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut slow, &saved).expect("state");
+        slow.snes_set_port_device(0, SnesPortDevice::Mouse);
+        slow.snes_reset_host_input(0);
+        slow.snes_set_mouse_sensitivity(0, SnesMouseSensitivity::Slow);
+        let mut slow_bytes = Vec::new();
+        Core::save_state(&mut slow, &mut slow_bytes).expect("save");
+        assert!(
+            snes_state(&mut player) != slow_bytes,
+            "the cached Slow sensitivity must not overwrite the restored Fast value"
         );
         let _ = fs::remove_dir_all(&dir);
     }
