@@ -126,6 +126,20 @@ class AlignmentTests(unittest.TestCase):
         self.assertIn("99.8333% identical", out)
         self.assertNotIn("100.0000% identical", out)
 
+    def test_periodic_tail_tie_is_broken_by_full_overlap(self):
+        # The loudest probe lies in the periodic tail, where offsets 0 and 4
+        # tie at zero differences, while the ramp before it only aligns at
+        # offset 4. The tie must be resolved on the full overlap, not by the
+        # smallest |offset|.
+        signal = [i // 2 for i in range(100)] + [0] * 100 + [
+            1000, 1000, -1000, -1000
+        ] * 100
+        ares = [0] * 4 + signal
+        code, out = run(self.write_ours(signal), self.write_ares(ares))
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"offset 4: 0 differing samples over 600 ")
+        self.assertIn("100.0000% identical", out)
+
     def test_ours_i16_flag_and_window_contract_unchanged(self):
         # MSU1 compares an interleaved i16 stream directly with --ours-i16 and
         # --window; keep accepting both and reporting the same summary line.
