@@ -3852,6 +3852,29 @@ impl Player {
         self.snes_port_devices
     }
 
+    /// Whether the live logical pads and the physical Gamepad/Super Scope
+    /// view can disagree for the current SNES device layout.
+    ///
+    /// With a single Super Multitap all four logical players follow its
+    /// owning port while the other physical port's Gamepad or Super Scope
+    /// reads its own input source. Movies and rewind record only the logical
+    /// masks, so such layouts cannot be replayed faithfully.
+    fn snes_views_can_differ(&self) -> bool {
+        if !self.is_snes() {
+            return false;
+        }
+        matches!(
+            self.snes_port_devices,
+            [
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Gamepad | SnesPortDevice::SuperScope
+            ] | [
+                SnesPortDevice::Gamepad | SnesPortDevice::SuperScope,
+                SnesPortDevice::SuperMultitap
+            ]
+        )
+    }
+
     /// Whether an active SNES peripheral records input that the movie and
     /// rewind masks cannot reconstruct.
     fn peripheral_active(&self) -> bool {
@@ -3870,6 +3893,11 @@ impl Player {
         if self.peripheral_active() {
             return Err(
                 "Movie recording is unavailable while a SNES Mouse or Super Scope is active".into(),
+            );
+        }
+        if self.snes_views_can_differ() {
+            return Err(
+                "Movie recording is unavailable while a Super Multitap is paired with a Gamepad or Super Scope on the other port".into(),
             );
         }
         let mut state = Vec::new();
@@ -3912,6 +3940,11 @@ impl Player {
         if self.peripheral_active() {
             return Err(
                 "Movie playback is unavailable while a SNES Mouse or Super Scope is active".into(),
+            );
+        }
+        if self.snes_views_can_differ() {
+            return Err(
+                "Movie playback is unavailable while a Super Multitap is paired with a Gamepad or Super Scope on the other port".into(),
             );
         }
         self.core
@@ -3988,7 +4021,8 @@ impl Player {
             && !self.recording()
             && self.movie_record.is_none()
             && self.movie_playback.is_none()
-            && !self.peripheral_active();
+            && !self.peripheral_active()
+            && !self.snes_views_can_differ();
         if enabled == self.rewind_enabled {
             return;
         }
@@ -4070,6 +4104,11 @@ impl Player {
         if self.peripheral_active() {
             self.message =
                 "Rewind is unavailable while a SNES Mouse or Super Scope is active".to_string();
+            return false;
+        }
+        if self.snes_views_can_differ() {
+            self.message =
+                "Rewind is unavailable while a Super Multitap is paired with a Gamepad or Super Scope on the other port".to_string();
             return false;
         }
         if !self.rewind_enabled {
@@ -12517,80 +12556,136 @@ mod tests {
     }
 
     #[test]
-    fn movie_playback_routes_multitap_slot_inputs() {
+    fn movie_playback_refuses_single_multitap_with_gamepad() {
         let (dir, mut player) = snes_test_player(
             "unko-snes-movie-multitap",
             SnesPortDevice::SuperMultitap,
             SnesPortDevice::Gamepad,
         );
-        use unko_nes_api::NesButtons;
-        let start = snes_state(&mut player);
-        let mut inputs = vec![[InputState::empty().bits(); 4]];
-        inputs[0][1] = InputState::B;
+        let err = player
+            .start_movie_recording()
+            .expect_err("single multitap + gamepad recording refused");
+        assert!(err.contains("Super Multitap"), "{err}");
+        let state = snes_state(&mut player);
         let movie = crate::movie::Movie {
             stem: player.stem.clone(),
-            state: start.clone(),
-            inputs,
+            state,
+            inputs: vec![[InputState::from_bits(InputState::B).bits(), 0, 0, 0]],
         };
-        player.start_movie_playback(movie).expect("playback");
-        let ctx = egui::Context::default();
-        player.advance_frame(&ctx);
-
-        let mut expected = crate::snes::SnesAdapter::new();
-        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
-        Core::load_state(&mut expected, &start).expect("state");
-        expected.snes_set_multitap_joypad(
-            0,
-            1,
-            crate::snes::logical_to_snes_bits(InputState::from_bits(InputState::B)),
-        );
-        // Player 2 also feeds the physical port 2 gamepad.
-        expected.set_input(1, InputState::from_bits(InputState::B));
-        Core::run_frame(&mut expected).expect("frame");
-        let mut expected_bytes = Vec::new();
-        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
-
-        assert_eq!(
-            snes_state(&mut player),
-            expected_bytes,
-            "movie playback must route player 2's B into multitap slot 1"
-        );
+        let err = player
+            .start_movie_playback(movie)
+            .expect_err("single multitap + gamepad playback refused");
+        assert!(err.contains("Super Multitap"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn rewind_replay_routes_multitap_slot_inputs() {
+    fn rewind_refuses_single_multitap_with_gamepad() {
         let (dir, mut player) = snes_test_player(
             "unko-snes-rewind-multitap",
             SnesPortDevice::SuperMultitap,
             SnesPortDevice::Gamepad,
         );
-        use unko_nes_api::NesButtons;
+        player.update_rewind_enabled();
+        assert!(
+            !player.rewind_enabled,
+            "single multitap + gamepad disables rewind"
+        );
         let state0 = snes_state(&mut player);
         player.rewind.push_keyframe(0, state0);
-        let mut input1 = [InputState::empty(); 4];
-        input1[1] = InputState::from_bits(InputState::B);
-        player.apply_snes_input(&input1, &input1, InputState::empty());
-        player.rewind.push_input(1, input1);
-        player.core.run_frame().expect("frame 1");
-        let state1 = snes_state(&mut player);
-
-        player.apply_snes_input(
-            &[InputState::empty(); 4],
-            &[InputState::empty(); 4],
-            InputState::empty(),
-        );
-        player.rewind.push_input(2, [InputState::empty(); 4]);
-        player.core.run_frame().expect("frame 2");
-        player.frames = 2;
-
         let ctx = egui::Context::default();
-        assert!(player.rewind_step(&ctx), "{}", player.message);
-        assert_eq!(
-            snes_state(&mut player),
-            state1,
-            "rewind replay must route player 2's B into multitap slot 1"
+        assert!(
+            !player.rewind_step(&ctx),
+            "rewind refuses a layout whose views can differ"
         );
+        assert!(
+            player.message.contains("Super Multitap"),
+            "{}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn views_differ_layouts_refuse_movies_and_rewind_while_gamepads_allow() {
+        let layouts = [
+            (
+                "mt-gp",
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Gamepad,
+            ),
+            (
+                "gp-mt",
+                SnesPortDevice::Gamepad,
+                SnesPortDevice::SuperMultitap,
+            ),
+            (
+                "mt-scope",
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::SuperScope,
+            ),
+            (
+                "scope-mt",
+                SnesPortDevice::SuperScope,
+                SnesPortDevice::SuperMultitap,
+            ),
+        ];
+        for (name, port1, port2) in layouts {
+            let (dir, mut player) =
+                snes_test_player(&format!("unko-snes-views-{name}"), port1, port2);
+            player.update_rewind_enabled();
+            assert!(
+                !player.rewind_enabled,
+                "{name}: views-differ layout disables rewind"
+            );
+            assert!(
+                player.start_movie_recording().is_err(),
+                "{name}: views-differ layout refuses recording"
+            );
+            let state = snes_state(&mut player);
+            let movie = crate::movie::Movie {
+                stem: player.stem.clone(),
+                state,
+                inputs: Vec::new(),
+            };
+            assert!(
+                player.start_movie_playback(movie).is_err(),
+                "{name}: views-differ layout refuses playback"
+            );
+            let ctx = egui::Context::default();
+            assert!(!player.rewind_step(&ctx), "{name}");
+            assert!(
+                player.message.contains("unavailable"),
+                "{name}: clear reason, got {}",
+                player.message
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        let (dir, mut pad) = snes_test_player(
+            "unko-snes-views-gamepad",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        pad.update_rewind_enabled();
+        assert!(pad.rewind_enabled, "ordinary gamepads allow rewind");
+        pad.start_movie_recording()
+            .expect("gamepads allow recording");
+        pad.stop_movie_recording(&dir.join("pad.movie"))
+            .expect("save recording");
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, mut both) = snes_test_player(
+            "unko-snes-views-both-multitap",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::SuperMultitap,
+        );
+        both.update_rewind_enabled();
+        assert!(
+            both.rewind_enabled,
+            "two multitaps keep the views aligned and allow rewind"
+        );
+        assert!(both.start_movie_recording().is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -12741,7 +12836,10 @@ mod tests {
             SnesPortDevice::Gamepad,
             SnesPortDevice::SuperMultitap,
         );
-        assert!(pad.start_movie_recording().is_ok());
+        let err = pad
+            .start_movie_recording()
+            .expect_err("single multitap + gamepad recording refused");
+        assert!(err.contains("Super Multitap"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
