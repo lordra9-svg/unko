@@ -3838,6 +3838,16 @@ impl Player {
         true
     }
 
+    /// The SNES controller-port devices currently accepted by the core.
+    ///
+    /// Netplay coerces peripherals to gamepads and a running movie owns its
+    /// recorded layout, so callers route from this accepted layout rather
+    /// than the raw settings.
+    #[must_use]
+    pub const fn snes_port_devices(&self) -> [SnesPortDevice; 2] {
+        self.snes_port_devices
+    }
+
     /// Whether an active SNES peripheral records input that the movie and
     /// rewind masks cannot reconstruct.
     fn peripheral_active(&self) -> bool {
