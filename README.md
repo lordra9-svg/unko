@@ -121,7 +121,7 @@ with 32 errors and 61.8% at 100% on the older metric. The RustyNES pass measured
 6,726 / 7,101 with 72.7% steady-state; Argus exposed a RustyNES mapper-87
 rendering defect
 while ares matched Unko. Full SNES stage (ares; 4,642
-archives, one ledger row per unique content; latest full rescan19 on 2026-12-24
+archives, totals count ledger rows (duplicate rows can exist for identical content); latest full rescan19 on 2026-12-24
 on `aab158a8` after the timer-2 reset on `$F1` writes fix; earlier full
 rescan18 was on `9bcbb703` with the EVENT-CC92 competition-cart fix
 `8f24289a`, plus the serial 2026-12-24 Derby Stallion 96 update after the
