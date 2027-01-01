@@ -3157,6 +3157,9 @@ pub struct Player {
     fds_disk: Option<PathBuf>,
     sample_rate: f32,
     gamepad: [InputState; 4],
+    /// Physical-port gamepad view used by the other-port Gamepad and Super
+    /// Scope when a single Super Multitap owns all four logical players.
+    physical_gamepad: [InputState; 4],
     keyboard_ports: [bool; 4],
     touch: InputState,
     /// Configured SNES controller-port devices.
@@ -3535,6 +3538,7 @@ impl Player {
             fast_forward: false,
             sample_rate: settings.sample_rate,
             gamepad: [InputState::empty(); 4],
+            physical_gamepad: [InputState::empty(); 4],
             keyboard_ports: [true, false, false, false],
             touch: InputState::empty(),
             snes_port_devices: [SnesPortDevice::Gamepad; 2],
@@ -4290,14 +4294,14 @@ impl Player {
     ///
     /// A single Super Multitap makes all four logical players follow its
     /// owning port, so the other physical port's Gamepad and Super Scope
-    /// controls read from this view instead of the logical masks.
+    /// controls read from the physical-port view instead of the logical masks.
     fn physical_pads(&self, keyboard: InputState) -> [InputState; 4] {
         let mut pads = [InputState::empty(); 4];
         for (port, state) in pads.iter_mut().take(2).enumerate() {
             if !self.physical_device_enabled(port) {
                 continue;
             }
-            let mut value = self.gamepad[port];
+            let mut value = self.physical_gamepad[port];
             if self.keyboard_ports[port] {
                 value = InputState::from_bits(value.bits() | keyboard.bits());
             }
@@ -4681,6 +4685,17 @@ impl Player {
     /// Sets the gamepad state for one controller port.
     pub fn set_gamepad(&mut self, port: usize, state: InputState) {
         if let Some(slot) = self.gamepad.get_mut(port) {
+            *slot = state;
+        }
+    }
+
+    /// Sets the physical-port gamepad view for one SNES controller port.
+    ///
+    /// The app routes each physical port from its own input source here so the
+    /// other port's Gamepad and Super Scope keep working when a single Super
+    /// Multitap makes all four logical players follow its owning port.
+    pub fn set_physical_gamepad(&mut self, port: usize, state: InputState) {
+        if let Some(slot) = self.physical_gamepad.get_mut(port) {
             *slot = state;
         }
     }
@@ -12804,6 +12819,7 @@ mod tests {
         active.set_physical_port_enabled(0, false);
         active.set_physical_port_enabled(1, true);
         active.set_gamepad(1, InputState::from_bits(InputState::B));
+        active.set_physical_gamepad(1, InputState::from_bits(InputState::B));
         let ctx = egui::Context::default();
         active.apply_input(&ctx);
 
@@ -12862,6 +12878,71 @@ mod tests {
             "all four multitap slots must stay live and the disabled Gamepad ignored"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn physical_gamepad_drives_the_other_port_independently_of_logical_pads() {
+        let (dir, mut active) = snes_test_player(
+            "unko-snes-physical-gamepad",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::Gamepad,
+        );
+        let (dir_ref, mut reference) = snes_test_player(
+            "unko-snes-physical-gamepad-ref",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::Gamepad,
+        );
+        let baseline = snes_state(&mut reference);
+        for port in 0..4 {
+            active.set_port_enabled(port, true);
+        }
+        active.set_physical_port_enabled(0, true);
+        active.set_physical_port_enabled(1, true);
+        let ctx = egui::Context::default();
+
+        // Only the physical view of port 1 has input: the other port's
+        // Gamepad must still reach the core.
+        active.set_physical_gamepad(1, InputState::from_bits(InputState::B));
+        active.apply_input(&ctx);
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("state");
+        expected.set_input(1, InputState::from_bits(InputState::B));
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "the other port's Gamepad reads the physical_gamepad view"
+        );
+
+        // Only the logical pads have input: the multitap slots follow them
+        // while the other port's Gamepad stays neutral.
+        active.set_physical_gamepad(1, InputState::empty());
+        let logical = [
+            InputState::from_bits(InputState::B),
+            InputState::from_bits(InputState::A),
+            InputState::from_bits(InputState::START),
+            InputState::from_bits(InputState::SELECT),
+        ];
+        for (port, state) in logical.into_iter().enumerate() {
+            active.set_gamepad(port, state);
+        }
+        active.apply_input(&ctx);
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("state");
+        for (slot, state) in logical.iter().enumerate() {
+            expected.snes_set_multitap_joypad(0, slot, crate::snes::logical_to_snes_bits(*state));
+        }
+        expected.set_input(1, InputState::empty());
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "multitap slots follow the logical pads, not the physical view"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_ref);
     }
 
     #[test]
@@ -13256,6 +13337,7 @@ mod tests {
             active.set_gamepad(port, InputState::from_bits(InputState::B));
             active.set_port_enabled(port, false);
         }
+        active.set_physical_gamepad(0, InputState::from_bits(InputState::B));
         active.set_physical_port_enabled(1, false);
         let ctx = egui::Context::default();
         active.apply_input(&ctx);

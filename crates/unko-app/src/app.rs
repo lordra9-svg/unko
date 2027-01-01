@@ -4235,6 +4235,7 @@ impl eframe::App for App {
             snes_multitap_port,
         );
         let routed = routing.routed;
+        let physical_routed = routing.physical_routed;
         let keyboard_ports = routing.keyboard_ports;
         self.input_states = routed;
         let enabled = routing.enabled;
@@ -4252,6 +4253,9 @@ impl eframe::App for App {
         if let Some(player) = &mut self.player {
             for (port, state) in self.input_states.iter().enumerate() {
                 player.set_gamepad(port, *state);
+            }
+            for (port, state) in physical_routed.iter().enumerate() {
+                player.set_physical_gamepad(port, *state);
             }
             player.set_keyboard_ports(keyboard_ports);
             // The two physical ports gate players 1/2 and, for a Four Score,
@@ -6582,6 +6586,10 @@ fn apply_port_input(settings: &mut Settings, port: usize) {
 /// Input routing result for one frame.
 struct InputRouting {
     routed: [unko_core::InputState; 4],
+    /// Physical-port view: each port is routed from its own input source so
+    /// the other port's Gamepad and Super Scope keep working when a single
+    /// Super Multitap makes all four logical players follow its owning port.
+    physical_routed: [unko_core::InputState; 4],
     keyboard_ports: [bool; 4],
     /// Physical port enablement: port is not disabled and has an input
     /// device. Independent of a Super Multitap's logical players.
@@ -6679,6 +6687,7 @@ fn route_inputs(
     snes_multitap_port: Option<usize>,
 ) -> InputRouting {
     let mut routed = [unko_core::InputState::empty(); 4];
+    let mut physical_routed = [unko_core::InputState::empty(); 4];
     let mut keyboard_ports = [false; 4];
     let mut explicit_slots = [false; 4];
     for (port, input) in inputs.iter().enumerate() {
@@ -6693,8 +6702,12 @@ fn route_inputs(
                 let slot = (*slot).min(3);
                 explicit_slots[slot] = true;
                 if !pad_disabled[slot] {
+                    let state = polled[slot];
                     routed[port] =
-                        unko_core::InputState::from_bits(routed[port].bits() | polled[slot].bits());
+                        unko_core::InputState::from_bits(routed[port].bits() | state.bits());
+                    physical_routed[port] = unko_core::InputState::from_bits(
+                        physical_routed[port].bits() | state.bits(),
+                    );
                 }
             }
         }
@@ -6711,6 +6724,12 @@ fn route_inputs(
         let source = snes_multitap_port.map_or(port % 2, |multitap| multitap.min(1));
         if inputs[source] == PortInput::Auto {
             routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
+        }
+        // The physical view always follows each destination's own port
+        // source, ignoring the multitap owner override.
+        if inputs[port % 2] == PortInput::Auto {
+            physical_routed[port] =
+                unko_core::InputState::from_bits(physical_routed[port].bits() | state.bits());
         }
     }
     let ports = [
@@ -6729,6 +6748,7 @@ fn route_inputs(
     }
     InputRouting {
         routed,
+        physical_routed,
         keyboard_ports,
         ports,
         enabled,
@@ -7382,6 +7402,12 @@ mod tests {
         assert_eq!(routing.routed[1], pad(0x08), "explicit port 2 picks pad 4");
         assert_eq!(routing.routed[2], pad(0x00));
         assert_eq!(routing.routed[3], pad(0x00));
+        assert_eq!(
+            routing.physical_routed[0],
+            pad(0x04),
+            "explicit choices apply to the physical view too"
+        );
+        assert_eq!(routing.physical_routed[1], pad(0x08));
         assert!(!routing.keyboard_ports.iter().any(|port| *port));
     }
 
@@ -7645,6 +7671,78 @@ mod tests {
             None,
         );
         assert_eq!(port_off.enabled, [true, false, true, false]);
+    }
+
+    #[test]
+    fn snes_multitap_physical_routing_uses_each_ports_own_source() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+
+        // Port 0 Gamepad (Auto) with port 1 Super Multitap (Keyboard): the
+        // logical pads follow the multitap owner's Keyboard source and stay
+        // empty, while port 0's own Gamepad keeps its Auto source.
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Keyboard],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(1),
+        );
+        assert_eq!(routing.routed, [pad(0); 4]);
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0x01), pad(0), pad(0x04), pad(0)],
+            "port 0's own source feeds the physical view"
+        );
+
+        // Reversed: port 0 Super Multitap (Keyboard) with port 1 Gamepad
+        // (Auto). The logical pads stay empty, but port 1's Gamepad gets its
+        // own Auto source instead of the multitap owner's Keyboard source.
+        let routing = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(0),
+        );
+        assert_eq!(routing.routed, [pad(0); 4]);
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0), pad(0x02), pad(0), pad(0x08)],
+            "port 1's own source feeds the physical view"
+        );
+
+        // The multitap's four logical slots still follow the owner's source.
+        let routing = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(1),
+        );
+        assert_eq!(
+            routing.routed, polled,
+            "logical pads follow the multitap owner's Auto source"
+        );
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0), pad(0x02), pad(0), pad(0x08)],
+            "physical view keeps the parity sources"
+        );
+
+        // Both Auto: the two views agree.
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(0),
+        );
+        assert_eq!(routing.routed, polled);
+        assert_eq!(routing.physical_routed, routing.routed);
     }
 
     fn snes_lorom() -> Vec<u8> {
