@@ -616,6 +616,7 @@ window energy.
 | geometry_unsupported | 0 | 0 |
 
 The 4,250 exact-audio target remains 63 rows short (all-rows count 4,187).
+No emulator core code changed.
 
 **2026-12-21 (WAI cadence + DSP echo `_readonly` full refresh).** The
 corrected full rescan of the final branch (WAI+echo, serial-verified artifact
@@ -643,7 +644,7 @@ localized timing/waveform differences (Borderline 27 diffs, 16 Zhang Mahjong
 Kouryuu 345,116, Nosferatu 327,525), and alignment ambiguity on heavily
 divergent probes (Secret of Mana (Europe) reports 27.87% at offset -2 while
 offset 0 gives 58.48%; exact streams are unaffected because an exact alignment
-always has zero probe differences). No emulator core code changed.
+always has zero probe differences).
 
 **2026-12-21/22 (controller auto-poll shared-shift full rescan3).** After the
 controller auto-poll shared-shift fix (`56be9e8c`), the full corrected rescan3
