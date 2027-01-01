@@ -4213,10 +4213,18 @@ impl eframe::App for App {
             .and_then(|gamepads| gamepads.names().iter().position(Option::is_some))
             .map_or(unko_core::InputState::empty(), |slot| polled[slot]);
         self.handle_controller_ui(ctx, ui_pad);
-        let snes_multitap_port = snes_multitap_port(
-            self.player.as_ref().is_some_and(|player| player.is_snes()),
+        let configured_snes_devices = [
             self.settings.snes_port1_device,
             self.settings.snes_port2_device,
+        ];
+        let snes_devices = self
+            .player
+            .as_mut()
+            .and_then(|player| accepted_snes_devices(player, configured_snes_devices));
+        let snes_multitap_port = snes_multitap_port(
+            snes_devices.is_some(),
+            snes_devices.map_or(SnesPortDevice::Gamepad, |devices| devices[0]),
+            snes_devices.map_or(SnesPortDevice::Gamepad, |devices| devices[1]),
         );
         let routing = route_inputs(
             inputs,
@@ -4227,6 +4235,7 @@ impl eframe::App for App {
             snes_multitap_port,
         );
         let routed = routing.routed;
+        let physical_routed = routing.physical_routed;
         let keyboard_ports = routing.keyboard_ports;
         self.input_states = routed;
         let enabled = routing.enabled;
@@ -4245,6 +4254,9 @@ impl eframe::App for App {
             for (port, state) in self.input_states.iter().enumerate() {
                 player.set_gamepad(port, *state);
             }
+            for (port, state) in physical_routed.iter().enumerate() {
+                player.set_physical_gamepad(port, *state);
+            }
             player.set_keyboard_ports(keyboard_ports);
             // The two physical ports gate players 1/2 and, for a Four Score,
             // the extra players 3/4 that ride the same ports.
@@ -4260,18 +4272,6 @@ impl eframe::App for App {
                 .map_or(self.microphone, MicrophoneInput::active);
             player.set_microphone(microphone);
             if player.is_snes() {
-                // A movie owns the SNES device layout until it stops: playback
-                // adopts the layout restored by the movie state, so pushing the
-                // settings cache here would be refused every frame and would
-                // overwrite the playback status message. The combos are already
-                // disabled while a movie runs; the next frame after it stops
-                // pushes the settings again.
-                if !player.movie_recording() && !player.movie_playing() {
-                    player.set_snes_port_devices(
-                        self.settings.snes_port1_device,
-                        self.settings.snes_port2_device,
-                    );
-                }
                 player.set_snes_mouse_sensitivity(0, self.settings.snes_mouse_sensitivity);
                 player.set_snes_mouse_sensitivity(1, self.settings.snes_mouse_sensitivity);
             }
@@ -4330,17 +4330,18 @@ impl eframe::App for App {
                 None
             };
             let snes_active = player.is_snes();
+            let snes_devices = player.snes_port_devices();
             let snes_mouse_ports = snes_pointer_ports(
                 snes_active,
-                self.settings.snes_port1_device,
-                self.settings.snes_port2_device,
+                snes_devices[0],
+                snes_devices[1],
                 physical_ports,
                 SnesPortDevice::Mouse,
             );
             let snes_scope_ports = snes_pointer_ports(
                 snes_active,
-                self.settings.snes_port1_device,
-                self.settings.snes_port2_device,
+                snes_devices[0],
+                snes_devices[1],
                 physical_ports,
                 SnesPortDevice::SuperScope,
             );
@@ -6585,11 +6586,39 @@ fn apply_port_input(settings: &mut Settings, port: usize) {
 /// Input routing result for one frame.
 struct InputRouting {
     routed: [unko_core::InputState; 4],
+    /// Physical-port view: each port is routed from its own input source so
+    /// the other port's Gamepad and Super Scope keep working when a single
+    /// Super Multitap makes all four logical players follow its owning port.
+    physical_routed: [unko_core::InputState; 4],
     keyboard_ports: [bool; 4],
     /// Physical port enablement: port is not disabled and has an input
     /// device. Independent of a Super Multitap's logical players.
     ports: [bool; 2],
     enabled: [bool; 4],
+}
+
+/// Applies the configured SNES port devices to the player when a movie does
+/// not own the layout, and returns the layout the player actually accepted.
+///
+/// Netplay coerces peripheral selections to gamepads and a running movie owns
+/// its recorded layout, so routing must follow the accepted layout rather
+/// than the raw settings. `None` for non-SNES titles.
+fn accepted_snes_devices(
+    player: &mut Player,
+    configured: [SnesPortDevice; 2],
+) -> Option<[SnesPortDevice; 2]> {
+    if !player.is_snes() {
+        return None;
+    }
+    // A movie owns the SNES device layout until it stops: playback adopts the
+    // layout restored by the movie state, so pushing the settings cache here
+    // would be refused every frame and would overwrite the playback status
+    // message. The combos are already disabled while a movie runs; the next
+    // frame after it stops pushes the settings again.
+    if !player.movie_recording() && !player.movie_playing() {
+        player.set_snes_port_devices(configured[0], configured[1]);
+    }
+    Some(player.snes_port_devices())
 }
 
 /// Enabled physical SNES ports that should receive the shared pointer report
@@ -6658,6 +6687,7 @@ fn route_inputs(
     snes_multitap_port: Option<usize>,
 ) -> InputRouting {
     let mut routed = [unko_core::InputState::empty(); 4];
+    let mut physical_routed = [unko_core::InputState::empty(); 4];
     let mut keyboard_ports = [false; 4];
     let mut explicit_slots = [false; 4];
     for (port, input) in inputs.iter().enumerate() {
@@ -6672,8 +6702,12 @@ fn route_inputs(
                 let slot = (*slot).min(3);
                 explicit_slots[slot] = true;
                 if !pad_disabled[slot] {
+                    let state = polled[slot];
                     routed[port] =
-                        unko_core::InputState::from_bits(routed[port].bits() | polled[slot].bits());
+                        unko_core::InputState::from_bits(routed[port].bits() | state.bits());
+                    physical_routed[port] = unko_core::InputState::from_bits(
+                        physical_routed[port].bits() | state.bits(),
+                    );
                 }
             }
         }
@@ -6690,6 +6724,12 @@ fn route_inputs(
         let source = snes_multitap_port.map_or(port % 2, |multitap| multitap.min(1));
         if inputs[source] == PortInput::Auto {
             routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
+        }
+        // The physical view always follows each destination's own port
+        // source, ignoring the multitap owner override.
+        if inputs[port % 2] == PortInput::Auto {
+            physical_routed[port] =
+                unko_core::InputState::from_bits(physical_routed[port].bits() | state.bits());
         }
     }
     let ports = [
@@ -6708,6 +6748,7 @@ fn route_inputs(
     }
     InputRouting {
         routed,
+        physical_routed,
         keyboard_ports,
         ports,
         enabled,
@@ -7361,6 +7402,12 @@ mod tests {
         assert_eq!(routing.routed[1], pad(0x08), "explicit port 2 picks pad 4");
         assert_eq!(routing.routed[2], pad(0x00));
         assert_eq!(routing.routed[3], pad(0x00));
+        assert_eq!(
+            routing.physical_routed[0],
+            pad(0x04),
+            "explicit choices apply to the physical view too"
+        );
+        assert_eq!(routing.physical_routed[1], pad(0x08));
         assert!(!routing.keyboard_ports.iter().any(|port| *port));
     }
 
@@ -7624,6 +7671,204 @@ mod tests {
             None,
         );
         assert_eq!(port_off.enabled, [true, false, true, false]);
+    }
+
+    #[test]
+    fn snes_multitap_physical_routing_uses_each_ports_own_source() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+
+        // Port 0 Gamepad (Auto) with port 1 Super Multitap (Keyboard): the
+        // logical pads follow the multitap owner's Keyboard source and stay
+        // empty, while port 0's own Gamepad keeps its Auto source.
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Keyboard],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(1),
+        );
+        assert_eq!(routing.routed, [pad(0); 4]);
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0x01), pad(0), pad(0x04), pad(0)],
+            "port 0's own source feeds the physical view"
+        );
+
+        // Reversed: port 0 Super Multitap (Keyboard) with port 1 Gamepad
+        // (Auto). The logical pads stay empty, but port 1's Gamepad gets its
+        // own Auto source instead of the multitap owner's Keyboard source.
+        let routing = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(0),
+        );
+        assert_eq!(routing.routed, [pad(0); 4]);
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0), pad(0x02), pad(0), pad(0x08)],
+            "port 1's own source feeds the physical view"
+        );
+
+        // The multitap's four logical slots still follow the owner's source.
+        let routing = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(1),
+        );
+        assert_eq!(
+            routing.routed, polled,
+            "logical pads follow the multitap owner's Auto source"
+        );
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0), pad(0x02), pad(0), pad(0x08)],
+            "physical view keeps the parity sources"
+        );
+
+        // Both Auto: the two views agree.
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(0),
+        );
+        assert_eq!(routing.routed, polled);
+        assert_eq!(routing.physical_routed, routing.routed);
+    }
+
+    fn snes_lorom() -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        let offset = 0x7FC0;
+        rom[offset..offset + 21].copy_from_slice(b"TEST ROM             ");
+        rom[offset + 0x15] = 0x20;
+        rom[offset + 0x16] = 0x02;
+        rom[offset + 0x17] = 5;
+        rom[offset + 0x18] = 0x03;
+        rom[offset + 0x1A] = 0x01;
+        rom[offset + 0x3C..offset + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let mut source = rom.clone();
+        source[offset + 0x1C..offset + 0x20].fill(0);
+        let base: u32 = source.iter().map(|&b| u32::from(b)).sum();
+        let checksum = ((base + 0x01FE) & 0xFFFF) as u16;
+        rom[offset + 0x1C..offset + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        rom[offset + 0x1E..offset + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        rom
+    }
+
+    fn app_snes_test_player(
+        name: &str,
+        port1: SnesPortDevice,
+        port2: SnesPortDevice,
+    ) -> (PathBuf, Player) {
+        let dir = std::env::temp_dir().join(format!("unko-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let rom_path = dir.join("Snes.sfc");
+        std::fs::write(&rom_path, snes_lorom()).expect("rom");
+        let ipl_path = dir.join("ipl.rom");
+        std::fs::write(&ipl_path, [0u8; 64]).expect("ipl");
+        let entries = crate::library::probe_path_any(&rom_path).expect("probe");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            snes_ipl: ipl_path,
+            snes_port1_device: port1,
+            snes_port2_device: port2,
+            ..Settings::default()
+        };
+        let player = Player::start_with(&entries[0], &settings, GameProperties::default())
+            .expect("start SNES title");
+        (dir, player)
+    }
+
+    #[test]
+    fn snes_routing_uses_the_accepted_device_layout() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        let configured = [SnesPortDevice::SuperMultitap, SnesPortDevice::Mouse];
+
+        // Settings ask for a Super Multitap and a Mouse, but netplay coerces
+        // the accepted layout to Gamepads.
+        let (dir, mut player) = app_snes_test_player(
+            "accepted-snes-netplay",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        let (transport, _peer) = unko_netplay::channel_pair();
+        player.start_netplay(Box::new(transport), 8);
+        let accepted = accepted_snes_devices(&mut player, configured).expect("SNES layout");
+        assert_eq!(
+            accepted,
+            [SnesPortDevice::Gamepad; 2],
+            "netplay coerces peripherals to Gamepads"
+        );
+        assert_eq!(player.snes_port_devices(), accepted);
+
+        let multitap_port = snes_multitap_port(true, accepted[0], accepted[1]);
+        assert_eq!(multitap_port, None, "accepted Gamepads have no multitap");
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            multitap_port,
+        );
+        assert_eq!(
+            routing.routed, polled,
+            "local controls keep routing to each player"
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                accepted[0],
+                accepted[1],
+                routing.ports,
+                SnesPortDevice::Mouse
+            ),
+            [false; 2],
+            "coerced Gamepads do not select the Mouse pointer path"
+        );
+        // The raw settings would have selected the multitap and Mouse port.
+        assert_eq!(
+            snes_multitap_port(true, configured[0], configured[1]),
+            Some(0)
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                configured[0],
+                configured[1],
+                routing.ports,
+                SnesPortDevice::Mouse
+            ),
+            [false, true]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A running movie owns its recorded Gamepad layout even though the
+        // settings now ask for a Super Multitap and a Mouse.
+        let (dir, mut movie) = app_snes_test_player(
+            "accepted-snes-movie",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        movie.start_movie_recording().expect("record");
+        let accepted = accepted_snes_devices(&mut movie, configured).expect("SNES layout");
+        assert_eq!(
+            accepted,
+            [SnesPortDevice::Gamepad; 2],
+            "a movie keeps its recorded layout"
+        );
+        assert_eq!(movie.snes_port_devices(), accepted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn matrix_with(events: Vec<egui::Event>) -> [u8; 9] {
