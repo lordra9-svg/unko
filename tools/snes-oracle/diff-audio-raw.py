@@ -84,10 +84,19 @@ def main() -> int:
         if energy > best_energy:
             best_energy, probe_start = energy, start
 
+    # A large valid shift near the stream end leaves less than half a probe
+    # at the loudest window. Retrying those offsets at an earlier probe start
+    # keeps the shift eligible instead of rejecting it on the overlap guard.
+    fallback_start = min(
+        probe_start, max(0, total_window - probe - args.max_offset)
+    )
+
     probe_best = None
     candidates = []
     for offset in range(-args.max_offset, args.max_offset + 1):
         left, right, n = aligned(ares, ours, offset, probe_start, probe)
+        if n < probe // 2:
+            left, right, n = aligned(ares, ours, offset, fallback_start, probe)
         if n < probe // 2:
             continue
         difference = sum(map(ne, left[:n], right[:n]))
