@@ -204,7 +204,7 @@ material used to implement it. No GPL emulator source is translated or copied.
   `$70-$7D,$F0-$FF` save-RAM mapping, `$C0/$E0:0000` MCU port bytes, and the
   `$00-$1F,$80-$9F:8000-$FFFF` ROM window.
 - ares `mia/Database/Super Famicom.bml` (`Campus Challenge '92`, board
-  `EVENT-CC92`) for the 7 Mbit image split (256 KiB Program plus three 512 KiB
+  `EVENT-CC92`) for the 14 Mbit image split (256 KiB Program plus three 512 KiB
   level ROMs) and the 8 KiB volatile save RAM size.
 - ISC-licensed ares `ares/sfc/coprocessor/competition` (`competition.cpp`,
   `competition.hpp`) for the `EVENT-PF94` (PowerFest '94) additions: the

@@ -186,7 +186,8 @@ The serial report shifts out eight meaningful bits followed by ones:
 
 The trigger is edge sensitive unless turbo is active, in which case it is
 level sensitive. Auto-poll receives the eight bits followed by eight ones,
-filling `JOY1`/`JOY3` or `JOY2`/`JOY4` according to the physical port.
+filling `JOY1` or `JOY2` according to the physical port; `JOY3`/`JOY4`
+remain zero.
 
 The light sensor is modelled from the PPU raster counters while the machine
 steps. On Controller Port 2 (index 1; WRIO bit 7), the beam crossing the

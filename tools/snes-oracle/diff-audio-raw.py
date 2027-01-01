@@ -84,21 +84,39 @@ def main() -> int:
         if energy > best_energy:
             best_energy, probe_start = energy, start
 
-    best = None
+    probe_best = None
+    candidates = []
     for offset in range(-args.max_offset, args.max_offset + 1):
         left, right, n = aligned(ares, ours, offset, probe_start, probe)
         if n < probe // 2:
             continue
         difference = sum(map(ne, left[:n], right[:n]))
-        # A silent (or constant) probe matches equally at every offset. Break
-        # such ties toward the smallest |offset| so the default is offset 0,
-        # not the -max_offset boundary; a genuine phase offset still wins on
-        # the lower difference count.
-        key = (difference, abs(offset), offset)
-        if best is None or key < best[0]:
-            best = (key, offset)
+        if probe_best is None or difference < probe_best:
+            probe_best = difference
+            candidates = [offset]
+        elif difference == probe_best:
+            candidates.append(offset)
 
-    offset = best[1] if best is not None else 0
+    offset = 0
+    if candidates:
+        # A silent, constant or periodic probe can tie several offsets. Compare
+        # the full overlap among the tied candidates before falling back to the
+        # smallest |offset|, so a genuine shift is not lost to offset 0; when
+        # the full streams still tie, offset 0 wins on the smallest |offset|.
+        candidates.sort(key=lambda candidate: (abs(candidate), candidate))
+        best = None
+        for candidate in candidates:
+            left, right, n = aligned(
+                ares, ours, candidate, 0,
+                total_window if args.window else 1 << 62,
+            )
+            difference = sum(map(ne, left[:n], right[:n]))
+            key = (difference, abs(candidate), candidate)
+            if best is None or key < best[0]:
+                best = (key, candidate)
+                if difference == 0:
+                    break
+        offset = best[1]
     left, right, n = aligned(ares, ours, offset, 0, total_window if args.window else 1 << 62)
     total = sum(map(ne, left[:n], right[:n]))
     print(
