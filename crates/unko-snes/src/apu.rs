@@ -2309,6 +2309,15 @@ impl Apu {
         } else {
             self.instructions += 1;
         }
+        if self.debug.enabled {
+            // The trace entry was pushed at record time with only the deferred
+            // step's clocks; include the continuation appended by this resume
+            // (and the optional second deferred step).
+            let clocks: u32 = self.plan.iter().map(|step| u32::from(step.clocks)).sum();
+            if let Some(entry) = self.debug.trace.last_mut() {
+                entry.2 = clocks;
+            }
+        }
     }
 
     /// Drain one SMP clock from the recorded timeline.
@@ -3543,6 +3552,41 @@ mod tests {
         assert!(apu.spc.flags.carry);
         assert!(!apu.spc.flags.zero);
         assert!(!apu.spc.flags.negative);
+    }
+
+    #[test]
+    fn deferred_read_trace_includes_continuation_clocks() {
+        // CMP $F4,$10 schedules its I/O read as a deferred plan step and the
+        // rest of the instruction is appended when that read resumes; the
+        // trace entry must report the whole 12-clock instruction, not the
+        // 6 clocks planned at record time.
+        let mut apu = Apu::new();
+        apu.debug.set_enabled(true);
+        apu.spc.pc = 0x0200;
+        apu.ram_mut()[0x0200] = 0x69;
+        apu.ram_mut()[0x0201] = 0xF4;
+        apu.ram_mut()[0x0202] = 0x10;
+        apu.ram_mut()[0x10] = 0x11;
+        apu.apu_ports[0] = 0x22;
+        apu.record_instruction();
+        drain_plan(&mut apu);
+        assert_eq!(apu.debug.trace().len(), 1);
+        assert_eq!(apu.debug.trace()[0].2, 12);
+
+        // CMP $F4,$F5 has two deferred I/O reads; the second continuation must
+        // be included as well.
+        let mut apu = Apu::new();
+        apu.debug.set_enabled(true);
+        apu.spc.pc = 0x0200;
+        apu.ram_mut()[0x0200] = 0x69;
+        apu.ram_mut()[0x0201] = 0xF4;
+        apu.ram_mut()[0x0202] = 0xF5;
+        apu.apu_ports[0] = 0x33;
+        apu.apu_ports[1] = 0x44;
+        apu.record_instruction();
+        drain_plan(&mut apu);
+        assert_eq!(apu.debug.trace().len(), 1);
+        assert_eq!(apu.debug.trace()[0].2, 12);
     }
 
     #[test]
