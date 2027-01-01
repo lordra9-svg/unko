@@ -2772,15 +2772,12 @@ impl Snes {
                 }
             }
         }
-        let gsu_irq = self.gsu.as_ref().is_some_and(|gsu| gsu.irq_line);
-        let cx4_irq = self.cx4.as_ref().is_some_and(|cx4| cx4.irq_line());
-        let sa1_irq = self.sa1.as_ref().is_some_and(|sa1| sa1.cpu_irq_line());
-        // The main IRQ is latched on the CPU's `lastCycle` (ares `irqTest()`),
-        // not at instruction boundaries: a line that became visible during an
-        // instruction without a matching lastCycle must wait for a later one.
-        // Keep the latched request and OR in the coprocessor IRQ lines.
-        let coprocessor_irq = gsu_irq || cx4_irq || sa1_irq;
-        self.cpu.set_irq(self.cpu.irq_line || coprocessor_irq);
+        // The main IRQ request is sampled on the CPU's `lastCycle` (ares
+        // `irqTest()`), not at instruction boundaries: a line that became
+        // visible during an instruction without a matching lastCycle must
+        // wait for a later one. Coprocessor IRQ levels are sampled there too
+        // (`CpuBus::irq_level`), so nothing is pushed into `cpu.irq_line`
+        // here.
     }
 
     /// Perform one bus request yielded by the resumable S-CPU.
@@ -2814,6 +2811,7 @@ impl Snes {
             BusRequest::TakeIrqTransition => {
                 BusResponse::Byte(u8::from(CpuBus::take_irq_transition(self)))
             }
+            BusRequest::IrqLevel => BusResponse::Byte(u8::from(CpuBus::irq_level(self))),
         }
     }
 
@@ -3778,6 +3776,15 @@ impl CpuBus for Snes {
         // after the next four-clock poll following the line's rise, and
         // `lastCycle` is skipped while `irqLock` is set.
         !self.nmi_lock && self.irq_line && self.irq_assert_clock + 4 <= self.clock
+    }
+
+    fn irq_level(&mut self) -> bool {
+        // ares `r.irq`: coprocessors hold the CPU's IRQ pin level directly;
+        // it is re-sampled at each `lastCycle` and not stored in `irq_line`.
+        !self.nmi_lock
+            && (self.gsu.as_ref().is_some_and(|gsu| gsu.irq_line)
+                || self.cx4.as_ref().is_some_and(|cx4| cx4.irq_line())
+                || self.sa1.as_ref().is_some_and(|sa1| sa1.cpu_irq_line()))
     }
 
     fn take_nmi_transition(&mut self) -> bool {

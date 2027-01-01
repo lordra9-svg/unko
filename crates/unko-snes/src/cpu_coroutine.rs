@@ -52,6 +52,8 @@ pub enum BusRequest {
     TakeNmiTransition,
     /// ares `lastCycle()`: test the IRQ transition (`irqTest()`).
     TakeIrqTransition,
+    /// Held IRQ pin level from coprocessors (ares `r.irq`).
+    IrqLevel,
 }
 
 /// The driver's answer to a [`BusRequest`].
@@ -222,6 +224,13 @@ impl CpuBus for CoroBus<'_> {
     fn take_irq_transition(&mut self) -> bool {
         matches!(
             self.request(BusRequest::TakeIrqTransition),
+            BusResponse::Byte(value) if value != 0
+        )
+    }
+
+    fn irq_level(&mut self) -> bool {
+        matches!(
+            self.request(BusRequest::IrqLevel),
             BusResponse::Byte(value) if value != 0
         )
     }
