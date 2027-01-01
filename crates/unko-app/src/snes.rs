@@ -125,6 +125,13 @@ impl SnesAdapter {
         self.inner.set_port_device(port, device);
     }
 
+    /// Device attached to physical SNES controller port `port` (`0` or `1`),
+    /// including the layout restored by a loaded state.
+    #[must_use]
+    pub fn snes_port_device(&self, port: usize) -> PortDevice {
+        self.inner.port_device(port)
+    }
+
     /// Sets one of a Super Multitap's four internal gamepads.
     pub fn snes_set_multitap_joypad(&mut self, port: usize, slot: usize, buttons: u16) {
         use unko_snes_api::SnesCore as _;
@@ -446,7 +453,9 @@ mod tests {
         }
 
         let baseline = state(&mut adapter);
+        assert_eq!(adapter.snes_port_device(0), PortDevice::Gamepad);
         adapter.snes_set_port_device(0, PortDevice::SuperMultitap);
+        assert_eq!(adapter.snes_port_device(0), PortDevice::SuperMultitap);
         let with_multitap = state(&mut adapter);
         assert_ne!(with_multitap, baseline);
         adapter.snes_set_multitap_joypad(0, 9, 0xFFFF);
