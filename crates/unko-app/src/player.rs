@@ -4053,14 +4053,13 @@ impl Player {
 
     /// Steps one frame back while paused. Returns whether the frame changed.
     pub fn rewind_step(&mut self, ctx: &egui::Context) -> bool {
-        if !self.rewind_enabled {
-            self.message =
-                "Rewind is unavailable while a peripheral or movie is active".to_string();
-            return false;
-        }
         if self.peripheral_active() {
             self.message =
                 "Rewind is unavailable while a SNES Mouse or Super Scope is active".to_string();
+            return false;
+        }
+        if !self.rewind_enabled {
+            self.message = "Rewind is unavailable".to_string();
             return false;
         }
         let Some(oldest) = self.rewind.oldest() else {
@@ -11915,6 +11914,27 @@ mod tests {
         let mut restored = Vec::new();
         core.save_state(&mut restored).expect("restored state");
         assert_eq!(restored, state_at_45, "rewind replay must be exact");
+    }
+
+    #[test]
+    fn rewind_message_does_not_blame_a_peripheral_when_rewind_is_off_for_speed() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-rewind-message-speed",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        player.set_speed(50);
+        player.update_rewind_enabled();
+        assert!(!player.rewind_enabled);
+        let ctx = egui::Context::default();
+        assert!(!player.rewind_step(&ctx));
+        let message = player.message.to_lowercase();
+        assert!(
+            !message.contains("peripheral") && !message.contains("movie"),
+            "a speed restriction must not blame a peripheral or movie: {}",
+            player.message
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
