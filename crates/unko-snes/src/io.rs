@@ -309,7 +309,12 @@ impl MouseState {
     }
 
     fn clear_host_input(&mut self) {
+        // The mouse latch is emulated console state: the port keeps the
+        // strobe level, so clearing host input must not drop it and desync
+        // high-latch sensitivity cycling from the port's latch.
+        let latched = self.latched;
         self.reset_runtime();
+        self.latched = latched;
         self.pending_dx = 0;
         self.pending_dy = 0;
         self.axis_dx = 0;
@@ -1209,6 +1214,26 @@ mod tests {
         let input = scope.super_scope(1);
         assert!(!input.trigger);
         assert_eq!(input.x, SuperScopeInput::DEFAULT.x);
+    }
+
+    #[test]
+    fn reset_host_input_keeps_the_mouse_latch_level() {
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::Mouse);
+        io.set_mouse_sensitivity(0, MouseSensitivity::Slow);
+        // Hold the strobe high so the mouse latch is active.
+        io.write(0x4016, 1);
+        io.reset_host_input(0);
+        // Reading while the strobe is high must still cycle the sensitivity;
+        // a cleared mouse latch would report serial bits instead.
+        assert_eq!(io.read(0x4016), Some(0));
+        assert_eq!(io.mouse_sensitivity(0), MouseSensitivity::Normal);
+        // The latch is still in sync with the port: releasing and re-latching
+        // returns to a low-latch serial report, not a stuck high-latch cycle.
+        io.write(0x4016, 0);
+        assert_eq!(io.mouse_sensitivity(0), MouseSensitivity::Normal);
+        // Bit 11 carries sensitivity code 1 (Normal), bit 15 is the constant.
+        assert_eq!(read_serial_bits(&mut io, 0x4016, 32), 0x0011_0000);
     }
 
     #[test]
