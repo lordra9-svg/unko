@@ -6435,12 +6435,10 @@ mod tests {
         image[header + 0x19] = 0x01;
         image[header + 0x1A] = 0x01;
         image[header + 0x3C..header + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
-        let mut checksum_source = image.clone();
-        checksum_source[header + 0x1C..header + 0x20].fill(0);
-        let base: u32 = checksum_source.iter().map(|&byte| u32::from(byte)).sum();
-        let checksum = ((base + 0x01FE) & 0xFFFF) as u16;
-        image[header + 0x1C..header + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
-        image[header + 0x1E..header + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        // Real PowerFest '94 images carry an invalid checksum; the 1 MiB
+        // header stores complement/checksum $FFFF/$0000.
+        image[header + 0x1C..header + 0x1E].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        image[header + 0x1E..header + 0x20].copy_from_slice(&0x0000u16.to_le_bytes());
         let cart = Cartridge::from_bytes(&image).expect("valid PowerFest LoROM");
         let mut system = Snes::new(cart);
         {
