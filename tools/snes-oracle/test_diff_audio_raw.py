@@ -153,6 +153,18 @@ class AlignmentTests(unittest.TestCase):
         self.assertRegex(out, r"offset 4: 0 differing samples over 600 ")
         self.assertIn("100.0000% identical", out)
 
+    def test_shorter_silent_overlap_cannot_drop_boundary_mismatches(self):
+        # Offset 2 overlaps only 598 samples and avoids the two trailing
+        # mismatches, while offset 0 reports them over the full 600. A
+        # shorter overlap must account for the dropped samples so it cannot
+        # win; the old tool chose offset 2 at 100%.
+        ours = [0] * 598 + [1, 1]
+        ares = [0] * 600
+        code, out = run(self.write_ours(ours), self.write_ares(ares))
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"offset 0: 2 differing samples over 600 ")
+        self.assertNotIn("100.0000% identical", out)
+
     def test_ours_i16_flag_and_window_contract_unchanged(self):
         # MSU1 compares an interleaved i16 stream directly with --ours-i16 and
         # --window; keep accepting both and reporting the same summary line.

@@ -107,26 +107,29 @@ def main() -> int:
             candidates.append(offset)
 
     offset = 0
+    full_window = total_window if args.window else 1 << 62
+    offset0_overlap_n = aligned(ares, ours, 0, 0, full_window)[2]
     if candidates:
         # A silent, constant or periodic probe can tie several offsets. Compare
         # the full overlap among the tied candidates before falling back to the
         # smallest |offset|, so a genuine shift is not lost to offset 0; when
         # the full streams still tie, offset 0 wins on the smallest |offset|.
+        # A shorter overlap drops the boundary samples it does not compare, so
+        # charge those dropped samples to the candidate's difference; otherwise
+        # a shorter silent overlap could win by ignoring a real mismatch.
         candidates.sort(key=lambda candidate: (abs(candidate), candidate))
         best = None
         for candidate in candidates:
-            left, right, n = aligned(
-                ares, ours, candidate, 0,
-                total_window if args.window else 1 << 62,
-            )
+            left, right, n = aligned(ares, ours, candidate, 0, full_window)
             difference = sum(map(ne, left[:n], right[:n]))
-            key = (difference, abs(candidate), candidate)
+            effective = difference + (offset0_overlap_n - n)
+            key = (effective, abs(candidate), candidate)
             if best is None or key < best[0]:
                 best = (key, candidate)
-                if difference == 0:
+                if effective == 0:
                     break
         offset = best[1]
-    left, right, n = aligned(ares, ours, offset, 0, total_window if args.window else 1 << 62)
+    left, right, n = aligned(ares, ours, offset, 0, full_window)
     total = sum(map(ne, left[:n], right[:n]))
     print(
         f"offset {offset}: {total} differing samples over {n} "
