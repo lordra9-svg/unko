@@ -3559,6 +3559,10 @@ impl Player {
         player.set_snes_port_devices(settings.snes_port1_device, settings.snes_port2_device);
         player.set_snes_mouse_sensitivity(0, settings.snes_mouse_sensitivity);
         player.set_snes_mouse_sensitivity(1, settings.snes_mouse_sensitivity);
+        // Resolve eligibility for the configured devices before seeding the
+        // rewind buffer: a configured SNES Mouse or Super Scope starts with
+        // rewind disabled and no history.
+        player.update_rewind_enabled();
         player.push_rewind_keyframe();
         Ok(player)
     }
@@ -3978,7 +3982,16 @@ impl Player {
         }
     }
 
+    /// Records a rewind keyframe when rewind is currently enabled.
+    ///
+    /// Callers do not need to check eligibility: a start, reset or state load
+    /// while a SNES Mouse or Super Scope is active (or a movie is running)
+    /// leaves the buffer empty instead of seeding a keyframe that cannot be
+    /// rewound to.
     fn push_rewind_keyframe(&mut self) {
+        if !self.rewind_enabled {
+            return;
+        }
         let mut state = Vec::new();
         if self.core.save_state(&mut state).is_ok() {
             self.rewind.push_keyframe(self.frames, state);
@@ -12956,6 +12969,39 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_fresh);
+    }
+
+    #[test]
+    fn mouse_player_starts_without_rewind_history() {
+        let (dir, player) = snes_test_player(
+            "unko-snes-start-mouse-rewind",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::Gamepad,
+        );
+        assert!(
+            !player.rewind_enabled,
+            "a configured SNES Mouse disables rewind from startup"
+        );
+        assert!(
+            player.rewind.oldest().is_none(),
+            "startup pushes no rewind keyframe while a peripheral is active"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_with_mouse_records_no_rewind_keyframe() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-reset-mouse-rewind",
+            SnesPortDevice::Mouse,
+            SnesPortDevice::Gamepad,
+        );
+        player.reset();
+        assert!(
+            player.rewind.oldest().is_none(),
+            "reset must not push a rewind keyframe while rewind is disabled"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
