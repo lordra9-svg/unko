@@ -84,10 +84,19 @@ def main() -> int:
         if energy > best_energy:
             best_energy, probe_start = energy, start
 
+    # A large valid shift near the stream end leaves less than half a probe
+    # at the loudest window. Retrying those offsets at an earlier probe start
+    # keeps the shift eligible instead of rejecting it on the overlap guard.
+    fallback_start = min(
+        probe_start, max(0, total_window - probe - args.max_offset)
+    )
+
     probe_best = None
     candidates = []
     for offset in range(-args.max_offset, args.max_offset + 1):
         left, right, n = aligned(ares, ours, offset, probe_start, probe)
+        if n < probe // 2:
+            left, right, n = aligned(ares, ours, offset, fallback_start, probe)
         if n < probe // 2:
             continue
         difference = sum(map(ne, left[:n], right[:n]))
@@ -98,26 +107,29 @@ def main() -> int:
             candidates.append(offset)
 
     offset = 0
+    full_window = total_window if args.window else 1 << 62
+    offset0_overlap_n = aligned(ares, ours, 0, 0, full_window)[2]
     if candidates:
         # A silent, constant or periodic probe can tie several offsets. Compare
         # the full overlap among the tied candidates before falling back to the
         # smallest |offset|, so a genuine shift is not lost to offset 0; when
         # the full streams still tie, offset 0 wins on the smallest |offset|.
+        # A shorter overlap drops the boundary samples it does not compare, so
+        # charge those dropped samples to the candidate's difference; otherwise
+        # a shorter silent overlap could win by ignoring a real mismatch.
         candidates.sort(key=lambda candidate: (abs(candidate), candidate))
         best = None
         for candidate in candidates:
-            left, right, n = aligned(
-                ares, ours, candidate, 0,
-                total_window if args.window else 1 << 62,
-            )
+            left, right, n = aligned(ares, ours, candidate, 0, full_window)
             difference = sum(map(ne, left[:n], right[:n]))
-            key = (difference, abs(candidate), candidate)
+            effective = difference + (offset0_overlap_n - n)
+            key = (effective, abs(candidate), candidate)
             if best is None or key < best[0]:
                 best = (key, candidate)
-                if difference == 0:
+                if effective == 0:
                     break
         offset = best[1]
-    left, right, n = aligned(ares, ours, offset, 0, total_window if args.window else 1 << 62)
+    left, right, n = aligned(ares, ours, offset, 0, full_window)
     total = sum(map(ne, left[:n], right[:n]))
     print(
         f"offset {offset}: {total} differing samples over {n} "

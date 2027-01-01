@@ -616,6 +616,7 @@ window energy.
 | geometry_unsupported | 0 | 0 |
 
 The 4,250 exact-audio target remains 63 rows short (all-rows count 4,187).
+No emulator core code changed.
 
 **2026-12-21 (WAI cadence + DSP echo `_readonly` full refresh).** The
 corrected full rescan of the final branch (WAI+echo, serial-verified artifact
@@ -633,8 +634,8 @@ Man X2 (USA), Mega Man X3 (USA)) were intentionally skipped (4 rows kept
 old method/values). Three rescan concurrency artifacts (River City Girls Zero
 (World) (Es) (Switch), Pachio-kun Special 2 (Japan), Power Rangers Zeo - Battle
 Racers (USA)) were re-run serially at 100/100 and remain 100.
-The 93 remaining audio rows are 56 at 120/na, 1 at 120/last, 26 at
-400/first-both-rendered and 10 at 400/na (by stored frame rule); the biggest
+The 109 remaining audio rows are 64 at 120/na, 1 at 120/last, 33 at
+400/first-both-rendered and 11 at 400/na (by stored frame rule); the biggest
 remaining evidence classes (sample captures in `snes-zero-triage.md`) are
 one-side silence/missing audio (Killer Instinct (USA) (Beta): ares 0 nonzero
 vs unko 52,686; Clay Fighter (Europe), N-Warp, PowerFest), late-onset or
@@ -643,7 +644,7 @@ localized timing/waveform differences (Borderline 27 diffs, 16 Zhang Mahjong
 Kouryuu 345,116, Nosferatu 327,525), and alignment ambiguity on heavily
 divergent probes (Secret of Mana (Europe) reports 27.87% at offset -2 while
 offset 0 gives 58.48%; exact streams are unaffected because an exact alignment
-always has zero probe differences). No emulator core code changed.
+always has zero probe differences).
 
 **2026-12-21/22 (controller auto-poll shared-shift full rescan3).** After the
 controller auto-poll shared-shift fix (`56be9e8c`), the full corrected rescan3
