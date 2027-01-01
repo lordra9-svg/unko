@@ -1735,7 +1735,7 @@ impl Ppu {
                             if hlookup & 0x8000 == 0 {
                                 h = (opt_x + (u32::from(hlookup) & !7)) & (hsize - 1);
                             } else {
-                                v = (mosaic_y + u32::from(hlookup)) & (vsize - 1);
+                                v = mosaic_y.wrapping_add(u32::from(hlookup)) & (vsize - 1);
                             }
                         }
                     } else {
@@ -1744,7 +1744,7 @@ impl Ppu {
                             h = (opt_x + (u32::from(hlookup) & !7)) & (hsize - 1);
                         }
                         if vlookup & valid != 0 {
-                            v = (mosaic_y + u32::from(vlookup)) & (vsize - 1);
+                            v = mosaic_y.wrapping_add(u32::from(vlookup)) & (vsize - 1);
                         }
                     }
                 }
@@ -1833,7 +1833,7 @@ impl Ppu {
                 let h = (mosaic_x + hscroll) & (hsize - 1);
                 (h, h)
             };
-            let v = (vbase + vscroll) & (vsize - 1);
+            let v = vbase.wrapping_add(vscroll) & (vsize - 1);
             let (below, above) = if hires {
                 (
                     fetch(h_below, v, mosaic_x << 1),
@@ -2661,6 +2661,26 @@ mod tests {
         ppu.write(0x2106, 0x00); // disable
         ppu.write(0x2106, 0x11); // re-enable reloads from size
         assert_eq!(ppu.mosaic_vcounter, 3);
+    }
+
+    #[test]
+    fn mid_frame_mosaic_size_change_wraps_before_masking() {
+        // Increasing the mosaic size while the vertical counter is still
+        // running from the old size makes voffset exceed the line, so
+        // mosaic_y wraps; the additions before the size masks must wrap too
+        // or a checked build panics.
+        let mut ppu = Ppu::new();
+        ppu.write(0x2105, 0x00); // mode 0
+        ppu.write(0x212C, 0x01); // BG1 on the main screen
+        ppu.bg_v[0] = 20;
+        ppu.write(0x2106, 0x31); // BG1 mosaic, size 4
+        ppu.line = 1;
+        ppu.mosaic_scanline();
+        ppu.render_line(1, 0);
+        ppu.write(0x2106, 0xF1); // size 16 while already enabled
+        ppu.line = 2;
+        ppu.mosaic_scanline();
+        ppu.render_line(2, 0);
     }
 
     #[test]
