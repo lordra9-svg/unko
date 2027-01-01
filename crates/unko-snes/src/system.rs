@@ -30,7 +30,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 25;
+pub const SAVE_STATE_VERSION: u32 = 26;
 
 /// A complete `unko-snes` snapshot.
 ///

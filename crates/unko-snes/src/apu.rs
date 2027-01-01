@@ -588,6 +588,9 @@ pub struct PortDebug {
     events: Vec<PortEvent>,
     /// `(master clock at instruction start, pc, S-SMP clocks)` per instruction.
     trace: Vec<(u64, u16, u32)>,
+    /// Whether the last `record_instruction` appended a trace entry for the
+    /// instruction currently being recorded.
+    trace_recorded: bool,
 }
 
 impl PortDebug {
@@ -1997,10 +2000,12 @@ impl Apu {
                 dsp_write: None,
             });
         }
+        self.debug.trace_recorded = false;
         if self.debug.enabled && self.debug.trace.len() < 6_000_000 {
             let clocks: u32 = plan.iter().map(|step| u32::from(step.clocks)).sum();
             let tick = u64::try_from(self.smp_clock / SMP_SCALAR).unwrap_or(u64::MAX);
             self.debug.trace.push((tick, entry_pc, clocks));
+            self.debug.trace_recorded = true;
         }
         self.plan = plan;
         if !deferred {
@@ -2209,10 +2214,12 @@ impl Apu {
                 dsp_write: None,
             });
         }
+        self.debug.trace_recorded = false;
         if self.debug.enabled && self.debug.trace.len() < 6_000_000 {
             let clocks: u32 = plan.iter().map(|step| u32::from(step.clocks)).sum();
             let tick = u64::try_from(self.smp_clock / SMP_SCALAR).unwrap_or(u64::MAX);
             self.debug.trace.push((tick, entry_pc, clocks));
+            self.debug.trace_recorded = true;
         }
         self.plan = plan;
         if !deferred {
@@ -2309,10 +2316,12 @@ impl Apu {
         } else {
             self.instructions += 1;
         }
-        if self.debug.enabled {
+        if self.debug.enabled && self.debug.trace_recorded {
             // The trace entry was pushed at record time with only the deferred
             // step's clocks; include the continuation appended by this resume
-            // (and the optional second deferred step).
+            // (and the optional second deferred step). At the trace limit no
+            // entry was appended, so the previous instruction's entry must not
+            // be rewritten.
             let clocks: u32 = self.plan.iter().map(|step| u32::from(step.clocks)).sum();
             if let Some(entry) = self.debug.trace.last_mut() {
                 entry.2 = clocks;
@@ -3587,6 +3596,30 @@ mod tests {
         drain_plan(&mut apu);
         assert_eq!(apu.debug.trace().len(), 1);
         assert_eq!(apu.debug.trace()[0].2, 12);
+    }
+
+    #[test]
+    fn deferred_read_does_not_rewrite_a_previous_trace_entry_at_the_limit() {
+        // At the 6,000,000-entry trace limit record_instruction appends
+        // nothing. A deferred read resuming must not rewrite the last stored
+        // instruction's clocks as if it were its own entry.
+        let mut apu = Apu::new();
+        apu.debug.set_enabled(true);
+        apu.debug.trace = vec![(0, 0, 0); 6_000_000];
+        apu.spc.pc = 0x0200;
+        apu.ram_mut()[0x0200] = 0x69; // CMP $F4,$10
+        apu.ram_mut()[0x0201] = 0xF4;
+        apu.ram_mut()[0x0202] = 0x10;
+        apu.ram_mut()[0x10] = 0x11;
+        apu.apu_ports[0] = 0x22;
+        apu.record_instruction();
+        assert_eq!(apu.debug.trace().len(), 6_000_000);
+        drain_plan(&mut apu);
+        assert_eq!(
+            apu.debug.trace().last(),
+            Some(&(0, 0, 0)),
+            "the previous instruction's trace entry stays intact"
+        );
     }
 
     #[test]
