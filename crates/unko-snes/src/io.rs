@@ -683,6 +683,9 @@ impl CpuIo {
         if port < self.ports.len() && self.ports[port].device != device {
             self.ports[port].device = device;
             self.ports[port].reset_runtime();
+            // Reapply the active latch so a port switched while the strobe is
+            // held sees the new device's latched state immediately.
+            self.apply_latches();
         }
     }
 
@@ -1081,6 +1084,17 @@ impl CpuIo {
             0x4016 => {
                 self.cpu_latch = value & 0x01 != 0;
                 self.apply_latches();
+                // ares `Gamepad::latch` reloads the serial shift register on
+                // every strobe-high write, not only on the low-to-high edge:
+                // `apply_latch` early-returns when the latch level is
+                // unchanged, so reload explicitly while the strobe is high.
+                if value & 0x01 != 0 {
+                    for port in &mut self.ports {
+                        if port.device == PortDevice::Gamepad {
+                            port.gamepad_shift = port.gamepad;
+                        }
+                    }
+                }
             }
             0x4200 => {
                 self.auto_poll = value & 0x01 != 0;
@@ -1627,6 +1641,40 @@ mod tests {
             read_serial_bits(&mut io, 0x4016, 8) as u8,
             0x00,
             "line 230 is onscreen in 240-line overscan"
+        );
+    }
+
+    #[test]
+    fn repeated_strobe_high_reloads_the_gamepad_shift_register() {
+        // ares `Gamepad::latch` reloads the serial shift register on every
+        // strobe-high write, not only on the low-to-high edge: a game that
+        // holds $4016 bit 0 high while reading the pad again must see the
+        // current buttons.
+        let mut io = CpuIo::new();
+        io.set_joypad(0, button::B);
+        io.write(0x4016, 1);
+        io.set_joypad(0, button::A | button::START);
+        io.write(0x4016, 1);
+        io.write(0x4016, 0);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4016, 16) as u16,
+            button::A | button::START,
+            "the second strobe-high write must reload the shift register"
+        );
+    }
+
+    #[test]
+    fn set_port_device_reapplies_the_active_latch() {
+        // With the strobe held high, switching the port to a Super Multitap
+        // must present the multitap's 0b10 detection signature immediately,
+        // not wait for a new latch edge.
+        let mut io = CpuIo::new();
+        io.write(0x4016, 1);
+        io.set_port_device(0, PortDevice::SuperMultitap);
+        assert_eq!(
+            io.read(0x4016).unwrap() & 0x03,
+            0x02,
+            "detection signature while latched"
         );
     }
 
