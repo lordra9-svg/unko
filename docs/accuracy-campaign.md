@@ -668,11 +668,11 @@ The SNES oracle is the calibrated ares capture pipeline in
 > at +44), for **92 audio rows recovered to 100.000** and 119 changed ledger
 > lines. Fresh video did not change; only `audio_pct` and `tested` changed in
 > the ledger, with identity/order/duplicate-SHA consistency preserved. Current
-> counts are **4,299 scored, 4,252 exact video (98.9%), 4,208 audio exact over
-> all rows (4,206 scored; 97.8%), 4,165 both exact (96.9%), 47 video rows below
-> 100 (46 unique contents), 93 audio rows below 100 (92 unique contents), 18
-> unscored, 0 errors**. The 4,250 exact-audio target remains 42 rows short; the
-> 93 remaining audio rows and sample evidence are triaged in
+> counts are **4,299 scored, 4,250 exact video (98.8%), 4,187 audio exact over
+> all rows (4,185 scored; 97.3%), 4,142 both exact (96.3%), 49 video rows below
+> 100 (48 unique contents), 114 audio rows below 100 (113 unique contents), 18
+> unscored, 0 errors**. The 4,250 exact-audio target remains 63 rows short; the
+> 114 remaining audio rows and sample evidence are triaged in
 > [`plans/snes-zero-triage.md`](plans/snes-zero-triage.md).
 >
 > **2026-12-21 (WAI cadence + DSP echo `_readonly` full refresh).** The
