@@ -884,10 +884,12 @@ pub const fn cartridge_type_name(code: u8) -> &'static str {
 /// Campus Challenge '92 / Nintendo Challenge are 7 Mbit headerless LoROM dumps
 /// whose header title is blank or binary garbage. PowerFest '94's two images
 /// are 18 Mbit LoROM images; the 1m-points image carries a leftover
-/// `PREHISTORIK MAN` header with an invalid checksum, while the 10k-points
-/// header is garbage. Their board metadata lives in ares' database (by
-/// SHA-256), so without a database the unique 7 Mbit / 18 Mbit sizes plus the
-/// LoROM layout and reset vector identify them.
+/// `PREHISTORIK MAN` header storing complement/checksum `$FFFF/$0000` while
+/// its computed checksum is `$05A0`, and the 10k-points header's
+/// complement/checksum XOR is not `$FFFF`. Their board metadata lives in
+/// ares' database (by SHA-256), so without a database the unique 7 Mbit / 18
+/// Mbit sizes, LoROM layout, reset vector and invalid header checksum identify
+/// them; an ordinary 18 Mbit LoROM keeps its declared SRAM.
 fn competition_board(rom: &[u8], header: &RomHeader) -> Option<Board> {
     if header.mapping != Mapping::LoRom || header.reset_vector != 0x8000 {
         return None;
@@ -897,7 +899,9 @@ fn competition_board(rom: &[u8], header: &RomHeader) -> Option<Board> {
     {
         return Some(Board::CampusChallenge92);
     }
-    if rom.len() == EVENT_PF94_ROM_SIZE {
+    if rom.len() == EVENT_PF94_ROM_SIZE
+        && (!header.checksum_matches(rom) || header.checksum ^ header.checksum_complement != 0xFFFF)
+    {
         return Some(Board::PowerFest94);
     }
     None
@@ -1293,6 +1297,11 @@ mod tests {
             0,
             0x30,
         );
+        // Real PowerFest '94 images carry an invalid checksum; the 1 MiB
+        // header stores complement/checksum $FFFF/$0000.
+        let header = Mapping::LoRom.header_offset();
+        rom[header + 0x1C..header + 0x1E].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        rom[header + 0x1E..header + 0x20].copy_from_slice(&0x0000u16.to_le_bytes());
         rom[0x0_0000] = 0x11;
         rom[0x4_0000] = 0x21; // Level-1 start
         rom[0xC_0000] = 0x31; // Level-2 start
@@ -1330,6 +1339,24 @@ mod tests {
         assert_eq!(cartridge.read(0xBF_7FFF), Some(0xFF));
         assert_eq!(cartridge.read(0x40_8000), None);
         assert_eq!(cartridge.read(0x40_6000), None);
+    }
+
+    #[test]
+    fn ordinary_18mbit_lorom_is_not_powerfest94() {
+        // A normal 18 Mbit LoROM with a valid header keeps its declared 64 KiB
+        // SRAM and generic LoROM mapping instead of becoming EVENT-PF94.
+        let rom = build_rom(
+            Mapping::LoRom,
+            EVENT_PF94_ROM_SIZE,
+            "ORDINARY 18MB",
+            6,
+            0x20,
+        );
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid LoROM");
+        assert!(cartridge.competition().is_none());
+        assert_eq!(cartridge.sram().len(), 0x1_0000);
+        assert!(cartridge.write(0x70_0000, 0x5A));
+        assert_eq!(cartridge.read(0x70_0000), Some(0x5A));
     }
 
     #[test]

@@ -1298,6 +1298,9 @@ impl Snes {
         self.dma_pause = None;
         self.dma_apu_direct = false;
         self.dma_apu_parked = false;
+        if let Some(competition) = self.cart.competition_mut() {
+            competition.power();
+        }
         self.io.reset();
         self.io.set_vdisp(self.ppu.vdisp());
         self.apu_credit = 0;
@@ -3327,12 +3330,11 @@ impl Snes {
         // after this slice's rendering/HDMA work and immediately before the
         // poll, rather than once at the top of the slice.
         self.io.set_vdisp(self.ppu.vdisp());
-        let scope_hit = self
+        if let Some((crossing_line, crossing_hcounter)) = self
             .io
-            .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter);
-        if scope_hit {
-            self.ppu
-                .latch_counters_at(self.ppu_hcounter, self.ppu_hcounter_line);
+            .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter)
+        {
+            self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
         }
         // ares `nmiPoll` also clears the visible `$4210` latch at the first
         // poll after vblank ends; that happens in the per-tick poll branch.
@@ -6118,6 +6120,30 @@ mod tests {
     }
 
     #[test]
+    fn super_scope_latches_the_crossing_position_not_the_slice_end() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.set_super_scope_position(1, 10, 5);
+        system.reset();
+        // Target: line 5, hcounter (10 + 24) * 4 = 136. One slice runs from
+        // hcounter 132 to 148, so the latched counters must be the crossing
+        // (34), not the slice end (37).
+        system.ppu.set_test_position(5, 37);
+        system.ppu_hcounter_line = 5;
+        system.ppu_hcounter = 132;
+        system.ppu_credit = 0;
+        system.advance_peripherals(16);
+        let latched_h = u16::from(system.ppu.read(0x213C, 0))
+            | (u16::from(system.ppu.read(0x213C, 0) & 1) << 8);
+        let latched_v = u16::from(system.ppu.read(0x213D, 0))
+            | (u16::from(system.ppu.read(0x213D, 0) & 1) << 8);
+        assert_eq!(latched_h, 34);
+        assert_eq!(latched_v, 5);
+        assert_eq!(system.ppu.read(0x213F, 0) & 0x40, 0x40);
+    }
+
+    #[test]
     fn super_scope_poll_follows_an_hdma_overscan_change_in_the_same_slice() {
         // HDMA can clear the overscan bit of `$2133` at dot 275 of the
         // scanline the Super Scope is aimed on. The scope's offscreen test
@@ -6387,6 +6413,39 @@ mod tests {
     }
 
     #[test]
+    fn reset_clears_competition_runtime_state_and_keeps_the_board() {
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.cart.set_competition(Some(Competition::new(
+            crate::competition::Board::PowerFest94,
+        )));
+        {
+            let competition = system.cart.competition_mut().expect("competition");
+            assert!(competition.write(0x20_6000, 0x09));
+            competition.advance(21_477_272 * 30, 21_477_272);
+        }
+        system.reset();
+        let competition = system.cart.competition_mut().expect("board kept");
+        assert_eq!(competition.board(), crate::competition::Board::PowerFest94);
+        // Select latch, status and timers are cleared.
+        assert_eq!(competition.read(0x10_6000), Some(0));
+        assert_eq!(competition.mcu_rom_offset(0x00_8000, 0x24_0000), Some(0));
+        for _ in 0..180 {
+            competition.advance(21_477_272, 21_477_272);
+        }
+        assert_eq!(
+            competition.read(0x10_6000),
+            Some(0),
+            "the competition timer must be stopped after reset"
+        );
+        // The DIP-switch timer length (180 s) is preserved.
+        assert!(competition.write(0x20_6000, 0x09));
+        for _ in 0..180 {
+            competition.advance(21_477_272, 21_477_272);
+        }
+        assert_eq!(competition.read(0x10_6000), Some(0x02));
+    }
+
+    #[test]
     fn powerfest_status_port_in_bank_10_reaches_the_cartridge() {
         // EVENT-PF94 maps its status port at $10:6000. Bank $10 has bit 5
         // clear, so the generic low-window path must still ask the cartridge.
@@ -6399,12 +6458,10 @@ mod tests {
         image[header + 0x19] = 0x01;
         image[header + 0x1A] = 0x01;
         image[header + 0x3C..header + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
-        let mut checksum_source = image.clone();
-        checksum_source[header + 0x1C..header + 0x20].fill(0);
-        let base: u32 = checksum_source.iter().map(|&byte| u32::from(byte)).sum();
-        let checksum = ((base + 0x01FE) & 0xFFFF) as u16;
-        image[header + 0x1C..header + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
-        image[header + 0x1E..header + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        // Real PowerFest '94 images carry an invalid checksum; the 1 MiB
+        // header stores complement/checksum $FFFF/$0000.
+        image[header + 0x1C..header + 0x1E].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        image[header + 0x1E..header + 0x20].copy_from_slice(&0x0000u16.to_le_bytes());
         let cart = Cartridge::from_bytes(&image).expect("valid PowerFest LoROM");
         let mut system = Snes::new(cart);
         {

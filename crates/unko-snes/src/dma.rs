@@ -224,9 +224,17 @@ impl Dma {
     /// original address, the list never advances, and the interpreter at
     /// `$06:8057` spins forever.
     pub fn commit_transfer(&mut self, transfer: &DmaTransfer) {
-        for (channel, finished) in self.channels.iter_mut().zip(transfer.channels.iter()) {
+        for (index, (channel, finished)) in self
+            .channels
+            .iter_mut()
+            .zip(transfer.channels.iter())
+            .enumerate()
+        {
             channel.source = finished.source;
             channel.size = finished.size;
+            // ares shares transferSize/indirectAddress in one union, so the
+            // drained DAS is also the live HDMA indirect address.
+            self.hdma[index].indirect_address = finished.size;
         }
     }
 
@@ -810,6 +818,38 @@ mod tests {
             &bus.writes[start..],
             &[(0x21, 0xE9), (0x21, 0x00), (0x22, 0x00), (0x22, 0xB2)]
         );
+    }
+
+    #[test]
+    fn general_dma_drains_the_shared_hdma_indirect_address() {
+        // ares stores transferSize and indirectAddress in one union, so a
+        // general DMA that drains DAS ($43x5-6) to zero must also leave the
+        // HDMA indirect address at zero rather than a stale old size.
+        let mut dma = Dma::new();
+        dma.write(0x4300, 0x40); // indirect HDMA mode, one byte
+        dma.write(0x4301, 0x00);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x10);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4305, 0x01); // one byte
+        dma.write(0x4306, 0x00);
+        assert_eq!(dma.hdma_cursor(0).1, 1);
+
+        dma.start(0x01);
+        let mut transfer = dma.begin_transfer().expect("transfer");
+        let mut bus = Bus {
+            ram: vec![0; 0x10000],
+            writes: Vec::new(),
+        };
+        bus.ram[0x1000] = 0x42;
+        while transfer.busy() {
+            transfer.step(&mut bus);
+        }
+        dma.commit_transfer(&transfer);
+        assert_eq!(dma.channel(0).size, 0);
+        assert_eq!(dma.read(0x4305), 0);
+        assert_eq!(dma.read(0x4306), 0);
+        assert_eq!(dma.hdma_cursor(0).1, 0);
     }
 
     #[test]

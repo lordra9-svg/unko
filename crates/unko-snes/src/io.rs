@@ -309,7 +309,12 @@ impl MouseState {
     }
 
     fn clear_host_input(&mut self) {
+        // The mouse latch is emulated console state: the port keeps the
+        // strobe level, so clearing host input must not drop it and desync
+        // high-latch sensitivity cycling from the port's latch.
+        let latched = self.latched;
         self.reset_runtime();
+        self.latched = latched;
         self.pending_dx = 0;
         self.pending_dy = 0;
         self.axis_dx = 0;
@@ -497,14 +502,16 @@ impl SuperScopeState {
 
     /// Advance the light-sensor raster check to `line`/`hcounter`.
     ///
-    /// Returns true when the CRT beam crossed the crosshair and the
-    /// port-2 iobit strobe would latch the PPU counters.
-    fn poll_beam(&mut self, line: u16, hcounter: u32, vdisp: u16) -> bool {
+    /// Returns the crosshair crossing position `(line, hcounter)` when the
+    /// CRT beam crossed it and the port-2 iobit strobe would latch the PPU
+    /// counters; that is the beam position the counters capture, not the end
+    /// of the poll slice.
+    fn poll_beam(&mut self, line: u16, hcounter: u32, vdisp: u16) -> Option<(u16, u32)> {
         let next = u32::from(line)
             .saturating_mul(1364)
             .saturating_add(hcounter);
         self.offscreen = self.is_offscreen(vdisp);
-        let mut hit = false;
+        let mut hit = None;
         if !self.offscreen {
             let cx = i64::from(self.input.x);
             let cy = i64::from(self.input.y);
@@ -512,7 +519,8 @@ impl SuperScopeState {
             if target >= 0 {
                 let target = target as u32;
                 if next >= target && self.previous < target {
-                    hit = true;
+                    // target >= 0 implies cy >= 0 for the clamped crosshair.
+                    hit = Some((cy as u16, ((cx + 24) * 4) as u32));
                 }
             }
         }
@@ -982,21 +990,24 @@ impl CpuIo {
     /// Poll the Super Scope light sensor for the current PPU beam position.
     ///
     /// Only a Super Scope on physical port 2 (index `1`) can latch the PPU
-    /// counters through iobit; this returns true when that happened so the
-    /// caller can latch them. Port 1's iobit is unrelated to the PPU counters.
-    pub(crate) fn poll_super_scope(&mut self, line: u16, hcounter: u32) -> bool {
+    /// counters through iobit; this returns the crossing position `(line,
+    /// hcounter)` when that happened so the caller can latch it. Port 1's
+    /// iobit is unrelated to the PPU counters.
+    pub(crate) fn poll_super_scope(&mut self, line: u16, hcounter: u32) -> Option<(u16, u32)> {
         let vdisp = self.vdisp;
         let mut pio = self.pio;
-        let mut latch = false;
+        let mut latch = None;
         for (index, port) in self.ports.iter_mut().enumerate() {
-            if port.device == PortDevice::SuperScope && port.scope.poll_beam(line, hcounter, vdisp)
-            {
+            if port.device != PortDevice::SuperScope {
+                continue;
+            }
+            if let Some(crossing) = port.scope.poll_beam(line, hcounter, vdisp) {
                 if index == 1 {
                     // ares iobit(0); iobit(1): the falling edge latches the PPU
                     // counters only when WRIO bit 7 was already high, and the
                     // rising edge leaves the iobit pin high.
                     if pio & 0x80 != 0 {
-                        latch = true;
+                        latch = Some(crossing);
                     }
                     pio |= 0x80;
                 } else {
@@ -1209,6 +1220,26 @@ mod tests {
         let input = scope.super_scope(1);
         assert!(!input.trigger);
         assert_eq!(input.x, SuperScopeInput::DEFAULT.x);
+    }
+
+    #[test]
+    fn reset_host_input_keeps_the_mouse_latch_level() {
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::Mouse);
+        io.set_mouse_sensitivity(0, MouseSensitivity::Slow);
+        // Hold the strobe high so the mouse latch is active.
+        io.write(0x4016, 1);
+        io.reset_host_input(0);
+        // Reading while the strobe is high must still cycle the sensitivity;
+        // a cleared mouse latch would report serial bits instead.
+        assert_eq!(io.read(0x4016), Some(0));
+        assert_eq!(io.mouse_sensitivity(0), MouseSensitivity::Normal);
+        // The latch is still in sync with the port: releasing and re-latching
+        // returns to a low-latch serial report, not a stuck high-latch cycle.
+        io.write(0x4016, 0);
+        assert_eq!(io.mouse_sensitivity(0), MouseSensitivity::Normal);
+        // Bit 11 carries sensitivity code 1 (Normal), bit 15 is the constant.
+        assert_eq!(read_serial_bits(&mut io, 0x4016, 32), 0x0011_0000);
     }
 
     #[test]
@@ -1575,27 +1606,28 @@ mod tests {
         io.set_port_device(1, PortDevice::SuperScope);
         io.set_super_scope_position(1, 100, 50);
         // target = 50 * 1364 + (100 + 24) * 4 = 68696.
-        assert!(!io.poll_super_scope(50, 495));
-        assert!(io.poll_super_scope(50, 496));
-        assert!(!io.poll_super_scope(50, 497), "crossing fires once");
+        assert_eq!(io.poll_super_scope(50, 495), None);
+        assert_eq!(io.poll_super_scope(50, 496), Some((50, 496)));
+        assert_eq!(io.poll_super_scope(50, 497), None, "crossing fires once");
 
         let mut port1 = CpuIo::new();
         port1.set_port_device(0, PortDevice::SuperScope);
         port1.set_super_scope_position(0, 100, 50);
-        assert!(!port1.poll_super_scope(50, 496));
+        assert_eq!(port1.poll_super_scope(50, 496), None);
         assert_eq!(port1.pio() & 0x40, 0x40, "port 1 iobit ends high");
 
         let mut offscreen = CpuIo::new();
         offscreen.set_port_device(1, PortDevice::SuperScope);
         offscreen.set_super_scope_position(1, 256, 50);
-        assert!(!offscreen.poll_super_scope(50, 496));
+        assert_eq!(offscreen.poll_super_scope(50, 496), None);
 
         let mut disabled = CpuIo::new();
         disabled.set_port_device(1, PortDevice::SuperScope);
         disabled.set_super_scope_position(1, 100, 50);
         disabled.write(0x4201, 0x7F); // clear WRIO bit 7
-        assert!(
-            !disabled.poll_super_scope(50, 496),
+        assert_eq!(
+            disabled.poll_super_scope(50, 496),
+            None,
             "WRIO bit 7 clear means the iobit edge does not latch counters"
         );
         assert_eq!(disabled.pio() & 0x80, 0x80, "iobit ends high");
