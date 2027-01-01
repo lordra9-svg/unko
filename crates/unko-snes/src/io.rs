@@ -554,9 +554,13 @@ impl ControllerPort {
     }
 
     fn clear_host_input(&mut self) {
+        // Only host-held peripheral input is cleared. A Gamepad's serial
+        // shift register and latch are emulated console state: reloading a
+        // state calls this on every port even when the device did not
+        // change, and must not drop the bits already latched. Device changes
+        // and machine reset go through `reset_runtime` instead.
         self.mouse.clear_host_input();
         self.scope.clear_host_input();
-        self.reset_runtime();
     }
 
     fn apply_latch(&mut self, combined: bool) {
@@ -694,7 +698,8 @@ impl CpuIo {
     /// Used when the host switches the port's device or reloads a state: the
     /// accumulated mouse motion and held mouse buttons are cleared and the
     /// Super Scope returns to its neutral position/buttons, while the attached
-    /// device and the mouse sensitivity are kept.
+    /// device, the mouse sensitivity and the emulated Gamepad/Multitap serial
+    /// latch and shift register are kept.
     pub fn reset_host_input(&mut self, port: usize) {
         if let Some(port) = self.ports.get_mut(port) {
             port.clear_host_input();
@@ -1160,6 +1165,50 @@ mod tests {
         assert_eq!(bits, button::B | button::START | button::R);
         // After sixteen bits the port returns ones.
         assert_eq!(io.read(0x4016).unwrap() & 1, 1);
+    }
+
+    #[test]
+    fn reset_host_input_keeps_the_latched_gamepad_shift_register() {
+        // Reloading a state calls reset_host_input on both ports even when the
+        // device did not change. That clears only host-held Mouse/Super Scope
+        // input, so a Gamepad's latch and serial shift register survive.
+        let mut io = CpuIo::new();
+        io.set_joypad(0, button::B | button::START | button::R);
+        strobe(&mut io);
+        let head = read_serial_bits(&mut io, 0x4016, 3);
+        io.reset_host_input(0);
+        let tail = read_serial_bits(&mut io, 0x4016, 13);
+        assert_eq!(
+            (head << 13) | tail,
+            u32::from(button::B | button::START | button::R),
+            "the serial shift register keeps its remaining latched bits"
+        );
+        // The latch bit survives too, so the next strobe reloads the pad.
+        strobe(&mut io);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4016, 16) as u16,
+            button::B | button::START | button::R
+        );
+
+        // Mouse and Super Scope host input is still cleared.
+        let mut mouse = CpuIo::new();
+        mouse.set_port_device(0, PortDevice::Mouse);
+        mouse.set_mouse(0, 40, -25, true, true);
+        mouse.reset_host_input(0);
+        strobe(&mut mouse);
+        assert_eq!(
+            read_serial_bits(&mut mouse, 0x4016, 32),
+            0x0001_0000,
+            "mouse motion and buttons are host input and are cleared"
+        );
+        let mut scope = CpuIo::new();
+        scope.set_port_device(1, PortDevice::SuperScope);
+        scope.set_super_scope_position(1, 64, 48);
+        scope.set_super_scope_trigger(1, true);
+        scope.reset_host_input(1);
+        let input = scope.super_scope(1);
+        assert!(!input.trigger);
+        assert_eq!(input.x, SuperScopeInput::DEFAULT.x);
     }
 
     #[test]
