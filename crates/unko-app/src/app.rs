@@ -4326,32 +4326,20 @@ impl eframe::App for App {
                 None
             };
             let snes_active = player.is_snes();
-            let snes_mouse_port = if snes_active
-                && enabled[0]
-                && self.settings.snes_port1_device == SnesPortDevice::Mouse
-            {
-                Some(0)
-            } else if snes_active
-                && enabled[1]
-                && self.settings.snes_port2_device == SnesPortDevice::Mouse
-            {
-                Some(1)
-            } else {
-                None
-            };
-            let snes_scope_port = if snes_active
-                && enabled[0]
-                && self.settings.snes_port1_device == SnesPortDevice::SuperScope
-            {
-                Some(0)
-            } else if snes_active
-                && enabled[1]
-                && self.settings.snes_port2_device == SnesPortDevice::SuperScope
-            {
-                Some(1)
-            } else {
-                None
-            };
+            let snes_mouse_ports = snes_pointer_ports(
+                snes_active,
+                self.settings.snes_port1_device,
+                self.settings.snes_port2_device,
+                enabled,
+                SnesPortDevice::Mouse,
+            );
+            let snes_scope_ports = snes_pointer_ports(
+                snes_active,
+                self.settings.snes_port1_device,
+                self.settings.snes_port2_device,
+                enabled,
+                SnesPortDevice::SuperScope,
+            );
             let power_pad_port = if enabled[0]
                 && (port1 == PortDevice::PowerPad || port1 == PortDevice::FamilyTrainer)
             {
@@ -4390,8 +4378,8 @@ impl eframe::App for App {
                     zapper_port,
                     paddle_port,
                     mouse_port,
-                    snes_mouse_port,
-                    snes_scope_port,
+                    snes_mouse_ports,
+                    snes_scope_ports,
                     power_pad_port,
                     input: self.input_states,
                     show_input: self.settings.show_input_display,
@@ -4407,22 +4395,31 @@ impl eframe::App for App {
             if let (Some(port), Some((dx, dy, left, right))) = (mouse_port, view.mouse) {
                 player.set_mouse(port, dx, dy, left, right);
             }
-            if let (Some(port), Some((dx, dy, left, right))) = (snes_mouse_port, view.snes_mouse) {
-                player.set_snes_mouse(port, dx, dy, left, right);
+            // Each selected SNES port receives the same pointer report so two
+            // attached mice or Super Scopes both move.
+            if let Some((dx, dy, left, right)) = view.snes_mouse {
+                for (port, selected) in snes_mouse_ports.into_iter().enumerate() {
+                    if selected {
+                        player.set_snes_mouse(port, dx, dy, left, right);
+                    }
+                }
             }
-            if let (Some(port), Some((x, y, trigger, cursor))) = (snes_scope_port, view.super_scope)
-            {
-                player.set_snes_super_scope(
-                    port,
-                    unko_snes_api::SuperScopeInput {
-                        x,
-                        y,
-                        trigger,
-                        cursor,
-                        turbo: false,
-                        pause: false,
-                    },
-                );
+            if let Some((x, y, trigger, cursor)) = view.super_scope {
+                for (port, selected) in snes_scope_ports.into_iter().enumerate() {
+                    if selected {
+                        player.set_snes_super_scope(
+                            port,
+                            unko_snes_api::SuperScopeInput {
+                                x,
+                                y,
+                                trigger,
+                                cursor,
+                                turbo: false,
+                                pause: false,
+                            },
+                        );
+                    }
+                }
             }
             if let (Some(port), Some(mask)) = (power_pad_port, view.power_pad) {
                 player.set_power_pad(port, mask);
@@ -5000,8 +4997,10 @@ struct ViewportOptions {
     zapper_port: Option<usize>,
     paddle_port: Option<usize>,
     mouse_port: Option<usize>,
-    snes_mouse_port: Option<usize>,
-    snes_scope_port: Option<usize>,
+    /// Physical SNES ports with an enabled SNES Mouse; both may be set.
+    snes_mouse_ports: [bool; 2],
+    /// Physical SNES ports with an enabled Super Scope; both may be set.
+    snes_scope_ports: [bool; 2],
     power_pad_port: Option<usize>,
     input: [unko_core::InputState; 4],
     show_input: bool,
@@ -5041,8 +5040,8 @@ fn viewport(
         zapper_port,
         paddle_port,
         mouse_port,
-        snes_mouse_port,
-        snes_scope_port,
+        snes_mouse_ports,
+        snes_scope_ports,
         power_pad_port,
         input,
         show_input,
@@ -5105,7 +5104,7 @@ fn viewport(
                     },
                 );
             }
-            if mouse_port.is_some() || snes_mouse_port.is_some() {
+            if mouse_port.is_some() || snes_mouse_ports.iter().any(|port| *port) {
                 // Mice report movement since the previous report, so use egui's
                 // per-frame pointer delta rather than an absolute position.
                 // Movement and clicks outside the viewport are ignored so the
@@ -5130,13 +5129,13 @@ fn viewport(
                         (0, 0, false, false)
                     });
                 }
-                if snes_mouse_port.is_some() {
+                if snes_mouse_ports.iter().any(|port| *port) {
                     snes_mouse = Some(snes_mouse_motion(
                         target, pointer, delta, buttons.0, buttons.1,
                     ));
                 }
             }
-            if snes_scope_port.is_some() {
+            if snes_scope_ports.iter().any(|port| *port) {
                 let pointer = ctx.pointer_latest_pos();
                 let (primary, secondary) = ctx
                     .input(|input| (input.pointer.primary_down(), input.pointer.secondary_down()));
@@ -6557,6 +6556,28 @@ struct InputRouting {
     enabled: [bool; 4],
 }
 
+/// Enabled physical SNES ports that should receive the shared pointer report
+/// for `target` (SNES Mouse or Super Scope).
+///
+/// Both ports can carry the same pointing device, so this returns a per-port
+/// selection instead of a single port: a report is dispatched to every selected
+/// port. Disabled ports and non-SNES titles select nothing.
+fn snes_pointer_ports(
+    is_snes: bool,
+    device1: SnesPortDevice,
+    device2: SnesPortDevice,
+    enabled: [bool; 4],
+    target: SnesPortDevice,
+) -> [bool; 2] {
+    if !is_snes {
+        return [false; 2];
+    }
+    [
+        enabled[0] && device1 == target,
+        enabled[1] && device2 == target,
+    ]
+}
+
 /// Physical SNES port index (`0` or `1`) holding a Super Multitap when
 /// exactly one port holds one; `None` for NES, for no Super Multitap, or when
 /// both ports hold one.
@@ -7347,6 +7368,86 @@ mod tests {
             Some(1),
         );
         assert_eq!(none_input.enabled, [false; 4]);
+    }
+
+    #[test]
+    fn snes_pointer_ports_selects_every_matching_enabled_port() {
+        let devices = SnesPortDevice::Mouse;
+        // (a) Mouse on both ports, both enabled: both selected.
+        assert_eq!(
+            snes_pointer_ports(true, devices, devices, [true, true, true, true], devices),
+            [true, true]
+        );
+        // (b) Mouse on port 0, Gamepad on port 1.
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                devices,
+                SnesPortDevice::Gamepad,
+                [true, true, true, true],
+                devices
+            ),
+            [true, false]
+        );
+        // (c) Mouse on port 1, port 1 disabled.
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::Gamepad,
+                devices,
+                [true, false, true, true],
+                devices
+            ),
+            [false, false]
+        );
+        // (d) NES title: no SNES pointer selection.
+        assert_eq!(
+            snes_pointer_ports(false, devices, devices, [true; 4], devices),
+            [false; 2]
+        );
+    }
+
+    #[test]
+    fn snes_pointer_ports_handles_super_scope_symmetrically() {
+        let devices = SnesPortDevice::SuperScope;
+        assert_eq!(
+            snes_pointer_ports(true, devices, devices, [true, true, true, true], devices),
+            [true, true]
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                devices,
+                SnesPortDevice::Gamepad,
+                [true, true, true, true],
+                devices
+            ),
+            [true, false]
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::Gamepad,
+                devices,
+                [true, false, true, true],
+                devices
+            ),
+            [false, false]
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::Gamepad,
+                devices,
+                [false, true, true, true],
+                devices
+            ),
+            [false, true]
+        );
+        assert_eq!(
+            snes_pointer_ports(false, devices, devices, [true; 4], devices),
+            [false; 2]
+        );
     }
 
     #[test]
