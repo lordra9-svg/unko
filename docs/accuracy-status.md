@@ -633,8 +633,8 @@ Man X2 (USA), Mega Man X3 (USA)) were intentionally skipped (4 rows kept
 old method/values). Three rescan concurrency artifacts (River City Girls Zero
 (World) (Es) (Switch), Pachio-kun Special 2 (Japan), Power Rangers Zeo - Battle
 Racers (USA)) were re-run serially at 100/100 and remain 100.
-The 93 remaining audio rows are 56 at 120/na, 1 at 120/last, 26 at
-400/first-both-rendered and 10 at 400/na (by stored frame rule); the biggest
+The 109 remaining audio rows are 64 at 120/na, 1 at 120/last, 33 at
+400/first-both-rendered and 11 at 400/na (by stored frame rule); the biggest
 remaining evidence classes (sample captures in `snes-zero-triage.md`) are
 one-side silence/missing audio (Killer Instinct (USA) (Beta): ares 0 nonzero
 vs unko 52,686; Clay Fighter (Europe), N-Warp, PowerFest), late-onset or
