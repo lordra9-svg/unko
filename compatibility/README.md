@@ -117,10 +117,10 @@ serial Pagemaster update after the HTIME=0 H-IRQ poll alignment fix
 `73f39740` (none a second full rescan), and the 2026-12-24 rescan19 full scan
 on `aab158a8` (timer-2 reset on `$F1` writes) that re-measured all 4,317
 rows after those serial updates:
-current ledger 4,299 scored, **4,288 exact video**, **4,288 audio exact over
-scored rows (4,290 over all rows)**, **4,279 both exact**, **11 video rows
-below 100 (10 unique contents)**, **11 audio rows below 100 (11 unique
-contents)**, 18 unscored, 0 errors) are resumable
+current ledger 4,317 rows, 4,299 scored, **4,289 exact video (99.8%)**,
+**4,292 audio exact over all rows (4,290 scored; 99.8%)**, **4,281 both exact
+(99.6%)**, **10 video rows below 100 (9 unique contents)**, **9 audio rows
+below 100 (9 unique contents)**, 18 unscored, 0 errors) are resumable
 per-ROM oracle ledgers. A row is corrected in place when a measurement is re-taken or a
 harness defect is found: its measurement fields and `tested` date change,
 while its identity (`sha256`, `title`) does not. Git history is the audit
@@ -204,10 +204,10 @@ alignment, 37 ledger lines changed and 79 were byte-identical. The three tennis
 rows were then re-measured on the fixed core at 120/last and their
 `geometry-unsupported` rows were replaced in place.
 
-Current ledger state: 4,317 rows, 4,299 scored, **4,288 exact video (99.7%)**,
-**4,290 audio exact over all rows (4,288 scored; 99.7%)**, **4,279 both exact
-(99.5%)**, **11 video rows below 100 (10 unique contents)**, **11 audio rows
-below 100 (11 unique contents)**, 18 unscored, 0 errors and 0
+Current ledger state: 4,317 rows, 4,299 scored, **4,289 exact video (99.8%)**,
+**4,292 audio exact over all rows (4,290 scored; 99.8%)**, **4,281 both exact
+(99.6%)**, **10 video rows below 100 (9 unique contents)**, **9 audio rows
+below 100 (9 unique contents)**, 18 unscored, 0 errors and 0
 geometry-unsupported. The 2026-12-19 layout-detection fix (38 ledger rows
 re-measured, 17 below-100 rows recovered), the DSP firmware-selection fix
 (44 DSP-family rows re-measured, Planet's Champ and Top Gear 3000 (Europe)
