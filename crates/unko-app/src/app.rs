@@ -2273,6 +2273,12 @@ impl App {
         let mut gamepads = self.gamepads.take();
         let gamepad_error = self.gamepad_error.clone();
         let mut hotkey_capture = self.hotkey_capture.take();
+        // SNES device changes are refused while a movie records or plays, so
+        // disable the pickers instead of letting the UI attempt one.
+        let movie_locked = self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.movie_recording() || player.movie_playing());
         let mut reset_requested = false;
         let mut layout_reset = false;
         let mut play_reset = false;
@@ -2318,6 +2324,7 @@ impl App {
                                     gamepads.as_mut(),
                                     gamepad_error.as_deref(),
                                     &mut hotkey_capture,
+                                    movie_locked,
                                 ),
                                 Tab::Paths => paths_tab(ui, &mut settings),
                                 Tab::Nes => nes_tab(ui, &mut settings, selected_entry.as_ref()),
@@ -4206,12 +4213,18 @@ impl eframe::App for App {
             .and_then(|gamepads| gamepads.names().iter().position(Option::is_some))
             .map_or(unko_core::InputState::empty(), |slot| polled[slot]);
         self.handle_controller_ui(ctx, ui_pad);
+        let snes_multitap_port = snes_multitap_port(
+            self.player.as_ref().is_some_and(|player| player.is_snes()),
+            self.settings.snes_port1_device,
+            self.settings.snes_port2_device,
+        );
         let routing = route_inputs(
             inputs,
             &polled,
             self.settings.pad_ports,
             self.settings.pad_disabled,
             self.settings.port_disabled,
+            snes_multitap_port,
         );
         let routed = routing.routed;
         let keyboard_ports = routing.keyboard_ports;
@@ -6134,6 +6147,7 @@ fn controllers_tab(
     gamepads: Option<&mut Gamepads>,
     gamepad_error: Option<&str>,
     hotkey_capture: &mut Option<HotkeyAction>,
+    movie_locked: bool,
 ) {
     ui.heading("Controllers");
     ui.add_space(8.0);
@@ -6258,10 +6272,21 @@ fn controllers_tab(
     ui.label(RichText::new("SNES controller ports").strong());
     ui.horizontal(|ui| {
         ui.label("SNES port 1");
-        snes_device_combo(ui, "snes-port1-device", &mut settings.snes_port1_device);
+        ui.add_enabled_ui(!movie_locked, |ui| {
+            snes_device_combo(ui, "snes-port1-device", &mut settings.snes_port1_device);
+        });
         ui.label("SNES port 2");
-        snes_device_combo(ui, "snes-port2-device", &mut settings.snes_port2_device);
+        ui.add_enabled_ui(!movie_locked, |ui| {
+            snes_device_combo(ui, "snes-port2-device", &mut settings.snes_port2_device);
+        });
     });
+    if movie_locked {
+        ui.label(
+            RichText::new("SNES devices cannot change while a movie is recording or playing.")
+                .weak()
+                .small(),
+        );
+    }
     ui.horizontal(|ui| {
         ui.label("SNES mouse sensitivity");
         snes_mouse_sensitivity_combo(
@@ -6524,6 +6549,27 @@ struct InputRouting {
     enabled: [bool; 4],
 }
 
+/// Physical SNES port index (`0` or `1`) holding a Super Multitap when
+/// exactly one port holds one; `None` for NES, for no Super Multitap, or when
+/// both ports hold one.
+fn snes_multitap_port(
+    is_snes: bool,
+    port1: SnesPortDevice,
+    port2: SnesPortDevice,
+) -> Option<usize> {
+    if !is_snes {
+        return None;
+    }
+    match (
+        port1 == SnesPortDevice::SuperMultitap,
+        port2 == SnesPortDevice::SuperMultitap,
+    ) {
+        (true, false) => Some(0),
+        (false, true) => Some(1),
+        _ => None,
+    }
+}
+
 /// Routes the host inputs to the four logical players.
 ///
 /// `inputs` holds the two physical port settings; `pad_ports[slot]` maps a
@@ -6531,12 +6577,20 @@ struct InputRouting {
 /// preserved: a destination 2/3 only exists when a gamepad is mapped there
 /// (NES Four Score or SNES Super Multitap), and its enabled bit follows the
 /// physical port that carries that logical player.
+///
+/// `snes_multitap_port` is the SNES port index holding a single Super Multitap
+/// (`None` otherwise). The Super Multitap reads all four logical players
+/// through its owning physical port, so with one present every logical player
+/// is enabled iff that physical port is, and auto routing consults that port's
+/// input setting. With both ports holding a Super Multitap the parity rule
+/// below applies unchanged.
 fn route_inputs(
     inputs: [PortInput; 2],
     polled: &[unko_core::InputState; 4],
     pad_ports: [u8; 4],
     pad_disabled: [bool; 4],
     port_disabled: [bool; 2],
+    snes_multitap_port: Option<usize>,
 ) -> InputRouting {
     let mut routed = [unko_core::InputState::empty(); 4];
     let mut keyboard_ports = [false; 4];
@@ -6568,14 +6622,23 @@ fn route_inputs(
             continue;
         }
         let port = usize::from(pad_ports[slot].min(3));
-        if inputs[port % 2] == PortInput::Auto {
+        let source = snes_multitap_port.map_or(port % 2, |multitap| multitap.min(1));
+        if inputs[source] == PortInput::Auto {
             routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
         }
     }
     let mut enabled = [true; 4];
-    for port in 0..2 {
-        enabled[port] = !port_disabled[port] && inputs[port] != PortInput::None;
-        enabled[port + 2] = enabled[port];
+    if let Some(multitap) = snes_multitap_port {
+        // A single Super Multitap reads all four logical players through its
+        // owning physical port, so all four follow that port's state.
+        let port = multitap.min(1);
+        let e = !port_disabled[port] && inputs[port] != PortInput::None;
+        enabled = [e; 4];
+    } else {
+        for port in 0..2 {
+            enabled[port] = !port_disabled[port] && inputs[port] != PortInput::None;
+            enabled[port + 2] = enabled[port];
+        }
     }
     InputRouting {
         routed,
@@ -7167,6 +7230,7 @@ mod tests {
             [0, 1, 2, 3],
             [false; 4],
             [false; 2],
+            None,
         );
         assert_eq!(routing.routed, polled, "each pad reaches its own player");
         assert!(routing.enabled.iter().all(|enabled| *enabled));
@@ -7178,6 +7242,7 @@ mod tests {
             [0, 0, 1, 1],
             [false; 4],
             [false; 2],
+            None,
         );
         assert_eq!(merged.routed[0], pad(0x03));
         assert_eq!(merged.routed[1], pad(0x0C));
@@ -7191,6 +7256,7 @@ mod tests {
             [0, 1, 2, 3],
             [false, true, false, false],
             [false; 2],
+            None,
         );
         assert_eq!(disabled.routed[0], pad(0x01));
         assert_eq!(disabled.routed[1], pad(0x00));
@@ -7205,6 +7271,7 @@ mod tests {
             [0, 1, 2, 3],
             [false; 4],
             [false; 2],
+            None,
         );
         assert!(!port_off.enabled[0]);
         assert!(port_off.enabled[1]);
@@ -7221,12 +7288,118 @@ mod tests {
             [0, 1, 2, 3],
             [false; 4],
             [false; 2],
+            None,
         );
         assert_eq!(routing.routed[0], pad(0x04), "explicit port 1 picks pad 3");
         assert_eq!(routing.routed[1], pad(0x08), "explicit port 2 picks pad 4");
         assert_eq!(routing.routed[2], pad(0x00));
         assert_eq!(routing.routed[3], pad(0x00));
         assert!(!routing.keyboard_ports.iter().any(|port| *port));
+    }
+
+    #[test]
+    fn snes_single_multitap_enables_all_four_players_from_its_owning_port() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Keyboard on SNES port 0, Auto on SNES port 1 holding the multitap:
+        // all four logical pads route through the multitap's port setting and
+        // stay enabled because that physical port is enabled.
+        let routing = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(1),
+        );
+        assert_eq!(routing.routed, polled, "all four pads route");
+        assert_eq!(routing.enabled, [true; 4], "all four players enabled");
+        assert!(routing.keyboard_ports[0], "port 0 keeps keyboard");
+        assert!(!routing.keyboard_ports[1], "Auto on port 1 stays gamepad");
+
+        // Disabling the multitap's physical port silences all four players,
+        // so the multitap's four slots are neutralized.
+        let port_off = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false, true],
+            Some(1),
+        );
+        assert_eq!(port_off.enabled, [false; 4]);
+        assert_eq!(port_off.routed, polled, "routing is independent of enable");
+
+        // A None input on the multitap's port also disables all four.
+        let none_input = route_inputs(
+            [PortInput::Auto, PortInput::None],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            Some(1),
+        );
+        assert_eq!(none_input.enabled, [false; 4]);
+    }
+
+    #[test]
+    fn snes_multitap_port_selector_covers_nes_and_both_ports() {
+        assert_eq!(
+            snes_multitap_port(true, SnesPortDevice::SuperMultitap, SnesPortDevice::Gamepad),
+            Some(0)
+        );
+        assert_eq!(
+            snes_multitap_port(true, SnesPortDevice::Gamepad, SnesPortDevice::SuperMultitap),
+            Some(1)
+        );
+        assert_eq!(
+            snes_multitap_port(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::SuperMultitap
+            ),
+            None,
+            "both ports hold a multitap: parity rule stays"
+        );
+        assert_eq!(
+            snes_multitap_port(true, SnesPortDevice::Gamepad, SnesPortDevice::Mouse),
+            None
+        );
+        assert_eq!(
+            snes_multitap_port(
+                false,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Gamepad
+            ),
+            None,
+            "NES has no SNES Super Multitap"
+        );
+    }
+
+    #[test]
+    fn nes_four_score_parity_rule_is_unchanged() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        let routing = route_inputs(
+            [PortInput::Gamepad(0), PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            None,
+        );
+        // Physical port 1 carries players 1 and 3, port 2 carries 2 and 4.
+        assert!(routing.enabled[0]);
+        assert!(routing.enabled[1]);
+        assert!(routing.enabled[2]);
+        assert!(routing.enabled[3]);
+        let port_off = route_inputs(
+            [PortInput::Auto, PortInput::None],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            None,
+        );
+        assert_eq!(port_off.enabled, [true, false, true, false]);
     }
 
     fn matrix_with(events: Vec<egui::Event>) -> [u8; 9] {
