@@ -309,16 +309,13 @@ impl MouseState {
     }
 
     fn clear_host_input(&mut self) {
-        // The mouse latch is emulated console state: the port keeps the
-        // strobe level, so clearing host input must not drop it and desync
+        // Host input is the accumulated motion and held buttons. The serial
+        // counter, latch level and latched axes are emulated console state:
+        // clearing host input on a same-device state load must not rewind the
+        // report position (which would replay the first 16 bits) or desync
         // high-latch sensitivity cycling from the port's latch.
-        let latched = self.latched;
-        self.reset_runtime();
-        self.latched = latched;
         self.pending_dx = 0;
         self.pending_dy = 0;
-        self.axis_dx = 0;
-        self.axis_dy = 0;
         self.left = false;
         self.right = false;
         self.compute_report();
@@ -1240,6 +1237,28 @@ mod tests {
         assert_eq!(io.mouse_sensitivity(0), MouseSensitivity::Normal);
         // Bit 11 carries sensitivity code 1 (Normal), bit 15 is the constant.
         assert_eq!(read_serial_bits(&mut io, 0x4016, 32), 0x0011_0000);
+    }
+
+    #[test]
+    fn reset_host_input_preserves_the_mouse_serial_position() {
+        // Reading half a neutral mouse report leaves the serial counter at
+        // bit 16. A same-device state load clears host input without rewinding
+        // the counter, so the second half is the zero-motion half (0x0000),
+        // not a replay of the first half's constant bit 15 (0x0001).
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::Mouse);
+        strobe(&mut io);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4016, 16),
+            0x0001,
+            "first half of a neutral report"
+        );
+        io.reset_host_input(0);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4016, 16),
+            0x0000,
+            "second half continues at bit 16 instead of replaying the report"
+        );
     }
 
     #[test]
