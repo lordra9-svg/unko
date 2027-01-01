@@ -441,8 +441,14 @@ impl SuperScopeState {
     }
 
     fn clear_host_input(&mut self) {
+        // The beam history is emulated console state: clearing host input on a
+        // same-device state load must not rewind `previous` to the top of the
+        // frame, which would turn an already-passed crosshair into a phantom
+        // crossing on the next poll.
+        let previous = self.previous;
         self.input = SuperScopeInput::DEFAULT;
         self.reset_runtime();
+        self.previous = previous;
     }
 
     fn is_offscreen(&self, vdisp: u16) -> bool {
@@ -1721,6 +1727,26 @@ mod tests {
         assert!(input.cursor);
         strobe(&mut scope);
         assert_eq!(read_serial_bits(&mut scope, 0x4016, 8) as u8, 0x40);
+    }
+
+    #[test]
+    fn reset_host_input_keeps_the_super_scope_beam_history() {
+        let mut io = CpuIo::new();
+        io.set_port_device(1, PortDevice::SuperScope);
+        // Park the crosshair below line 200 so polling line 200 records the
+        // beam position without firing a crossing.
+        io.set_super_scope_position(1, 128, 220);
+        assert_eq!(io.poll_super_scope(200, 0), None);
+        // Host cleanup returns the crosshair to its default (128, 120), whose
+        // target is on line 120, already passed by the line-200 beam.
+        io.reset_host_input(1);
+        assert_eq!(io.super_scope(1).x, SuperScopeInput::DEFAULT.x);
+        assert_eq!(io.super_scope(1).y, SuperScopeInput::DEFAULT.y);
+        assert_eq!(
+            io.poll_super_scope(201, 0),
+            None,
+            "no phantom crossing for a target the beam already passed"
+        );
     }
 
     #[test]
