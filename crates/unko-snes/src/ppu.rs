@@ -1176,7 +1176,18 @@ impl Ppu {
             }
             0x2133 => {
                 self.setini = data;
-                if self.line < self.vdisp() {
+                // ares `CPU::nmiPoll` edge-detects `vcounter >= vdisp` on the
+                // current line, so a SETINI overscan change must recompute
+                // vblank and the NMI edge in both directions.
+                if self.line >= self.vdisp() {
+                    if !self.nmi_fired {
+                        self.nmi_fired = true;
+                        self.vblank = true;
+                        self.nmi = true;
+                    } else {
+                        self.vblank = true;
+                    }
+                } else {
                     self.vblank = false;
                     self.nmi_fired = false;
                 }
@@ -3163,6 +3174,26 @@ mod tests {
             ppu.tick();
         }
         assert_eq!(ppu.line(), 240);
+        assert!(ppu.in_vblank());
+        assert!(ppu.take_nmi());
+    }
+
+    #[test]
+    fn midframe_overscan_disable_rearms_vblank_edge() {
+        // ares `CPU::nmiPoll`: disabling overscan on line 225 brings vdisp
+        // back down to 225, so the current line is already in vblank and must
+        // raise vblank and a fresh NMI edge on the same scanline.
+        let mut ppu = Ppu::new();
+        for _ in 0..(u32::from(VBLANK_LINE) * u32::from(DOTS_PER_LINE)) {
+            ppu.tick();
+        }
+        assert_eq!(ppu.line(), VBLANK_LINE);
+        assert!(ppu.in_vblank());
+        assert!(ppu.take_nmi());
+        ppu.write(0x2133, 0x04); // enable overscan: line 225 < 240
+        assert!(!ppu.in_vblank());
+        assert!(!ppu.take_nmi());
+        ppu.write(0x2133, 0x00); // disable on the same scanline: 225 >= 225
         assert!(ppu.in_vblank());
         assert!(ppu.take_nmi());
     }

@@ -309,16 +309,13 @@ impl MouseState {
     }
 
     fn clear_host_input(&mut self) {
-        // The mouse latch is emulated console state: the port keeps the
-        // strobe level, so clearing host input must not drop it and desync
+        // Host input is the accumulated motion and held buttons. The serial
+        // counter, latch level and latched axes are emulated console state:
+        // clearing host input on a same-device state load must not rewind the
+        // report position (which would replay the first 16 bits) or desync
         // high-latch sensitivity cycling from the port's latch.
-        let latched = self.latched;
-        self.reset_runtime();
-        self.latched = latched;
         self.pending_dx = 0;
         self.pending_dy = 0;
-        self.axis_dx = 0;
-        self.axis_dy = 0;
         self.left = false;
         self.right = false;
         self.compute_report();
@@ -444,8 +441,14 @@ impl SuperScopeState {
     }
 
     fn clear_host_input(&mut self) {
+        // The beam history is emulated console state: clearing host input on a
+        // same-device state load must not rewind `previous` to the top of the
+        // frame, which would turn an already-passed crosshair into a phantom
+        // crossing on the next poll.
+        let previous = self.previous;
         self.input = SuperScopeInput::DEFAULT;
         self.reset_runtime();
+        self.previous = previous;
     }
 
     fn is_offscreen(&self, vdisp: u16) -> bool {
@@ -1243,6 +1246,28 @@ mod tests {
     }
 
     #[test]
+    fn reset_host_input_preserves_the_mouse_serial_position() {
+        // Reading half a neutral mouse report leaves the serial counter at
+        // bit 16. A same-device state load clears host input without rewinding
+        // the counter, so the second half is the zero-motion half (0x0000),
+        // not a replay of the first half's constant bit 15 (0x0001).
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::Mouse);
+        strobe(&mut io);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4016, 16),
+            0x0001,
+            "first half of a neutral report"
+        );
+        io.reset_host_input(0);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4016, 16),
+            0x0000,
+            "second half continues at bit 16 instead of replaying the report"
+        );
+    }
+
+    #[test]
     fn auto_poll_packs_the_same_bits() {
         let mut io = CpuIo::new();
         io.set_joypad(0, button::A | button::LEFT);
@@ -1702,6 +1727,26 @@ mod tests {
         assert!(input.cursor);
         strobe(&mut scope);
         assert_eq!(read_serial_bits(&mut scope, 0x4016, 8) as u8, 0x40);
+    }
+
+    #[test]
+    fn reset_host_input_keeps_the_super_scope_beam_history() {
+        let mut io = CpuIo::new();
+        io.set_port_device(1, PortDevice::SuperScope);
+        // Park the crosshair below line 200 so polling line 200 records the
+        // beam position without firing a crossing.
+        io.set_super_scope_position(1, 128, 220);
+        assert_eq!(io.poll_super_scope(200, 0), None);
+        // Host cleanup returns the crosshair to its default (128, 120), whose
+        // target is on line 120, already passed by the line-200 beam.
+        io.reset_host_input(1);
+        assert_eq!(io.super_scope(1).x, SuperScopeInput::DEFAULT.x);
+        assert_eq!(io.super_scope(1).y, SuperScopeInput::DEFAULT.y);
+        assert_eq!(
+            io.poll_super_scope(201, 0),
+            None,
+            "no phantom crossing for a target the beam already passed"
+        );
     }
 
     #[test]

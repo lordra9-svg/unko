@@ -230,6 +230,12 @@ impl Dma {
             .zip(transfer.channels.iter())
             .enumerate()
         {
+            // Only a channel the transfer actually ran owns the snapshot's
+            // drained registers. An untouched channel keeps whatever live
+            // HDMA state it has (including the shared indirect address).
+            if transfer.touched & (1 << index) == 0 {
+                continue;
+            }
             channel.source = finished.source;
             channel.size = finished.size;
             // ares shares transferSize/indirectAddress in one union, so the
@@ -513,6 +519,12 @@ pub struct DmaTransfer {
     count: u32,
     /// ares `counter.dma`: pre-alignment + run + reads (no DRAM refresh).
     pub(crate) accum: u32,
+    /// Channels whose setup/transfer actually started in this transfer.
+    ///
+    /// `commit_transfer` publishes the drained `A1T`/`DAS` values back into
+    /// the channel registers; channels this transfer never ran must keep their
+    /// live HDMA progress (the shared `DAS`/`indirectAddress` union included).
+    touched: u8,
     /// Completed-frame counter, for debug logging.
     debug_frame: u64,
 }
@@ -528,6 +540,7 @@ impl DmaTransfer {
             transferred: 0,
             count: 0,
             accum: 0,
+            touched: 0,
             debug_frame,
         }
     }
@@ -589,6 +602,7 @@ impl DmaTransfer {
         if self.setup {
             let index = self.mask.trailing_zeros() as usize;
             self.channel = index;
+            self.touched |= 1 << index;
             let channel = self.channels[index];
             self.count = if channel.size == 0 {
                 0x1_0000
@@ -850,6 +864,68 @@ mod tests {
         assert_eq!(dma.read(0x4305), 0);
         assert_eq!(dma.read(0x4306), 0);
         assert_eq!(dma.hdma_cursor(0).1, 0);
+    }
+
+    #[test]
+    fn general_dma_keeps_untouched_channels_hdma_progress() {
+        // Only channels the general transfer actually ran may publish the
+        // snapshot's drained A1T/DAS back into the register file. A channel
+        // that only did HDMA while another channel ran general DMA must keep
+        // its live HDMA cursor and shared indirect address.
+        let mut dma = Dma::new();
+        // Channel 0: general DMA one byte from $7E:3000 to B-bus $00.
+        dma.write(0x4300, 0x00);
+        dma.write(0x4301, 0x00);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x30);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4305, 0x01);
+        dma.write(0x4306, 0x00);
+        // Channel 1: indirect HDMA, one byte per line, table at $7E:1000.
+        dma.write(0x4310, 0x40);
+        dma.write(0x4311, 0x00);
+        dma.write(0x4312, 0x00);
+        dma.write(0x4313, 0x10);
+        dma.write(0x4314, 0x7E);
+        dma.write(0x4317, 0x7E);
+        dma.set_hdma_enable(0x02);
+
+        let mut bus = Bus {
+            ram: vec![0; 0x10000],
+            writes: Vec::new(),
+        };
+        bus.ram[0x1000] = 0x01; // one-line block
+        bus.ram[0x1001] = 0x00;
+        bus.ram[0x1002] = 0x20; // indirect pointer $2000
+        bus.ram[0x1003] = 0x02; // next block still has lines left
+        bus.ram[0x1004] = 0x00;
+        bus.ram[0x1005] = 0x30; // next indirect pointer $3000
+        bus.ram[0x3000] = 0x42;
+        bus.ram[0x3010] = 0x99;
+        dma.hdma_setup(&mut bus);
+        dma.hdma_line(&mut bus);
+        assert_eq!(dma.hdma_cursor(1), (0x1006, 0x3000, 2, false));
+
+        dma.start(0x01);
+        let mut transfer = dma.begin_transfer().expect("transfer");
+        // HDMA on channel 1 advances while the general transfer is open.
+        dma.hdma_line(&mut bus);
+        let expected = (0x1006, 0x3001, 1, false);
+        assert_eq!(dma.hdma_cursor(1), expected);
+
+        while transfer.busy() {
+            transfer.step(&mut bus);
+        }
+        dma.commit_transfer(&transfer);
+
+        // Channel 0 published its drained registers.
+        assert_eq!(dma.channel(0).source, 0x3001);
+        assert_eq!(dma.channel(0).size, 0);
+        assert_eq!(dma.hdma_cursor(0).1, 0);
+        // Channel 1 kept its live HDMA progress, including the shared
+        // indirect address and the published DAS register.
+        assert_eq!(dma.hdma_cursor(1), expected);
+        assert_eq!(dma.channel(1).size, 0x3001);
     }
 
     #[test]
