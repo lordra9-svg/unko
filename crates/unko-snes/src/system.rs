@@ -30,7 +30,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 27;
+pub const SAVE_STATE_VERSION: u32 = 28;
 
 /// A complete `unko-snes` snapshot.
 ///
@@ -7494,6 +7494,107 @@ mod tests {
         assert_eq!(system.dma.channel(0).size, 0x3000);
         assert_eq!(system.dma.channel(0).source, 0x0041);
         assert_eq!(system.hdma_pending_cost, 0);
+    }
+
+    #[test]
+    fn hdma_line_pointer_survives_a_same_channel_general_dma_byte_before_the_age_edge() {
+        // The dot-275 HDMA line runs at hcounter 1100 while a same-channel
+        // general DMA is already in its byte phase. Its reload advances the
+        // shared transferSize/indirectAddress union to $3000, but the inline
+        // HDMA edge waits for age >= 16, so the general DMA's next byte
+        // (age 8) still publishes into the live register file. That byte must
+        // not overwrite the HDMA-owned pointer, and commit_transfer must not
+        // replace it with the snapshot's drained count either.
+        let mut system = Snes::new(cartridge(&[0x80, 0xFE])); // BRA -2
+        system.reset();
+        system.dma.write(0x4300, 0x40); // indirect HDMA, one byte per line
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+        system.dma.write(0x4307, 0x7E); // indirect bank $7E
+        system.dma.set_hdma_enable(0x01);
+        system.wram[0x0000] = 0x01; // one-line block
+        system.wram[0x0001] = 0x00;
+        system.wram[0x0002] = 0x20; // indirect pointer $2000
+        system.wram[0x0003] = 0x02; // next block two lines
+        system.wram[0x0004] = 0x00;
+        system.wram[0x0005] = 0x30; // next indirect pointer $3000
+        system.wram[0x0006] = 0x00; // end of table
+        system.wram[0x2000] = 0x55;
+        system.wram[0x3000] = 0x66;
+
+        // Run the line-0 HDMA setup so channel 0 has its first block loaded.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        let mut guard = 0;
+        while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0x01,
+            "line 0 setup loads the one-line block"
+        );
+        assert_eq!(system.dma.hdma_cursor(0).1, 0x2000);
+        // The line-0 setup cost was already paid by the loop above; clear any
+        // leftover pending payment so it cannot pause the general DMA early.
+        system.hdma_pending_cost = 0;
+        system.hdma_pending_line = 0;
+        system.hdma_pending_mask = 0;
+        system.refresh_done = true;
+        system.refresh_active = false;
+
+        // Line 1, dot 268 (hcounter 1072): whole charge (16) -> 1088,
+        // channel setup (8) -> 1096, first byte (8) -> 1104 with the dot-275
+        // HDMA line trigger inside that step. The second byte then runs from
+        // hcounter 1104 to 1112, age 8 < 16, and finishes the transfer.
+        system.ppu.set_test_position(1, 268);
+        system.ppu_hcounter = 1072;
+        system.ppu_hcounter_line = 1;
+        system.ppu_credit = 0;
+        system.counter_cpu = 0;
+        system.clock = 0;
+        system.hdma_run_done = false;
+        system.dma.write(0x4300, 0x40); // indirect bit for the line reload
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x40);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // WRAM $7E:0040
+        system.dma.write(0x4305, 2); // two bytes: one before the line, one after
+        system.dma.write(0x4306, 0);
+        system.dma.trigger_cycles = 8;
+        system.dma.start(0x01);
+        system.dma_transfer = system.dma.begin_transfer();
+        system.run_dma(0);
+
+        assert_eq!(
+            system.dma.hdma_cursor(0),
+            (0x0006, 0x3000, 2, false),
+            "the line reload advances the HDMA pointer to $3000"
+        );
+        assert_eq!(
+            system.dma.channel(0).size,
+            0x3000,
+            "the age<16 general-DMA byte must not overwrite the HDMA pointer"
+        );
+        assert_eq!(
+            system.dma.channel(0).source,
+            0x0042,
+            "both general-DMA bytes moved"
+        );
+        assert!(
+            system.hdma_pending_cost > 0,
+            "the HDMA cost is still unpaid: the byte landed before the age-16 edge"
+        );
     }
 
     #[test]

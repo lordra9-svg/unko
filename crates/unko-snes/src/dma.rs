@@ -98,6 +98,15 @@ pub struct Dma {
     /// ares `status.dmaActive` for a `$420B` write: `1` waits one bus access,
     /// `2` runs the transfer at the next bus access.
     pub arm: u8,
+    /// Channels whose shared `transferSize`/`indirectAddress` union is owned
+    /// by HDMA because `hdma_setup` or `hdma_line` ran for them.
+    ///
+    /// ares clears `dmaEnable` on HDMA-active channels when
+    /// `hdmaSetup`/`hdmaTransfer` runs, so no general-DMA byte may publish
+    /// into the union after that point even though our pause is deferred to
+    /// the age-16 inline edge. A new `$420B` write clears the bit for the
+    /// channels it starts.
+    hdma_owned: u8,
     hdma: [HdmaState; 8],
 }
 
@@ -210,6 +219,9 @@ impl Dma {
 
     /// Latch a write to `$420B`.
     pub fn start(&mut self, mask: u8) {
+        // A new general-purpose transfer takes the shared
+        // transferSize/indirectAddress union back for the channels it runs.
+        self.hdma_owned &= !mask;
         self.pending = mask;
     }
 
@@ -246,8 +258,10 @@ impl Dma {
             channel.source = finished.source;
             // An HDMA takeover leaves the channel's transferSize/
             // indirectAddress union owned by HDMA; only the partially
-            // advanced source is published back from the snapshot.
-            if transfer.hdma_taken & (1 << index) != 0 {
+            // advanced source is published back from the snapshot. The
+            // takeover may have run before the age-16 pause recorded it in
+            // `hdma_taken`, so consult `hdma_owned` as well.
+            if transfer.hdma_taken & (1 << index) != 0 || self.hdma_owned & (1 << index) != 0 {
                 continue;
             }
             channel.size = finished.size;
@@ -368,6 +382,9 @@ impl Dma {
         if self.hdma_enable == 0 {
             return 0;
         }
+        // Every enabled channel's shared union is rewritten by hdma_publish
+        // below; record that HDMA now owns it.
+        self.hdma_owned |= self.hdma_enable;
         // ares `CPU::hdmaSetup`: one 8-clock cycle plus 8 clocks per table read.
         let mut cost = 8;
         for index in 0..8 {
@@ -396,12 +413,18 @@ impl Dma {
     /// while the block still has lines left); the B-bus write itself is free.
     /// The caller adds the DMA-counter alignment when the debt is paid.
     pub fn hdma_line(&mut self, bus: &mut impl DmaBus) -> u32 {
-        if self.hdma_enable == 0
-            || (0..8)
-                .all(|index| self.hdma_enable & (1 << index) == 0 || self.hdma[index].completed)
-        {
+        let mut active = 0u8;
+        for index in 0..8 {
+            if self.hdma_enable & (1 << index) != 0 && !self.hdma[index].completed {
+                active |= 1 << index;
+            }
+        }
+        if active == 0 {
             return 0;
         }
+        // The channels this line actually runs own the shared
+        // transferSize/indirectAddress union from here on.
+        self.hdma_owned |= active;
         let mut cost = 8u32;
         for index in 0..8 {
             if self.hdma_enable & (1 << index) == 0 || self.hdma[index].completed {
@@ -615,11 +638,13 @@ impl DmaTransfer {
     /// `transferSize`/`indirectAddress` union inside the live `Channel` on
     /// every byte, so an inline HDMA setup/transfer observes the partially
     /// advanced A-bus address and count. Once HDMA takes the channel over it
-    /// owns the union, so a taken-over channel only keeps its advanced source.
+    /// owns the union, so a taken-over channel only keeps its advanced source;
+    /// `hdma_owned` records that from the moment `hdma_setup`/`hdma_line`
+    /// ran, before the deferred age-16 pause sets `hdma_taken`.
     fn publish_channel(&self, index: usize, dma: &mut Dma) {
         let channel = &self.channels[index];
         dma.channels[index].source = channel.source;
-        if self.hdma_taken & (1 << index) == 0 {
+        if self.hdma_taken & (1 << index) == 0 && dma.hdma_owned & (1 << index) == 0 {
             dma.channels[index].size = channel.size;
             dma.hdma[index].indirect_address = channel.size;
         }

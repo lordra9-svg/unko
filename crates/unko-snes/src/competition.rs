@@ -142,17 +142,32 @@ impl Competition {
     ///
     /// `EVENT-PF94` maps its 8 KiB save RAM at `$30-$3F,$B0-$BF:6000-$7FFF`
     /// (`mask=0xe000` in ares' board file folds every bank onto the low
-    /// 8 KiB). `EVENT-CC92` keeps its save window in the generic LoROM map.
+    /// 8 KiB). `EVENT-CC92` maps its 8 KiB save RAM at
+    /// `$70-$7D,$F0-$FF:0000-$7FFF` (`mask=0x8000`), folded onto the image the
+    /// same way the generic LoROM map did before the competition board was
+    /// recognised.
     pub const fn save_ram_offset(&self, address: u32, sram_len: usize) -> Option<usize> {
-        if !matches!(self.board, Board::PowerFest94) || sram_len == 0 {
+        if sram_len == 0 {
             return None;
         }
-        let bank = (address >> 16) & 0xFF;
+        let bank = ((address >> 16) & 0xFF) as u8;
         let offset = (address & 0xFFFF) as usize;
-        if !matches!(bank, 0x30..=0x3F | 0xB0..=0xBF) || offset < 0x6000 || offset > 0x7FFF {
-            return None;
+        match self.board {
+            Board::CampusChallenge92 => {
+                if !matches!(bank, 0x70..=0x7D | 0xF0..=0xFF) || offset > 0x7FFF {
+                    return None;
+                }
+                let index = (((bank & 0x7F) as usize - 0x70) << 15) | offset;
+                Some(index % sram_len)
+            }
+            Board::PowerFest94 => {
+                if !matches!(bank, 0x30..=0x3F | 0xB0..=0xBF) || offset < 0x6000 || offset > 0x7FFF
+                {
+                    return None;
+                }
+                Some((offset - 0x6000) % sram_len)
+            }
         }
-        Some((offset - 0x6000) % sram_len)
     }
 
     /// Offset into the concatenated ROM image for an S-CPU address in the
@@ -310,6 +325,26 @@ mod tests {
             Some(0x8_0000)
         );
         assert_eq!(competition.mcu_rom_offset(0x80_8000, rom_len), Some(0));
+    }
+
+    #[test]
+    fn campus_challenge_save_ram_window() {
+        let competition = Competition::new(Board::CampusChallenge92);
+        assert_eq!(competition.save_ram_offset(0x70_0000, 0x2000), Some(0));
+        assert_eq!(competition.save_ram_offset(0x70_0420, 0x2000), Some(0x420));
+        assert_eq!(competition.save_ram_offset(0x71_0420, 0x2000), Some(0x420));
+        assert_eq!(competition.save_ram_offset(0x7D_7FFF, 0x2000), Some(0x1FFF));
+        assert_eq!(competition.save_ram_offset(0xF0_0420, 0x2000), Some(0x420));
+        assert_eq!(competition.save_ram_offset(0xFF_7FFF, 0x2000), Some(0x1FFF));
+        assert_eq!(
+            competition.save_ram_offset(0x71_0000, 0x1_0000),
+            Some(0x8000),
+            "a larger image keeps the bank's bit 15 in the offset"
+        );
+        assert_eq!(competition.save_ram_offset(0x70_8000, 0x2000), None);
+        assert_eq!(competition.save_ram_offset(0x7E_0000, 0x2000), None);
+        assert_eq!(competition.save_ram_offset(0x40_8000, 0x2000), None);
+        assert_eq!(competition.save_ram_offset(0x00_8000, 0x2000), None);
     }
 
     #[test]
