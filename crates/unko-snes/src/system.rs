@@ -2614,16 +2614,18 @@ impl Snes {
         let mut advanced = align + raw;
         let extra = self.advance_peripherals(align + raw);
         advanced += extra;
-        if enabled_at_edge & pause_mask != 0 {
-            transfer.pause_channels(pause_mask);
-            if enabled_at_edge & !pause_mask == 0 {
-                // ares `CPU::dmaEdge`: when HDMA paused the last enabled DMA
-                // channel, round the stall to `status.clockCount` here.
-                let denom = self.dma.trigger_cycles.max(1);
-                let trailing = denom - (transfer.accum + raw) % denom;
-                let extra = self.advance_peripherals(trailing);
-                advanced += trailing + extra;
-            }
+        // HDMA takes ownership of every channel in `pause_mask`, including a
+        // channel whose general transfer already finished and dropped out of
+        // `enabled_at_edge`. Record that ownership so `commit_transfer` keeps
+        // the live HDMA indirect pointer instead of the drained count.
+        transfer.pause_channels(pause_mask);
+        if enabled_at_edge & pause_mask != 0 && enabled_at_edge & !pause_mask == 0 {
+            // ares `CPU::dmaEdge`: when HDMA paused the last enabled DMA
+            // channel, round the stall to `status.clockCount` here.
+            let denom = self.dma.trigger_cycles.max(1);
+            let trailing = denom - (transfer.accum + raw) % denom;
+            let extra = self.advance_peripherals(trailing);
+            advanced += trailing + extra;
         }
         Some((raw, advanced))
     }
@@ -2865,6 +2867,22 @@ impl Snes {
         let remaining = end.saturating_sub(cursor);
         let delta = u32::try_from(remaining).unwrap_or(u32::MAX);
         peer.advance(delta, cursor, rate);
+    }
+
+    /// Poll the Super Scope at one 2-clock beam position using the active
+    /// display height in effect at that tick, latching the PPU counters
+    /// immediately on a crossing.
+    fn poll_super_scope_at(&mut self, line: u16, hcounter: u32) {
+        let vdisp = self.ppu.vdisp();
+        self.io.set_vdisp(vdisp);
+        // Only the active display raster can strobe the light sensor; vblank
+        // and disabled overscan lines do not cross the crosshair.
+        if line >= vdisp {
+            return;
+        }
+        if let Some((crossing_line, crossing_hcounter)) = self.io.poll_super_scope(line, hcounter) {
+            self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
+        }
     }
 
     /// Advance the APU, PPU, HDMA and IRQ comparators by `clocks` master
@@ -3120,6 +3138,9 @@ impl Snes {
             }
             phase += 2;
             if phase < 4 {
+                // No PPU dot advanced on this 2-clock tick; poll the scope at
+                // the beam position with the display height already in effect.
+                self.poll_super_scope_at(line_now, hc_now);
                 continue;
             }
             phase -= 4;
@@ -3217,6 +3238,9 @@ impl Snes {
             {
                 self.ppu.render_current_line();
             }
+            // Poll after this tick's PPU/HDMA work so a register write such as
+            // `$2133` is already reflected in `ppu.vdisp()` at the crossing.
+            self.poll_super_scope_at(line_now, hc_now);
         }
         self.ppu_credit = ((phase + rem as u32) & 3) as i64;
         if !self.refresh_active {
@@ -3328,19 +3352,13 @@ impl Snes {
             }
         }
         self.io.step_math(clocks);
-        // ares runs the Super Scope thread at the S-CPU rate: when the raster
-        // crosses the crosshair it strobes port 2's iobit to latch the PPU
-        // counters. Poll at the end of this slice with the updated position.
-        // The Super Scope offscreen test follows the active display height,
-        // which HDMA can change mid-line via `$2133`, so refresh it here,
-        // after this slice's rendering/HDMA work and immediately before the
-        // poll, rather than once at the top of the slice.
-        self.io.set_vdisp(self.ppu.vdisp());
-        if let Some((crossing_line, crossing_hcounter)) = self
-            .io
-            .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter)
-        {
-            self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
+        // ares runs the Super Scope thread at the S-CPU rate: the beam
+        // crossing is polled inside the 2-clock loop above with the display
+        // height in effect at that tick (HDMA can change it mid-line via
+        // `$2133`). Cover only the final position that a whole 2-clock loop
+        // iteration did not reach (`clocks < 2` or an odd remainder).
+        if clocks < 2 || rem != 0 {
+            self.poll_super_scope_at(self.ppu_hcounter_line, self.ppu_hcounter);
         }
         // ares `nmiPoll` also clears the visible `$4210` latch at the first
         // poll after vblank ends; that happens in the per-tick poll branch.
@@ -6220,6 +6238,81 @@ mod tests {
     }
 
     #[test]
+    fn super_scope_latches_a_crossing_before_a_mid_slice_hdma_overscan_clear() {
+        // Aim at x=251/y=229: the crossing is hcounter 1100, before the
+        // dot-275 HDMA write at hcounter 1104 clears overscan. The poll at the
+        // crossing must use the display height in effect there (240), not the
+        // end-of-slice height (225), so the hit latches.
+        fn fixture() -> Snes {
+            let code = [0x4C, 0x00, 0x80];
+            let mut system = Snes::new(cartridge(&code));
+            system.set_port_device(1, crate::PortDevice::SuperScope);
+            system.reset();
+            system.dma.write(0x4300, 0x00); // direct, one byte per line
+            system.dma.write(0x4301, 0x33); // B-bus $2133
+            system.dma.write(0x4302, 0x00);
+            system.dma.write(0x4303, 0x00);
+            system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+            system.dma.set_hdma_enable(0x01);
+            system.wram[0x0000] = 0x01; // one-line block
+            system.wram[0x0001] = 0x00; // clears SETINI bit 2 (overscan off)
+            system.wram[0x0002] = 0x00; // end of table
+
+            let line_len = u32::from(system.ppu.line_dots()) * 4;
+            system.clock = 0;
+            system.counter_cpu = 0;
+            system.ppu_hcounter = line_len - 4;
+            system.ppu_hcounter_line = 261;
+            system.refresh_done = true;
+            system.refresh_position = 538;
+            system.hdma_run_done = true;
+            system.hdma_setup_done = true;
+            let mut guard = 0;
+            while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+                system.step();
+                guard += 1;
+            }
+            assert_eq!(system.dma.hdma_active_mask(), 0x01);
+
+            system.ppu.write(0x2133, 0x04); // overscan on
+            system.io.set_vdisp(system.ppu.vdisp());
+            assert_eq!(system.ppu.vdisp(), 240);
+            system.set_super_scope_position(1, 251, 229);
+            system.ppu.set_test_position(229, 274);
+            system.ppu_hcounter = 1096;
+            system.ppu_hcounter_line = 229;
+            system.ppu_credit = 0;
+            system.counter_cpu = 0;
+            system.clock = 0;
+            system.hdma_run_done = false;
+            system.refresh_done = true;
+            system.refresh_active = false;
+            system
+        }
+
+        let mut whole = fixture();
+        whole.advance_peripherals(16);
+        assert_eq!(whole.ppu.vdisp(), 225, "HDMA cleared the overscan bit");
+        assert_eq!(
+            whole.ppu.read(0x213F, 0) & 0x40,
+            0x40,
+            "the crossing at H=1100 latched before the H=1104 HDMA write"
+        );
+
+        // Splitting the slice at H=1100 latches the same crossing.
+        let mut split = fixture();
+        split.advance_peripherals(4);
+        assert_eq!(split.ppu.vdisp(), 240, "overscan is still on at H=1100");
+        assert_eq!(
+            split.ppu.read(0x213F, 0) & 0x40,
+            0x40,
+            "the split slice latches at H=1100"
+        );
+        split.advance_peripherals(12);
+        assert_eq!(split.ppu.vdisp(), 225);
+    }
+
+    #[test]
     fn enabling_nmi_during_vblank_delivers_one_immediately() {
         // ares `nmitimenUpdate`: `nmiEnable.raise()` while the vblank flag is
         // latched sets `nmiTransition`, so a game that turns NMIs on partway
@@ -7254,6 +7347,103 @@ mod tests {
         );
         assert_eq!(system.hdma_pending_cost, 0);
         assert_eq!(system.hdma_pending_mask, 0);
+    }
+
+    #[test]
+    fn inline_hdma_preserves_a_finished_channels_live_indirect_pointer() {
+        // General-DMA channel 0 finishes while channel 1 continues. A later
+        // HDMA line/reload on channel 0 updates its live indirect pointer
+        // (the shared transferSize/indirectAddress union). Channel 0 is no
+        // longer in the transfer mask, so HDMA must still record ownership
+        // of it or commit_transfer overwrites the pointer with channel 0's
+        // drained count (0).
+        let mut system = Snes::new(cartridge(&[0x80, 0xFE])); // BRA -2
+        system.reset();
+        system.dma.write(0x4300, 0x40); // indirect HDMA, one byte per line
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+        system.dma.write(0x4307, 0x7E); // indirect bank $7E
+        system.dma.set_hdma_enable(0x01);
+        system.wram[0x0000] = 0x01; // one-line block
+        system.wram[0x0001] = 0x00;
+        system.wram[0x0002] = 0x20; // indirect pointer $2000
+        system.wram[0x0003] = 0x02; // next block two lines
+        system.wram[0x0004] = 0x00;
+        system.wram[0x0005] = 0x30; // next indirect pointer $3000
+        system.wram[0x0006] = 0x00; // end of table
+        system.wram[0x2000] = 0x55;
+        system.wram[0x3000] = 0x66;
+
+        // Run the line-0 HDMA setup so channel 0 has its block loaded.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        let mut guard = 0;
+        while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0x01,
+            "line 0 setup loads the one-line block"
+        );
+        assert_eq!(system.dma.hdma_cursor(0).1, 0x2000);
+        // The line-0 setup cost was already paid by the loop above; clear any
+        // leftover pending payment so it cannot pause the general DMA early.
+        system.hdma_pending_cost = 0;
+        system.hdma_pending_line = 0;
+        system.hdma_pending_mask = 0;
+        system.refresh_done = true;
+        system.refresh_active = false;
+
+        // Line 1: the dot-275 HDMA line triggers while the two-channel
+        // general DMA is running. Channel 0 transfers one byte and finishes;
+        // channel 1 keeps the transfer open past the HDMA payment edge.
+        system.ppu.set_test_position(1, 269);
+        system.ppu_hcounter = 1076;
+        system.ppu_hcounter_line = 1;
+        system.ppu_credit = 0;
+        system.counter_cpu = 0;
+        system.clock = 0;
+        system.hdma_run_done = false;
+        system.dma.write(0x4300, 0x40); // indirect, A->B, one byte per transfer
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x40);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // WRAM $7E:0040
+        system.dma.write(0x4305, 1); // channel 0 finishes after one byte
+        system.dma.write(0x4306, 0);
+        system.dma.write(0x4310, 0x00); // channel 1 A->B, increment
+        system.dma.write(0x4311, 0x22);
+        system.dma.write(0x4312, 0x50);
+        system.dma.write(0x4313, 0x00);
+        system.dma.write(0x4314, 0x7E); // WRAM $7E:0050
+        system.dma.write(0x4315, 8);
+        system.dma.write(0x4316, 0);
+        system.dma.trigger_cycles = 8;
+        system.dma.start(0x03);
+        system.dma_transfer = system.dma.begin_transfer();
+        system.run_dma(0);
+
+        // The line's HDMA reload advanced channel 0's indirect pointer to
+        // $3000; the general-DMA commit must not overwrite it with 0.
+        assert_eq!(
+            system.dma.hdma_cursor(0).1,
+            0x3000,
+            "commit_transfer must preserve the HDMA-owned indirect pointer"
+        );
+        assert_eq!(system.dma.channel(0).size, 0x3000);
+        assert_eq!(system.dma.channel(0).source, 0x0041);
+        assert_eq!(system.hdma_pending_cost, 0);
     }
 
     #[test]

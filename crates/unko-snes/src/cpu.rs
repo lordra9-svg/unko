@@ -2018,6 +2018,7 @@ impl Cpu {
             0x40 => self.return_interrupt(bus),
             0x41 => self.read_op(bus, ReadOp::Eor, Mode::IndexedIndirect),
             0x42 => {
+                self.last_cycle(bus);
                 self.fetch(bus);
             }
             0x43 => self.read_op(bus, ReadOp::Eor, Mode::Stack),
@@ -2717,6 +2718,22 @@ mod tests {
         cpu.step(&mut bus);
         assert_eq!(cpu.pc, 0x9000, "the IRQ dispatches before fetching NOP");
         assert_eq!(cpu.irq_services, 1);
+    }
+
+    #[test]
+    fn wdm_tests_irq_transition_before_the_operand_fetch() {
+        // ares `instructionWDM`: `L lastCycle(); fetch();`. An IRQ transition
+        // visible at WDM's last-cycle point must latch so the interrupt
+        // dispatches at the next instruction boundary rather than running the
+        // following opcode first.
+        let mut cpu = wai_cpu();
+        cpu.flags.irq_disable = false;
+        let mut bus = IrqTransitionBus::new(&[0x42, 0x00, 0xEA]); // WDM $00; NOP
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8002, "WDM fetches its operand");
+        cpu.step(&mut bus);
+        assert_eq!(cpu.irq_services, 1, "the IRQ dispatches at the next step");
+        assert_eq!(cpu.pc, 0x9000, "the IRQ dispatches before fetching NOP");
     }
 
     #[test]

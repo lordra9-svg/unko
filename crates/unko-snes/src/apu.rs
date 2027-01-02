@@ -3095,6 +3095,10 @@ impl SpcBus for ContinuationBus<'_, '_> {
         if self.first_clock_pairs > 0 {
             self.first_clock_pairs -= 1;
             self.suppress_advance = true;
+        } else if dsp_late() || dsp_instr_sync() {
+            // Match `RecordBus`: the continuation must not drain the S-DSP
+            // while the instruction's queued `$F3` write is still pending.
+            self.inner.advance_smp_clock(clocks);
         } else {
             self.inner.step_clock(clocks);
         }

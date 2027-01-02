@@ -441,19 +441,22 @@ impl SuperScopeState {
     }
 
     fn clear_host_input(&mut self) {
-        // The beam history and serial progress are emulated console state:
-        // clearing host input on a same-device state load must not rewind
-        // `previous` to the top of the frame (which would turn an
-        // already-passed crosshair into a phantom crossing on the next poll)
-        // or restart the serial report at bit 0.
+        // The beam history, serial progress and toggled turbo switch are
+        // emulated console state: clearing host input on a same-device state
+        // load must not rewind `previous` to the top of the frame (which would
+        // turn an already-passed crosshair into a phantom crossing on the next
+        // poll), restart the serial report at bit 0, or lose the turbo switch
+        // state that a released host switch left enabled.
         let latched = self.latched;
         let counter = self.counter;
         let previous = self.previous;
+        let turbo_edge = self.turbo_edge;
         self.input = SuperScopeInput::DEFAULT;
         self.reset_runtime();
         self.latched = latched;
         self.counter = counter;
         self.previous = previous;
+        self.turbo_edge = turbo_edge;
     }
 
     fn is_offscreen(&self, vdisp: u16) -> bool {
@@ -1652,6 +1655,27 @@ mod tests {
         assert_eq!(
             offscreen as u8, 0x42,
             "cursor + offscreen bit, trigger suppressed"
+        );
+    }
+
+    #[test]
+    fn reset_host_input_keeps_the_toggled_super_scope_turbo_switch() {
+        // The turbo switch is edge-toggled console state: once a rising edge
+        // on the host switch toggles it on, releasing the switch and clearing
+        // host input must not clear the enabled state.
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::SuperScope);
+        io.set_super_scope_turbo(0, true);
+        strobe(&mut io);
+        let _ = read_serial_bits(&mut io, 0x4016, 8);
+        io.set_super_scope_turbo(0, false);
+        io.reset_host_input(0);
+        strobe(&mut io);
+        let report = read_serial_bits(&mut io, 0x4016, 8) as u8;
+        assert_eq!(
+            report & 0x20,
+            0x20,
+            "serial bit 2 still reports the turbo switch enabled"
         );
     }
 
