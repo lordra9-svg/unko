@@ -2871,6 +2871,22 @@ impl Snes {
         peer.advance(delta, cursor, rate);
     }
 
+    /// Poll the Super Scope at one 2-clock beam position using the active
+    /// display height in effect at that tick, latching the PPU counters
+    /// immediately on a crossing.
+    fn poll_super_scope_at(&mut self, line: u16, hcounter: u32) {
+        let vdisp = self.ppu.vdisp();
+        self.io.set_vdisp(vdisp);
+        // Only the active display raster can strobe the light sensor; vblank
+        // and disabled overscan lines do not cross the crosshair.
+        if line >= vdisp {
+            return;
+        }
+        if let Some((crossing_line, crossing_hcounter)) = self.io.poll_super_scope(line, hcounter) {
+            self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
+        }
+    }
+
     /// Advance the APU, PPU, HDMA and IRQ comparators by `clocks` master
     /// clocks. NMI/IRQ edges are latched for the next instruction boundary.
     ///
@@ -3124,6 +3140,9 @@ impl Snes {
             }
             phase += 2;
             if phase < 4 {
+                // No PPU dot advanced on this 2-clock tick; poll the scope at
+                // the beam position with the display height already in effect.
+                self.poll_super_scope_at(line_now, hc_now);
                 continue;
             }
             phase -= 4;
@@ -3221,6 +3240,9 @@ impl Snes {
             {
                 self.ppu.render_current_line();
             }
+            // Poll after this tick's PPU/HDMA work so a register write such as
+            // `$2133` is already reflected in `ppu.vdisp()` at the crossing.
+            self.poll_super_scope_at(line_now, hc_now);
         }
         self.ppu_credit = ((phase + rem as u32) & 3) as i64;
         if !self.refresh_active {
@@ -3332,19 +3354,13 @@ impl Snes {
             }
         }
         self.io.step_math(clocks);
-        // ares runs the Super Scope thread at the S-CPU rate: when the raster
-        // crosses the crosshair it strobes port 2's iobit to latch the PPU
-        // counters. Poll at the end of this slice with the updated position.
-        // The Super Scope offscreen test follows the active display height,
-        // which HDMA can change mid-line via `$2133`, so refresh it here,
-        // after this slice's rendering/HDMA work and immediately before the
-        // poll, rather than once at the top of the slice.
-        self.io.set_vdisp(self.ppu.vdisp());
-        if let Some((crossing_line, crossing_hcounter)) = self
-            .io
-            .poll_super_scope(self.ppu_hcounter_line, self.ppu_hcounter)
-        {
-            self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
+        // ares runs the Super Scope thread at the S-CPU rate: the beam
+        // crossing is polled inside the 2-clock loop above with the display
+        // height in effect at that tick (HDMA can change it mid-line via
+        // `$2133`). Cover only the final position that a whole 2-clock loop
+        // iteration did not reach (`clocks < 2` or an odd remainder).
+        if clocks < 2 || rem != 0 {
+            self.poll_super_scope_at(self.ppu_hcounter_line, self.ppu_hcounter);
         }
         // ares `nmiPoll` also clears the visible `$4210` latch at the first
         // poll after vblank ends; that happens in the per-tick poll branch.
@@ -6221,6 +6237,81 @@ mod tests {
             0,
             "the scope poll must use the height the HDMA write produced"
         );
+    }
+
+    #[test]
+    fn super_scope_latches_a_crossing_before_a_mid_slice_hdma_overscan_clear() {
+        // Aim at x=251/y=229: the crossing is hcounter 1100, before the
+        // dot-275 HDMA write at hcounter 1104 clears overscan. The poll at the
+        // crossing must use the display height in effect there (240), not the
+        // end-of-slice height (225), so the hit latches.
+        fn fixture() -> Snes {
+            let code = [0x4C, 0x00, 0x80];
+            let mut system = Snes::new(cartridge(&code));
+            system.set_port_device(1, crate::PortDevice::SuperScope);
+            system.reset();
+            system.dma.write(0x4300, 0x00); // direct, one byte per line
+            system.dma.write(0x4301, 0x33); // B-bus $2133
+            system.dma.write(0x4302, 0x00);
+            system.dma.write(0x4303, 0x00);
+            system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+            system.dma.set_hdma_enable(0x01);
+            system.wram[0x0000] = 0x01; // one-line block
+            system.wram[0x0001] = 0x00; // clears SETINI bit 2 (overscan off)
+            system.wram[0x0002] = 0x00; // end of table
+
+            let line_len = u32::from(system.ppu.line_dots()) * 4;
+            system.clock = 0;
+            system.counter_cpu = 0;
+            system.ppu_hcounter = line_len - 4;
+            system.ppu_hcounter_line = 261;
+            system.refresh_done = true;
+            system.refresh_position = 538;
+            system.hdma_run_done = true;
+            system.hdma_setup_done = true;
+            let mut guard = 0;
+            while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+                system.step();
+                guard += 1;
+            }
+            assert_eq!(system.dma.hdma_active_mask(), 0x01);
+
+            system.ppu.write(0x2133, 0x04); // overscan on
+            system.io.set_vdisp(system.ppu.vdisp());
+            assert_eq!(system.ppu.vdisp(), 240);
+            system.set_super_scope_position(1, 251, 229);
+            system.ppu.set_test_position(229, 274);
+            system.ppu_hcounter = 1096;
+            system.ppu_hcounter_line = 229;
+            system.ppu_credit = 0;
+            system.counter_cpu = 0;
+            system.clock = 0;
+            system.hdma_run_done = false;
+            system.refresh_done = true;
+            system.refresh_active = false;
+            system
+        }
+
+        let mut whole = fixture();
+        whole.advance_peripherals(16);
+        assert_eq!(whole.ppu.vdisp(), 225, "HDMA cleared the overscan bit");
+        assert_eq!(
+            whole.ppu.read(0x213F, 0) & 0x40,
+            0x40,
+            "the crossing at H=1100 latched before the H=1104 HDMA write"
+        );
+
+        // Splitting the slice at H=1100 latches the same crossing.
+        let mut split = fixture();
+        split.advance_peripherals(4);
+        assert_eq!(split.ppu.vdisp(), 240, "overscan is still on at H=1100");
+        assert_eq!(
+            split.ppu.read(0x213F, 0) & 0x40,
+            0x40,
+            "the split slice latches at H=1100"
+        );
+        split.advance_peripherals(12);
+        assert_eq!(split.ppu.vdisp(), 225);
     }
 
     #[test]
