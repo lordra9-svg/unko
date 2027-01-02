@@ -544,11 +544,11 @@ impl Cartridge {
             if let Some(offset) = competition.save_ram_offset(address, self.sram.len()) {
                 return Some(BusTarget::Sram(offset));
             }
-            if competition.board() == Board::PowerFest94 {
-                // EVENT-PF94 has no generic LoROM mirror; outside its save-RAM
-                // and MCU windows the cartridge bus is open.
-                return None;
-            }
+            // Neither competition board has a generic LoROM mirror: outside
+            // its register, MCU ROM and save-RAM windows the cartridge bus is
+            // open. On EVENT-CC92 the uPD7725 window
+            // ($20-$3F,$A0-$BF:8000-$FFFF) is not modelled and reads open bus.
+            return None;
         }
         if self.bsc_1a5m {
             return bsc_map(address, self.rom.len(), self.sram.len());
@@ -1276,6 +1276,14 @@ mod tests {
         assert_eq!(cartridge.read(0x70_0420), Some(0x00));
         assert_eq!(cartridge.read(0xF0_0420), Some(0x00));
         assert_eq!(cartridge.read(0x71_0420), Some(0x00));
+
+        // EVENT-CC92 has no generic LoROM mirror. The MCU ROM window covers
+        // $00-$1F,$80-$9F:8000-$FFFF; the uPD7725 window at
+        // $20-$3F,$A0-$BF:8000-$FFFF is not modelled and reads open bus, as
+        // does $40:8000.
+        assert_eq!(cartridge.read(0x00_8000), Some(rom[0]));
+        assert_eq!(cartridge.read(0x20_8000), None);
+        assert_eq!(cartridge.read(0x40_8000), None);
 
         // Status port reads 0 rather than the ROM mirror at $C0:0000; writes to
         // $E0:0000 latch the ROM bank select.
