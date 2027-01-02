@@ -144,6 +144,12 @@ impl SnesAdapter {
         self.inner.reset_host_input(port);
     }
 
+    /// Resets physical SNES controller port `port`'s dormant Mouse state to
+    /// the power-on default (no pending/report state, Slow sensitivity).
+    pub fn snes_normalize_dormant_mouse(&mut self, port: usize) {
+        self.inner.normalize_dormant_mouse(port);
+    }
+
     /// Adds SNES Mouse motion and buttons (`dx` right, `dy` down).
     pub fn snes_set_mouse(&mut self, port: usize, dx: i32, dy: i32, left: bool, right: bool) {
         use unko_snes_api::SnesCore as _;

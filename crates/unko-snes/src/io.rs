@@ -717,6 +717,18 @@ impl CpuIo {
         }
     }
 
+    /// Resets a port's dormant Mouse to its power-on state.
+    ///
+    /// Clears the mouse's host-held motion/buttons, emulated report runtime
+    /// and sensitivity setting without touching the attached device. Used at
+    /// netplay startup so a local Mouse preference or leftover report cannot
+    /// leak into the serialized state two peers compare.
+    pub fn normalize_dormant_mouse(&mut self, port: usize) {
+        if let Some(port) = self.ports.get_mut(port) {
+            port.mouse = MouseState::new();
+        }
+    }
+
     /// Device attached to physical port `port` (`0` or `1`).
     pub fn port_device(&self, port: usize) -> PortDevice {
         self.ports
@@ -1223,6 +1235,20 @@ mod tests {
         let input = scope.super_scope(1);
         assert!(!input.trigger);
         assert_eq!(input.x, SuperScopeInput::DEFAULT.x);
+    }
+
+    #[test]
+    fn normalize_dormant_mouse_restores_the_power_on_state() {
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::Mouse);
+        io.set_mouse_sensitivity(0, MouseSensitivity::Fast);
+        io.set_mouse(0, 40, -25, true, true);
+        strobe(&mut io);
+        let _ = read_serial_bits(&mut io, 0x4016, 8);
+        io.set_port_device(0, PortDevice::Gamepad);
+        io.normalize_dormant_mouse(0);
+        assert_eq!(io.port_device(0), PortDevice::Gamepad);
+        assert_eq!(io.ports[0].mouse, MouseState::new());
     }
 
     #[test]

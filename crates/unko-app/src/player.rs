@@ -4497,10 +4497,28 @@ impl Player {
 
     fn begin_ggrs(&mut self, session: GgrsNetplay) {
         let _ = self.core.reset();
+        self.normalize_snes_netplay_mouse_state();
         self.ggrs = Some(session);
         self.netplay = None;
         self.frames = 0;
         self.paused = false;
+    }
+
+    /// Puts both ports' dormant Mouse state into the canonical power-on form
+    /// so two Gamepad-only netplay peers serialize identical state.
+    fn normalize_snes_netplay_mouse_state(&mut self) {
+        if !self.is_snes() {
+            return;
+        }
+        if let Some(adapter) = self
+            .core
+            .as_any_mut()
+            .downcast_mut::<crate::snes::SnesAdapter>()
+        {
+            for port in 0..2 {
+                adapter.snes_normalize_dormant_mouse(port);
+            }
+        }
     }
 
     /// Starts a rollback netplay session with explicit tuning.
@@ -4512,6 +4530,7 @@ impl Player {
         self.movie_playback = None;
         self.movie_state = None;
         self.rewind_enabled = false;
+        self.normalize_snes_netplay_mouse_state();
         self.netplay = Some(Netplay {
             session: RollbackSession::with_config(config),
             transport,
@@ -4548,8 +4567,14 @@ impl Player {
 
     /// Stops netplay and returns to local input.
     pub fn stop_netplay(&mut self) {
+        let was_active = self.netplay_active();
         self.netplay = None;
         self.ggrs = None;
+        if was_active {
+            for port in 0..self.snes_mouse_sensitivity.len() {
+                self.apply_snes_mouse_sensitivity(port);
+            }
+        }
     }
 
     /// Whether a netplay session is active.
@@ -4999,6 +5024,7 @@ impl Player {
     /// restored.
     fn push_snes_devices(&mut self, devices: [SnesPortDevice; 2], force: bool) {
         let mut changed = false;
+        let netplay_active = self.netplay_active();
         for (port, device) in devices.into_iter().enumerate() {
             let device_changed = self.snes_port_devices[port] != device;
             if !force && !device_changed {
@@ -5021,7 +5047,7 @@ impl Player {
                 }
                 adapter.snes_set_mouse(port, 0, 0, false, false);
                 adapter.snes_set_super_scope(port, SuperScopeInput::default());
-                if device_changed {
+                if device_changed && !netplay_active {
                     adapter.snes_set_mouse_sensitivity(port, sensitivity);
                 }
                 adapter.snes_reset_host_input(port);
@@ -5067,7 +5093,9 @@ impl Player {
     /// Selects the SNES Mouse sensitivity for physical port `port`.
     ///
     /// Only changes are forwarded, so a game cycling sensitivity through the
-    /// latch is not overwritten every frame.
+    /// latch is not overwritten every frame. While netplay is active the
+    /// preference is cached locally and only written to the core when the
+    /// session stops, keeping local Mouse settings out of shared state.
     pub fn set_snes_mouse_sensitivity(&mut self, port: usize, sensitivity: SnesMouseSensitivity) {
         if self.snes_mouse_sensitivity.get(port).copied() == Some(sensitivity) {
             return;
@@ -5076,6 +5104,17 @@ impl Player {
             return;
         };
         *slot = sensitivity;
+        if !self.netplay_active() {
+            self.apply_snes_mouse_sensitivity(port);
+        }
+    }
+
+    /// Writes the cached SNES Mouse sensitivity for physical port `port` into
+    /// the core.
+    fn apply_snes_mouse_sensitivity(&mut self, port: usize) {
+        let Some(&sensitivity) = self.snes_mouse_sensitivity.get(port) else {
+            return;
+        };
         if let Some(adapter) = self
             .core
             .as_any_mut()
@@ -13159,6 +13198,81 @@ mod tests {
         assert_eq!(
             player.snes_port_devices,
             [SnesPortDevice::Mouse, SnesPortDevice::Gamepad]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn netplay_normalizes_dormant_snes_mouse_state_across_peers() {
+        let (dir_a, mut slow) = snes_test_player(
+            "unko-snes-netplay-mouse-slow",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        let (dir_b, mut fast) = snes_test_player(
+            "unko-snes-netplay-mouse-fast",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        fast.set_snes_mouse_sensitivity(0, SnesMouseSensitivity::Fast);
+        fast.set_snes_mouse_sensitivity(1, SnesMouseSensitivity::Normal);
+        let (slow_transport, _slow_peer) = unko_netplay::channel_pair();
+        let (fast_transport, _fast_peer) = unko_netplay::channel_pair();
+        slow.start_netplay(Box::new(slow_transport), 8);
+        fast.start_netplay(Box::new(fast_transport), 8);
+        assert_eq!(
+            snes_state(&mut slow),
+            snes_state(&mut fast),
+            "peers must serialize identical dormant Mouse state"
+        );
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn netplay_defers_snes_mouse_sensitivity_until_stop() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-netplay-mouse-defer",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        player.set_snes_mouse_sensitivity(0, SnesMouseSensitivity::Fast);
+        let (transport, _peer) = unko_netplay::channel_pair();
+        player.start_netplay(Box::new(transport), 8);
+        let baseline = snes_state(&mut player);
+
+        player.set_snes_mouse_sensitivity(0, SnesMouseSensitivity::Normal);
+        assert_eq!(
+            player.snes_mouse_sensitivity,
+            [SnesMouseSensitivity::Normal, SnesMouseSensitivity::Slow]
+        );
+        assert_eq!(
+            snes_state(&mut player),
+            baseline,
+            "sensitivity change is deferred during netplay"
+        );
+
+        player.stop_netplay();
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("baseline");
+        expected.snes_set_mouse_sensitivity(0, SnesMouseSensitivity::Normal);
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert_eq!(
+            snes_state(&mut player),
+            expected_bytes,
+            "stop applies the cached sensitivity"
+        );
+
+        player.set_snes_mouse_sensitivity(0, SnesMouseSensitivity::Fast);
+        expected.snes_set_mouse_sensitivity(0, SnesMouseSensitivity::Fast);
+        let mut expected_fast = Vec::new();
+        Core::save_state(&mut expected, &mut expected_fast).expect("save");
+        assert_eq!(
+            snes_state(&mut player),
+            expected_fast,
+            "outside netplay the setter still writes the core"
         );
         let _ = fs::remove_dir_all(&dir);
     }
