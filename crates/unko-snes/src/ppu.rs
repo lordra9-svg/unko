@@ -1487,8 +1487,10 @@ impl Ppu {
         } else {
             sprite_size(base_size, size, true)
         } >> u16::from(obj_interlace);
-        // ares keys on the stored (biased) OBJ.Y, i.e. the first drawn line.
-        let first = usize::from(self.oam[base + 1]) + 1;
+        // ares `Object::onScanline` keys on the raw OBJ.YLOC, one line
+        // before the sprite draws (drawing uses Y + 1), so Range Over trips at
+        // H = index * 2 on V = YLOC (AccuracySNES C7.05).
+        let first = usize::from(self.oam[base + 1]);
         let row = self.line.wrapping_sub(first as u16) & 0xFF;
         if row < height {
             self.obj_scan_count = self.obj_scan_count.wrapping_add(1);
@@ -1520,8 +1522,10 @@ impl Ppu {
             let high_bit = (usize::from(sprite) & 3) * 2;
             let size = (high >> (high_bit + 1)) & 1;
             let height = sprite_height(size) >> u16::from(obj_interlace);
-            // The fetch phase keys on the stored (biased) OBJ.Y.
-            let first = usize::from(self.oam[base + 1]) + 1;
+            // ares `Object::fetch` runs at the end of the line it was
+            // evaluated on (V = raw OBJ.YLOC, one line before the draw), so
+            // Time Over latches on the evaluation line (AccuracySNES C7.06).
+            let first = usize::from(self.oam[base + 1]);
             let row = self.line.wrapping_sub(first as u16) & 0xFF;
             if row >= height {
                 continue;
@@ -3765,7 +3769,8 @@ mod tests {
         ppu.write(0x2100, 0x8F); // force blank (OAM access) + full brightness
         ppu.write(0x2101, 0x20); // OBSEL base size 1: 16x16 / 32x32 sprites
         ppu.write(0x212C, 0x10); // OBJ on the main screen
-                                 // 33 sprites on line 100 (a sprite's first visible line is OAM Y + 1).
+                                 // 33 sprites with Y = 99: range/fetch evaluate them on line 99 (raw
+                                 // OBJ.YLOC), one line before they draw on line 100 (Y + 1).
                                  // OAM addresses are word addresses; a sprite entry is four bytes, so
                                  // sprite n starts at word address n * 2.
         for n in 0..33u16 {
@@ -3795,18 +3800,19 @@ mod tests {
             }
             ppu.write(0x2104, value);
         }
-        // ares stores Y biased (`data + 1`), so these sprites (Y = 99) are in
-        // range on line 100 where they draw; the per-sprite scan needs the
-        // display on and advances two dots per sprite (AccuracySNES C7.05).
+        // Range and fetch evaluate the raw OBJ.YLOC (Y = 99), one line before
+        // the sprites draw (drawing uses Y + 1, line 100). The per-sprite scan
+        // needs the display on and advances two dots per sprite, so Range
+        // Over latches at H = index * 2 on line 99 (AccuracySNES C7.05).
         ppu.write(0x2100, 0x0F); // display on
-        ppu.line = 100;
+        ppu.line = 99;
         ppu.dot = 0;
         for _ in 0..70 {
             ppu.tick();
         }
-        // The fetch phase runs as the line closes, so Time Over is set at the
-        // end of the line the sprites are evaluated on (AccuracySNES C7.06).
-        while ppu.line == 100 {
+        // ares `Object::fetch` runs as line 99 closes, so Time Over is set at
+        // the end of the evaluation line (AccuracySNES C7.06).
+        while ppu.line == 99 {
             ppu.tick();
         }
         ppu.render_line(100, 0);
