@@ -441,13 +441,18 @@ impl SuperScopeState {
     }
 
     fn clear_host_input(&mut self) {
-        // The beam history is emulated console state: clearing host input on a
-        // same-device state load must not rewind `previous` to the top of the
-        // frame, which would turn an already-passed crosshair into a phantom
-        // crossing on the next poll.
+        // The beam history and serial progress are emulated console state:
+        // clearing host input on a same-device state load must not rewind
+        // `previous` to the top of the frame (which would turn an
+        // already-passed crosshair into a phantom crossing on the next poll)
+        // or restart the serial report at bit 0.
+        let latched = self.latched;
+        let counter = self.counter;
         let previous = self.previous;
         self.input = SuperScopeInput::DEFAULT;
         self.reset_runtime();
+        self.latched = latched;
+        self.counter = counter;
         self.previous = previous;
     }
 
@@ -583,9 +588,11 @@ impl ControllerPort {
             // ares `Gamepad::latch` resets the serial counter on a latch
             // transition; load the shared shift register on the rising edge.
             PortDevice::Gamepad => {
-                if combined {
-                    self.gamepad_shift = self.gamepad;
-                }
+                // ares `Gamepad::latch` resets the serial counter on any
+                // latch transition and latches the current buttons on the
+                // falling edge; loading both edges keeps the shift register
+                // in sync for the next serial read.
+                self.gamepad_shift = self.gamepad;
             }
             PortDevice::SuperMultitap => self.multitap.latch(),
             PortDevice::Mouse => self.mouse.latch(combined),
@@ -597,10 +604,12 @@ impl ControllerPort {
         match self.device {
             PortDevice::Gamepad => {
                 // data1 is the serial button line; data2 is low for a pad.
-                let bits = u8::from(self.gamepad_shift & 0x8000 != 0);
-                if !self.latched {
-                    self.gamepad_shift = (self.gamepad_shift << 1) | 1;
+                // ares `Gamepad::data` returns the live B input while latched.
+                if self.latched {
+                    return u8::from(self.gamepad & 0x8000 != 0);
                 }
+                let bits = u8::from(self.gamepad_shift & 0x8000 != 0);
+                self.gamepad_shift = (self.gamepad_shift << 1) | 1;
                 bits
             }
             PortDevice::SuperMultitap => self.multitap.data(self.latched, iobit),
@@ -1307,6 +1316,33 @@ mod tests {
     }
 
     #[test]
+    fn auto_poll_with_the_strobe_high_reads_current_buttons() {
+        // ares `Gamepad::data` returns the current B input while latched, so a
+        // button pressed after the strobe was already raised is still seen by
+        // a hardware auto-poll that runs with the strobe held high.
+        let mut io = CpuIo::new();
+        io.write(0x4016, 1);
+        io.set_joypad(0, button::B);
+        io.write(0x4200, 1);
+        io.begin_auto_poll();
+        for _ in 0..64 {
+            io.step(128);
+        }
+        assert_eq!(io.auto_poll_joy1(), 0xFFFF);
+        assert!(!io.auto_poll_busy());
+
+        // The falling latch edge also captures the current buttons.
+        let mut manual = CpuIo::new();
+        manual.write(0x4016, 1);
+        manual.set_joypad(0, button::B | button::A);
+        manual.write(0x4016, 0);
+        assert_eq!(
+            read_serial_bits(&mut manual, 0x4016, 16) as u16,
+            button::B | button::A
+        );
+    }
+
+    #[test]
     fn auto_poll_and_manual_reads_share_the_gamepad_shift_register() {
         // Auto-polling shifts the same serial counter that $4016/$4017 read,
         // as in ares (`Gamepad::data` advances one shared `counter`). After a
@@ -1753,6 +1789,24 @@ mod tests {
         assert!(input.cursor);
         strobe(&mut scope);
         assert_eq!(read_serial_bits(&mut scope, 0x4016, 8) as u8, 0x40);
+    }
+
+    #[test]
+    fn reset_host_input_preserves_the_super_scope_serial_position() {
+        let mut io = CpuIo::new();
+        io.set_port_device(1, PortDevice::SuperScope);
+        strobe(&mut io);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4017, 8) as u8,
+            0,
+            "a neutral scope report is eight zero bits"
+        );
+        io.reset_host_input(1);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4017, 8) as u8,
+            0xFF,
+            "serial progress continues past bit 8 instead of restarting"
+        );
     }
 
     #[test]

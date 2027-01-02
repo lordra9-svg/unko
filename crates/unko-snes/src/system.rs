@@ -30,7 +30,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 26;
+pub const SAVE_STATE_VERSION: u32 = 27;
 
 /// A complete `unko-snes` snapshot.
 ///
@@ -4988,6 +4988,10 @@ impl DmaBus for SnesBus<'_> {
 
     fn write_b(&mut self, address: u8, value: u8) {
         self.write(0x2100 | u32::from(address), value);
+    }
+
+    fn dma_registers(&mut self) -> Option<&mut Dma> {
+        Some(&mut *self.dma)
     }
 }
 

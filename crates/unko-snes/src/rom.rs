@@ -26,6 +26,19 @@ const MAX_SRAM_SIZE: usize = 0x10_0000;
 /// Program ROM plus three 512 KiB level ROMs).
 const EVENT_CC92_ROM_SIZE: usize = 0x1c_0000;
 
+/// Exact 0x40-byte internal header of the headerless Campus Challenge '92
+/// dump. The title and every standard field are zero; only these vector-area
+/// bytes are set in the real image.
+const EVENT_CC92_HEADER: [u8; HEADER_SIZE] = {
+    let mut header = [0u8; HEADER_SIZE];
+    header[0x23] = 0x01;
+    header[0x2A] = 0x20;
+    header[0x2B] = 0x92;
+    header[0x36] = 0x01;
+    header[0x3D] = 0x80;
+    header
+};
+
 /// Volatile save RAM size the `EVENT-CC92` / `EVENT-PF94` boards map.
 const EVENT_SRAM_SIZE: usize = 0x2000;
 
@@ -882,20 +895,22 @@ pub const fn cartridge_type_name(code: u8) -> &'static str {
 /// Competition board for this image, if any.
 ///
 /// Campus Challenge '92 / Nintendo Challenge are 7 Mbit headerless LoROM dumps
-/// whose header title is blank or binary garbage. PowerFest '94's two images
-/// are 18 Mbit LoROM images; the 1m-points image carries a leftover
-/// `PREHISTORIK MAN` header storing complement/checksum `$FFFF/$0000` while
-/// its computed checksum is `$05A0`, and the 10k-points header's
-/// complement/checksum XOR is not `$FFFF`. Their board metadata lives in
-/// ares' database (by SHA-256), so without a database the unique 7 Mbit / 18
-/// Mbit sizes, LoROM layout, reset vector and invalid header checksum identify
-/// them; an ordinary 18 Mbit LoROM keeps its declared SRAM.
+/// whose 0x40-byte header matches an exact all-zero pattern with a few
+/// vector-area bytes set; that positive signature identifies them without a
+/// hash database. PowerFest '94's two images are 18 Mbit LoROM images; the
+/// 1m-points image carries a leftover `PREHISTORIK MAN` header storing
+/// complement/checksum `$FFFF/$0000` while its computed checksum is `$05A0`,
+/// and the 10k-points header's complement/checksum XOR is not `$FFFF`. Their
+/// board metadata lives in ares' database (by SHA-256), so without a database
+/// the 18 Mbit size, LoROM layout, reset vector and invalid header checksum
+/// identify them; an ordinary 18 Mbit LoROM keeps its declared SRAM.
 fn competition_board(rom: &[u8], header: &RomHeader) -> Option<Board> {
     if header.mapping != Mapping::LoRom || header.reset_vector != 0x8000 {
         return None;
     }
     if rom.len() == EVENT_CC92_ROM_SIZE
-        && !title_is_plausible(&rom[header.header_offset..header.header_offset + HEADER_SIZE])
+        && rom.get(header.header_offset..header.header_offset + HEADER_SIZE)
+            == Some(&EVENT_CC92_HEADER[..])
     {
         return Some(Board::CampusChallenge92);
     }
@@ -1044,6 +1059,19 @@ fn raw_map(mapping: Mapping, address: u32) -> Option<RawTarget> {
 mod tests {
     use super::*;
 
+    fn update_checksum(rom: &mut [u8], offset: usize) {
+        let mut checksum_source = rom.to_vec();
+        checksum_source[offset + 0x1C..offset + 0x20].fill(0);
+        let base = checksum_source
+            .iter()
+            .map(|&byte| u32::from(byte))
+            .sum::<u32>();
+        // The four checksum/complement bytes always sum to 0x01FE.
+        let checksum = ((base + 0x01FE) & 0xFFFF) as u16;
+        rom[offset + 0x1C..offset + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        rom[offset + 0x1E..offset + 0x20].copy_from_slice(&checksum.to_le_bytes());
+    }
+
     fn build_rom(
         mapping: Mapping,
         len: usize,
@@ -1070,16 +1098,7 @@ mod tests {
         // reset vector is $00:8000; use the same bus mapping as the core.
         rom[reset_target_offset(mapping, 0x8000)] = 0x78; // sei
 
-        let mut checksum_source = rom.clone();
-        checksum_source[offset + 0x1C..offset + 0x20].fill(0);
-        let base = checksum_source
-            .iter()
-            .map(|&byte| u32::from(byte))
-            .sum::<u32>();
-        // The four checksum/complement bytes always sum to 0x01FE.
-        let checksum = ((base + 0x01FE) & 0xFFFF) as u16;
-        rom[offset + 0x1C..offset + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
-        rom[offset + 0x1E..offset + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        update_checksum(&mut rom, offset);
         rom
     }
 
@@ -1245,7 +1264,8 @@ mod tests {
         // images. ares' EVENT-CC92 board maps 8 KiB of save RAM at
         // $70-$7D,$F0-$FF, a status/select port at $C0/$E0:0000 and the MCU ROM
         // window over banks $00-$1F,$80-$9F.
-        let rom = build_rom(Mapping::LoRom, EVENT_CC92_ROM_SIZE, "", 0, 0x20);
+        let mut rom = build_rom(Mapping::LoRom, EVENT_CC92_ROM_SIZE, "", 0, 0x20);
+        rom[LOROM_HEADER..LOROM_HEADER + HEADER_SIZE].copy_from_slice(&EVENT_CC92_HEADER);
         let mut cartridge = Cartridge::from_bytes(&rom).expect("valid competition cart");
         assert_eq!(cartridge.sram().len(), EVENT_SRAM_SIZE);
         assert!(cartridge.competition().is_some());
@@ -1281,6 +1301,29 @@ mod tests {
         let other = Cartridge::from_bytes(&other).expect("valid LoROM");
         assert!(other.sram().is_empty());
         assert!(other.competition().is_none());
+    }
+
+    #[test]
+    fn non_ascii_titled_14mbit_lorom_is_not_campus_challenge_92() {
+        // An ordinary 14 Mbit LoROM homebrew with a Shift-JIS title, 64 KiB
+        // SRAM and a valid checksum must keep its declared save RAM and
+        // generic LoROM mapping; a non-ASCII title alone is not CC92 evidence.
+        let mut rom = build_rom(Mapping::LoRom, EVENT_CC92_ROM_SIZE, "", 6, 0x20);
+        let offset = LOROM_HEADER;
+        rom[offset..offset + 4].copy_from_slice(&[0x82, 0xA0, 0x82, 0xA2]);
+        update_checksum(&mut rom, offset);
+        let mut cartridge = Cartridge::from_bytes(&rom).expect("valid LoROM");
+        assert!(cartridge.competition().is_none());
+        assert_eq!(cartridge.sram().len(), 0x1_0000);
+        assert_eq!(cartridge.header().mapping, Mapping::LoRom);
+        assert_eq!(cartridge.header().sram_size_code, 6);
+        assert_eq!(cartridge.header().reset_vector, 0x8000);
+        assert!(cartridge.header().checksum_matches(cartridge.rom()));
+        assert_eq!(cartridge.read(0x80_8000), Some(rom[0]));
+        // Generic LoROM folds bank $C0:$0000 to the next 32 KiB window.
+        assert_eq!(cartridge.read(0xC0_0000), Some(rom[0x4_0000]));
+        assert!(cartridge.write(0x70_0000, 0x5A));
+        assert_eq!(cartridge.read(0xF0_0000), Some(0x5A));
     }
 
     #[test]

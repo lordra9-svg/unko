@@ -111,6 +111,13 @@ pub trait DmaBus {
     fn read_b(&mut self, address: u8) -> u8;
     /// Write a B-bus register in `$2100-$21FF`.
     fn write_b(&mut self, address: u8, value: u8);
+    /// Live DMA register file, when this bus drives a real machine.
+    ///
+    /// The transfer engine publishes per-byte progress into it so an inline
+    /// HDMA setup/transfer observes the partially advanced source and count.
+    fn dma_registers(&mut self) -> Option<&mut Dma> {
+        None
+    }
 }
 
 impl Dma {
@@ -237,6 +244,12 @@ impl Dma {
                 continue;
             }
             channel.source = finished.source;
+            // An HDMA takeover leaves the channel's transferSize/
+            // indirectAddress union owned by HDMA; only the partially
+            // advanced source is published back from the snapshot.
+            if transfer.hdma_taken & (1 << index) != 0 {
+                continue;
+            }
             channel.size = finished.size;
             // ares shares transferSize/indirectAddress in one union, so the
             // drained DAS is also the live HDMA indirect address.
@@ -525,6 +538,13 @@ pub struct DmaTransfer {
     /// the channel registers; channels this transfer never ran must keep their
     /// live HDMA progress (the shared `DAS`/`indirectAddress` union included).
     touched: u8,
+    /// Channels HDMA took over while this transfer was open.
+    ///
+    /// ares `Channel::hdmaSetup`/`hdmaTransfer` clear `dmaEnable` on
+    /// HDMA-active channels; those channels keep their live
+    /// `transferSize`/`indirectAddress` union (the HDMA pointer), so
+    /// `commit_transfer` only publishes their partially advanced source.
+    hdma_taken: u8,
     /// Completed-frame counter, for debug logging.
     debug_frame: u64,
 }
@@ -541,6 +561,7 @@ impl DmaTransfer {
             count: 0,
             accum: 0,
             touched: 0,
+            hdma_taken: 0,
             debug_frame,
         }
     }
@@ -578,10 +599,29 @@ impl DmaTransfer {
     pub(crate) fn pause_channels(&mut self, mask: u8) {
         let before = self.mask;
         self.mask &= !mask;
+        // HDMA owns the union of every channel it paused, including one whose
+        // general transfer already finished.
+        self.hdma_taken |= mask;
         // Only pausing the channel that is mid-transfer interrupts it; a
         // paused future channel is simply skipped when the loop reaches it.
         if !self.setup && self.mask != before && mask & (1 << self.channel) != 0 {
             self.setup = true;
+        }
+    }
+
+    /// Publish one channel's byte progress into the live register file.
+    ///
+    /// ares advances `sourceAddress` and drains the
+    /// `transferSize`/`indirectAddress` union inside the live `Channel` on
+    /// every byte, so an inline HDMA setup/transfer observes the partially
+    /// advanced A-bus address and count. Once HDMA takes the channel over it
+    /// owns the union, so a taken-over channel only keeps its advanced source.
+    fn publish_channel(&self, index: usize, dma: &mut Dma) {
+        let channel = &self.channels[index];
+        dma.channels[index].source = channel.source;
+        if self.hdma_taken & (1 << index) == 0 {
+            dma.channels[index].size = channel.size;
+            dma.hdma[index].indirect_address = channel.size;
         }
     }
 
@@ -676,8 +716,12 @@ impl DmaTransfer {
         // channel has finished (and the live value mid-transfer).
         channel.size = channel.size.wrapping_sub(1);
         self.transferred += 1;
+        let index = self.channel;
+        if let Some(dma) = bus.dma_registers() {
+            self.publish_channel(index, dma);
+        }
         if self.transferred >= self.count {
-            self.mask &= !(1 << self.channel);
+            self.mask &= !(1 << index);
             self.setup = true;
         }
         8
@@ -736,6 +780,34 @@ mod tests {
 
         fn write_b(&mut self, address: u8, value: u8) {
             self.writes.push((address, value));
+        }
+    }
+
+    struct LiveBus<'a> {
+        ram: Vec<u8>,
+        writes: Vec<(u8, u8)>,
+        dma: &'a mut Dma,
+    }
+
+    impl DmaBus for LiveBus<'_> {
+        fn read_a(&mut self, address: u32) -> u8 {
+            self.ram[(address & 0xFFFF) as usize]
+        }
+
+        fn write_a(&mut self, address: u32, value: u8) {
+            self.ram[(address & 0xFFFF) as usize] = value;
+        }
+
+        fn read_b(&mut self, _address: u8) -> u8 {
+            0
+        }
+
+        fn write_b(&mut self, address: u8, value: u8) {
+            self.writes.push((address, value));
+        }
+
+        fn dma_registers(&mut self) -> Option<&mut Dma> {
+            Some(self.dma)
         }
     }
 
@@ -926,6 +998,68 @@ mod tests {
         // indirect address and the published DAS register.
         assert_eq!(dma.hdma_cursor(1), expected);
         assert_eq!(dma.channel(1).size, 0x3001);
+    }
+
+    #[test]
+    fn indirect_hdma_takeover_preserves_ordered_progress_in_shared_registers() {
+        let mut dma = Dma::new();
+        // Channel 0: indirect HDMA, three-line block, table at $7E:1000.
+        dma.write(0x4300, 0x40);
+        dma.write(0x4301, 0x22);
+        dma.write(0x4302, 0x00);
+        dma.write(0x4303, 0x10);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4307, 0x7E);
+        dma.set_hdma_enable(0x01);
+        let mut hbus = Bus {
+            ram: vec![0; 0x10000],
+            writes: Vec::new(),
+        };
+        hbus.ram[0x1000] = 0x03; // three-line block
+        hbus.ram[0x1001] = 0x00;
+        hbus.ram[0x1002] = 0x20; // indirect pointer $2000
+        hbus.ram[0x1003] = 0x03; // reload counter within the block
+        dma.hdma_setup(&mut hbus);
+        assert_eq!(dma.hdma_cursor(0), (0x1003, 0x2000, 3, false));
+
+        // Reconfigure channel 0 for a 4-byte general DMA. In ares the union
+        // means writing DAS also overwrites the live indirect address.
+        dma.write(0x4300, 0x40);
+        dma.write(0x4301, 0x22);
+        dma.write(0x4302, 0x40);
+        dma.write(0x4303, 0x00);
+        dma.write(0x4304, 0x7E);
+        dma.write(0x4305, 0x04);
+        dma.write(0x4306, 0x00);
+        dma.start(0x01);
+        let mut transfer = dma.begin_transfer().expect("transfer");
+        {
+            let mut bus = LiveBus {
+                ram: vec![0; 0x10000],
+                writes: Vec::new(),
+                dma: &mut dma,
+            };
+            assert_eq!(transfer.step(&mut bus), 8, "whole-transfer charge");
+            assert_eq!(transfer.step(&mut bus), 8, "channel setup");
+            assert_eq!(transfer.step(&mut bus), 8, "first byte");
+            // The live register file sees the byte progress before HDMA runs.
+            assert_eq!(bus.dma.channel(0).source, 0x0041);
+            assert_eq!(bus.dma.channel(0).size, 3);
+            assert_eq!(bus.dma.hdma_cursor(0).1, 3);
+        }
+        // The line's HDMA transfer advances the shared indirect pointer from
+        // the DMA's drained count (3 -> 4), then takes over the channel.
+        assert!(dma.hdma_line(&mut hbus) > 0);
+        assert_eq!(dma.channel(0).size, 4);
+        assert_eq!(dma.hdma_cursor(0), (0x1003, 4, 2, false));
+        transfer.pause_channels(0x01);
+        assert!(!transfer.busy());
+        dma.commit_transfer(&transfer);
+        // The partially advanced source is kept, and the HDMA-owned indirect
+        // pointer is not overwritten by the snapshot's remaining count (3).
+        assert_eq!(dma.channel(0).source, 0x0041);
+        assert_eq!(dma.channel(0).size, 4);
+        assert_eq!(dma.hdma_cursor(0), (0x1003, 4, 2, false));
     }
 
     #[test]
