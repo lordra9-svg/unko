@@ -4300,7 +4300,7 @@ impl Player {
         }
         // With a Super Multitap on both physical ports the four logical
         // players are shared and stay logically enabled while either port is
-        // on, so keyboard and touch must follow the physical port instead.
+        // on, so keyboard must follow the physical port instead.
         let dual_multitap =
             self.is_snes() && self.snes_port_devices == [SnesPortDevice::SuperMultitap; 2];
         for (port, state) in pads.iter_mut().enumerate() {
@@ -4316,7 +4316,14 @@ impl Player {
                 *state = InputState::from_bits(state.bits() | keyboard.bits());
             }
         }
-        let touch_enabled = if dual_multitap {
+        // Any Super Multitap (single or dual) makes the logical players follow
+        // its owning port, so touch must follow physical port 0 instead of the
+        // logical player gate.
+        let any_multitap = self.is_snes()
+            && self
+                .snes_port_devices
+                .contains(&SnesPortDevice::SuperMultitap);
+        let touch_enabled = if any_multitap {
             self.physical_port_enabled[0]
         } else {
             self.port_enabled[0]
@@ -13110,6 +13117,50 @@ mod tests {
             "all four multitap slots must stay live and the disabled Gamepad ignored"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_multitap_disabled_physical_port_touch_stays_off_the_enabled_multitap() {
+        let (dir, mut active) = snes_test_player(
+            "unko-snes-single-multitap-disabled-touch",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::SuperMultitap,
+        );
+        let (dir_ref, mut reference) = snes_test_player(
+            "unko-snes-single-multitap-disabled-touch-ref",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::SuperMultitap,
+        );
+        let baseline = snes_state(&mut reference);
+        // App routing with physical port 0 (Gamepad) disabled and port 1
+        // (Super Multitap) enabled: all four logical players follow the
+        // multitap owner, so port_enabled[0] stays true while physical port 0
+        // is off. Touch from the disabled physical port must not reach the
+        // enabled multitap's slot 0.
+        for port in 0..4 {
+            active.set_port_enabled(port, true);
+        }
+        active.set_physical_port_enabled(0, false);
+        active.set_physical_port_enabled(1, true);
+        active.set_keyboard_ports([false; 4]);
+        active.set_touch(InputState::from_bits(InputState::B));
+        let ctx = egui::Context::default();
+        active.apply_input(&ctx);
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("state");
+        for slot in 0..4 {
+            expected.snes_set_multitap_joypad(1, slot, 0);
+        }
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "touch from disabled physical port 0 must not reach the port 1 multitap"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_ref);
     }
 
     #[test]

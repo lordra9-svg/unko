@@ -6688,9 +6688,10 @@ fn snes_multitap_layout(
 /// is, and auto routing consults that port's input setting. With a Super
 /// Multitap on both ports each physical multitap reads the same four shared
 /// logical players, so the logical players stay enabled while either
-/// multitap's physical port is enabled; each physical port's host source
-/// (Auto gamepads, explicit Gamepad, keyboard flag) counts only while that
-/// port is enabled, and each physical multitap is gated by its own port in
+/// multitap's physical port is enabled. In either Super Multitap layout each
+/// physical port's host source (Auto keyboard flag and physical view, Keyboard,
+/// explicit Gamepad) counts only while that physical port is enabled, and each
+/// physical multitap is gated by its own port in
 /// `Player::apply_snes_logical_input`. Without a Super Multitap the parity
 /// rule below applies.
 fn route_inputs(
@@ -6710,7 +6711,10 @@ fn route_inputs(
     let mut keyboard_ports = [false; 4];
     let mut explicit_slots = [false; 4];
     for (port, input) in inputs.iter().enumerate() {
-        let port_source_on = snes_multitap != SnesMultitapLayout::Dual || ports[port];
+        let port_source_on = match snes_multitap {
+            SnesMultitapLayout::Single(_) | SnesMultitapLayout::Dual => ports[port],
+            SnesMultitapLayout::None => true,
+        };
         match input {
             PortInput::Auto => {
                 if port_source_on {
@@ -6761,13 +6765,14 @@ fn route_inputs(
             routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
         }
         // The physical view always follows each destination's own port
-        // source, ignoring the multitap owner override. In the dual layout a
-        // disabled physical port's Auto source is dropped as well.
+        // source, ignoring the multitap owner override. With a Super Multitap
+        // (single or dual) a disabled physical port's Auto source is dropped
+        // as well.
         let physical_auto = match snes_multitap {
-            SnesMultitapLayout::Dual => ports[port % 2] && inputs[port % 2] == PortInput::Auto,
-            SnesMultitapLayout::Single(_) | SnesMultitapLayout::None => {
-                inputs[port % 2] == PortInput::Auto
+            SnesMultitapLayout::Single(_) | SnesMultitapLayout::Dual => {
+                ports[port % 2] && inputs[port % 2] == PortInput::Auto
             }
+            SnesMultitapLayout::None => inputs[port % 2] == PortInput::Auto,
         };
         if physical_auto {
             physical_routed[port] =
@@ -7660,6 +7665,71 @@ mod tests {
         assert_eq!(explicit.physical_routed, [pad(0); 4]);
         assert_eq!(explicit.keyboard_ports, [false, true, false, false]);
         assert_eq!(explicit.enabled, [true; 4]);
+    }
+
+    #[test]
+    fn snes_single_multitap_disabled_port_source_stays_off_the_enabled_multitap() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Single Super Multitap on port 1; physical port 0 is disabled with
+        // Keyboard. The disabled port's Keyboard must not claim its keyboard
+        // flag, while the enabled multitap still routes all four players.
+        let keyboard = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Single(1),
+        );
+        assert!(
+            !keyboard.keyboard_ports[0],
+            "disabled port 0's Keyboard source is dropped"
+        );
+        assert!(!keyboard.keyboard_ports[1]);
+        assert_eq!(keyboard.routed, polled, "Auto on port 1 routes all four");
+        assert_eq!(keyboard.enabled, [true; 4]);
+        assert_eq!(keyboard.ports, [false, true]);
+
+        // Single Super Multitap on port 1; physical port 0 is disabled with an
+        // explicit Gamepad(2) mapped to logical player 1. The disabled port's
+        // explicit Gamepad must not route to logical player 1.
+        let explicit = route_inputs(
+            [PortInput::Gamepad(2), PortInput::Auto],
+            &polled,
+            [1, 2, 0, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(
+            explicit.routed,
+            [pad(0), polled[0], polled[1], polled[3]],
+            "disabled port 0's explicit Gamepad(2) is dropped"
+        );
+        assert_eq!(
+            explicit.physical_routed,
+            [pad(0), polled[0], pad(0), polled[3]],
+            "the physical view also drops the disabled port's source"
+        );
+        assert_eq!(explicit.enabled, [true; 4]);
+
+        // A disabled physical port's Auto source also stays off the physical
+        // view while the enabled multitap keeps routing.
+        let auto = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(auto.routed, polled);
+        assert_eq!(
+            auto.physical_routed,
+            [pad(0), polled[1], pad(0), polled[3]],
+            "disabled port 0's Auto source drops out of the physical view"
+        );
+        assert_eq!(auto.enabled, [true; 4]);
     }
 
     #[test]
