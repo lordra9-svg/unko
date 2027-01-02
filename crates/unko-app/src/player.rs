@@ -3936,6 +3936,12 @@ impl Player {
         if self.snes_views_can_differ() {
             return Err("Movie playback is unavailable while a Super Multitap is active".into());
         }
+        let mut prior_state = Vec::new();
+        self.core
+            .save_state(&mut prior_state)
+            .map_err(|err| err.to_string())?;
+        let prior_devices = self.snes_port_devices;
+        let prior_scope = self.snes_scope;
         self.core
             .load_state(&movie.state)
             .map_err(|err| err.to_string())?;
@@ -3944,6 +3950,19 @@ impl Player {
         // through the same devices; do not force the configured settings back
         // over the restored one.
         self.adopt_snes_devices_from_core();
+        // The guard above only checked the current layout. A movie whose
+        // start state restores a Mouse or Super Scope cannot be replayed from
+        // logical masks, so restore the prior machine state and device cache.
+        if self.peripheral_active() {
+            self.core
+                .load_state(&prior_state)
+                .map_err(|err| err.to_string())?;
+            self.snes_port_devices = prior_devices;
+            self.snes_scope = prior_scope;
+            return Err(
+                "Movie playback is unavailable while a SNES Mouse or Super Scope is active".into(),
+            );
+        }
         self.movie_playback = Some((movie.inputs, 0));
         self.paused = false;
         self.pacer.reset();
@@ -6439,7 +6458,12 @@ impl Player {
     }
 
     /// Executes one SNES CPU instruction.
-    pub fn snes_debug_step(&mut self) -> Option<u32> {
+    pub fn snes_debug_step(&mut self, ctx: &egui::Context) -> Option<u32> {
+        self.apply_input(ctx);
+        self.snes_debug_step_raw()
+    }
+
+    fn snes_debug_step_raw(&mut self) -> Option<u32> {
         self.core
             .as_any_mut()
             .downcast_mut::<crate::snes::SnesAdapter>()?
@@ -6470,16 +6494,17 @@ impl Player {
     /// Runs single instructions until the PC matches a SNES breakpoint.
     ///
     /// `None` when no breakpoint is set or the step budget is exhausted.
-    pub fn snes_run_to_breakpoint(&mut self, budget: u32) -> Option<u32> {
+    pub fn snes_run_to_breakpoint(&mut self, ctx: &egui::Context, budget: u32) -> Option<u32> {
         if self.debug.snes_breaks.is_empty() {
             return None;
         }
+        self.apply_input(ctx);
         for _ in 0..budget {
             let pc = self.snes_pc()?;
             if self.debug.snes_breaks.contains(&pc) {
                 return Some(pc);
             }
-            self.snes_debug_step()?;
+            self.snes_debug_step_raw()?;
         }
         None
     }
@@ -12395,7 +12420,10 @@ mod tests {
         );
         let pc = player.snes_pc().expect("pc");
         player.debug.snes_breaks.push(pc);
-        assert_eq!(player.snes_run_to_breakpoint(4), Some(pc));
+        assert_eq!(
+            player.snes_run_to_breakpoint(&egui::Context::default(), 4),
+            Some(pc)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -13648,6 +13676,49 @@ mod tests {
     }
 
     #[test]
+    fn movie_playback_refuses_a_state_restoring_a_mouse_or_super_scope() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-movie-restored-peripheral",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        for device in [SnesPortDevice::Mouse, SnesPortDevice::SuperScope] {
+            player.set_snes_port_devices(device, SnesPortDevice::Gamepad);
+            let recorded = snes_state(&mut player);
+            player.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::Gamepad);
+            assert_eq!(
+                player.snes_port_devices,
+                [SnesPortDevice::Gamepad, SnesPortDevice::Gamepad]
+            );
+            let prior = snes_state(&mut player);
+            let movie = crate::movie::Movie {
+                stem: player.stem.clone(),
+                state: recorded,
+                inputs: vec![[InputState::from_bits(InputState::B).bits(), 0, 0, 0]],
+            };
+            let err = player
+                .start_movie_playback(movie)
+                .expect_err("playback must refuse a restored peripheral");
+            assert_eq!(
+                err,
+                "Movie playback is unavailable while a SNES Mouse or Super Scope is active"
+            );
+            assert!(!player.movie_playing(), "no playback starts after refusal");
+            assert_eq!(
+                player.snes_port_devices,
+                [SnesPortDevice::Gamepad, SnesPortDevice::Gamepad],
+                "the device cache is restored after refusal"
+            );
+            assert_eq!(
+                snes_state(&mut player),
+                prior,
+                "the prior machine state is restored after refusal"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn device_changes_are_refused_during_movies() {
         let (dir, mut player) = snes_test_player(
             "unko-snes-movie-lock",
@@ -13844,6 +13915,81 @@ mod tests {
             "the core must run the frame with pause=true from the live Start input"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snes_debug_step_refreshes_super_scope_pause_from_live_input() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-debug-step-scope-pause",
+            SnesPortDevice::SuperScope,
+            SnesPortDevice::Gamepad,
+        );
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(input, |ctx| {
+            player.snes_debug_step(ctx);
+        });
+        assert!(
+            player.snes_scope[0].pause,
+            "Start must reach the Super Scope pause overlay on a debug step"
+        );
+
+        // run_to_breakpoint refreshes live input once before its loop, and the
+        // core sees the pause state on the first breakpoint check.
+        let (dir2, mut runner) = snes_test_player(
+            "unko-snes-debug-run-scope-pause",
+            SnesPortDevice::SuperScope,
+            SnesPortDevice::Gamepad,
+        );
+        let start = snes_state(&mut runner);
+        let pc = runner.snes_pc().expect("pc");
+        runner.debug.snes_breaks.push(pc);
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(input, |ctx| {
+            assert_eq!(runner.snes_run_to_breakpoint(ctx, 4), Some(pc));
+        });
+        assert!(
+            runner.snes_scope[0].pause,
+            "Start must reach the Super Scope pause overlay on a breakpoint run"
+        );
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &start).expect("state");
+        expected.snes_set_super_scope(
+            0,
+            SuperScopeInput {
+                pause: true,
+                ..SuperScopeInput::default()
+            },
+        );
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert_eq!(
+            snes_state(&mut runner),
+            expected_bytes,
+            "the core receives pause=true from the refreshed live input"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     #[test]
@@ -14151,7 +14297,7 @@ mod tests {
         }
         if let Some(pc) = player.snes_pc() {
             player.debug.snes_breaks.push(pc);
-            let hit = player.snes_run_to_breakpoint(4);
+            let hit = player.snes_run_to_breakpoint(&egui::Context::default(), 4);
             player.debug.snes_breaks.clear();
             println!("breakpoint {pc:06X} -> {hit:?}");
         }

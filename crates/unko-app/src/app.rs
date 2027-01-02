@@ -4498,13 +4498,13 @@ impl eframe::App for App {
                             }
                             SnesDebugAction::ClearBreaks => player.debug.snes_breaks.clear(),
                             SnesDebugAction::Step => {
-                                player.snes_debug_step();
+                                player.snes_debug_step(ctx);
                                 player.paused = true;
                             }
                             SnesDebugAction::RunToBreakpoint => {
                                 player.paused = true;
                                 player.debug.message =
-                                    match player.snes_run_to_breakpoint(2_000_000) {
+                                    match player.snes_run_to_breakpoint(ctx, 2_000_000) {
                                         Some(address) => format!("stopped at {address:06X}"),
                                         None => "breakpoint not reached".to_owned(),
                                     };
