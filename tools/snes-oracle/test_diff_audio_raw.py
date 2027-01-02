@@ -153,6 +153,21 @@ class AlignmentTests(unittest.TestCase):
         self.assertRegex(out, r"offset 4: 0 differing samples over 600 ")
         self.assertIn("100.0000% identical", out)
 
+    def test_tied_periodic_probe_prefers_exact_shift_over_dropped_samples(self):
+        # Both streams are mostly periodic, with one nonperiodic sample, and
+        # ares starts with the pattern followed by signal[:-4]. The probe ties
+        # offsets 0 and 4, and the full overlap is exact at offset 4 over 596
+        # samples while offset 0 has 2 mismatches over 600. Charging the 4
+        # omitted boundary samples to offset 4 made offset 0 win; the common
+        # overlap must resolve the tie in favour of the exact shift.
+        signal = [1000, 1000, -1000, -1000] * 150
+        signal[10] = 0
+        ares = [1000, 1000, -1000, -1000] + signal[:-4]
+        code, out = run(self.write_ours(signal), self.write_ares(ares))
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"offset 4: 0 differing samples over 596 ")
+        self.assertIn("100.0000% identical", out)
+
     def test_shorter_silent_overlap_cannot_drop_boundary_mismatches(self):
         # Offset 2 overlaps only 598 samples and avoids the two trailing
         # mismatches, while offset 0 reports them over the full 600. A

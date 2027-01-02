@@ -785,9 +785,10 @@ The SNES oracle is the calibrated ares capture pipeline in
 > (En,Fr,De) 100 -> 99.8421 (serial-reverified); video gained 100 on 5 rows
 > (Krusty's Super Fun House (Europe) and (Europe) (Rev 1) 1.454 -> 100,
 > Nosferatu (Japan) 99.503 -> 100, Super Professional Baseball II (Japan)
-> 99.547 -> 100, World Class Rugby (Europe) (Beta) 52.3 -> 100) with one video
-> loss, Star Glider (Japan) (Demo) (1992-09-23) 100 -> 99.972
-> (serial-reverified). Non-exact changes were Nigel Mansell F-1 Challenge
+> 99.547 -> 100, World Class Rugby (Europe) (Beta) 52.3 -> 100) with both Star
+> Glider (Japan) (Demo) and Star Glider (Japan) (Demo) (1992-09-23), which
+> share SHA d8f3b252d6af, losing 100 -> 99.972 (serial-reverified). Non-exact
+> changes were Nigel Mansell F-1 Challenge
 > (Japan) 91.8084 -> 91.0188, Nigel Mansell's World Championship Racing
 > (Europe) 84.1923 -> 99.9629, (Germany) (En) 88.3882 -> 89.511, (USA) 91.8651
 > -> 91.8099, The Pagemaster (USA) 89.2848 -> 96.9201, Stunt Race FX (USA)

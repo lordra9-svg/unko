@@ -274,9 +274,10 @@ Pang (Japan)), with one exact audio regression (Mega-lo-Mania (Europe)
 (En,Fr,De) 100 -> 99.8421, serial-reverified); 5 video rows gained 100
 (Krusty's Super Fun House (Europe) and (Europe) (Rev 1) 1.454 -> 100,
 Nosferatu (Japan) 99.503 -> 100, Super Professional Baseball II (Japan)
-99.547 -> 100, World Class Rugby (Europe) (Beta) 52.3 -> 100) and one video
-loss (Star Glider (Japan) (Demo) (1992-09-23) 100 -> 99.972,
-serial-reverified); non-exact changes were Nigel Mansell F-1 Challenge (Japan)
+99.547 -> 100, World Class Rugby (Europe) (Beta) 52.3 -> 100) and both Star
+Glider (Japan) (Demo) and Star Glider (Japan) (Demo) (1992-09-23), which
+share SHA d8f3b252d6af, lost 100 -> 99.972 (serial-reverified); non-exact
+changes were Nigel Mansell F-1 Challenge (Japan)
 91.8084 -> 91.0188, Nigel Mansell's World Championship Racing (Europe)
 84.1923 -> 99.9629, (Germany) (En) 88.3882 -> 89.511, (USA) 91.8651 ->
 91.8099, The Pagemaster (USA) 89.2848 -> 96.9201, Stunt Race FX (USA) (Rev 1)
@@ -447,9 +448,9 @@ unconditional per-line HDMA reload read and inline HDMA-during-DMA timing)
 left both changed rows non-exact: Pipe Dream (Japan) audio 68.5198 -> 70.6753
 with video 100.0, and Hercules (USA) (Pirate) audio 71.1156 -> 71.1187.
 Residual 113 exact is 102/113 unchanged and controls are 17/17. The ledger
-currently has 4,317 rows, 4,299 scored, 4,289 exact video (99.8%), 4,290 exact
-audio over all rows (4,288 scored; 99.7%), 4,279 both exact (99.5%), 10 video
-and 11 audio rows below 100, and 18 unscored.
+at that point had 4,317 rows, 4,299 scored, 4,289 exact video (99.8%), 4,290
+exact audio over all rows (4,288 scored; 99.7%), 4,279 both exact (99.5%),
+10 video and 11 audio rows below 100, and 18 unscored.
 The 2026-12-25 HDMA APU port write fix (`a7a5c16d`, cherry-picked from
 `80612e46`) routes HDMA $2140-$2143 writes to the peer-owned APU: during
 `Snes::step` the real APU lives in the `ApuPeer` while `self.apu` is a
