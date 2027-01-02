@@ -686,7 +686,7 @@ remains 37 rows short.
 deferring the remaining inline SPC700 I/O reads to access clocks (`7155eb95`),
 the full corrected rescan5 was merged into the ledger: 4,317 rows, 4,299
 scored, **4,254 exact video (99.0%)**, **4,224 exact audio over all rows
-(4,222 scored; 97.8%)**, **4,183 both exact (97.3%)**, **45 video rows below
+(4,222 scored; 98.2%)**, **4,183 both exact (97.3%)**, **45 video rows below
 100 (44 unique contents)**, **77 audio rows below 100 (76 unique contents)**,
 18 unscored, 0 errors. Audio gained 100 on 11 rows (Big Sky Trooper (Europe),
 Fun 'n Games (Europe), Head-On Soccer (USA), Kouryuu Densetsu Villgust -

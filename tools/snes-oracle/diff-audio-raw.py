@@ -51,6 +51,44 @@ def overlap_n(a: array.array, b: array.array, offset: int, window: int) -> int:
     return max(0, min(left, right, window))
 
 
+def aligned_bounds(
+    a: array.array, b: array.array, offset: int, start: int, window: int
+) -> tuple[int, int, int]:
+    """Start indices and length for `aligned` without copying the arrays."""
+    a_start = start + max(offset, 0)
+    b_start = start + max(-offset, 0)
+    n = max(0, min(len(a) - a_start, len(b) - b_start, window))
+    return a_start, b_start, n
+
+
+DIFFERENCE_BLOCK = 4096
+
+
+def count_differences(
+    a: array.array,
+    a_start: int,
+    b: array.array,
+    b_start: int,
+    n: int,
+) -> int:
+    """Count differing samples between a[a_start:a_start+n] and b[b_start:].
+
+    Compare whole blocks first: array equality is a C-level check, so silent or
+    identical ranges are skipped without per-sample Python comparisons. Only
+    differing blocks pay for `map(ne, ...)`.
+    """
+    difference = 0
+    i = 0
+    while i < n:
+        j = min(i + DIFFERENCE_BLOCK, n)
+        left = a[a_start + i:a_start + j]
+        right = b[b_start + i:b_start + j]
+        if left != right:
+            difference += sum(map(ne, left, right))
+        i = j
+    return difference
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("ours")
@@ -133,12 +171,14 @@ def main() -> int:
         )
         best = None
         for candidate in candidates:
-            left, right, n = aligned(ares, ours, candidate, 0, full_window)
-            common_difference = sum(
-                map(ne, left[:common_n], right[:common_n])
+            a_start, b_start, n = aligned_bounds(
+                ares, ours, candidate, 0, full_window
             )
-            difference = common_difference + sum(
-                map(ne, left[common_n:n], right[common_n:n])
+            common_difference = count_differences(
+                ares, a_start, ours, b_start, common_n
+            )
+            difference = common_difference + count_differences(
+                ares, a_start + common_n, ours, b_start + common_n, n - common_n
             )
             effective = difference + (offset0_overlap_n - n)
             key = (common_difference, effective, abs(candidate), candidate)
@@ -147,8 +187,8 @@ def main() -> int:
                 if common_difference == 0 and effective == 0:
                     break
         offset = best[1]
-    left, right, n = aligned(ares, ours, offset, 0, full_window)
-    total = sum(map(ne, left[:n], right[:n]))
+    a_start, b_start, n = aligned_bounds(ares, ours, offset, 0, full_window)
+    total = count_differences(ares, a_start, ours, b_start, n)
     print(
         f"offset {offset}: {total} differing samples over {n} "
         f"({n // 2} stereo frames, {100.0 * (n - total) / n:.4f}% identical)"
