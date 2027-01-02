@@ -738,9 +738,10 @@ The SNES oracle is the calibrated ares capture pipeline in
 > (Japan)); Air Cavalry (Europe) improved 97.5733 -> 99.2194 and Isozuri -
 > Ritou Hen (Japan) 78.3638 -> 82.2353 without reaching 100; Doom (USA) moved
 > 92.5264 -> 92.5262 (1 sample, non-exact); 4 stale pass-B method rows were
-> skipped; serial reverify confirmed Hercules (USA) (Pirate) and Wizardry VI
-> remained 100 audio and the two video gains, and 11 enhancement-chip rows
-> were kept. Current counts are **4,299 scored, 4,254 exact video (99.0%),
+> skipped; serial reverify confirmed Hercules (USA) (Pirate) remained 100
+> video (71.7026 audio) and Wizardry VI remained 100 audio; the two video
+> gains and 11 enhancement-chip rows were kept. Current counts are **4,299
+> scored, 4,254 exact video (99.0%),
 > 4,224 audio exact over all rows (4,222 scored; 97.8%), 4,183 both exact
 > (97.3%), 45 video rows below 100 (44 unique contents), 77 audio rows below
 > 100 (76 unique contents), 18 unscored, 0 errors**. The 4,250 exact-audio

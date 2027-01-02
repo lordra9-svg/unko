@@ -304,9 +304,9 @@ Yam score 100.000%. The runner now captures `FRAMES` presents without
 exact and 134 below 100. Donald in Maui Mallard (93.492), Hayazashi Nidan
 Morita Shougi (91.614), Res Arcana (96.221) and Morita Shougi 2 (94.132) are
 remaining core-timing residuals under the corrected alignment, not harness
-offsets. Only those 66 rows use the corrected no-skip capture rule; the
-remaining 2026-12-13 rows were re-measured in the 2026-12-19 corrected-alignment
-refresh (see below).
+offsets. Only those 66 rows used the corrected no-skip capture rule at that
+point; the remaining 2026-12-13 rows were re-measured in the 2026-12-19
+corrected-alignment refresh (see below).
 
 On 2026-12-15 a follow-up re-measure of the two Morita rows after the ST018
 ARM cycle-timing alignment, DRAM refresh/HDMA phase alignment and HDMA
@@ -700,8 +700,9 @@ and Isozuri - Ritou Hen (Japan) 78.3638 -> 82.2353 without reaching 100, and
 Doom (USA) moved 92.5264 -> 92.5262 (1 sample, non-exact). Four stale pass-B
 method rows (Hayazashi Nidan Morita Shougi (Japan), Mega Man X2 (USA), Mega
 Man X3 (USA), Power Rangers Zeo - Battle Racers (USA)) were skipped; serial
-reverify confirmed Hercules (USA) (Pirate) and Wizardry VI remained 100 audio
-and the two video gains, and the 11 enhancement-chip rows were kept. The
+reverify confirmed Hercules (USA) (Pirate) remained 100 video (71.7026 audio)
+and Wizardry VI remained 100 audio; the two video gains and the 11
+enhancement-chip rows were kept. The
 4,250 exact-audio target remains 26 rows short.
 
 **2026-12-22 (CPU lastCycle before final write full rescan6).** After the CPU
