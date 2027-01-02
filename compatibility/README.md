@@ -448,9 +448,9 @@ unconditional per-line HDMA reload read and inline HDMA-during-DMA timing)
 left both changed rows non-exact: Pipe Dream (Japan) audio 68.5198 -> 70.6753
 with video 100.0, and Hercules (USA) (Pirate) audio 71.1156 -> 71.1187.
 Residual 113 exact is 102/113 unchanged and controls are 17/17. The ledger
-currently has 4,317 rows, 4,299 scored, 4,289 exact video (99.8%), 4,290 exact
-audio over all rows (4,288 scored; 99.7%), 4,279 both exact (99.5%), 10 video
-and 11 audio rows below 100, and 18 unscored.
+at that point had 4,317 rows, 4,299 scored, 4,289 exact video (99.8%), 4,290
+exact audio over all rows (4,288 scored; 99.7%), 4,279 both exact (99.5%),
+10 video and 11 audio rows below 100, and 18 unscored.
 The 2026-12-25 HDMA APU port write fix (`a7a5c16d`, cherry-picked from
 `80612e46`) routes HDMA $2140-$2143 writes to the peer-owned APU: during
 `Snes::step` the real APU lives in the `ApuPeer` while `self.apu` is a
