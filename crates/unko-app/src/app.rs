@@ -262,6 +262,8 @@ pub struct App {
     controller_menu_open: bool,
     controller_menu_index: usize,
     controller_scroll: bool,
+    /// Fractional SNES Mouse movement carried between frames per physical port.
+    snes_mouse_remainder: [Vec2; 2],
     settings_window_shown: bool,
     devices_window_shown: bool,
     cheats_window_shown: bool,
@@ -430,6 +432,7 @@ impl App {
             controller_menu_open: false,
             controller_menu_index: 0,
             controller_scroll: false,
+            snes_mouse_remainder: [Vec2::ZERO; 2],
             settings_window_shown: false,
             devices_window_shown: false,
             cheats_window_shown: false,
@@ -4390,6 +4393,7 @@ impl eframe::App for App {
                     show_input: self.settings.show_input_display,
                     show_touch: self.settings.show_touch_controls,
                 },
+                &mut self.snes_mouse_remainder,
                 #[cfg(not(target_os = "ios"))]
                 self.gpu_shader.as_ref(),
             );
@@ -4400,13 +4404,12 @@ impl eframe::App for App {
             if let (Some(port), Some((dx, dy, left, right))) = (mouse_port, view.mouse) {
                 player.set_mouse(port, dx, dy, left, right);
             }
-            // Each selected SNES port receives the same pointer report so two
-            // attached mice or Super Scopes both move.
-            if let Some((dx, dy, left, right)) = view.snes_mouse {
-                for (port, selected) in snes_mouse_ports.into_iter().enumerate() {
-                    if selected {
-                        player.set_snes_mouse(port, dx, dy, left, right);
-                    }
+            // Each selected SNES port accumulates pointer motion independently
+            // so two attached mice or Super Scopes both move.
+            for (port, selected) in snes_mouse_ports.into_iter().enumerate() {
+                if selected {
+                    let (dx, dy, left, right) = view.snes_mouse[port];
+                    player.set_snes_mouse(port, dx, dy, left, right);
                 }
             }
             if let Some((x, y, trigger, cursor)) = view.super_scope {
@@ -5018,8 +5021,8 @@ struct ViewportInput {
     paddle: Option<(u8, bool)>,
     /// NES mouse movement in mickeys (right/up positive) and its two buttons.
     mouse: Option<(i32, i32, bool, bool)>,
-    /// SNES mouse movement (right/down positive) and its two buttons.
-    snes_mouse: Option<(i32, i32, bool, bool)>,
+    /// SNES mouse movement (right/down positive) and its two buttons per port.
+    snes_mouse: [(i32, i32, bool, bool); 2],
     /// Super Scope crosshair in 256x224 pixels and its trigger/cursor buttons.
     super_scope: Option<(i16, i16, bool, bool)>,
     power_pad: Option<u16>,
@@ -5029,6 +5032,7 @@ fn viewport(
     ctx: &egui::Context,
     player: &mut Player,
     options: &ViewportOptions,
+    snes_mouse_remainder: &mut [Vec2; 2],
     #[cfg(not(target_os = "ios"))] gpu: Option<&crate::gpu_shader::Handle>,
 ) -> ViewportInput {
     let ViewportOptions {
@@ -5057,7 +5061,7 @@ fn viewport(
     let _ = (brightness, sharpness);
     let mut paddle = None;
     let mut mouse = None;
-    let mut snes_mouse = None;
+    let mut snes_mouse = [(0, 0, false, false); 2];
     let mut super_scope = None;
     let mut power_pad = None;
     egui::CentralPanel::default()
@@ -5134,11 +5138,22 @@ fn viewport(
                         (0, 0, false, false)
                     });
                 }
-                if snes_mouse_ports.iter().any(|port| *port) {
-                    snes_mouse = Some(snes_mouse_motion(
-                        target, pointer, delta, buttons.0, buttons.1,
-                    ));
+                for (port, selected) in snes_mouse_ports.into_iter().enumerate() {
+                    if selected {
+                        snes_mouse[port] = snes_mouse_motion(
+                            target,
+                            pointer,
+                            delta,
+                            buttons.0,
+                            buttons.1,
+                            &mut snes_mouse_remainder[port],
+                        );
+                    } else {
+                        snes_mouse_remainder[port] = Vec2::ZERO;
+                    }
                 }
+            } else {
+                *snes_mouse_remainder = [Vec2::ZERO; 2];
             }
             if snes_scope_ports.iter().any(|port| *port) {
                 let pointer = ctx.pointer_latest_pos();
@@ -5386,22 +5401,26 @@ fn snes_scope_pointer(
 }
 
 /// Reports SNES Mouse motion (`dx` right, `dy` down) while the pointer is
-/// inside `target`; outside motion and clicks are ignored.
+/// inside `target`; outside motion and clicks are ignored. Fractional movement
+/// is carried in `remainder` across frames so slow HiDPI motion is not lost.
 fn snes_mouse_motion(
     target: Rect,
     pointer: Option<egui::Pos2>,
     delta: Vec2,
     primary: bool,
     secondary: bool,
+    remainder: &mut Vec2,
 ) -> (i32, i32, bool, bool) {
     if pointer.is_some_and(|position| target.contains(position)) {
-        (
-            delta.x.round() as i32,
-            delta.y.round() as i32,
-            primary,
-            secondary,
-        )
+        remainder.x += delta.x;
+        remainder.y += delta.y;
+        let dx = remainder.x.trunc();
+        let dy = remainder.y.trunc();
+        remainder.x -= dx;
+        remainder.y -= dy;
+        (dx as i32, dy as i32, primary, secondary)
     } else {
+        *remainder = Vec2::ZERO;
         (0, 0, false, false)
     }
 }
@@ -8239,6 +8258,7 @@ mod tests {
     #[test]
     fn snes_mouse_motion_is_relative_inside_the_viewport() {
         let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(256.0, 224.0));
+        let mut remainder = Vec2::ZERO;
         assert_eq!(
             snes_mouse_motion(
                 target,
@@ -8246,8 +8266,9 @@ mod tests {
                 Vec2::new(3.4, -2.6),
                 true,
                 false,
+                &mut remainder,
             ),
-            (3, -3, true, false)
+            (3, -2, true, false)
         );
         assert_eq!(
             snes_mouse_motion(
@@ -8256,12 +8277,97 @@ mod tests {
                 Vec2::new(3.0, 2.0),
                 true,
                 true,
+                &mut remainder,
             ),
             (0, 0, false, false)
         );
+        assert_eq!(remainder, Vec2::ZERO);
         assert_eq!(
-            snes_mouse_motion(target, None, Vec2::new(3.0, 2.0), true, true),
+            snes_mouse_motion(
+                target,
+                None,
+                Vec2::new(3.0, 2.0),
+                true,
+                true,
+                &mut remainder,
+            ),
             (0, 0, false, false)
+        );
+        assert_eq!(remainder, Vec2::ZERO);
+    }
+
+    #[test]
+    fn snes_mouse_motion_carries_fractional_motion_across_frames() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(256.0, 224.0));
+        let pointer = Some(egui::pos2(10.0, 10.0));
+        let mut remainder = Vec2::ZERO;
+        for frame in 0..3 {
+            assert_eq!(
+                snes_mouse_motion(
+                    target,
+                    pointer,
+                    Vec2::new(0.25, 0.25),
+                    false,
+                    false,
+                    &mut remainder,
+                ),
+                (0, 0, false, false),
+                "frame {frame} must not round the fractional delta up"
+            );
+        }
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                pointer,
+                Vec2::new(0.25, 0.25),
+                false,
+                false,
+                &mut remainder,
+            ),
+            (1, 1, false, false),
+            "four frames of 0.25 logical points accumulate to one count"
+        );
+        assert_eq!(remainder, Vec2::ZERO);
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                pointer,
+                Vec2::new(0.6, -0.6),
+                false,
+                false,
+                &mut remainder,
+            ),
+            (0, 0, false, false),
+            "a fractional delta is carried, not rounded per frame"
+        );
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                pointer,
+                Vec2::new(0.6, -0.6),
+                false,
+                false,
+                &mut remainder,
+            ),
+            (1, -1, false, false),
+            "the carried remainder completes the next count"
+        );
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                None,
+                Vec2::new(5.0, 5.0),
+                true,
+                true,
+                &mut remainder,
+            ),
+            (0, 0, false, false),
+            "motion outside the viewport is ignored and buttons stay released"
+        );
+        assert_eq!(
+            remainder,
+            Vec2::ZERO,
+            "leaving the viewport drops the carried remainder"
         );
     }
 
