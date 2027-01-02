@@ -4905,6 +4905,32 @@ impl HdmaBus<'_> {
             watch_wram(address, index, value);
             return;
         }
+        if self.sa1.is_some() {
+            // ares' HDMA writes use the full CPU bus, so the SA-1 routes the
+            // same windows as `SnesBus::sa1_write`: I/O, I-RAM (with SIWP),
+            // BWRAM, and ROM writes are ignored.
+            let low = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+            let sa1 = self.sa1.as_mut().expect("SA-1 present");
+            sa1.snes_mar = address;
+            sa1.snes_refresh = self.snes_refresh;
+            if low && (0x2200..=0x23FF).contains(&offset) {
+                let (rom, sram) = self.cart.rom_and_sram_mut();
+                sa1.write_cpu_io(address, rom, sram, value);
+                return;
+            }
+            if low && (0x3000..=0x37FF).contains(&offset) {
+                sa1.write_cpu_iram(address, value);
+                return;
+            }
+            if Sa1::in_bwram_window(address) {
+                let (_, sram) = self.cart.rom_and_sram_mut();
+                sa1.write_cpu_bwram(address, sram, value);
+                return;
+            }
+            if Sa1::in_rom_window(address) {
+                return;
+            }
+        }
         if bank <= 0x3F || (0x80..=0xBF).contains(&bank) {
             if offset < 0x2000 {
                 self.wram[offset & 0x1FFF] = value;
@@ -5986,6 +6012,43 @@ mod tests {
         );
         gsu.write(0x00_3002, 0x34);
         assert_eq!(gsu.read(0x00_3002, 0), 0x34);
+    }
+
+    #[test]
+    fn reverse_hdma_writes_sa1_iram_through_the_siwp_permission() {
+        fn run(siwp: u8) -> u8 {
+            let mut system = Snes::new(sa1_cartridge(&[0x4C, 0x00, 0x80]));
+            system.reset();
+            system.write(0x00_2229, siwp);
+            {
+                let mut bus = HdmaBus {
+                    wram: &mut system.wram,
+                    cart: &mut system.cart,
+                    apu: &mut system.apu,
+                    clock: 0,
+                    apu_peer_writes: None,
+                    ppu: &mut system.ppu,
+                    sa1: &mut system.sa1,
+                    sdd1: &mut system.sdd1,
+                    spc7110: &mut system.spc7110,
+                    obc1: &mut system.obc1,
+                    msu1: &mut system.msu1,
+                    sharp_rtc: &mut system.sharp_rtc,
+                    sufami_turbo: &mut system.sufami_turbo,
+                    snes_mar: system.snes_mar,
+                    snes_refresh: system.refresh_active,
+                    wram_port: &mut system.wram_port,
+                };
+                // Reverse HDMA (DMAP bit 7) writes the B-bus byte to the A-bus
+                // address; $00:3000 is SA-1 I-RAM, not a dropped low-bank I/O
+                // offset.
+                DmaBus::write_a(&mut bus, 0x00_3000, 0x5A);
+            }
+            system.read(0x00_3000, 0)
+        }
+        // SIWP bit 0 permits S-CPU I-RAM writes.
+        assert_eq!(run(0x01), 0x5A, "reverse HDMA must reach SA-1 I-RAM");
+        assert_eq!(run(0x00), 0x00, "SIWP must still block S-CPU I-RAM writes");
     }
 
     fn sdd1_cartridge(code: &[u8]) -> Cartridge {
