@@ -2614,8 +2614,12 @@ impl Snes {
         let mut advanced = align + raw;
         let extra = self.advance_peripherals(align + raw);
         advanced += extra;
+        // HDMA takes ownership of every channel in `pause_mask`, including a
+        // channel whose general transfer already finished and dropped out of
+        // `enabled_at_edge`. Record that ownership so `commit_transfer` keeps
+        // the live HDMA indirect pointer instead of the drained count.
+        transfer.pause_channels(pause_mask);
         if enabled_at_edge & pause_mask != 0 {
-            transfer.pause_channels(pause_mask);
             if enabled_at_edge & !pause_mask == 0 {
                 // ares `CPU::dmaEdge`: when HDMA paused the last enabled DMA
                 // channel, round the stall to `status.clockCount` here.
@@ -7254,6 +7258,103 @@ mod tests {
         );
         assert_eq!(system.hdma_pending_cost, 0);
         assert_eq!(system.hdma_pending_mask, 0);
+    }
+
+    #[test]
+    fn inline_hdma_preserves_a_finished_channels_live_indirect_pointer() {
+        // General-DMA channel 0 finishes while channel 1 continues. A later
+        // HDMA line/reload on channel 0 updates its live indirect pointer
+        // (the shared transferSize/indirectAddress union). Channel 0 is no
+        // longer in the transfer mask, so HDMA must still record ownership
+        // of it or commit_transfer overwrites the pointer with channel 0's
+        // drained count (0).
+        let mut system = Snes::new(cartridge(&[0x80, 0xFE])); // BRA -2
+        system.reset();
+        system.dma.write(0x4300, 0x40); // indirect HDMA, one byte per line
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+        system.dma.write(0x4307, 0x7E); // indirect bank $7E
+        system.dma.set_hdma_enable(0x01);
+        system.wram[0x0000] = 0x01; // one-line block
+        system.wram[0x0001] = 0x00;
+        system.wram[0x0002] = 0x20; // indirect pointer $2000
+        system.wram[0x0003] = 0x02; // next block two lines
+        system.wram[0x0004] = 0x00;
+        system.wram[0x0005] = 0x30; // next indirect pointer $3000
+        system.wram[0x0006] = 0x00; // end of table
+        system.wram[0x2000] = 0x55;
+        system.wram[0x3000] = 0x66;
+
+        // Run the line-0 HDMA setup so channel 0 has its block loaded.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        let mut guard = 0;
+        while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0x01,
+            "line 0 setup loads the one-line block"
+        );
+        assert_eq!(system.dma.hdma_cursor(0).1, 0x2000);
+        // The line-0 setup cost was already paid by the loop above; clear any
+        // leftover pending payment so it cannot pause the general DMA early.
+        system.hdma_pending_cost = 0;
+        system.hdma_pending_line = 0;
+        system.hdma_pending_mask = 0;
+        system.refresh_done = true;
+        system.refresh_active = false;
+
+        // Line 1: the dot-275 HDMA line triggers while the two-channel
+        // general DMA is running. Channel 0 transfers one byte and finishes;
+        // channel 1 keeps the transfer open past the HDMA payment edge.
+        system.ppu.set_test_position(1, 269);
+        system.ppu_hcounter = 1076;
+        system.ppu_hcounter_line = 1;
+        system.ppu_credit = 0;
+        system.counter_cpu = 0;
+        system.clock = 0;
+        system.hdma_run_done = false;
+        system.dma.write(0x4300, 0x40); // indirect, A->B, one byte per transfer
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x40);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // WRAM $7E:0040
+        system.dma.write(0x4305, 1); // channel 0 finishes after one byte
+        system.dma.write(0x4306, 0);
+        system.dma.write(0x4310, 0x00); // channel 1 A->B, increment
+        system.dma.write(0x4311, 0x22);
+        system.dma.write(0x4312, 0x50);
+        system.dma.write(0x4313, 0x00);
+        system.dma.write(0x4314, 0x7E); // WRAM $7E:0050
+        system.dma.write(0x4315, 8);
+        system.dma.write(0x4316, 0);
+        system.dma.trigger_cycles = 8;
+        system.dma.start(0x03);
+        system.dma_transfer = system.dma.begin_transfer();
+        system.run_dma(0);
+
+        // The line's HDMA reload advanced channel 0's indirect pointer to
+        // $3000; the general-DMA commit must not overwrite it with 0.
+        assert_eq!(
+            system.dma.hdma_cursor(0).1,
+            0x3000,
+            "commit_transfer must preserve the HDMA-owned indirect pointer"
+        );
+        assert_eq!(system.dma.channel(0).size, 0x3000);
+        assert_eq!(system.dma.channel(0).source, 0x0041);
+        assert_eq!(system.hdma_pending_cost, 0);
     }
 
     #[test]
