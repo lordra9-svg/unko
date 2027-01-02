@@ -2875,13 +2875,18 @@ impl Snes {
     fn poll_super_scope_at(&mut self, line: u16, hcounter: u32) {
         let vdisp = self.ppu.vdisp();
         self.io.set_vdisp(vdisp);
-        // Only the active display raster can strobe the light sensor; vblank
-        // and disabled overscan lines do not cross the crosshair.
-        if line >= vdisp {
-            return;
-        }
-        if let Some((crossing_line, crossing_hcounter)) = self.io.poll_super_scope(line, hcounter) {
-            self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
+        // Poll on every line, including vblank and disabled overscan lines,
+        // so `poll_beam` always advances `previous`. Skipping the poll
+        // offscreen would leave stale beam history, and enabling overscan
+        // after the beam passed a target would latch that already-passed
+        // crossing. Only the active display raster can strobe the light
+        // sensor, and the scope's `is_offscreen(vdisp)` test rejects targets
+        // beyond the display cutoff.
+        let crossing = self.io.poll_super_scope(line, hcounter);
+        if line < vdisp {
+            if let Some((crossing_line, crossing_hcounter)) = crossing {
+                self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
+            }
         }
     }
 
@@ -6169,6 +6174,51 @@ mod tests {
         assert_eq!(latched_h, 34);
         assert_eq!(latched_v, 5);
         assert_eq!(system.ppu.read(0x213F, 0) & 0x40, 0x40);
+    }
+
+    #[test]
+    fn super_scope_ignores_an_already_passed_crossing_when_overscan_is_enabled() {
+        // Aim at x=100 (crossing hcounter 496) on line 229, below the
+        // 225-line non-overscan display. The beam reaches line 229 H=1200
+        // with overscan off, then SETINI turns overscan on (vdisp 240). The
+        // poll must keep `previous` current on the hidden line so the next
+        // poll does not latch the already-passed H=496 crossing.
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.reset();
+        system.io.write(0x4201, 0x80); // WRIO bit 7: iobit latches counters
+        system.set_super_scope_position(1, 100, 229);
+        system.ppu.write(0x2133, 0x00); // overscan off
+        system.ppu.set_test_position(229, 300);
+        system.refresh_done = true;
+        system.ppu_credit = 0;
+
+        // Poll on the last visible line first so `previous` has real history.
+        system.ppu_hcounter_line = 224;
+        system.ppu_hcounter = 1200;
+        system.advance_peripherals(2);
+        // Beam reaches line 229 H=1200 while the scope is offscreen (vdisp 225).
+        system.ppu_hcounter_line = 229;
+        system.ppu_hcounter = 1200;
+        system.advance_peripherals(2);
+        assert_eq!(system.ppu.vdisp(), 225);
+        assert_eq!(
+            system.ppu.read(0x213F, 0) & 0x40,
+            0,
+            "no crossing while overscan is off"
+        );
+
+        // Enable overscan and poll again a moment later on the same line. The
+        // crossing at H=496 is already behind the beam.
+        system.ppu.write(0x2133, 0x04);
+        assert_eq!(system.ppu.vdisp(), 240);
+        system.advance_peripherals(2);
+        assert_eq!(
+            system.ppu.read(0x213F, 0) & 0x40,
+            0,
+            "enabling overscan must not latch an already-passed crossing"
+        );
     }
 
     #[test]
