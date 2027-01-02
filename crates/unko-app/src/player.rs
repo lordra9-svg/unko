@@ -6458,7 +6458,12 @@ impl Player {
     }
 
     /// Executes one SNES CPU instruction.
-    pub fn snes_debug_step(&mut self) -> Option<u32> {
+    pub fn snes_debug_step(&mut self, ctx: &egui::Context) -> Option<u32> {
+        self.apply_input(ctx);
+        self.snes_debug_step_raw()
+    }
+
+    fn snes_debug_step_raw(&mut self) -> Option<u32> {
         self.core
             .as_any_mut()
             .downcast_mut::<crate::snes::SnesAdapter>()?
@@ -6489,16 +6494,17 @@ impl Player {
     /// Runs single instructions until the PC matches a SNES breakpoint.
     ///
     /// `None` when no breakpoint is set or the step budget is exhausted.
-    pub fn snes_run_to_breakpoint(&mut self, budget: u32) -> Option<u32> {
+    pub fn snes_run_to_breakpoint(&mut self, ctx: &egui::Context, budget: u32) -> Option<u32> {
         if self.debug.snes_breaks.is_empty() {
             return None;
         }
+        self.apply_input(ctx);
         for _ in 0..budget {
             let pc = self.snes_pc()?;
             if self.debug.snes_breaks.contains(&pc) {
                 return Some(pc);
             }
-            self.snes_debug_step()?;
+            self.snes_debug_step_raw()?;
         }
         None
     }
@@ -12414,7 +12420,10 @@ mod tests {
         );
         let pc = player.snes_pc().expect("pc");
         player.debug.snes_breaks.push(pc);
-        assert_eq!(player.snes_run_to_breakpoint(4), Some(pc));
+        assert_eq!(
+            player.snes_run_to_breakpoint(&egui::Context::default(), 4),
+            Some(pc)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -13909,6 +13918,81 @@ mod tests {
     }
 
     #[test]
+    fn snes_debug_step_refreshes_super_scope_pause_from_live_input() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-debug-step-scope-pause",
+            SnesPortDevice::SuperScope,
+            SnesPortDevice::Gamepad,
+        );
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(input, |ctx| {
+            player.snes_debug_step(ctx);
+        });
+        assert!(
+            player.snes_scope[0].pause,
+            "Start must reach the Super Scope pause overlay on a debug step"
+        );
+
+        // run_to_breakpoint refreshes live input once before its loop, and the
+        // core sees the pause state on the first breakpoint check.
+        let (dir2, mut runner) = snes_test_player(
+            "unko-snes-debug-run-scope-pause",
+            SnesPortDevice::SuperScope,
+            SnesPortDevice::Gamepad,
+        );
+        let start = snes_state(&mut runner);
+        let pc = runner.snes_pc().expect("pc");
+        runner.debug.snes_breaks.push(pc);
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(input, |ctx| {
+            assert_eq!(runner.snes_run_to_breakpoint(ctx, 4), Some(pc));
+        });
+        assert!(
+            runner.snes_scope[0].pause,
+            "Start must reach the Super Scope pause overlay on a breakpoint run"
+        );
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &start).expect("state");
+        expected.snes_set_super_scope(
+            0,
+            SuperScopeInput {
+                pause: true,
+                ..SuperScopeInput::default()
+            },
+        );
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert_eq!(
+            snes_state(&mut runner),
+            expected_bytes,
+            "the core receives pause=true from the refreshed live input"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
     fn advance_frame_movie_playback_overrides_live_keyboard() {
         let (dir, mut player) = snes_test_player(
             "unko-snes-advance-movie-live",
@@ -14213,7 +14297,7 @@ mod tests {
         }
         if let Some(pc) = player.snes_pc() {
             player.debug.snes_breaks.push(pc);
-            let hit = player.snes_run_to_breakpoint(4);
+            let hit = player.snes_run_to_breakpoint(&egui::Context::default(), 4);
             player.debug.snes_breaks.clear();
             println!("breakpoint {pc:06X} -> {hit:?}");
         }
