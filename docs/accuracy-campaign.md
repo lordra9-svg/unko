@@ -721,7 +721,7 @@ The SNES oracle is the calibrated ares capture pipeline in
 > without reaching 100; video was unchanged, no row regressed and 4 stale
 > pass-B method changes were skipped. Current counts are **4,299 scored,
 > 4,252 exact video (98.9%), 4,213 audio exact over all rows (4,211 scored;
-> 97.9%), 4,170 both exact (97.0%), 47 video rows below 100 (46 unique
+> 98.0%), 4,170 both exact (97.0%), 47 video rows below 100 (46 unique
 > contents), 88 audio rows below 100 (87 unique contents), 18 unscored, 0
 > errors**. The 4,250 exact-audio target remains 37 rows short.
 >
@@ -742,7 +742,7 @@ The SNES oracle is the calibrated ares capture pipeline in
 > video (71.7026 audio) and Wizardry VI remained 100 audio; the two video
 > gains and 11 enhancement-chip rows were kept. Current counts are **4,299
 > scored, 4,254 exact video (99.0%),
-> 4,224 audio exact over all rows (4,222 scored; 97.8%), 4,183 both exact
+> 4,224 audio exact over all rows (4,222 scored; 98.2%), 4,183 both exact
 > (97.3%), 45 video rows below 100 (44 unique contents), 77 audio rows below
 > 100 (76 unique contents), 18 unscored, 0 errors**. The 4,250 exact-audio
 > target remains 26 rows short.

@@ -180,6 +180,20 @@ class AlignmentTests(unittest.TestCase):
         self.assertRegex(out, r"offset 0: 2 differing samples over 600 ")
         self.assertNotIn("100.0000% identical", out)
 
+    def test_large_tied_silent_stream_reports_final_mismatch(self):
+        # A silent stream ties every offset in the probe and the common
+        # overlap; block-wise equality must still find the single differing
+        # sample at the end and keep offset 0, over several comparison blocks.
+        samples = 20_000
+        ours = os.path.join(self.directory, "ours.i16")
+        write_i16(ours, [0] * (samples - 1) + [1])
+        code, out = run(
+            ours, self.write_ares([0] * samples), "--ours-i16"
+        )
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"offset 0: 1 differing samples over 20000 ")
+        self.assertIn("99.9950% identical", out)
+
     def test_ours_i16_flag_and_window_contract_unchanged(self):
         # MSU1 compares an interleaved i16 stream directly with --ours-i16 and
         # --window; keep accepting both and reporting the same summary line.
