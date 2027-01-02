@@ -42,6 +42,15 @@ def aligned(a: array.array, b: array.array, offset: int, start: int, window: int
     return left, right, n
 
 
+def overlap_n(a: array.array, b: array.array, offset: int, window: int) -> int:
+    """Length of the full-stream overlap for `offset` without copying."""
+    if offset >= 0:
+        left, right = len(a) - offset, len(b)
+    else:
+        left, right = len(a), len(b) + offset
+    return max(0, min(left, right, window))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("ours")
@@ -111,22 +120,31 @@ def main() -> int:
     offset0_overlap_n = aligned(ares, ours, 0, 0, full_window)[2]
     if candidates:
         # A silent, constant or periodic probe can tie several offsets. Compare
-        # the full overlap among the tied candidates before falling back to the
-        # smallest |offset|, so a genuine shift is not lost to offset 0; when
-        # the full streams still tie, offset 0 wins on the smallest |offset|.
-        # A shorter overlap drops the boundary samples it does not compare, so
-        # charge those dropped samples to the candidate's difference; otherwise
-        # a shorter silent overlap could win by ignoring a real mismatch.
+        # the tied candidates on a common overlap first, so the nonperiodic
+        # samples inside it establish a genuine shift before any candidate is
+        # charged for omitted boundary samples; then fall back to the effective
+        # difference and the smallest |offset|, so when the full streams still
+        # tie offset 0 wins and a shorter silent overlap cannot win by ignoring
+        # a real mismatch.
         candidates.sort(key=lambda candidate: (abs(candidate), candidate))
+        common_n = min(
+            overlap_n(ares, ours, candidate, full_window)
+            for candidate in candidates
+        )
         best = None
         for candidate in candidates:
             left, right, n = aligned(ares, ours, candidate, 0, full_window)
-            difference = sum(map(ne, left[:n], right[:n]))
+            common_difference = sum(
+                map(ne, left[:common_n], right[:common_n])
+            )
+            difference = common_difference + sum(
+                map(ne, left[common_n:n], right[common_n:n])
+            )
             effective = difference + (offset0_overlap_n - n)
-            key = (effective, abs(candidate), candidate)
+            key = (common_difference, effective, abs(candidate), candidate)
             if best is None or key < best[0]:
                 best = (key, candidate)
-                if effective == 0:
+                if common_difference == 0 and effective == 0:
                     break
         offset = best[1]
     left, right, n = aligned(ares, ours, offset, 0, full_window)
