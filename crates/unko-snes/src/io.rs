@@ -441,22 +441,25 @@ impl SuperScopeState {
     }
 
     fn clear_host_input(&mut self) {
-        // The beam history, serial progress and toggled turbo switch are
-        // emulated console state: clearing host input on a same-device state
-        // load must not rewind `previous` to the top of the frame (which would
-        // turn an already-passed crosshair into a phantom crossing on the next
-        // poll), restart the serial report at bit 0, or lose the turbo switch
-        // state that a released host switch left enabled.
+        // The beam history, serial progress, toggled turbo switch and the
+        // pause edge latched at the start of the report are emulated console
+        // state: clearing host input on a same-device state load must not
+        // rewind `previous` to the top of the frame (which would turn an
+        // already-passed crosshair into a phantom crossing on the next poll),
+        // restart the serial report at bit 0, or lose the turbo switch state
+        // that a released host switch left enabled or the pending pause bit.
         let latched = self.latched;
         let counter = self.counter;
         let previous = self.previous;
         let turbo_edge = self.turbo_edge;
+        let pause_edge = self.pause_edge;
         self.input = SuperScopeInput::DEFAULT;
         self.reset_runtime();
         self.latched = latched;
         self.counter = counter;
         self.previous = previous;
         self.turbo_edge = turbo_edge;
+        self.pause_edge = pause_edge;
     }
 
     fn is_offscreen(&self, vdisp: u16) -> bool {
@@ -1676,6 +1679,31 @@ mod tests {
             report & 0x20,
             0x20,
             "serial bit 2 still reports the turbo switch enabled"
+        );
+    }
+
+    #[test]
+    fn reset_host_input_keeps_a_pending_super_scope_pause_edge() {
+        // A same-device state load mid-report calls clear_host_input with the
+        // serial counter restored. A pause edge latched at the start of the
+        // report is console state too: clearing host input after three bits
+        // have been read must not drop bit 3.
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::SuperScope);
+        io.set_super_scope_pause(0, true);
+        strobe(&mut io);
+        for bit in 0..3 {
+            assert_eq!(
+                io.read(0x4016).unwrap() & 1,
+                0,
+                "bit {bit} of a pause-only report is clear"
+            );
+        }
+        io.reset_host_input(0);
+        assert_eq!(
+            io.read(0x4016).unwrap() & 1,
+            0x01,
+            "serial bit 3 still reports the pending pause edge"
         );
     }
 
