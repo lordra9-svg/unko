@@ -588,9 +588,11 @@ impl ControllerPort {
             // ares `Gamepad::latch` resets the serial counter on a latch
             // transition; load the shared shift register on the rising edge.
             PortDevice::Gamepad => {
-                if combined {
-                    self.gamepad_shift = self.gamepad;
-                }
+                // ares `Gamepad::latch` resets the serial counter on any
+                // latch transition and latches the current buttons on the
+                // falling edge; loading both edges keeps the shift register
+                // in sync for the next serial read.
+                self.gamepad_shift = self.gamepad;
             }
             PortDevice::SuperMultitap => self.multitap.latch(),
             PortDevice::Mouse => self.mouse.latch(combined),
@@ -602,10 +604,12 @@ impl ControllerPort {
         match self.device {
             PortDevice::Gamepad => {
                 // data1 is the serial button line; data2 is low for a pad.
-                let bits = u8::from(self.gamepad_shift & 0x8000 != 0);
-                if !self.latched {
-                    self.gamepad_shift = (self.gamepad_shift << 1) | 1;
+                // ares `Gamepad::data` returns the live B input while latched.
+                if self.latched {
+                    return u8::from(self.gamepad & 0x8000 != 0);
                 }
+                let bits = u8::from(self.gamepad_shift & 0x8000 != 0);
+                self.gamepad_shift = (self.gamepad_shift << 1) | 1;
                 bits
             }
             PortDevice::SuperMultitap => self.multitap.data(self.latched, iobit),
@@ -1283,6 +1287,33 @@ mod tests {
         }
         assert_eq!(io.auto_poll_joy1(), button::A | button::LEFT);
         assert!(!io.auto_poll_busy());
+    }
+
+    #[test]
+    fn auto_poll_with_the_strobe_high_reads_current_buttons() {
+        // ares `Gamepad::data` returns the current B input while latched, so a
+        // button pressed after the strobe was already raised is still seen by
+        // a hardware auto-poll that runs with the strobe held high.
+        let mut io = CpuIo::new();
+        io.write(0x4016, 1);
+        io.set_joypad(0, button::B);
+        io.write(0x4200, 1);
+        io.begin_auto_poll();
+        for _ in 0..64 {
+            io.step(128);
+        }
+        assert_eq!(io.auto_poll_joy1(), 0xFFFF);
+        assert!(!io.auto_poll_busy());
+
+        // The falling latch edge also captures the current buttons.
+        let mut manual = CpuIo::new();
+        manual.write(0x4016, 1);
+        manual.set_joypad(0, button::B | button::A);
+        manual.write(0x4016, 0);
+        assert_eq!(
+            read_serial_bits(&mut manual, 0x4016, 16) as u16,
+            button::B | button::A
+        );
     }
 
     #[test]
