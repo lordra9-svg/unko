@@ -3936,6 +3936,12 @@ impl Player {
         if self.snes_views_can_differ() {
             return Err("Movie playback is unavailable while a Super Multitap is active".into());
         }
+        let mut prior_state = Vec::new();
+        self.core
+            .save_state(&mut prior_state)
+            .map_err(|err| err.to_string())?;
+        let prior_devices = self.snes_port_devices;
+        let prior_scope = self.snes_scope;
         self.core
             .load_state(&movie.state)
             .map_err(|err| err.to_string())?;
@@ -3944,6 +3950,19 @@ impl Player {
         // through the same devices; do not force the configured settings back
         // over the restored one.
         self.adopt_snes_devices_from_core();
+        // The guard above only checked the current layout. A movie whose
+        // start state restores a Mouse or Super Scope cannot be replayed from
+        // logical masks, so restore the prior machine state and device cache.
+        if self.peripheral_active() {
+            self.core
+                .load_state(&prior_state)
+                .map_err(|err| err.to_string())?;
+            self.snes_port_devices = prior_devices;
+            self.snes_scope = prior_scope;
+            return Err(
+                "Movie playback is unavailable while a SNES Mouse or Super Scope is active".into(),
+            );
+        }
         self.movie_playback = Some((movie.inputs, 0));
         self.paused = false;
         self.pacer.reset();
@@ -13644,6 +13663,49 @@ mod tests {
             expected_bytes,
             "replay must write the recorded B to the restored multitap layout, not the cache gamepads"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn movie_playback_refuses_a_state_restoring_a_mouse_or_super_scope() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-movie-restored-peripheral",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        for device in [SnesPortDevice::Mouse, SnesPortDevice::SuperScope] {
+            player.set_snes_port_devices(device, SnesPortDevice::Gamepad);
+            let recorded = snes_state(&mut player);
+            player.set_snes_port_devices(SnesPortDevice::Gamepad, SnesPortDevice::Gamepad);
+            assert_eq!(
+                player.snes_port_devices,
+                [SnesPortDevice::Gamepad, SnesPortDevice::Gamepad]
+            );
+            let prior = snes_state(&mut player);
+            let movie = crate::movie::Movie {
+                stem: player.stem.clone(),
+                state: recorded,
+                inputs: vec![[InputState::from_bits(InputState::B).bits(), 0, 0, 0]],
+            };
+            let err = player
+                .start_movie_playback(movie)
+                .expect_err("playback must refuse a restored peripheral");
+            assert_eq!(
+                err,
+                "Movie playback is unavailable while a SNES Mouse or Super Scope is active"
+            );
+            assert!(!player.movie_playing(), "no playback starts after refusal");
+            assert_eq!(
+                player.snes_port_devices,
+                [SnesPortDevice::Gamepad, SnesPortDevice::Gamepad],
+                "the device cache is restored after refusal"
+            );
+            assert_eq!(
+                snes_state(&mut player),
+                prior,
+                "the prior machine state is restored after refusal"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
