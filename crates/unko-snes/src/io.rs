@@ -318,7 +318,9 @@ impl MouseState {
         self.pending_dy = 0;
         self.left = false;
         self.right = false;
-        self.compute_report();
+        // Do not recompute the report from the retained axes: a device switch
+        // clears the report magnitudes in reset_runtime, and recomputing here
+        // would restore the old displacement before the next latch.
     }
 
     fn latch(&mut self, level: bool) {
@@ -1809,6 +1811,45 @@ mod tests {
         );
         strobe(&mut scope);
         assert_eq!(read_serial_bits(&mut scope, 0x4017, 8) as u8, 0x00);
+    }
+
+    #[test]
+    fn device_switch_does_not_restore_latched_mouse_displacement() {
+        // A device switch resets the mouse report runtime but retains the
+        // latched axes. Resetting host input after the switch must not
+        // recompute the report from those axes and resurrect the old
+        // displacement before the next latch.
+        let mut io = CpuIo::new();
+        io.set_port_device(0, PortDevice::Mouse);
+        io.set_mouse_sensitivity(0, MouseSensitivity::Slow);
+        io.set_mouse(0, 40, 0, true, false);
+        strobe(&mut io);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4016, 32),
+            0x0041_0028,
+            "left button and +x 40 motion"
+        );
+
+        // Switch away and back with the strobe low.
+        io.set_port_device(0, PortDevice::Gamepad);
+        io.reset_host_input(0);
+        io.set_port_device(0, PortDevice::Mouse);
+        io.reset_host_input(0);
+
+        let mouse = &io.ports[0].mouse;
+        assert!(!mouse.direction_x && !mouse.direction_y);
+        assert_eq!((mouse.magnitude_x, mouse.magnitude_y), (0, 0));
+        assert!(!mouse.left && !mouse.right);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4016, 32),
+            0x0001_0000,
+            "the old displacement is not restored before the next latch"
+        );
+
+        // The next latch computes the new motion.
+        io.set_mouse(0, 10, 0, false, false);
+        strobe(&mut io);
+        assert_eq!(read_serial_bits(&mut io, 0x4016, 32), 0x0001_000A);
     }
 
     #[test]
