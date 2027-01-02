@@ -2619,15 +2619,13 @@ impl Snes {
         // `enabled_at_edge`. Record that ownership so `commit_transfer` keeps
         // the live HDMA indirect pointer instead of the drained count.
         transfer.pause_channels(pause_mask);
-        if enabled_at_edge & pause_mask != 0 {
-            if enabled_at_edge & !pause_mask == 0 {
-                // ares `CPU::dmaEdge`: when HDMA paused the last enabled DMA
-                // channel, round the stall to `status.clockCount` here.
-                let denom = self.dma.trigger_cycles.max(1);
-                let trailing = denom - (transfer.accum + raw) % denom;
-                let extra = self.advance_peripherals(trailing);
-                advanced += trailing + extra;
-            }
+        if enabled_at_edge & pause_mask != 0 && enabled_at_edge & !pause_mask == 0 {
+            // ares `CPU::dmaEdge`: when HDMA paused the last enabled DMA
+            // channel, round the stall to `status.clockCount` here.
+            let denom = self.dma.trigger_cycles.max(1);
+            let trailing = denom - (transfer.accum + raw) % denom;
+            let extra = self.advance_peripherals(trailing);
+            advanced += trailing + extra;
         }
         Some((raw, advanced))
     }
