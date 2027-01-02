@@ -4197,6 +4197,7 @@ impl Player {
 
     /// Executes one CPU instruction and refreshes the displayed frame.
     pub fn debug_step_instruction(&mut self, ctx: &egui::Context) -> Result<u32, String> {
+        self.apply_input(ctx);
         let cycles = self.core.debug_step().map_err(|err| err.to_string())?;
         self.upload(ctx);
         Ok(cycles)
@@ -4204,6 +4205,7 @@ impl Player {
 
     /// Executes one display frame while paused and refreshes the texture.
     pub fn debug_step_frame(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.apply_input(ctx);
         self.core.run_frame().map_err(|err| err.to_string())?;
         self.frames += 1;
         self.upload(ctx);
@@ -5224,6 +5226,7 @@ impl Player {
 
     /// Runs exactly one frame while paused and refreshes the texture.
     pub fn advance_frame(&mut self, ctx: &egui::Context) {
+        self.apply_input(ctx);
         self.update_rewind_enabled();
         if !self.consume_movie_input() {
             return;
@@ -13790,6 +13793,100 @@ mod tests {
             snes_state(&mut player),
             expected_bytes,
             "playback passes the recorded mask unchanged"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_frame_refreshes_super_scope_pause_from_live_input() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-advance-scope-pause",
+            SnesPortDevice::SuperScope,
+            SnesPortDevice::Gamepad,
+        );
+        player.paused = true;
+        let start = snes_state(&mut player);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            player.advance_frame(ctx);
+        });
+        assert!(
+            player.snes_scope[0].pause,
+            "Start must reach the Super Scope pause overlay on the advanced frame"
+        );
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &start).expect("state");
+        expected.snes_set_super_scope(
+            0,
+            SuperScopeInput {
+                pause: true,
+                ..SuperScopeInput::default()
+            },
+        );
+        Core::run_frame(&mut expected).expect("frame");
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert_eq!(
+            snes_state(&mut player),
+            expected_bytes,
+            "the core must run the frame with pause=true from the live Start input"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_frame_movie_playback_overrides_live_keyboard() {
+        let (dir, mut player) = snes_test_player(
+            "unko-snes-advance-movie-live",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        player.paused = true;
+        let start = snes_state(&mut player);
+        let movie = crate::movie::Movie {
+            stem: player.stem.clone(),
+            state: start.clone(),
+            inputs: vec![[InputState::from_bits(InputState::B).bits(), 0, 0, 0]],
+        };
+        player.start_movie_playback(movie).expect("playback");
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            player.advance_frame(ctx);
+        });
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &start).expect("state");
+        expected.set_input(0, InputState::from_bits(InputState::B));
+        Core::run_frame(&mut expected).expect("frame");
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert_eq!(
+            snes_state(&mut player),
+            expected_bytes,
+            "movie playback must override the live Start key held during advance_frame"
         );
         let _ = fs::remove_dir_all(&dir);
     }
