@@ -242,9 +242,10 @@ Cup Final Data (Japan)), Air Cavalry (Europe) 97.5733 -> 99.2194 and Isozuri -
 Ritou Hen (Japan) 78.3638 -> 82.2353 improved without reaching 100, Doom
 (USA) 92.5264 -> 92.5262 was a 1-sample non-exact change, 4 stale pass-B
 method rows were skipped, and serial reverify confirmed Hercules (USA)
-(Pirate) and Wizardry VI remained 100 audio, the two video gains, and the 11
-enhancement-chip rows were kept. The 2026-12-22 full rescan6 after the CPU
-lastCycle before final write fix (`966f995a`) re-measured all 4,317 rows: 21
+(Pirate) remained 100 video (71.7026 audio) and Wizardry VI remained 100
+audio; the two video gains and the 11 enhancement-chip rows were kept. The
+2026-12-22 full rescan6 after the CPU lastCycle before final write fix
+(`966f995a`) re-measured all 4,317 rows: 21
 audio rows gained 100 (16 Zhang Mahjong II - Xingzuo Nulang Pian (Hong Kong)
 (Unl), 2048 (World) (Aftermarket) (Unl), Garry Kitchen's Super Battletank -
 War in the Gulf (USA) (Rev 1), HyperZone (Europe), Keeper (Japan), Monster
