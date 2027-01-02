@@ -570,10 +570,17 @@ offset tied at 0 and it selected the boundary `-256` instead of `0` (for
 99.8785%). It also looped `range(0, total_window - probe, probe)`, which
 skips the final window ending at `total_window` (PAL 120 frames leaves ~33k
 of 153k samples unprobed, NTSC 400 ~26k of 426k) and sampled energy on a
-64-sample stride. The loop now keys `(difference, abs(offset), offset)` so
-ties pick the smallest `|offset|` (genuine +2/-2 offsets still win), covers
-every window plus the final window ending at `total_window`, and sums full
-window energy.
+64-sample stride. The December 19 change keyed the loop
+`(difference, abs(offset), offset)` so ties picked the smallest `|offset|`
+(genuine +2/-2 offsets still win), covered every window plus the final window
+ending at `total_window`, and summed full window energy. A later tie-break
+change (`c4793fdb`, `a96ac05c`, `608955ec`) replaced that ordering: a periodic
+probe can tie offset 0 with a genuine shift, and the smallest-`|offset|` rule
+picked the wrong one (the periodic-probe test selects offset 4 over offset 0).
+The current comparator ranks tied probe candidates first by differing samples
+on the common overlap, then by effective difference (which charges shorter
+overlaps for omitted boundary samples), and only then by `abs(offset)` and
+`offset` (`tools/snes-oracle/diff-audio-raw.py` 159-184).
 
 - New first-party tests in `tools/snes-oracle/test_diff_audio_raw.py` (7
   tests) cover silent-probe ties, fully silent streams, genuine +/-2 offsets,
@@ -810,7 +817,7 @@ target.**
 **2026-12-23 (CGRAM low-byte latch full rescan11).** After the CGRAM low-byte
 latch fix (`e4cd52c3`), the full corrected rescan11 was merged into the
 ledger: 4,317 rows, 4,299 scored, **4,264 exact video (99.2%)**, **4,269 exact
-audio over all rows (4,267 scored; 99.3%)**, **4,237 both exact (98.5%)**,
+audio over all rows (4,267 scored; 99.3%)**, **4,237 both exact (98.6%)**,
 **35 video rows below 100 (34 unique contents)**, **32 audio rows below 100
 (31 unique contents)**, 18 unscored, 0 errors. Three video rows gained 100
 (Bug's Life, A (USA) (Pirate) 89.732 -> 100, Emmitt Smith Football (USA)
@@ -896,8 +903,8 @@ PowerFest 94 competition board model (`680f9acf`) was applied serially after
 rescan18 (not a second full rescan): both PowerFest 94 (USA) Competition Cart
 rows (1m and 10k points) went 71.402 -> 100.0 video and 25.2826 -> 100.0 audio
 at 400 frames, serial-verified on the final binary. The ledger now has 4,317
-rows, 4,299 scored, **4,284 exact video (99.6%)**, **4,279 exact audio over all
-rows (4,277 scored; 99.4%)**, **4,264 both exact (99.1%)**, **15 video rows
+rows, 4,299 scored, **4,284 exact video (99.7%)**, **4,279 exact audio over all
+rows (4,277 scored; 99.5%)**, **4,264 both exact (99.2%)**, **15 video rows
 below 100 (14 unique contents)**, **22 audio rows below 100 (22 unique
 contents)**, 18 unscored and 0 errors. The 4,250 exact-audio target remains met
 at 29 rows above target (all rows).
@@ -907,8 +914,8 @@ CGRAM latch behavior fix (`b7651a4c`, cherry-pick of `5fd1ec3e`) was applied
 serially after rescan18 (not a second full rescan): Super Siika (World)
 (Aftermarket) (Unl) video went 61.731 -> 100.0 while audio stayed 100.0 at 120
 frames, serial-verified on the final binary. The ledger now has 4,317 rows,
-4,299 scored, **4,285 exact video (99.6%)**, **4,279 exact audio over all rows
-(4,277 scored; 99.4%)**, **4,265 both exact (99.2%)**, **14 video rows below
+4,299 scored, **4,285 exact video (99.7%)**, **4,279 exact audio over all rows
+(4,277 scored; 99.5%)**, **4,265 both exact (99.2%)**, **14 video rows below
 100 (13 unique contents)**, **22 audio rows below 100 (22 unique contents)**,
 18 unscored and 0 errors. The 4,250 exact-audio target remains met at 29 rows
 above target (all rows).
@@ -920,8 +927,8 @@ write-only register open-bus/MDR read fix (`2d3d8f06`, cherry-pick of exp
 (Europe) (Beta 1) and (Europe) (Beta 2) video all went 42.259 -> 100.0 while
 audio stayed 100.0 at 120 frames, serial-verified on the final binary; the USA
 variant was already 100/100. The ledger now has 4,317 rows, 4,299 scored,
-**4,288 exact video (99.6%)**, **4,279 exact audio over all rows (4,277 scored;
-99.4%)**, **4,268 both exact (99.2%)**, **11 video rows below 100 (10 unique
+**4,288 exact video (99.7%)**, **4,279 exact audio over all rows (4,277 scored;
+99.5%)**, **4,268 both exact (99.3%)**, **11 video rows below 100 (10 unique
 contents)**, **22 audio rows below 100 (22 unique contents)**, 18 unscored and
 0 errors. The 4,250 exact-audio target remains met at 29 rows above target
 (all rows).
@@ -931,7 +938,7 @@ horizontal IRQ poll alignment fix (`73f39740`, cherry-pick of exp `2fd18abf`,
 matching ares `CPU::irqPoll` hcounter-6) was applied serially after rescan18
 (not a second full rescan): Pagemaster, The (USA) audio went 96.9201 -> 100.0
 while video stayed 100.0 at 400 frames, serial-verified on the final binary.
-The ledger now has 4,317 rows, 4,299 scored, **4,288 exact video (99.6%)**,
+The ledger now has 4,317 rows, 4,299 scored, **4,288 exact video (99.7%)**,
 **4,280 exact audio over all rows (4,278 scored; 99.5%)**, **4,269 both exact
 (99.3%)**, **11 video rows below 100 (10 unique contents)**, **21 audio rows
 below 100 (21 unique contents)**, 18 unscored and 0 errors. The 4,250

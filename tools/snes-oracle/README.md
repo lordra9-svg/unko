@@ -174,13 +174,19 @@ inside the comparison window (the opening seconds of most games are silent and
 match at every offset) and then compares the whole requested overlap. The probe
 search covers every window including one ending at the end of the comparison
 range, using the full window sum rather than a 64-sample stride, so audio that
-starts only in the final frames is not skipped. When the probe ties at every
-offset (silent or constant), it breaks the tie toward the smallest `|offset|`
-so it selects 0 instead of the `-max-offset` boundary; a genuine phase offset
-still wins on fewer differing samples. Synthetic tests in
-`test_diff_audio_raw.py` cover the silent-probe tie, a tail-only +2 probe,
-real +/-2 offsets, a real mismatch and the `--ours-i16`/`--window` CLI
-contract. Example:
+starts only in the final frames is not skipped. When the probe ties at several
+offsets, it does not automatically choose offset 0: tied candidates are ranked
+first by differing samples on the common overlap (so nonperiodic samples inside
+it establish a genuine shift), then by effective difference (which charges
+shorter overlaps for omitted boundary samples), and only then by the smallest
+`|offset|` and offset. A silent or constant tie therefore selects 0 instead of
+the `-max-offset` boundary, while a genuine phase offset can still win on fewer
+differing samples (for example `signal = [1000] * 600` with
+`signal[10:12] = [0, 0]`, `ours = signal`, `ares = [1000, 1000] + signal` ties
+every probe offset at 0 but selects offset 2). Synthetic tests in
+`test_diff_audio_raw.py` cover the silent-probe tie, periodic-probe and
+common-overlap ties, a tail-only +2 probe, real +/-2 offsets, a real mismatch
+and the `--ours-i16`/`--window` CLI contract. Example:
 
 ```sh
 tools/snes-oracle/diff-audio-raw.py /tmp/ours/audio.f32 /tmp/ares/raw.i16 \

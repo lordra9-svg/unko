@@ -8,8 +8,10 @@ so the comparison is integer-exact after multiplying back. ares'
 The two DSP phases can differ by a few samples. Alignment is searched on the
 loudest probe window across the stream, including the final window ending at
 the comparison window's end (the opening seconds are silent and would match at
-every offset); equal-difference ties prefer the smallest |offset|, then the
-whole overlap is compared.
+every offset). Equal-difference probe ties are ranked by differing samples on
+the common overlap, then by effective difference (shorter overlaps are charged
+for omitted boundary samples), and only then by the smallest |offset| and
+offset; the whole overlap is compared at the chosen shift.
 
 Usage: diff-audio-raw.py ours.f32 ares.i16 [--max-offset N] [--window N]
 """

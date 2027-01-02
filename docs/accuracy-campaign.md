@@ -651,7 +651,7 @@ The SNES oracle is the calibrated ares capture pipeline in
 > DSP-2/3/4 cartridges by SHA-256/title; all 44 DSP-family rows were
 > re-measured (41 unchanged), recovering Planet's Champ and Top Gear 3000
 > (Europe) to 100.0 and moving Top Gear 3000 (USA) audio to 100.0. Current
-> counts are **4,299 scored, 4,250 exact video (98.8%), 4,095 audio exact
+> counts are **4,299 scored, 4,250 exact video (98.9%), 4,095 audio exact
 > over all rows (4,093 scored), 4,050 both exact (94.2%), 49 below 100 (48
 > unique contents), 18 unscored, 0 errors**. Per-row classifications for the
 > original 69 rows are in
@@ -668,7 +668,7 @@ The SNES oracle is the calibrated ares capture pipeline in
 > at +44), for **92 audio rows recovered to 100.000** and 119 changed ledger
 > lines. Fresh video did not change; only `audio_pct` and `tested` changed in
 > the ledger, with identity/order/duplicate-SHA consistency preserved. Current
-> counts are **4,299 scored, 4,250 exact video (98.8%), 4,187 audio exact over
+> counts are **4,299 scored, 4,250 exact video (98.9%), 4,187 audio exact over
 > all rows (4,185 scored; 97.3%), 4,142 both exact (96.3%), 49 video rows below
 > 100 (48 unique contents), 114 audio rows below 100 (113 unique contents), 18
 > unscored, 0 errors**. The 4,250 exact-audio target remains 63 rows short; the
@@ -860,7 +860,7 @@ The SNES oracle is the calibrated ares capture pipeline in
 > frames. The 11 enhancement-chip rows were kept and Aladdin 2000's capture
 > failure left its already-unscored row unscored. Current counts are **4,299
 > scored, 4,264 exact video (99.2%), 4,269 audio exact over all rows (4,267
-> scored; 99.3%), 4,237 both exact (98.5%), 35 video rows below 100 (34 unique
+> scored; 99.3%), 4,237 both exact (98.6%), 35 video rows below 100 (34 unique
 > contents), 32 audio rows below 100 (31 unique contents), 18 unscored, 0
 > errors**. The 4,250 exact-audio target is met at 19 rows above target.
 >
@@ -935,8 +935,8 @@ The SNES oracle is the calibrated ares capture pipeline in
 > rescan18 (not a second full rescan): both PowerFest 94 (USA) Competition Cart
 > rows (1m and 10k points) went 71.402 -> 100.0 video and 25.2826 -> 100.0
 > audio at 400 frames, serial-verified on the final binary. Current counts are
-> **4,299 scored, 4,284 exact video (99.6%), 4,279 audio exact over all rows
-> (4,277 scored; 99.4%), 4,264 both exact (99.1%), 15 video rows below 100 (14
+> **4,299 scored, 4,284 exact video (99.7%), 4,279 audio exact over all rows
+> (4,277 scored; 99.5%), 4,264 both exact (99.2%), 15 video rows below 100 (14
 > unique contents), 22 audio rows below 100 (22 unique contents), 18 unscored,
 > 0 errors**. The 4,250 exact-audio target remains met at 29 rows above target
 > (all rows).
@@ -946,8 +946,8 @@ The SNES oracle is the calibrated ares capture pipeline in
 > serially after rescan18 (not a second full rescan): Super Siika (World)
 > (Aftermarket) (Unl) video went 61.731 -> 100.0 while audio stayed 100.0 at 120
 > frames, serial-verified on the final binary. Current counts are **4,299
-> scored, 4,285 exact video (99.6%), 4,279 audio exact over all rows (4,277
-> scored; 99.4%), 4,265 both exact (99.2%), 14 video rows below 100 (13 unique
+> scored, 4,285 exact video (99.7%), 4,279 audio exact over all rows (4,277
+> scored; 99.5%), 4,265 both exact (99.2%), 14 video rows below 100 (13 unique
 > contents), 22 audio rows below 100 (22 unique contents), 18 unscored, 0
 > errors**. The 4,250 exact-audio target remains met at 29 rows above target
 > (all rows).
@@ -959,8 +959,8 @@ The SNES oracle is the calibrated ares capture pipeline in
 > (Europe) (Beta 1) and (Europe) (Beta 2) video all went 42.259 -> 100.0 while
 > audio stayed 100.0 at 120 frames, serial-verified on the final binary; the USA
 > variant was already 100/100. Current counts are **4,299 scored, 4,288 exact
-> video (99.6%), 4,279 audio exact over all rows (4,277 scored; 99.4%), 4,268
-> both exact (99.2%), 11 video rows below 100 (10 unique contents), 22 audio
+> video (99.7%), 4,279 audio exact over all rows (4,277 scored; 99.5%), 4,268
+> both exact (99.3%), 11 video rows below 100 (10 unique contents), 22 audio
 > rows below 100 (22 unique contents), 18 unscored, 0 errors**. The 4,250
 > exact-audio target remains met at 29 rows above target (all rows).
 >
@@ -970,7 +970,7 @@ The SNES oracle is the calibrated ares capture pipeline in
 > after rescan18 (not a second full rescan): Pagemaster, The (USA) audio went
 > 96.9201 -> 100.0 while video stayed 100.0 at 400 frames, serial-verified on
 > the final binary. Current counts are **4,299 scored, 4,288 exact video
-> (99.6%), 4,280 audio exact over all rows (4,278 scored; 99.5%), 4,269 both
+> (99.7%), 4,280 audio exact over all rows (4,278 scored; 99.5%), 4,269 both
 > exact (99.3%), 11 video rows below 100 (10 unique contents), 21 audio rows
 > below 100 (21 unique contents), 18 unscored, 0 errors**. The 4,250
 > exact-audio target remains met at 30 rows above target (all rows).
