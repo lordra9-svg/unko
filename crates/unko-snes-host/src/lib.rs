@@ -183,6 +183,18 @@ impl SnesCore {
         }
     }
 
+    /// Resets physical SNES controller port `port`'s dormant Mouse state to
+    /// the power-on default (no pending/report state, Slow sensitivity).
+    ///
+    /// Part of the host-side adapter rather than the `SnesCore` trait. Used
+    /// at netplay startup so local Mouse preferences do not enter the
+    /// serialized state shared between peers.
+    pub fn normalize_dormant_mouse(&mut self, port: usize) {
+        if let Some(system) = self.system.as_mut() {
+            system.normalize_dormant_mouse(port);
+        }
+    }
+
     /// Device attached to physical SNES controller port `port` (`0` or `1`).
     ///
     /// Part of the host-side adapter rather than the `SnesCore` trait so the

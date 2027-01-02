@@ -1071,6 +1071,12 @@ impl Snes {
         self.io.reset_host_input(port);
     }
 
+    /// Resets physical controller port `port`'s dormant Mouse state to the
+    /// power-on default (no pending/report state, Slow sensitivity).
+    pub fn normalize_dormant_mouse(&mut self, port: usize) {
+        self.io.normalize_dormant_mouse(port);
+    }
+
     /// Sets one of a Super Multitap's four internal gamepads.
     ///
     /// `port` is the physical port holding the multitap and `slot` is
