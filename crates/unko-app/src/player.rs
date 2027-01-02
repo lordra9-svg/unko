@@ -4298,12 +4298,30 @@ impl Player {
                 *state = InputState::empty();
             }
         }
+        // With a Super Multitap on both physical ports the four logical
+        // players are shared and stay logically enabled while either port is
+        // on, so keyboard and touch must follow the physical port instead.
+        let dual_multitap =
+            self.is_snes() && self.snes_port_devices == [SnesPortDevice::SuperMultitap; 2];
         for (port, state) in pads.iter_mut().enumerate() {
-            if self.keyboard_ports[port] && self.port_enabled[port] {
+            let keyboard_enabled = if dual_multitap {
+                self.physical_port_enabled
+                    .get(port)
+                    .copied()
+                    .unwrap_or(false)
+            } else {
+                self.port_enabled[port]
+            };
+            if self.keyboard_ports[port] && keyboard_enabled {
                 *state = InputState::from_bits(state.bits() | keyboard.bits());
             }
         }
-        if self.port_enabled[0] {
+        let touch_enabled = if dual_multitap {
+            self.physical_port_enabled[0]
+        } else {
+            self.port_enabled[0]
+        };
+        if touch_enabled {
             pads[0] = InputState::from_bits(pads[0].bits() | self.touch.bits());
         }
         self.last_input = pads;
@@ -13139,6 +13157,73 @@ mod tests {
         assert!(
             snes_state(&mut active) == expected_bytes,
             "the enabled multitap keeps all four slots while the disabled one is neutral"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_ref);
+    }
+
+    #[test]
+    fn dual_multitap_enabled_port_ignores_disabled_ports_keyboard_and_touch() {
+        let (dir, mut active) = snes_test_player(
+            "unko-snes-dual-multitap-disabled-sources",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::SuperMultitap,
+        );
+        let (dir_ref, mut reference) = snes_test_player(
+            "unko-snes-dual-multitap-disabled-sources-ref",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::SuperMultitap,
+        );
+        let baseline = snes_state(&mut reference);
+        // App routing with both ports holding a Super Multitap, physical
+        // port 0 disabled and port 1 on Keyboard: all four shared logical
+        // players stay enabled, but only port 1's keyboard source counts.
+        for port in 0..4 {
+            active.set_port_enabled(port, true);
+        }
+        active.set_physical_port_enabled(0, false);
+        active.set_physical_port_enabled(1, true);
+        // Port 0's gamepad view is empty because route_inputs drops a
+        // disabled physical port's source; its keyboard and touch flags are
+        // forced on here to prove the player gates them by physical port too.
+        active.set_gamepad(0, InputState::empty());
+        active.set_keyboard_ports([true, true, false, false]);
+        active.set_touch(InputState::from_bits(InputState::B));
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            active.apply_input(ctx);
+        });
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("state");
+        for slot in 0..4 {
+            expected.snes_set_multitap_joypad(0, slot, 0);
+            expected.snes_set_multitap_joypad(
+                1,
+                slot,
+                if slot == 1 {
+                    crate::snes::logical_to_snes_bits(InputState::from_bits(InputState::A))
+                } else {
+                    0
+                },
+            );
+        }
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "only port 1's keyboard reaches the enabled multitap"
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_ref);
