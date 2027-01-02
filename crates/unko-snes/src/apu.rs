@@ -1218,7 +1218,11 @@ impl Apu {
             debug: Some(&mut self.debug),
         };
         self.spc.step(&mut bus);
-        self.instructions += 1;
+        // A deferred I/O operand resumes across several Spc700::step calls;
+        // count the instruction only when its last pending read finishes.
+        if self.spc.pending.is_none() {
+            self.instructions += 1;
+        }
         false
     }
 
