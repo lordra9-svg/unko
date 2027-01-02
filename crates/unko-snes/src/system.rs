@@ -8,9 +8,10 @@
 
 use crate::apu::Apu;
 use crate::bsx::{Bsx, BsxBus};
+use crate::competition::Competition;
 use crate::cpu::{Cpu, CpuBus};
 use crate::cx4::{Cx4, Cx4Error};
-use crate::dma::{Dma, DmaBus};
+use crate::dma::{Dma, DmaBus, DmaTransfer};
 use crate::gsu::Gsu;
 use crate::hdma_calibration;
 use crate::io::CpuIo;
@@ -29,7 +30,7 @@ use crate::sufamiturbo::SufamiTurbo;
 /// Magic number at the start of a serialized save state (`"SNES"`).
 pub const SAVE_STATE_MAGIC: u32 = 0x534E_4553;
 /// Save-state format version. Bump whenever the serialized shape changes.
-pub const SAVE_STATE_VERSION: u32 = 20;
+pub const SAVE_STATE_VERSION: u32 = 28;
 
 /// A complete `unko-snes` snapshot.
 ///
@@ -99,6 +100,8 @@ pub struct SnesState {
     pub wram: Vec<u8>,
     /// Cartridge save RAM (empty when the cart has none).
     pub sram: Vec<u8>,
+    /// Competition Cart board state (Campus/Nintendo Challenge).
+    pub competition: Option<Competition>,
     /// Carried APU master-clock credit.
     pub apu_credit: i64,
     /// Carried PPU dot-clock credit.
@@ -142,6 +145,10 @@ pub struct SnesState {
     pub hdma_pending_cost: u32,
     /// Line of the pending HDMA payment (calibration).
     pub hdma_pending_line: u16,
+    /// HDMA participant mask captured before the transfers ran (ares
+    /// `Channels::hdmaActive()` before `hdmaAdvance`), so a channel that just
+    /// completed its last block still pauses a general-purpose DMA.
+    pub hdma_pending_mask: u8,
     /// Calibrated HDMA setup phase for the current frame.
     pub hdma_phase: u32,
     /// Latched IRQ output.
@@ -325,9 +332,6 @@ pub struct Snes {
     ppu_credit: i64,
     nmi_enable: bool,
     nmi_flag: bool,
-    /// ares `status.nmiLine` follows the vblank edges: it is also cleared when
-    /// vblank ends, not only by a `$4210` read. Transient, not serialized.
-    was_vblank: bool,
     /// ares `status.irqLock`: a `$4200` write suppresses the interrupt test
     /// for the rest of that instruction, so the NMI lands one instruction
     /// later.
@@ -366,7 +370,15 @@ pub struct Snes {
     /// HDMA read clocks still owed to the CPU (ares `CPU::hdmaRun`).
     hdma_pending_cost: u32,
     hdma_pending_line: u16,
+    /// HDMA participant mask captured before the transfers ran.
+    hdma_pending_mask: u8,
     hdma_phase: u32,
+    /// Whether HDMA `$2140-$2143` writes are buffered for the step's APU
+    /// actor (the real APU lives in the peer while `Snes::step` runs).
+    hdma_apu_peer: bool,
+    /// Buffered HDMA `$2140-$2143` writes: (master clock, port 0..=3, value).
+    /// Transient: cleared at every step exit and not part of `SnesState`.
+    hdma_apu_writes: std::collections::VecDeque<(u64, u8, u8)>,
     /// IRQ line state latched by the H/V comparator, applied at the next
     /// instruction boundary.
     irq_line: bool,
@@ -717,7 +729,6 @@ impl Snes {
             ppu_credit: 0,
             nmi_enable: false,
             nmi_flag: false,
-            was_vblank: false,
             nmi_lock: false,
             fast_rom: false,
             wram_port: 0,
@@ -735,7 +746,10 @@ impl Snes {
             hdma_run_done: false,
             hdma_pending_cost: 0,
             hdma_pending_line: 0,
+            hdma_pending_mask: 0,
             hdma_phase: 0,
+            hdma_apu_peer: false,
+            hdma_apu_writes: std::collections::VecDeque::new(),
             smw_calibrated,
             irq_line: false,
             irq_assert_clock: 0,
@@ -841,6 +855,7 @@ impl Snes {
             io: self.io.clone(),
             wram: self.wram.clone(),
             sram: self.cart.sram().to_vec(),
+            competition: self.cart.competition().copied(),
             apu_credit: self.apu_credit,
             ppu_credit: self.ppu_credit,
             nmi_enable: self.nmi_enable,
@@ -862,6 +877,7 @@ impl Snes {
             hdma_run_done: self.hdma_run_done,
             hdma_pending_cost: self.hdma_pending_cost,
             hdma_pending_line: self.hdma_pending_line,
+            hdma_pending_mask: self.hdma_pending_mask,
             hdma_phase: self.hdma_phase,
             irq_line: self.irq_line,
             irq_assert_clock: self.irq_assert_clock,
@@ -948,6 +964,7 @@ impl Snes {
         self.io = state.io.clone();
         self.wram.copy_from_slice(&state.wram);
         self.cart.sram_mut().copy_from_slice(&state.sram);
+        self.cart.set_competition(state.competition);
         self.apu_credit = state.apu_credit;
         self.ppu_credit = state.ppu_credit;
         self.nmi_enable = state.nmi_enable;
@@ -969,7 +986,10 @@ impl Snes {
         self.hdma_run_done = state.hdma_run_done;
         self.hdma_pending_cost = state.hdma_pending_cost;
         self.hdma_pending_line = state.hdma_pending_line;
+        self.hdma_pending_mask = state.hdma_pending_mask;
         self.hdma_phase = state.hdma_phase;
+        self.hdma_apu_peer = false;
+        self.hdma_apu_writes.clear();
         self.irq_line = state.irq_line;
         self.irq_assert_clock = state.irq_assert_clock;
         self.nmi_line = state.nmi_line;
@@ -1025,6 +1045,104 @@ impl Snes {
     /// Buttons held on a controller port (`0` or `1`).
     pub fn joypad(&self, port: usize) -> u16 {
         self.io.joypad(port)
+    }
+
+    /// Select the device attached to physical controller port `port` (`0` or
+    /// `1`). The default is [`crate::PortDevice::Gamepad`].
+    ///
+    /// Changing the device resets that port's serial runtime state while
+    /// keeping host-held inputs. Attach devices before resetting the machine
+    /// for deterministic power-on behaviour.
+    pub fn set_port_device(&mut self, port: usize, device: crate::PortDevice) {
+        self.io.set_port_device(port, device);
+    }
+
+    /// Device attached to physical controller port `port`.
+    pub fn port_device(&self, port: usize) -> crate::PortDevice {
+        self.io.port_device(port)
+    }
+
+    /// Clears host-held input on physical controller port `port`.
+    ///
+    /// Used when the host switches devices or reloads a saved state, so a
+    /// pending mouse delta or held peripheral button cannot leak across the
+    /// change. The attached device and mouse sensitivity are kept.
+    pub fn reset_host_input(&mut self, port: usize) {
+        self.io.reset_host_input(port);
+    }
+
+    /// Resets physical controller port `port`'s dormant Mouse state to the
+    /// power-on default (no pending/report state, Slow sensitivity).
+    pub fn normalize_dormant_mouse(&mut self, port: usize) {
+        self.io.normalize_dormant_mouse(port);
+    }
+
+    /// Sets one of a Super Multitap's four internal gamepads.
+    ///
+    /// `port` is the physical port holding the multitap and `slot` is
+    /// `0..=3`. Slots 0/1 appear when the port's iobit is high (power-on
+    /// default); slots 2/3 when it is low.
+    pub fn set_multitap_joypad(&mut self, port: usize, slot: usize, state: u16) {
+        self.io.set_multitap_joypad(port, slot, state);
+    }
+
+    /// Buttons currently set for one of a Super Multitap's internal pads.
+    pub fn multitap_joypad(&self, port: usize, slot: usize) -> u16 {
+        self.io.multitap_joypad(port, slot)
+    }
+
+    /// Adds SNES Mouse motion and buttons since the previous latch.
+    ///
+    /// `dx` is positive right and `dy` positive down. Motion accumulates
+    /// until the mouse's latch edge; the report uses sign-magnitude fields
+    /// scaled by the current sensitivity.
+    pub fn set_mouse(&mut self, port: usize, dx: i32, dy: i32, left: bool, right: bool) {
+        self.io.set_mouse(port, dx, dy, left, right);
+    }
+
+    /// Selects the SNES Mouse sensitivity directly.
+    pub fn set_mouse_sensitivity(&mut self, port: usize, sensitivity: crate::MouseSensitivity) {
+        self.io.set_mouse_sensitivity(port, sensitivity);
+    }
+
+    /// Current SNES Mouse sensitivity for a port.
+    pub fn mouse_sensitivity(&self, port: usize) -> crate::MouseSensitivity {
+        self.io.mouse_sensitivity(port)
+    }
+
+    /// Replaces all Super Scope input fields (position and buttons).
+    pub fn set_super_scope(&mut self, port: usize, input: crate::SuperScopeInput) {
+        self.io.set_super_scope(port, input);
+    }
+
+    /// Current Super Scope input fields.
+    pub fn super_scope(&self, port: usize) -> crate::SuperScopeInput {
+        self.io.super_scope(port)
+    }
+
+    /// Sets the Super Scope crosshair in screen pixels.
+    pub fn set_super_scope_position(&mut self, port: usize, x: i16, y: i16) {
+        self.io.set_super_scope_position(port, x, y);
+    }
+
+    /// Sets the Super Scope trigger.
+    pub fn set_super_scope_trigger(&mut self, port: usize, pressed: bool) {
+        self.io.set_super_scope_trigger(port, pressed);
+    }
+
+    /// Sets the Super Scope cursor button.
+    pub fn set_super_scope_cursor(&mut self, port: usize, pressed: bool) {
+        self.io.set_super_scope_cursor(port, pressed);
+    }
+
+    /// Sets the Super Scope pause button.
+    pub fn set_super_scope_pause(&mut self, port: usize, pressed: bool) {
+        self.io.set_super_scope_pause(port, pressed);
+    }
+
+    /// Sets the Super Scope turbo switch.
+    pub fn set_super_scope_turbo(&mut self, port: usize, pressed: bool) {
+        self.io.set_super_scope_turbo(port, pressed);
     }
 
     /// Whether NMI is enabled by the last `$4200` write (debug).
@@ -1186,12 +1304,15 @@ impl Snes {
         self.dma_pause = None;
         self.dma_apu_direct = false;
         self.dma_apu_parked = false;
+        if let Some(competition) = self.cart.competition_mut() {
+            competition.power();
+        }
         self.io.reset();
+        self.io.set_vdisp(self.ppu.vdisp());
         self.apu_credit = 0;
         self.ppu_credit = 0;
         self.nmi_enable = false;
         self.nmi_flag = false;
-        self.was_vblank = false;
         self.nmi_lock = false;
         self.fast_rom = false;
         self.wram_port = 0;
@@ -1212,7 +1333,10 @@ impl Snes {
         self.refresh_pending = false;
         self.hdma_pending_cost = 0;
         self.hdma_pending_line = 0;
+        self.hdma_pending_mask = 0;
         self.hdma_phase = 0;
+        self.hdma_apu_peer = false;
+        self.hdma_apu_writes.clear();
         self.irq_assert_clock = 0;
         self.nmi_hold = 0;
         self.nmi_line_clock = 0;
@@ -1240,6 +1364,8 @@ impl Snes {
                 snes_refresh: self.refresh_active,
                 apu: &mut self.apu,
                 ppu: &mut self.ppu,
+                ppu_hcounter: &self.ppu_hcounter,
+                ppu_hcounter_line: &self.ppu_hcounter_line,
                 dma: &mut self.dma,
                 io: &mut self.io,
                 nmi_enable: &mut self.nmi_enable,
@@ -1402,6 +1528,11 @@ impl Snes {
         // The actor owns the S-SMP for this step; `advance_peripherals` must
         // not tick it a second time.
         self.apu_actor_driven = true;
+        // The real APU lives in `peer` for this step, so HDMA `$2140-$2143`
+        // writes are buffered with their trigger clock and applied by the
+        // peer instead of hitting the `self.apu` placeholder.
+        self.hdma_apu_peer = true;
+        self.hdma_apu_writes.clear();
         let rate = self.region.master_clock();
         let mut cycles = 0u32;
         let mut dma_cpu_cycles = paused.as_ref().map_or(0, |pause| pause.dma_cpu_cycles);
@@ -1459,6 +1590,12 @@ impl Snes {
                     cpu.cycles = cpu.cycles.saturating_add(u64::from(dma_cpu_cycles));
                     self.cpu = cpu;
                 }
+                let drain_clock = self.clock;
+                self.advance_peer_with_hdma_writes(&mut peer, 0, drain_clock, rate);
+                while let Some((_, port, value)) = self.hdma_apu_writes.pop_front() {
+                    peer.port_write(port, value);
+                }
+                self.hdma_apu_peer = false;
                 let apu = *peer.apu.take().expect("APU actor not idle");
                 self.apu = apu;
                 self.apu_actor_driven = false;
@@ -1533,10 +1670,10 @@ impl Snes {
                             _ => unreachable!(),
                         };
                         if extra != 0 {
-                            if crate::apu::instr_sync() {
+                            if crate::apu::instr_sync() && self.hdma_apu_writes.is_empty() {
                                 peer.defer(extra);
                             } else {
-                                peer.advance(extra, clock, rate);
+                                self.advance_peer_with_hdma_writes(&mut peer, extra, clock, rate);
                             }
                         }
                         BusResponse::Clocks(extra)
@@ -1555,21 +1692,40 @@ impl Snes {
                             let a = apu_last_access;
                             a & 0x40_FF00 == 0x2100 && (0x2140..=0x2143).contains(&(a & 0xFFFF))
                         };
-                        if crate::apu::instr_sync() && !port_access {
+                        if crate::apu::instr_sync()
+                            && !port_access
+                            && self.hdma_apu_writes.is_empty()
+                        {
                             peer.defer(clocks);
                             if extra != 0 {
                                 peer.defer(extra);
                             }
                         } else {
-                            peer.advance(clocks, clock, rate);
+                            self.advance_peer_with_hdma_writes(&mut peer, clocks, clock, rate);
                             if extra != 0 {
-                                peer.advance(extra, clock + u64::from(clocks), rate);
+                                self.advance_peer_with_hdma_writes(
+                                    &mut peer,
+                                    extra,
+                                    clock + u64::from(clocks),
+                                    rate,
+                                );
                             }
                         }
                         BusResponse::Clocks(extra)
                     }
                     other => self.handle_cpu_request(other),
                 };
+                // Safety net: an HDMA trigger can land on the exact end clock
+                // of the advance window. Flush anything still buffered at or
+                // before the current S-CPU clock so the buffer stays empty
+                // between requests.
+                if !self.hdma_apu_writes.is_empty() {
+                    let now = self.clock;
+                    self.advance_peer_with_hdma_writes(&mut peer, 0, now, rate);
+                    while let Some((_, port, value)) = self.hdma_apu_writes.pop_front() {
+                        peer.port_write(port, value);
+                    }
+                }
                 // Concurrent driver (`SNES_MUTUAL`): resume a parked
                 // `$F4-$F7` sample as soon as the S-CPU has reached its
                 // clock, at S-CPU *access* granularity rather than waiting
@@ -1734,6 +1890,12 @@ impl Snes {
         if crate::cx4::instr_logging() {
             crate::cx4::DEBUG_INSTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let drain_clock = self.clock;
+        self.advance_peer_with_hdma_writes(&mut peer, 0, drain_clock, rate);
+        while let Some((_, port, value)) = self.hdma_apu_writes.pop_front() {
+            peer.port_write(port, value);
+        }
+        self.hdma_apu_peer = false;
         let apu = *peer.apu.take().expect("APU actor not idle");
         drop(peer);
         self.apu = apu;
@@ -2318,7 +2480,22 @@ impl Snes {
     /// Run one DMA edge, keeping the APU actor synchronized with its clocks.
     fn dma_edge_run_with_peer(&mut self, peer: &mut ApuPeer<'_>, rate: u64) -> u32 {
         let clock = self.clock;
-        if peer.waiting.is_some() {
+        // Flush any HDMA writes buffered for the actor: the DMA edge swaps the
+        // real APU into `self.apu`, so HDMA triggered inside the edge writes
+        // directly to the bus APU and must not queue for the peer.
+        if !self.hdma_apu_writes.is_empty() {
+            self.advance_peer_with_hdma_writes(peer, 0, clock, rate);
+            while let Some((_, port, value)) = self.hdma_apu_writes.pop_front() {
+                peer.port_write(port, value);
+            }
+        }
+        debug_assert!(
+            self.hdma_apu_writes.is_empty(),
+            "HDMA APU writes must be drained before a DMA edge"
+        );
+        let hdma_apu_peer = self.hdma_apu_peer;
+        self.hdma_apu_peer = false;
+        let cost = if peer.waiting.is_some() {
             // The S-SMP is parked at a port read, so `peer.apu` still holds the
             // real APU and the surrounding step owns the actor. Hand that APU
             // to the bus for the DMA slice and drive it directly, keeping
@@ -2353,7 +2530,9 @@ impl Snes {
             self.apu_actor_driven = true;
             peer.apu = Some(Box::new(std::mem::take(&mut self.apu)));
             cost
-        }
+        };
+        self.hdma_apu_peer = hdma_apu_peer;
+        cost
     }
 
     /// Run a general-purpose DMA through to its last byte.
@@ -2383,6 +2562,72 @@ impl Snes {
             }
         }
         cycles
+    }
+
+    /// Service a pending HDMA transfer at an ares `CPU::dmaEdge` point
+    /// inside a general-purpose DMA.
+    ///
+    /// `dma_transferring` mirrors `status.dmaTransferring` (false before the
+    /// channel loop, true during it). `enabled_at_edge` is the set of channels
+    /// whose `dmaEnable` is still set at this edge. Returns the HDMA raw cost
+    /// and the total master clocks advanced (alignment, HDMA, refresh and any
+    /// trailing rounding).
+    fn inline_hdma_edge(
+        &mut self,
+        dma_transferring: bool,
+        transfer: &mut DmaTransfer,
+        enabled_at_edge: u8,
+    ) -> Option<(u32, u32)> {
+        if self.hdma_pending_cost == 0 {
+            return None;
+        }
+        let setup = self.hdma_pending_line & HDMA_PENDING_SETUP != 0;
+        let position = if setup {
+            self.hdma_setup_position
+        } else {
+            HDMA_RUN_POSITION
+        };
+        let age = self.ppu_hcounter.wrapping_sub(position);
+        let requested = if dma_transferring {
+            age >= 16
+        } else {
+            age != 0
+        };
+        if !requested {
+            return None;
+        }
+        let raw = std::mem::take(&mut self.hdma_pending_cost);
+        self.hdma_pending_line = 0;
+        // The participant mask captured before the transfers ran, not
+        // `hdma_active_mask()` now: the line that just completed may have
+        // finished its last block, and ares clears `dmaEnable` on the channels
+        // `hdmaActive()` at `hdmaTransfer`/`hdmaSetup` time, before
+        // `hdmaAdvance` marks them completed.
+        let stored_mask = std::mem::take(&mut self.hdma_pending_mask);
+        if self.dma.hdma_enable == 0 {
+            // ares clears `hdmaPending` even when HDMA was disabled before
+            // the edge; the active general DMA continues unchanged.
+            return None;
+        }
+        let pause_mask = stored_mask & self.dma.hdma_enable;
+        let align = 8 - (self.counter_cpu as u32 & 7);
+        let mut advanced = align + raw;
+        let extra = self.advance_peripherals(align + raw);
+        advanced += extra;
+        // HDMA takes ownership of every channel in `pause_mask`, including a
+        // channel whose general transfer already finished and dropped out of
+        // `enabled_at_edge`. Record that ownership so `commit_transfer` keeps
+        // the live HDMA indirect pointer instead of the drained count.
+        transfer.pause_channels(pause_mask);
+        if enabled_at_edge & pause_mask != 0 && enabled_at_edge & !pause_mask == 0 {
+            // ares `CPU::dmaEdge`: when HDMA paused the last enabled DMA
+            // channel, round the stall to `status.clockCount` here.
+            let denom = self.dma.trigger_cycles.max(1);
+            let trailing = denom - (transfer.accum + raw) % denom;
+            let extra = self.advance_peripherals(trailing);
+            advanced += trailing + extra;
+        }
+        Some((raw, advanced))
     }
 
     /// Run the pending DMA/HDMA-transfer tail of an instruction.
@@ -2418,6 +2663,9 @@ impl Snes {
                     cycles += 4 + extra;
                     dma_clocks += 4 + extra;
                 }
+                let was_whole = !transfer.whole_charged;
+                let was_setup = transfer.whole_charged && transfer.in_setup();
+                let channel_before = transfer.current_channel();
                 let clocks = {
                     let vblank = self.ppu.in_vblank();
                     let hblank = self.ppu.in_hblank();
@@ -2441,6 +2689,8 @@ impl Snes {
                         snes_refresh: self.refresh_active,
                         apu: &mut self.apu,
                         ppu: &mut self.ppu,
+                        ppu_hcounter: &self.ppu_hcounter,
+                        ppu_hcounter_line: &self.ppu_hcounter_line,
                         dma: &mut self.dma,
                         io: &mut self.io,
                         nmi_enable: &mut self.nmi_enable,
@@ -2467,6 +2717,24 @@ impl Snes {
                 // based on `cpu.cycles` is short by the DMA/stall time.
                 dma_clocks += advance_clocks + extra;
                 transfer.accum += clocks;
+                // ares calls `dmaEdge()` after each DMA step; service any HDMA
+                // request inline so the general DMA's clock accounting matches
+                // ares instead of deferring the cost to the next CPU access.
+                let enabled_at_edge = if !was_whole && !was_setup && transfer.in_setup() {
+                    // A byte step that finished the channel: ares keeps that
+                    // channel's `dmaEnable` set until the loop condition runs
+                    // after `edge()`, so it is still enabled here.
+                    transfer.remaining_mask() | (1 << channel_before)
+                } else {
+                    transfer.remaining_mask()
+                };
+                if let Some((raw, advanced)) =
+                    self.inline_hdma_edge(!was_whole, &mut transfer, enabled_at_edge)
+                {
+                    cycles += advanced;
+                    dma_clocks += advanced;
+                    transfer.accum += raw;
+                }
             }
             // Every channel has drained: ares ran the transfer on the channel
             // register file, so `A1T`/`DAS` now hold the end of the transfer.
@@ -2525,15 +2793,12 @@ impl Snes {
                 }
             }
         }
-        let gsu_irq = self.gsu.as_ref().is_some_and(|gsu| gsu.irq_line);
-        let cx4_irq = self.cx4.as_ref().is_some_and(|cx4| cx4.irq_line());
-        let sa1_irq = self.sa1.as_ref().is_some_and(|sa1| sa1.cpu_irq_line());
-        // ares `CPU::lastCycle()` tests IRQ/NMI **one cycle before** the
-        // instruction ends (the two-stage pipeline). An IRQ that rises in the
-        // final cycle is therefore latched one instruction later. Compare
-        // against the assertion instant instead of feeding the live level.
-        let irq = self.irq_line && self.irq_assert_clock <= self.clock.saturating_sub(6);
-        self.cpu.set_irq(irq || gsu_irq || cx4_irq || sa1_irq);
+        // The main IRQ request is sampled on the CPU's `lastCycle` (ares
+        // `irqTest()`), not at instruction boundaries: a line that became
+        // visible during an instruction without a matching lastCycle must
+        // wait for a later one. Coprocessor IRQ levels are sampled there too
+        // (`CpuBus::irq_level`), so nothing is pushed into `cpu.irq_line`
+        // here.
     }
 
     /// Perform one bus request yielded by the resumable S-CPU.
@@ -2563,6 +2828,64 @@ impl Snes {
             BusRequest::Advance { clocks } => BusResponse::Clocks(CpuBus::advance(self, clocks)),
             BusRequest::TakeNmiTransition => {
                 BusResponse::Byte(u8::from(CpuBus::take_nmi_transition(self)))
+            }
+            BusRequest::TakeIrqTransition => {
+                BusResponse::Byte(u8::from(CpuBus::take_irq_transition(self)))
+            }
+            BusRequest::IrqLevel => BusResponse::Byte(u8::from(CpuBus::irq_level(self))),
+        }
+    }
+
+    /// Advance the S-SMP actor by `clocks` master clocks starting at `clock`,
+    /// applying buffered HDMA `$2140-$2143` writes at their trigger clocks.
+    ///
+    /// With no buffered writes this is exactly `peer.advance(clocks, clock,
+    /// rate)`. ares `CPU::writeAPU` synchronizes the S-SMP then latches the
+    /// port (`ares/sfc/cpu/io.cpp:158`, `ares/sfc/smp/io.cpp:20`); HDMA runs
+    /// the same path from `CPU::hdmaRun`/`Channel::hdmaTransfer`
+    /// (`ares/sfc/cpu/dma.cpp:30-41,199-221`).
+    fn advance_peer_with_hdma_writes(
+        &mut self,
+        peer: &mut ApuPeer<'_>,
+        clocks: u32,
+        clock: u64,
+        rate: u64,
+    ) {
+        let end = clock.saturating_add(u64::from(clocks));
+        let mut cursor = clock;
+        while let Some(&(write_clock, port, value)) = self.hdma_apu_writes.front() {
+            if write_clock >= end {
+                break;
+            }
+            let target = write_clock.max(cursor);
+            let delta = u32::try_from(target.saturating_sub(cursor)).unwrap_or(u32::MAX);
+            peer.advance(delta, cursor, rate);
+            self.hdma_apu_writes.pop_front();
+            peer.port_write(port, value);
+            cursor = target;
+        }
+        let remaining = end.saturating_sub(cursor);
+        let delta = u32::try_from(remaining).unwrap_or(u32::MAX);
+        peer.advance(delta, cursor, rate);
+    }
+
+    /// Poll the Super Scope at one 2-clock beam position using the active
+    /// display height in effect at that tick, latching the PPU counters
+    /// immediately on a crossing.
+    fn poll_super_scope_at(&mut self, line: u16, hcounter: u32) {
+        let vdisp = self.ppu.vdisp();
+        self.io.set_vdisp(vdisp);
+        // Poll on every line, including vblank and disabled overscan lines,
+        // so `poll_beam` always advances `previous`. Skipping the poll
+        // offscreen would leave stale beam history, and enabling overscan
+        // after the beam passed a target would latch that already-passed
+        // crossing. Only the active display raster can strobe the light
+        // sensor, and the scope's `is_offscreen(vdisp)` test rejects targets
+        // beyond the display cutoff.
+        let crossing = self.io.poll_super_scope(line, hcounter);
+        if line < vdisp {
+            if let Some((crossing_line, crossing_hcounter)) = crossing {
+                self.ppu.latch_counters_at(crossing_hcounter, crossing_line);
             }
         }
     }
@@ -2676,6 +2999,13 @@ impl Snes {
                 self.sa1_credit -= i64::from(cost.max(2));
             }
         }
+        // The Competition Cart's MCU timer thread runs at 1 Hz.
+        if self.cart.competition().is_some() {
+            let master_clock = self.region.master_clock();
+            if let Some(competition) = self.cart.competition_mut() {
+                competition.advance(clocks, master_clock);
+            }
+        }
         // The Sharp S-RTC ticks once per emulated second.
         if self.sharp_rtc.is_some() {
             let den = self.region.master_clock() as i64;
@@ -2758,17 +3088,49 @@ impl Snes {
                     self.nmi_count += 1;
                 }
             }
+            let (hc_now, line_now) = if wrapped && processed >= line_len - hc_before {
+                (hc_before + processed - line_len, self.ppu_hcounter_line)
+            } else {
+                (hc_before + processed, counter_line_before)
+            };
+            // ares `CPU::step`: after the 2-clock tick, `irqPoll()` runs
+            // whenever `hcounter() & 2` (every fourth master clock).
+            if hc_now & 2 != 0 {
+                // ares `CPU::nmiPoll`: the vblank comparison uses
+                // `vcounter(2) >= vdisp`. At every `hcounter & 2` poll tick
+                // hcounter is at least 2, so `vcounter(2)` is the current
+                // line. The visible `$4210` latch (`nmiLine`) and its
+                // four-clock hold begin here, two clocks into the line.
+                let vblank_now = line_now >= self.ppu.vdisp();
+                if vblank_now {
+                    if self.nmi_hold > 0 && !self.nmi_flag && tick_clock >= self.nmi_line_clock + 2
+                    {
+                        self.nmi_flag = true;
+                    }
+                } else if self.nmi_flag && self.nmi_hold == 0 {
+                    self.nmi_flag = false;
+                }
+                let delayed_line = if line_now == 0 && hc_now == 6 {
+                    // ares `irqPoll`: on the first scanline of a field V is
+                    // cleared at hclock 2 instead of advancing at hclock 6, so
+                    // the V-counter read by the IRQ unit is 0 at hclock 6 (one
+                    // poll earlier than the hcounter-10 delay would give).
+                    0
+                } else if hc_now >= 10 {
+                    line_now
+                } else if line_now == 0 {
+                    261
+                } else {
+                    line_now - 1
+                };
+                self.update_irq_line(delayed_line, hc_now, tick_clock);
+            }
             let counter_now = counter_before + u64::from(processed);
             if counter_now & 127 == 0 {
                 // ares `CPU::step`: `joypadEdge()` runs on every counter.cpu
                 // multiple of 128, after the 2-clock tick, and starts a new
                 // sequence only at vcounter == vdisp, counter.cpu multiple of
                 // 256, and hcounter 130..384.
-                let (hc_now, line_now) = if wrapped && processed >= line_len - hc_before {
-                    (hc_before + processed - line_len, self.ppu_hcounter_line)
-                } else {
-                    (hc_before + processed, counter_line_before)
-                };
                 if line_now == self.ppu.vdisp()
                     && counter_now & 255 == 0
                     && (130..=384).contains(&hc_now)
@@ -2781,6 +3143,9 @@ impl Snes {
             }
             phase += 2;
             if phase < 4 {
+                // No PPU dot advanced on this 2-clock tick; poll the scope at
+                // the beam position with the display height already in effect.
+                self.poll_super_scope_at(line_now, hc_now);
                 continue;
             }
             phase -= 4;
@@ -2808,38 +3173,30 @@ impl Snes {
                         );
                     }
                 }
-                self.nmi_flag = true;
+                // Record the vblank edge; the visible `$4210` latch is set at
+                // the next ares `nmiPoll` tick (hcounter 2, two clocks later).
                 self.nmi_line_clock = self.clock - u64::try_from(rem).unwrap_or(0);
                 self.nmi_hold = 6;
             }
-            // ares compares `vcounter(10)`/`hcounter(10)`: both counters are
-            // sampled ten clocks in the past (the interrupt pipeline delay).
-            // `hcounter` is handled inside `poll_irq`; the line must be delayed
-            // here. At the line boundary (pre_dot 340) and the first two dots
-            // the delayed counter still reads the previous line, so a V-IRQ
-            // asserts ten clocks into the new line, not on the boundary.
-            let line_now = self.ppu.line();
-            let delayed_line = if pre_dot == 340 || pre_dot <= 1 {
-                if line_now == 0 {
-                    261
-                } else {
-                    line_now - 1
-                }
-            } else {
-                line_now
-            };
-            let poll_clock = self.clock - u64::try_from(rem).unwrap_or(0);
-            self.update_irq_line(delayed_line, u32::from(pre_dot) * 4 + 2, poll_clock);
             // ares `CPU::step`: HDMA triggers at hcounter 1104 (dot 276) of
             // every visible line, so its register writes land before the next
-            // line is rendered but after the current line's CPU work.
-            if pre_dot == 275 && !self.ppu.in_vblank() && !self.hdma_run_done {
+            // line is rendered but after the current line's CPU work. Use the
+            // current `vdisp` rather than the latched vblank flag: a mid-frame
+            // SETINI overscan switch moves vdisp from 225 to 240 and makes
+            // lines 225-239 visible for HDMA again (Blues Brothers frame 21).
+            if pre_dot == 275 && self.ppu.line() < self.ppu.vdisp() && !self.hdma_run_done {
                 self.hdma_run_done = true;
                 let pending_line = self.ppu.line();
                 let mut bus = HdmaBus {
                     wram: &mut self.wram,
                     cart: &mut self.cart,
                     apu: &mut self.apu,
+                    clock: tick_clock,
+                    apu_peer_writes: if self.hdma_apu_peer {
+                        Some(&mut self.hdma_apu_writes)
+                    } else {
+                        None
+                    },
                     ppu: &mut self.ppu,
                     sa1: &mut self.sa1,
                     sdd1: &mut self.sdd1,
@@ -2852,8 +3209,9 @@ impl Snes {
                     snes_refresh: self.refresh_active,
                     wram_port: &mut self.wram_port,
                 };
+                let mask = self.dma.hdma_active_mask();
                 let cost = self.dma.hdma_line(&mut bus);
-                self.queue_hdma_pending(cost, pending_line);
+                self.queue_hdma_pending(cost, pending_line, mask);
             }
             if let Some(line) = self.ppu.take_line_event() {
                 cx4_scanline = true;
@@ -2885,6 +3243,9 @@ impl Snes {
             {
                 self.ppu.render_current_line();
             }
+            // Poll after this tick's PPU/HDMA work so a register write such as
+            // `$2133` is already reflected in `ppu.vdisp()` at the crossing.
+            self.poll_super_scope_at(line_now, hc_now);
         }
         self.ppu_credit = ((phase + rem as u32) & 3) as i64;
         if !self.refresh_active {
@@ -2916,6 +3277,12 @@ impl Snes {
                         wram: &mut self.wram,
                         cart: &mut self.cart,
                         apu: &mut self.apu,
+                        clock: event_clock,
+                        apu_peer_writes: if self.hdma_apu_peer {
+                            Some(&mut self.hdma_apu_writes)
+                        } else {
+                            None
+                        },
                         ppu: &mut self.ppu,
                         sa1: &mut self.sa1,
                         sdd1: &mut self.sdd1,
@@ -2928,8 +3295,9 @@ impl Snes {
                         snes_refresh: self.refresh_active,
                         wram_port: &mut self.wram_port,
                     };
+                    let mask = self.dma.hdma_enable;
                     let cost = self.dma.hdma_setup(&mut bus);
-                    self.queue_hdma_pending(cost, HDMA_PENDING_SETUP);
+                    self.queue_hdma_pending(cost, HDMA_PENDING_SETUP, mask);
                 }
             } else {
                 let hc_start = hc_before;
@@ -2944,6 +3312,13 @@ impl Snes {
                         wram: &mut self.wram,
                         cart: &mut self.cart,
                         apu: &mut self.apu,
+                        clock: (self.clock - u64::from(clocks))
+                            + u64::from(self.hdma_setup_position - hc_before),
+                        apu_peer_writes: if self.hdma_apu_peer {
+                            Some(&mut self.hdma_apu_writes)
+                        } else {
+                            None
+                        },
                         ppu: &mut self.ppu,
                         sa1: &mut self.sa1,
                         sdd1: &mut self.sdd1,
@@ -2956,8 +3331,9 @@ impl Snes {
                         snes_refresh: self.refresh_active,
                         wram_port: &mut self.wram_port,
                     };
+                    let mask = self.dma.hdma_enable;
                     let cost = self.dma.hdma_setup(&mut bus);
-                    self.queue_hdma_pending(cost, HDMA_PENDING_SETUP);
+                    self.queue_hdma_pending(cost, HDMA_PENDING_SETUP, mask);
                 }
             }
         }
@@ -2981,26 +3357,16 @@ impl Snes {
             }
         }
         self.io.step_math(clocks);
-        let dot_now = self.ppu.dot();
-        let line_now = self.ppu.line();
-        let delayed_line = if dot_now <= 1 {
-            if line_now == 0 {
-                261
-            } else {
-                line_now - 1
-            }
-        } else {
-            line_now
-        };
-        self.update_irq_line(delayed_line, u32::from(dot_now) * 4 + 2, self.clock);
-        // ares `nmiPoll`: `nmiLine` follows the vblank state on both edges, so
-        // `$4210` bit 7 drops when vblank ends even if it was never read. The
-        // CPU interrupt output is still gated by $4200 bit 7.
-        let vblank = self.ppu.in_vblank();
-        if self.was_vblank && !vblank {
-            self.nmi_flag = false;
+        // ares runs the Super Scope thread at the S-CPU rate: the beam
+        // crossing is polled inside the 2-clock loop above with the display
+        // height in effect at that tick (HDMA can change it mid-line via
+        // `$2133`). Cover only the final position that a whole 2-clock loop
+        // iteration did not reach (`clocks < 2` or an odd remainder).
+        if clocks < 2 || rem != 0 {
+            self.poll_super_scope_at(self.ppu_hcounter_line, self.ppu_hcounter);
         }
-        self.was_vblank = vblank;
+        // ares `nmiPoll` also clears the visible `$4210` latch at the first
+        // poll after vblank ends; that happens in the per-tick poll branch.
     }
 
     /// Run until `max_cycles` master clocks have elapsed, the CPU stops, or an
@@ -3062,6 +3428,15 @@ impl Snes {
     /// Install ST018 coprocessor firmware (`st018.rom`, 0x28000 bytes, or the
     /// split `st018.program.rom`).
     pub fn load_st018_firmware(&mut self, image: &[u8]) {
+        // Same reasoning as set_dsp1_firmware/set_cx4_firmware: attaching the
+        // ST018 to a cart that does not declare one is not inert. Its window
+        // ($00-$3F/$80-$BF:$3000-$3FFF) shadows the SA-1 I-RAM and the GSU
+        // registers/work RAM, so supplying st018.rom for every row changed
+        // SA-1 (Kirby Super Deluxe, Super Mario RPG) and SuperFX (Yoshi's
+        // Island, Star Glider, Vortex) titles.
+        if !self.cart.header().is_st018() {
+            return;
+        }
         let mut chip = St018::new(image);
         chip.set_master_clock_rate(self.region.master_clock());
         self.st018 = Some(chip);
@@ -3104,6 +3479,8 @@ impl Snes {
             snes_refresh: self.refresh_active,
             apu: &mut self.apu,
             ppu: &mut self.ppu,
+            ppu_hcounter: &self.ppu_hcounter,
+            ppu_hcounter_line: &self.ppu_hcounter_line,
             dma: &mut self.dma,
             io: &mut self.io,
             nmi_enable: &mut self.nmi_enable,
@@ -3127,17 +3504,19 @@ impl Snes {
     /// replacing an earlier unpaid one. The latest trigger supplies the mode
     /// and line for the payment timing/calibration, while `MULTI` marks that
     /// the calibrated single-line table no longer describes the total.
-    fn queue_hdma_pending(&mut self, cost: u32, marker: u16) {
+    fn queue_hdma_pending(&mut self, cost: u32, marker: u16, mask: u8) {
         if cost == 0 {
             return;
         }
         if self.hdma_pending_cost == 0 {
             self.hdma_pending_line = marker;
             self.hdma_pending_cost = cost;
+            self.hdma_pending_mask = mask;
         } else {
             self.hdma_pending_cost = self.hdma_pending_cost.saturating_add(cost);
             let armed = self.hdma_pending_line & HDMA_PENDING_ARMED;
             self.hdma_pending_line = marker | HDMA_PENDING_MULTI | armed;
+            self.hdma_pending_mask |= mask;
         }
     }
 
@@ -3165,6 +3544,9 @@ impl Snes {
         let multi = self.hdma_pending_line & HDMA_PENDING_MULTI != 0;
         self.hdma_pending_line &= !HDMA_PENDING_ARMED;
         let pending = std::mem::take(&mut self.hdma_pending_cost);
+        // The participant mask is consumed with the cost; the age-0 and
+        // arming paths above leave it for the paying edge.
+        self.hdma_pending_mask = 0;
         // ares `CPU::dmaEdge`: align the DMA counter to the 8-clock grid,
         // run the transfers, then round the steal up to this access's bus
         // cycle (`status.clockCount`).
@@ -3245,6 +3627,11 @@ impl CpuBus for Snes {
 
     fn read(&mut self, address: u32, mdr: u8) -> u8 {
         let value = self.bus().read(address, mdr);
+        // ares `CPU::readCPU` $4211 calls `timeup()`, which clears the latched
+        // IRQ output immediately rather than at the next `irqPoll`.
+        if address & 0xFFFF == 0x4211 {
+            self.irq_line = self.io.irq_asserted();
+        }
         if std::env::var_os("READ_WATCH").is_some()
             && matches!(self.live_pc & 0xFFFF, 0x842C | 0x843B)
         {
@@ -3279,6 +3666,11 @@ impl CpuBus for Snes {
     }
 
     fn write(&mut self, address: u32, value: u8) {
+        // ares `CPU::writeCPU` $4200 calls `nmitimenUpdate()`, which clears
+        // the IRQ output immediately when IRQ sources are disabled.
+        if address & 0xFFFF == 0x4200 {
+            self.irq_line = self.irq_line && (value & 0x30 != 0);
+        }
         if std::env::var_os("PPU_REG_LOG").is_some()
             && matches!(address & 0xFFFF, 0x2100 | 0x2105 | 0x212C | 0x212D | 0x2133)
         {
@@ -3431,6 +3823,22 @@ impl CpuBus for Snes {
         self.advance_peripherals(clocks)
     }
 
+    fn take_irq_transition(&mut self) -> bool {
+        // ares `CPU::irqTest()`: `irqPoll` preserves the IRQ transition only
+        // after the next four-clock poll following the line's rise, and
+        // `lastCycle` is skipped while `irqLock` is set.
+        !self.nmi_lock && self.irq_line && self.irq_assert_clock + 4 <= self.clock
+    }
+
+    fn irq_level(&mut self) -> bool {
+        // ares `r.irq`: coprocessors hold the CPU's IRQ pin level directly;
+        // it is re-sampled at each `lastCycle` and not stored in `irq_line`.
+        !self.nmi_lock
+            && (self.gsu.as_ref().is_some_and(|gsu| gsu.irq_line)
+                || self.cx4.as_ref().is_some_and(|cx4| cx4.irq_line())
+                || self.sa1.as_ref().is_some_and(|sa1| sa1.cpu_irq_line()))
+    }
+
     fn take_nmi_transition(&mut self) -> bool {
         if self.nmi_line && !self.nmi_lock {
             self.nmi_line = false;
@@ -3550,6 +3958,8 @@ struct SnesBus<'a> {
     sufami_turbo: &'a mut Option<SufamiTurbo>,
     snes_mar: &'a mut u32,
     clock: u64,
+    ppu_hcounter: &'a u32,
+    ppu_hcounter_line: &'a u16,
     snes_refresh: bool,
     dma: &'a mut Dma,
     io: &'a mut CpuIo,
@@ -3941,7 +4351,8 @@ impl CpuBus for SnesBus<'_> {
                 }
                 if (0x2100..=0x213F).contains(&offset) {
                     if offset == 0x2137 && self.io.pio() & 0x80 != 0 {
-                        self.ppu.latch_counters();
+                        self.ppu
+                            .latch_counters_at(*self.ppu_hcounter, *self.ppu_hcounter_line);
                     }
                     return self.ppu.read(offset as u16, mdr);
                 }
@@ -4001,6 +4412,7 @@ impl CpuBus for SnesBus<'_> {
                 if offset == 0x4016 || offset == 0x4017 {
                     // Only the driven low bits are replaced; the rest is
                     // open bus (`$4016` bits 2-7, `$4017` bits 5-7).
+                    self.io.set_vdisp(self.ppu.vdisp());
                     let value = self.io.read(offset as u16).unwrap_or(0);
                     let mask = if offset == 0x4016 { 0x03 } else { 0x1F };
                     return (mdr & !mask) | (value & mask);
@@ -4018,8 +4430,14 @@ impl CpuBus for SnesBus<'_> {
             }
             if offset < 0x8000 {
                 // HiROM maps $20-$3F/$A0-$BF:$6000-$7FFF to save RAM; LoROM
-                // maps nothing there, so let the cartridge decide.
-                if bank & 0x20 != 0 {
+                // maps nothing there, so let the cartridge decide. The
+                // EVENT-PF94 competition board also maps a port into the low
+                // window of bank $10, which has bit 5 clear.
+                let competition_port = self
+                    .cart
+                    .competition()
+                    .is_some_and(|competition| competition.is_register(address));
+                if bank & 0x20 != 0 || competition_port {
                     if let Some(value) = self.cart.read(address) {
                         return value;
                     }
@@ -4030,7 +4448,10 @@ impl CpuBus for SnesBus<'_> {
         if self.bsx.is_some() {
             return mdr;
         }
-        self.cart.read(address).unwrap_or(0)
+        // ares `Bus::read`: unmapped addresses return the CPU MDR (open bus).
+        // A LoROM $70-$7D low window on a cartridge with no SRAM is unmapped
+        // and must not read back as zero.
+        self.cart.read(address).unwrap_or(mdr)
     }
 
     fn write(&mut self, address: u32, value: u8) {
@@ -4289,6 +4710,7 @@ impl CpuBus for SnesBus<'_> {
                         }
                     }
                     self.ppu.write(offset as u16, value);
+                    self.io.set_vdisp(self.ppu.vdisp());
                 } else if (0x2140..=0x2143).contains(&offset) {
                     self.apu.cpu_write(offset - 0x2140, value);
                 } else if (0x2180..=0x2183).contains(&offset) {
@@ -4311,7 +4733,8 @@ impl CpuBus for SnesBus<'_> {
                     // ppu.latchCounters()`), which is how games sample the beam
                     // position: Star Fox polls $213D after toggling this bit.
                     if self.io.pio() & 0x80 != 0 && value & 0x80 == 0 {
-                        self.ppu.latch_counters();
+                        self.ppu
+                            .latch_counters_at(*self.ppu_hcounter, *self.ppu_hcounter_line);
                     }
                     self.io.write(0x4201, value);
                 } else if (0x4202..=0x4206).contains(&offset) || (0x4207..=0x420A).contains(&offset)
@@ -4338,8 +4761,14 @@ impl CpuBus for SnesBus<'_> {
             }
             if offset < 0x8000 {
                 // HiROM maps $20-$3F/$A0-$BF:$6000-$7FFF to save RAM; LoROM
-                // maps nothing there, so let the cartridge decide.
-                if bank & 0x20 != 0 {
+                // maps nothing there, so let the cartridge decide. The
+                // EVENT-PF94 competition board also maps a port into the low
+                // window of bank $10, which has bit 5 clear.
+                let competition_port = self
+                    .cart
+                    .competition()
+                    .is_some_and(|competition| competition.is_register(address));
+                if bank & 0x20 != 0 || competition_port {
                     self.cart.write(address, value);
                 }
                 return;
@@ -4365,6 +4794,10 @@ struct HdmaBus<'a> {
     wram: &'a mut [u8],
     cart: &'a mut Cartridge,
     apu: &'a mut Apu,
+    /// Master clock at which this HDMA operation's writes happen.
+    clock: u64,
+    /// Buffered `$2140-$2143` writes for the step's APU actor, when active.
+    apu_peer_writes: Option<&'a mut std::collections::VecDeque<(u64, u8, u8)>>,
     ppu: &'a mut Ppu,
     /// The SA-1 remaps the cartridge ROM, so HDMA A-bus reads have to go
     /// through it too (ares' HDMA reads use the full CPU bus).
@@ -4472,6 +4905,32 @@ impl HdmaBus<'_> {
             watch_wram(address, index, value);
             return;
         }
+        if self.sa1.is_some() {
+            // ares' HDMA writes use the full CPU bus, so the SA-1 routes the
+            // same windows as `SnesBus::sa1_write`: I/O, I-RAM (with SIWP),
+            // BWRAM, and ROM writes are ignored.
+            let low = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+            let sa1 = self.sa1.as_mut().expect("SA-1 present");
+            sa1.snes_mar = address;
+            sa1.snes_refresh = self.snes_refresh;
+            if low && (0x2200..=0x23FF).contains(&offset) {
+                let (rom, sram) = self.cart.rom_and_sram_mut();
+                sa1.write_cpu_io(address, rom, sram, value);
+                return;
+            }
+            if low && (0x3000..=0x37FF).contains(&offset) {
+                sa1.write_cpu_iram(address, value);
+                return;
+            }
+            if Sa1::in_bwram_window(address) {
+                let (_, sram) = self.cart.rom_and_sram_mut();
+                sa1.write_cpu_bwram(address, sram, value);
+                return;
+            }
+            if Sa1::in_rom_window(address) {
+                return;
+            }
+        }
         if bank <= 0x3F || (0x80..=0xBF).contains(&bank) {
             if offset < 0x2000 {
                 self.wram[offset & 0x1FFF] = value;
@@ -4482,7 +4941,11 @@ impl HdmaBus<'_> {
                 if (0x2100..=0x213F).contains(&offset) {
                     self.ppu.write(offset as u16, value);
                 } else if (0x2140..=0x2143).contains(&offset) {
-                    self.apu.cpu_write(offset - 0x2140, value);
+                    if let Some(writes) = self.apu_peer_writes.as_deref_mut() {
+                        writes.push_back((self.clock, (offset - 0x2140) as u8, value));
+                    } else {
+                        self.apu.cpu_write(offset - 0x2140, value);
+                    }
                 } else if (0x2180..=0x2183).contains(&offset) {
                     // HDMA can target WMDATA: the write goes through the same
                     // pointer the CPU uses, so the trail lands at WMADD.
@@ -4574,6 +5037,10 @@ impl DmaBus for SnesBus<'_> {
 
     fn write_b(&mut self, address: u8, value: u8) {
         self.write(0x2100 | u32::from(address), value);
+    }
+
+    fn dma_registers(&mut self) -> Option<&mut Dma> {
+        Some(&mut *self.dma)
     }
 }
 
@@ -4771,6 +5238,8 @@ mod tests {
             snes_refresh: system.refresh_active,
             apu: &mut system.apu,
             ppu: &mut system.ppu,
+            ppu_hcounter: &system.ppu_hcounter,
+            ppu_hcounter_line: &system.ppu_hcounter_line,
             dma: &mut system.dma,
             io: &mut system.io,
             nmi_enable: &mut system.nmi_enable,
@@ -5037,6 +5506,8 @@ mod tests {
             snes_refresh: system.refresh_active,
             apu: &mut system.apu,
             ppu: &mut system.ppu,
+            ppu_hcounter: &system.ppu_hcounter,
+            ppu_hcounter_line: &system.ppu_hcounter_line,
             dma: &mut system.dma,
             io: &mut system.io,
             nmi_enable: &mut system.nmi_enable,
@@ -5056,6 +5527,16 @@ mod tests {
         assert_eq!(bus.read(0x005000, 0x3C), 0x3C);
         // Mapped reads still return their own value and do not leak the MDR.
         assert_eq!(bus.read(0x001234, 0x5A), wram_1234);
+
+        // A LoROM cart with no populated SRAM leaves the $70-$7D low window
+        // unmapped; ares returns open bus there too (Hameln boot probe reads
+        // $70:0000/$70:0002).
+        let mut rom = build_lorom(&[0xDB]);
+        rom[Mapping::LoRom.header_offset() + 0x18] = 0; // no SRAM
+        let mut system = Snes::new(Cartridge::from_bytes(&rom).expect("valid LoROM"));
+        let mut bus = system.bus();
+        assert_eq!(bus.read(0x700000, 0x5A), 0x5A);
+        assert_eq!(bus.read(0x700002, 0x3C), 0x3C);
     }
 
     #[test]
@@ -5083,6 +5564,8 @@ mod tests {
             snes_refresh: system.refresh_active,
             apu: &mut system.apu,
             ppu: &mut system.ppu,
+            ppu_hcounter: &system.ppu_hcounter,
+            ppu_hcounter_line: &system.ppu_hcounter_line,
             dma: &mut system.dma,
             io: &mut system.io,
             nmi_enable: &mut system.nmi_enable,
@@ -5252,6 +5735,90 @@ mod tests {
         assert_eq!(system.read(0x00_3030, 0) & 0x20, 0);
     }
 
+    /// Put the GSU into its STOP state with CFGR IRQ enabled, raising the
+    /// coprocessor IRQ line (ares `SuperFX::stop`: `cpu.irq(1)`).
+    fn power_on_superfx_and_raise_irq(system: &mut Snes) {
+        let rom = system.cart.rom().to_vec();
+        let gsu = system.gsu.as_mut().expect("SuperFX");
+        gsu.write_io(0x3034, 0x00); // PBR = 0
+        gsu.write_io(0x3037, 0x00); // CFGR: IRQ enabled
+        gsu.write_io(0x303A, 0x18); // RON | RAN
+        gsu.write_io(0x3039, 0x01); // fast clock
+        gsu.write_io(0x301E, 0x00);
+        gsu.write_io(0x301F, 0x81); // PC = $8100, G = 1
+        for _ in 0..16 {
+            gsu.run_one(&rom);
+            if gsu.irq_line {
+                break;
+            }
+        }
+        assert!(gsu.irq_line, "GSU STOP must assert its IRQ line");
+    }
+
+    fn superfx_irq_cartridge(code: &[u8]) -> Cartridge {
+        let mut bytes = code.to_vec();
+        bytes.resize(0x100, 0xEA);
+        bytes.push(0x00); // STOP at $8100
+        let mut cart = superfx_cartridge(&bytes);
+        // Native IRQ vector ($FFEE) -> $9000.
+        cart.rom_mut()[0x7FEE] = 0x00;
+        cart.rom_mut()[0x7FEF] = 0x90;
+        cart
+    }
+
+    #[test]
+    fn coprocessor_irq_acknowledged_while_masked_does_not_dispatch_after_cli() {
+        // ares `irqTest()` samples the coprocessor IRQ level at `lastCycle`
+        // only; an IRQ acknowledged while I is set must not be captured into
+        // a pending request that a later CLI services.
+        // CLC; XCE; SEI; LDA $3031 (ack GSU); CLI; NOP; JMP $8008
+        let mut system = Snes::new(superfx_irq_cartridge(&[
+            0x18, 0xFB, 0x78, 0xAD, 0x31, 0x30, 0x58, 0xEA, 0x4C, 0x08, 0x80,
+        ]));
+        system.reset();
+        assert!(system.cpu.flags.irq_disable, "reset sets I");
+        power_on_superfx_and_raise_irq(&mut system);
+        system.step(); // CLC
+        system.step(); // XCE -> native mode
+        assert!(!system.cpu.emulation);
+        system.step(); // SEI
+        assert_eq!(system.cpu.pc, 0x8003);
+        system.step(); // LDA $3031: software acknowledges the GSU source
+        assert_eq!(system.cpu.pc, 0x8006);
+        assert!(
+            !system.gsu.as_ref().expect("SuperFX").irq_line,
+            "reading $3031 clears the GSU IRQ source"
+        );
+        system.step(); // CLI at $8006 sets I clear
+        assert_eq!(system.cpu.pc, 0x8007);
+        assert!(!system.cpu.flags.irq_disable);
+        system.step(); // NOP at $8007 must run; no spurious dispatch
+        assert_eq!(
+            system.cpu.pc, 0x8008,
+            "an acknowledged IRQ must not dispatch after CLI"
+        );
+        assert_eq!(system.cpu.irq_services, 0);
+    }
+
+    #[test]
+    fn coprocessor_irq_unmasked_dispatches_from_the_last_cycle_sample() {
+        // CLC; XCE; CLI; NOP; NOP: the still-asserted GSU IRQ is sampled at
+        // the NOP's lastCycle and dispatched at the following boundary.
+        let mut system = Snes::new(superfx_irq_cartridge(&[0x18, 0xFB, 0x58, 0xEA, 0xEA]));
+        system.reset();
+        power_on_superfx_and_raise_irq(&mut system);
+        system.step(); // CLC
+        system.step(); // XCE -> native mode
+        system.step(); // CLI: I set at its lastCycle, so no latch yet
+        assert!(!system.cpu.flags.irq_disable);
+        assert_eq!(system.cpu.irq_services, 0);
+        system.step(); // NOP: lastCycle samples the GSU IRQ level
+        system.step(); // dispatch
+        assert_eq!(system.cpu.irq_services, 1);
+        assert_eq!(system.cpu.pc, 0x9000);
+        assert!(system.cpu.flags.irq_disable);
+    }
+
     #[test]
     fn save_state_round_trips_a_superfx_machine() {
         let mut system = Snes::new(superfx_cartridge(&[0x4C, 0x00, 0x80]));
@@ -5389,6 +5956,101 @@ mod tests {
         assert_eq!(restored, system);
     }
 
+    fn sa1_cartridge(code: &[u8]) -> Cartridge {
+        let mut rom = build_lorom(code);
+        let header = Mapping::LoRom.header_offset();
+        rom[header + 0x15] = 0x23; // SA-1 LoROM map mode
+        rom[header + 0x16] = 0x35; // SA-1 cartridge type
+        Cartridge::from_bytes(&rom).expect("valid SA-1 LoROM")
+    }
+
+    fn st018_cartridge(code: &[u8]) -> Cartridge {
+        let mut rom = build_lorom(code);
+        let header = Mapping::LoRom.header_offset();
+        rom[header + 0x16] = 0xF5; // ST018 (LoROM map mode $20)
+        Cartridge::from_bytes(&rom).expect("valid ST018 LoROM")
+    }
+
+    fn st018_firmware() -> Vec<u8> {
+        vec![0u8; crate::st018::FIRMWARE_SIZE]
+    }
+
+    #[test]
+    fn st018_firmware_only_attaches_to_an_st018_cartridge() {
+        let mut st018 = Snes::new(st018_cartridge(&[0x4C, 0x00, 0x80]));
+        assert!(st018.cart.header().is_st018());
+        assert!(st018.st018.is_none());
+        st018.load_st018_firmware(&st018_firmware());
+        assert!(st018.st018.is_some());
+
+        let mut plain = Snes::new(cartridge(&[0x4C, 0x00, 0x80]));
+        assert!(!plain.cart.header().is_st018());
+        plain.load_st018_firmware(&st018_firmware());
+        assert!(plain.st018.is_none());
+    }
+
+    #[test]
+    fn st018_firmware_does_not_shadow_sa1_or_superfx_windows() {
+        let firmware = st018_firmware();
+
+        // SA-1 I-RAM at $00-$3F:$3000-$37FF.
+        let mut sa1 = Snes::new(sa1_cartridge(&[0x4C, 0x00, 0x80]));
+        assert!(sa1.sa1.is_some());
+        sa1.load_st018_firmware(&firmware);
+        assert!(sa1.st018.is_none(), "ST018 must not attach to an SA-1 cart");
+        sa1.write(0x00_2229, 0x01); // SIWP: allow S-CPU I-RAM writes
+        sa1.write(0x00_3000, 0xA5);
+        assert_eq!(sa1.read(0x00_3000, 0), 0xA5);
+
+        // GSU registers/work RAM at $00-$3F:$3000-$34FF and $6000-$7FFF.
+        let mut gsu = Snes::new(superfx_cartridge(&[0x4C, 0x00, 0x80]));
+        assert!(gsu.gsu.is_some());
+        gsu.load_st018_firmware(&firmware);
+        assert!(
+            gsu.st018.is_none(),
+            "ST018 must not attach to a SuperFX cart"
+        );
+        gsu.write(0x00_3002, 0x34);
+        assert_eq!(gsu.read(0x00_3002, 0), 0x34);
+    }
+
+    #[test]
+    fn reverse_hdma_writes_sa1_iram_through_the_siwp_permission() {
+        fn run(siwp: u8) -> u8 {
+            let mut system = Snes::new(sa1_cartridge(&[0x4C, 0x00, 0x80]));
+            system.reset();
+            system.write(0x00_2229, siwp);
+            {
+                let mut bus = HdmaBus {
+                    wram: &mut system.wram,
+                    cart: &mut system.cart,
+                    apu: &mut system.apu,
+                    clock: 0,
+                    apu_peer_writes: None,
+                    ppu: &mut system.ppu,
+                    sa1: &mut system.sa1,
+                    sdd1: &mut system.sdd1,
+                    spc7110: &mut system.spc7110,
+                    obc1: &mut system.obc1,
+                    msu1: &mut system.msu1,
+                    sharp_rtc: &mut system.sharp_rtc,
+                    sufami_turbo: &mut system.sufami_turbo,
+                    snes_mar: system.snes_mar,
+                    snes_refresh: system.refresh_active,
+                    wram_port: &mut system.wram_port,
+                };
+                // Reverse HDMA (DMAP bit 7) writes the B-bus byte to the A-bus
+                // address; $00:3000 is SA-1 I-RAM, not a dropped low-bank I/O
+                // offset.
+                DmaBus::write_a(&mut bus, 0x00_3000, 0x5A);
+            }
+            system.read(0x00_3000, 0)
+        }
+        // SIWP bit 0 permits S-CPU I-RAM writes.
+        assert_eq!(run(0x01), 0x5A, "reverse HDMA must reach SA-1 I-RAM");
+        assert_eq!(run(0x00), 0x00, "SIWP must still block S-CPU I-RAM writes");
+    }
+
     fn sdd1_cartridge(code: &[u8]) -> Cartridge {
         let mut rom = build_lorom(code);
         let header = Mapping::LoRom.header_offset();
@@ -5452,6 +6114,318 @@ mod tests {
     }
 
     #[test]
+    fn controller_devices_survive_reset_and_use_serial_reports() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.reset();
+        system.set_port_device(0, crate::PortDevice::SuperMultitap);
+        system.set_multitap_joypad(0, 2, crate::io::button::A);
+        system.set_port_device(1, crate::PortDevice::Mouse);
+        system.set_mouse_sensitivity(1, crate::MouseSensitivity::Normal);
+        system.set_mouse(1, 8, 0, true, false);
+        system.reset();
+        assert_eq!(system.port_device(0), crate::PortDevice::SuperMultitap);
+        assert_eq!(system.port_device(1), crate::PortDevice::Mouse);
+        assert_eq!(system.multitap_joypad(0, 2), crate::io::button::A);
+        assert_eq!(system.mouse_sensitivity(1), crate::MouseSensitivity::Normal);
+
+        system.write(0x00_4016, 1);
+        system.write(0x00_4016, 0);
+        let mut report = 0u32;
+        for _ in 0..32 {
+            report = (report << 1) | u32::from(system.read(0x00_4017, 0) & 1);
+        }
+        assert_eq!(report, 0x0051_000C, "normal speed, left, +x 12");
+    }
+
+    #[test]
+    fn save_state_round_trips_controller_devices() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.reset();
+        system.set_port_device(0, crate::PortDevice::SuperMultitap);
+        for (slot, bits) in [
+            crate::io::button::B,
+            crate::io::button::Y,
+            crate::io::button::A,
+            crate::io::button::X,
+        ]
+        .iter()
+        .enumerate()
+        {
+            system.set_multitap_joypad(0, slot, *bits);
+        }
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.set_super_scope_position(1, 40, 50);
+        system.set_super_scope_trigger(1, true);
+        system.set_super_scope_cursor(1, true);
+        system.run_cycles(20_000, 200_000);
+
+        let saved = system.save_state();
+        let snapshot = system.snapshot();
+        let mut restored = Snes::new(cartridge(&code));
+        restored.reset();
+        restored.load_state(&saved).expect("load state");
+        assert_eq!(restored.snapshot(), snapshot);
+        assert_eq!(restored.port_device(0), crate::PortDevice::SuperMultitap);
+        assert_eq!(restored.multitap_joypad(0, 3), crate::io::button::X);
+        assert_eq!(restored.port_device(1), crate::PortDevice::SuperScope);
+        assert_eq!(restored.super_scope(1).x, 40);
+        assert!(restored.super_scope(1).trigger);
+
+        system.run_cycles(20_000, 200_000);
+        restored.run_cycles(20_000, 200_000);
+        assert_eq!(restored.snapshot(), system.snapshot());
+    }
+
+    #[test]
+    fn super_scope_beam_crossing_latches_ppu_counters() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut hit = Snes::new(cartridge(&code));
+        hit.set_port_device(1, crate::PortDevice::SuperScope);
+        hit.set_super_scope_position(1, 10, 5);
+        hit.reset();
+        // Target: line 5, hcounter (10 + 24) * 4 = 136.
+        hit.ppu.set_test_position(5, 33);
+        hit.ppu_hcounter_line = 5;
+        hit.ppu_hcounter = 132;
+        hit.ppu_credit = 0;
+        hit.advance_peripherals(2);
+        assert_eq!(hit.ppu.read(0x213F, 0) & 0x40, 0, "not crossed yet");
+        hit.advance_peripherals(2);
+        let latched_h =
+            u16::from(hit.ppu.read(0x213C, 0)) | (u16::from(hit.ppu.read(0x213C, 0) & 1) << 8);
+        let latched_v =
+            u16::from(hit.ppu.read(0x213D, 0)) | (u16::from(hit.ppu.read(0x213D, 0) & 1) << 8);
+        assert_eq!(latched_h, 34, "beam at dot 34 when crossing dot 34");
+        assert_eq!(latched_v, 5);
+        assert_eq!(hit.ppu.read(0x213F, 0) & 0x40, 0x40);
+
+        let mut miss = Snes::new(cartridge(&code));
+        miss.set_port_device(1, crate::PortDevice::SuperScope);
+        miss.set_super_scope_position(1, 100, 50);
+        miss.reset();
+        // The scope is aimed at x=100 (target hcounter 496); sample a
+        // different beam position and ensure no counter latch happens.
+        miss.ppu.set_test_position(50, 124);
+        miss.ppu_hcounter_line = 50;
+        miss.ppu_hcounter = 250;
+        miss.ppu_credit = 0;
+        miss.advance_peripherals(16);
+        assert_eq!(miss.ppu.read(0x213F, 0) & 0x40, 0);
+    }
+
+    #[test]
+    fn super_scope_latches_the_crossing_position_not_the_slice_end() {
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.set_super_scope_position(1, 10, 5);
+        system.reset();
+        // Target: line 5, hcounter (10 + 24) * 4 = 136. One slice runs from
+        // hcounter 132 to 148, so the latched counters must be the crossing
+        // (34), not the slice end (37).
+        system.ppu.set_test_position(5, 37);
+        system.ppu_hcounter_line = 5;
+        system.ppu_hcounter = 132;
+        system.ppu_credit = 0;
+        system.advance_peripherals(16);
+        let latched_h = u16::from(system.ppu.read(0x213C, 0))
+            | (u16::from(system.ppu.read(0x213C, 0) & 1) << 8);
+        let latched_v = u16::from(system.ppu.read(0x213D, 0))
+            | (u16::from(system.ppu.read(0x213D, 0) & 1) << 8);
+        assert_eq!(latched_h, 34);
+        assert_eq!(latched_v, 5);
+        assert_eq!(system.ppu.read(0x213F, 0) & 0x40, 0x40);
+    }
+
+    #[test]
+    fn super_scope_ignores_an_already_passed_crossing_when_overscan_is_enabled() {
+        // Aim at x=100 (crossing hcounter 496) on line 229, below the
+        // 225-line non-overscan display. The beam reaches line 229 H=1200
+        // with overscan off, then SETINI turns overscan on (vdisp 240). The
+        // poll must keep `previous` current on the hidden line so the next
+        // poll does not latch the already-passed H=496 crossing.
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.reset();
+        system.io.write(0x4201, 0x80); // WRIO bit 7: iobit latches counters
+        system.set_super_scope_position(1, 100, 229);
+        system.ppu.write(0x2133, 0x00); // overscan off
+        system.ppu.set_test_position(229, 300);
+        system.refresh_done = true;
+        system.ppu_credit = 0;
+
+        // Poll on the last visible line first so `previous` has real history.
+        system.ppu_hcounter_line = 224;
+        system.ppu_hcounter = 1200;
+        system.advance_peripherals(2);
+        // Beam reaches line 229 H=1200 while the scope is offscreen (vdisp 225).
+        system.ppu_hcounter_line = 229;
+        system.ppu_hcounter = 1200;
+        system.advance_peripherals(2);
+        assert_eq!(system.ppu.vdisp(), 225);
+        assert_eq!(
+            system.ppu.read(0x213F, 0) & 0x40,
+            0,
+            "no crossing while overscan is off"
+        );
+
+        // Enable overscan and poll again a moment later on the same line. The
+        // crossing at H=496 is already behind the beam.
+        system.ppu.write(0x2133, 0x04);
+        assert_eq!(system.ppu.vdisp(), 240);
+        system.advance_peripherals(2);
+        assert_eq!(
+            system.ppu.read(0x213F, 0) & 0x40,
+            0,
+            "enabling overscan must not latch an already-passed crossing"
+        );
+    }
+
+    #[test]
+    fn super_scope_poll_follows_an_hdma_overscan_change_in_the_same_slice() {
+        // HDMA can clear the overscan bit of `$2133` at dot 275 of the
+        // scanline the Super Scope is aimed on. The scope's offscreen test
+        // follows the active display height, so the poll that ends the same
+        // slice must use the height the HDMA write just produced (225), not
+        // the height from the top of the slice (240). Aim at x=253/y=229 so
+        // the crosshair crossing (hcounter 1108) lands after the dot-275
+        // write (hcounter 1104) inside one slice.
+        let code = [0x4C, 0x00, 0x80];
+        let mut system = Snes::new(cartridge(&code));
+        system.set_port_device(1, crate::PortDevice::SuperScope);
+        system.reset();
+        system.dma.write(0x4300, 0x00); // direct, one byte per line
+        system.dma.write(0x4301, 0x33); // B-bus $2133
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+        system.dma.set_hdma_enable(0x01);
+        system.wram[0x0000] = 0x01; // one-line block
+        system.wram[0x0001] = 0x00; // clears SETINI bit 2 (overscan off)
+        system.wram[0x0002] = 0x00; // end of table
+
+        // Run the line-0 hdma setup so channel 0 has its block loaded.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        let mut guard = 0;
+        while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0x01,
+            "line 0 setup loads the one-line block"
+        );
+        // Start the line with overscan on and the scope inside 240 lines.
+        system.ppu.write(0x2133, 0x04);
+        system.io.set_vdisp(system.ppu.vdisp());
+        assert_eq!(system.ppu.vdisp(), 240);
+        system.set_super_scope_position(1, 253, 229);
+        system.ppu.set_test_position(229, 274);
+        system.ppu_hcounter = 1096;
+        system.ppu_hcounter_line = 229;
+        system.ppu_credit = 0;
+        system.counter_cpu = 0;
+        system.clock = 0;
+        system.hdma_run_done = false;
+        // One slice covers dots 274-277: the dot-275 HDMA write clears
+        // overscan and the crosshair crossing at hcounter 1108 lands after it.
+        system.advance_peripherals(16);
+        assert_eq!(system.ppu.vdisp(), 225, "HDMA cleared the overscan bit");
+        assert_eq!(
+            system.ppu.read(0x213F, 0) & 0x40,
+            0,
+            "the scope poll must use the height the HDMA write produced"
+        );
+    }
+
+    #[test]
+    fn super_scope_latches_a_crossing_before_a_mid_slice_hdma_overscan_clear() {
+        // Aim at x=251/y=229: the crossing is hcounter 1100, before the
+        // dot-275 HDMA write at hcounter 1104 clears overscan. The poll at the
+        // crossing must use the display height in effect there (240), not the
+        // end-of-slice height (225), so the hit latches.
+        fn fixture() -> Snes {
+            let code = [0x4C, 0x00, 0x80];
+            let mut system = Snes::new(cartridge(&code));
+            system.set_port_device(1, crate::PortDevice::SuperScope);
+            system.reset();
+            system.dma.write(0x4300, 0x00); // direct, one byte per line
+            system.dma.write(0x4301, 0x33); // B-bus $2133
+            system.dma.write(0x4302, 0x00);
+            system.dma.write(0x4303, 0x00);
+            system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+            system.dma.set_hdma_enable(0x01);
+            system.wram[0x0000] = 0x01; // one-line block
+            system.wram[0x0001] = 0x00; // clears SETINI bit 2 (overscan off)
+            system.wram[0x0002] = 0x00; // end of table
+
+            let line_len = u32::from(system.ppu.line_dots()) * 4;
+            system.clock = 0;
+            system.counter_cpu = 0;
+            system.ppu_hcounter = line_len - 4;
+            system.ppu_hcounter_line = 261;
+            system.refresh_done = true;
+            system.refresh_position = 538;
+            system.hdma_run_done = true;
+            system.hdma_setup_done = true;
+            let mut guard = 0;
+            while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+                system.step();
+                guard += 1;
+            }
+            assert_eq!(system.dma.hdma_active_mask(), 0x01);
+
+            system.ppu.write(0x2133, 0x04); // overscan on
+            system.io.set_vdisp(system.ppu.vdisp());
+            assert_eq!(system.ppu.vdisp(), 240);
+            system.set_super_scope_position(1, 251, 229);
+            system.ppu.set_test_position(229, 274);
+            system.ppu_hcounter = 1096;
+            system.ppu_hcounter_line = 229;
+            system.ppu_credit = 0;
+            system.counter_cpu = 0;
+            system.clock = 0;
+            system.hdma_run_done = false;
+            system.refresh_done = true;
+            system.refresh_active = false;
+            system
+        }
+
+        let mut whole = fixture();
+        whole.advance_peripherals(16);
+        assert_eq!(whole.ppu.vdisp(), 225, "HDMA cleared the overscan bit");
+        assert_eq!(
+            whole.ppu.read(0x213F, 0) & 0x40,
+            0x40,
+            "the crossing at H=1100 latched before the H=1104 HDMA write"
+        );
+
+        // Splitting the slice at H=1100 latches the same crossing.
+        let mut split = fixture();
+        split.advance_peripherals(4);
+        assert_eq!(split.ppu.vdisp(), 240, "overscan is still on at H=1100");
+        assert_eq!(
+            split.ppu.read(0x213F, 0) & 0x40,
+            0x40,
+            "the split slice latches at H=1100"
+        );
+        split.advance_peripherals(12);
+        assert_eq!(split.ppu.vdisp(), 225);
+    }
+
+    #[test]
     fn enabling_nmi_during_vblank_delivers_one_immediately() {
         // ares `nmitimenUpdate`: `nmiEnable.raise()` while the vblank flag is
         // latched sets `nmiTransition`, so a game that turns NMIs on partway
@@ -5467,6 +6441,8 @@ mod tests {
                 st018: &mut system.st018,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 gsu: &mut system.gsu,
                 dsp1: &mut system.dsp1,
                 cx4: &mut system.cx4,
@@ -5653,6 +6629,72 @@ mod tests {
     }
 
     #[test]
+    fn reset_clears_competition_runtime_state_and_keeps_the_board() {
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.cart.set_competition(Some(Competition::new(
+            crate::competition::Board::PowerFest94,
+        )));
+        {
+            let competition = system.cart.competition_mut().expect("competition");
+            assert!(competition.write(0x20_6000, 0x09));
+            competition.advance(21_477_272 * 30, 21_477_272);
+        }
+        system.reset();
+        let competition = system.cart.competition_mut().expect("board kept");
+        assert_eq!(competition.board(), crate::competition::Board::PowerFest94);
+        // Select latch, status and timers are cleared.
+        assert_eq!(competition.read(0x10_6000), Some(0));
+        assert_eq!(competition.mcu_rom_offset(0x00_8000, 0x24_0000), Some(0));
+        for _ in 0..180 {
+            competition.advance(21_477_272, 21_477_272);
+        }
+        assert_eq!(
+            competition.read(0x10_6000),
+            Some(0),
+            "the competition timer must be stopped after reset"
+        );
+        // The DIP-switch timer length (180 s) is preserved.
+        assert!(competition.write(0x20_6000, 0x09));
+        for _ in 0..180 {
+            competition.advance(21_477_272, 21_477_272);
+        }
+        assert_eq!(competition.read(0x10_6000), Some(0x02));
+    }
+
+    #[test]
+    fn powerfest_status_port_in_bank_10_reaches_the_cartridge() {
+        // EVENT-PF94 maps its status port at $10:6000. Bank $10 has bit 5
+        // clear, so the generic low-window path must still ask the cartridge.
+        let mut image = vec![0u8; 0x24_0000];
+        let header = Mapping::LoRom.header_offset();
+        image[header..header + 15].copy_from_slice(b"PREHISTORIK MAN");
+        image[header + 0x15] = 0x30;
+        image[header + 0x16] = 0x02;
+        image[header + 0x17] = 8;
+        image[header + 0x19] = 0x01;
+        image[header + 0x1A] = 0x01;
+        image[header + 0x3C..header + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        // Real PowerFest '94 images carry an invalid checksum; the 1 MiB
+        // header stores complement/checksum $FFFF/$0000.
+        image[header + 0x1C..header + 0x1E].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        image[header + 0x1E..header + 0x20].copy_from_slice(&0x0000u16.to_le_bytes());
+        let cart = Cartridge::from_bytes(&image).expect("valid PowerFest LoROM");
+        let mut system = Snes::new(cart);
+        {
+            let mut bus = system.bus();
+            // The status port returns 0 rather than the open-bus MDR ($AA).
+            assert_eq!(bus.read(0x10_6000, 0xAA), 0);
+            // Neighbouring bytes are still open bus.
+            assert_eq!(bus.read(0x10_6001, 0x42), 0x42);
+            // Select port write and PF94 save RAM work through the bus.
+            bus.write(0x20_6000, 0x09);
+            bus.write(0x30_6000, 0x77);
+            assert_eq!(bus.read(0x30_6000, 0), 0x77);
+        }
+        assert_eq!(system.cart.sram()[0], 0x77);
+    }
+
+    #[test]
     fn maps_cartridge_reads_and_sram() {
         let mut system = Snes::new(cartridge(&[0x11, 0x22, 0x33]));
         {
@@ -5676,6 +6718,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -5768,6 +6812,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -5811,6 +6857,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -5854,6 +6902,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -5917,6 +6967,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -5986,6 +7038,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6013,9 +7067,37 @@ mod tests {
     }
 
     #[test]
+    fn v_irq_at_line_zero_asserts_at_hcounter_6() {
+        // ares `irqPoll`: on the first scanline of a field, V is cleared at
+        // hclock 2 rather than advancing at hclock 6, so a V=0 IRQ matches
+        // the hcounter-6 poll, one poll before the normal hcounter-10 delay.
+        let mut system = Snes::new(cartridge(&[0xEA; 64]));
+        system.reset();
+        system.ppu_hcounter = 0;
+        system.ppu_hcounter_line = 0;
+        system.irq_line = false;
+        system.io.write(0x4200, 0);
+        system.io.write(0x4209, 0);
+        system.io.write(0x420A, 0);
+        system.io.write(0x4200, 0x20);
+        let mut seen = None;
+        for _ in 0..250_000 {
+            system.advance_peripherals(2);
+            if system.irq_line {
+                seen = Some((system.ppu.line(), system.ppu_hcounter));
+                break;
+            }
+        }
+        let (line, hcounter) = seen.expect("V-IRQ at line 0 never asserted");
+        assert_eq!(line, 0);
+        assert_eq!(hcounter, 6);
+    }
+
+    #[test]
     fn dma_writes_vram() {
         let mut system = Snes::new(cartridge(&[0xDB]));
         system.reset();
+        system.ppu.write(0x2100, 0x80); // force blank for VRAM DMA
         system.wram_mut()[0x0100] = 0x12;
         system.wram_mut()[0x0101] = 0x34;
         system.wram_mut()[0x0102] = 0x56;
@@ -6041,6 +7123,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6087,6 +7171,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6213,15 +7299,365 @@ mod tests {
         system.counter_cpu = 0;
         system.hdma_pending_cost = 24;
         system.hdma_pending_line = 1;
+        system.hdma_pending_mask = 0x01;
         system.ppu_hcounter = HDMA_RUN_POSITION;
         assert_eq!(system.take_hdma_pending(6), 0);
         assert_eq!(system.hdma_pending_line, 1, "age 0 must not arm");
+        assert_eq!(
+            system.hdma_pending_mask, 0x01,
+            "age 0 must not consume the mask"
+        );
         system.ppu_hcounter = HDMA_RUN_POSITION + 14;
         assert_eq!(system.take_hdma_pending(6), 0, "first edge arms only");
         assert_eq!(system.hdma_pending_line, 1 | HDMA_PENDING_ARMED);
+        assert_eq!(system.hdma_pending_mask, 0x01, "arming keeps the mask");
         assert_eq!(system.take_hdma_pending(6), 36, "second edge runs");
         assert_eq!(system.hdma_pending_cost, 0);
         assert_eq!(system.hdma_pending_line, 0);
+        assert_eq!(system.hdma_pending_mask, 0);
+    }
+
+    fn inline_hdma_dma_fixture(size: u16, hdma_enable: u8) -> Snes {
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.reset();
+        system.counter_cpu = 0;
+        system.clock = 0;
+        // Start 16 clocks before the run trigger so the whole-cycle edge sees
+        // age 0, the channel setup edge age 8, and the first byte edge age 16.
+        system.ppu_hcounter = HDMA_RUN_POSITION - 16;
+        system.ppu_hcounter_line = 100;
+        system.refresh_done = true;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        system.dma.trigger_cycles = 8;
+        system.dma.write(0x4300, 0x00); // A->B, increment, one byte per transfer
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // WRAM $7E:0000
+        system.dma.write(0x4305, size as u8);
+        system.dma.write(0x4306, (size >> 8) as u8);
+        system.dma.start(0x01);
+        system.dma.set_hdma_enable(hdma_enable);
+        system.dma_transfer = system.dma.begin_transfer();
+        system.hdma_pending_cost = 16;
+        system.hdma_pending_line = 5;
+        // The HDMA participant mask captured before the transfers ran.
+        system.hdma_pending_mask = hdma_enable;
+        system
+    }
+
+    #[test]
+    fn inline_hdma_waits_for_the_dma_transferring_age_gate() {
+        // ares `CPU::dmaEdge`: before the channel loop (`dmaTransferring=0`) a
+        // pending HDMA request needs age != 0, but inside the loop it needs
+        // age >= 16. The inline path consumes the raw queued cost without the
+        // calibrated single-line replacement.
+        let mut system = inline_hdma_dma_fixture(1, 0x40);
+        let cycles = system.run_dma(0);
+        // whole 16 + setup 8 + byte 8 + inline (align 8 + raw 16) + post 8.
+        assert_eq!(cycles, 64);
+        assert_eq!(system.hdma_pending_cost, 0);
+        assert_eq!(system.hdma_pending_line, 0);
+        assert_eq!(system.ppu_hcounter, HDMA_RUN_POSITION + 48);
+    }
+
+    #[test]
+    fn inline_hdma_pauses_a_same_channel_dma_and_rounds_the_stall() {
+        // When HDMA runs inline, ares `Channel::hdmaTransfer` clears
+        // `dmaEnable` on HDMA-active channels, pausing a general-purpose DMA on
+        // the same channel. Clearing the last enabled channel rounds the stall
+        // inside `dmaEdge`, and the outer DMA post step rounds it again.
+        let mut system = inline_hdma_dma_fixture(4, 0x01);
+        let cycles = system.run_dma(0);
+        // whole 16 + setup 8 + byte 8 + inline (align 8 + raw 16 + trailing 8)
+        // + post 8. Only the first byte is transferred before the pause.
+        assert_eq!(cycles, 72);
+        assert_eq!(system.dma.channel(0).size, 3);
+        assert_eq!(system.dma.channel(0).source, 0x0001);
+        assert_eq!(system.hdma_pending_cost, 0);
+        assert_eq!(system.hdma_pending_line, 0);
+    }
+
+    #[test]
+    fn hdma_line_pauses_a_same_channel_general_dma_when_its_block_completes() {
+        // ares `dmaRun` calls `hdmaTransfer` before `hdmaAdvance`: the
+        // participant mask is sampled while the channel is still active,
+        // before the line's final block marks it completed. A 4-byte
+        // general DMA on the same channel in flight during that line must
+        // still be paused, even though the line completes the HDMA channel.
+        let mut system = Snes::new(cartridge(&[0x80, 0xFE])); // BRA -2
+        system.reset();
+        system.dma.write(0x4300, 0x00); // direct, one byte per line
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+        system.dma.set_hdma_enable(0x01);
+        system.wram[0x0000] = 0x01; // one-line block
+        system.wram[0x0001] = 0x55;
+        system.wram[0x0002] = 0x00; // end of table
+
+        // Run frame setup at line 0 (hdma setup runs at hcounter 12+ on
+        // line 0), stopping before the line-0 run trigger at dot 275.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        let mut guard = 0;
+        while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(system.ppu_hcounter_line, 0);
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0x01,
+            "line 0 setup loads the one-line block"
+        );
+        // The real line's dot-275 trigger lands at hcounter 1100 while the
+        // general DMA is in its channel-setup step, so the inline HDMA edge
+        // pays before any byte moves and pauses this same-channel transfer
+        // with all 4 bytes still queued.
+        system.ppu.set_test_position(1, 269);
+        system.ppu_hcounter = 1076;
+        system.ppu_hcounter_line = 1;
+        system.ppu_credit = 0;
+        system.counter_cpu = 0;
+        system.clock = 0;
+        system.hdma_run_done = false;
+        // 4-byte general DMA on the same channel, armed before the line runs.
+        system.dma.write(0x4300, 0x00); // A->B, increment, one byte per transfer
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x40);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // WRAM $7E:0040
+        system.dma.write(0x4305, 4);
+        system.dma.write(0x4306, 0);
+        system.dma.trigger_cycles = 8;
+        system.dma.start(0x01);
+        system.dma_transfer = system.dma.begin_transfer();
+        system.run_dma(0);
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0,
+            "the line's final block completes the channel"
+        );
+        assert_eq!(
+            system.dma.channel(0).size,
+            4,
+            "the HDMA line must pause the same-channel general DMA before a byte moves"
+        );
+        assert_eq!(system.dma.channel(0).source, 0x0040);
+        assert!(
+            system.dma_transfer.is_none(),
+            "the paused transfer must drain out of run_dma"
+        );
+        assert_eq!(system.hdma_pending_cost, 0);
+        assert_eq!(system.hdma_pending_mask, 0);
+    }
+
+    #[test]
+    fn inline_hdma_preserves_a_finished_channels_live_indirect_pointer() {
+        // General-DMA channel 0 finishes while channel 1 continues. A later
+        // HDMA line/reload on channel 0 updates its live indirect pointer
+        // (the shared transferSize/indirectAddress union). Channel 0 is no
+        // longer in the transfer mask, so HDMA must still record ownership
+        // of it or commit_transfer overwrites the pointer with channel 0's
+        // drained count (0).
+        let mut system = Snes::new(cartridge(&[0x80, 0xFE])); // BRA -2
+        system.reset();
+        system.dma.write(0x4300, 0x40); // indirect HDMA, one byte per line
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+        system.dma.write(0x4307, 0x7E); // indirect bank $7E
+        system.dma.set_hdma_enable(0x01);
+        system.wram[0x0000] = 0x01; // one-line block
+        system.wram[0x0001] = 0x00;
+        system.wram[0x0002] = 0x20; // indirect pointer $2000
+        system.wram[0x0003] = 0x02; // next block two lines
+        system.wram[0x0004] = 0x00;
+        system.wram[0x0005] = 0x30; // next indirect pointer $3000
+        system.wram[0x0006] = 0x00; // end of table
+        system.wram[0x2000] = 0x55;
+        system.wram[0x3000] = 0x66;
+
+        // Run the line-0 HDMA setup so channel 0 has its block loaded.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        let mut guard = 0;
+        while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0x01,
+            "line 0 setup loads the one-line block"
+        );
+        assert_eq!(system.dma.hdma_cursor(0).1, 0x2000);
+        // The line-0 setup cost was already paid by the loop above; clear any
+        // leftover pending payment so it cannot pause the general DMA early.
+        system.hdma_pending_cost = 0;
+        system.hdma_pending_line = 0;
+        system.hdma_pending_mask = 0;
+        system.refresh_done = true;
+        system.refresh_active = false;
+
+        // Line 1: the dot-275 HDMA line triggers while the two-channel
+        // general DMA is running. Channel 0 transfers one byte and finishes;
+        // channel 1 keeps the transfer open past the HDMA payment edge.
+        system.ppu.set_test_position(1, 269);
+        system.ppu_hcounter = 1076;
+        system.ppu_hcounter_line = 1;
+        system.ppu_credit = 0;
+        system.counter_cpu = 0;
+        system.clock = 0;
+        system.hdma_run_done = false;
+        system.dma.write(0x4300, 0x40); // indirect, A->B, one byte per transfer
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x40);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // WRAM $7E:0040
+        system.dma.write(0x4305, 1); // channel 0 finishes after one byte
+        system.dma.write(0x4306, 0);
+        system.dma.write(0x4310, 0x00); // channel 1 A->B, increment
+        system.dma.write(0x4311, 0x22);
+        system.dma.write(0x4312, 0x50);
+        system.dma.write(0x4313, 0x00);
+        system.dma.write(0x4314, 0x7E); // WRAM $7E:0050
+        system.dma.write(0x4315, 8);
+        system.dma.write(0x4316, 0);
+        system.dma.trigger_cycles = 8;
+        system.dma.start(0x03);
+        system.dma_transfer = system.dma.begin_transfer();
+        system.run_dma(0);
+
+        // The line's HDMA reload advanced channel 0's indirect pointer to
+        // $3000; the general-DMA commit must not overwrite it with 0.
+        assert_eq!(
+            system.dma.hdma_cursor(0).1,
+            0x3000,
+            "commit_transfer must preserve the HDMA-owned indirect pointer"
+        );
+        assert_eq!(system.dma.channel(0).size, 0x3000);
+        assert_eq!(system.dma.channel(0).source, 0x0041);
+        assert_eq!(system.hdma_pending_cost, 0);
+    }
+
+    #[test]
+    fn hdma_line_pointer_survives_a_same_channel_general_dma_byte_before_the_age_edge() {
+        // The dot-275 HDMA line runs at hcounter 1100 while a same-channel
+        // general DMA is already in its byte phase. Its reload advances the
+        // shared transferSize/indirectAddress union to $3000, but the inline
+        // HDMA edge waits for age >= 16, so the general DMA's next byte
+        // (age 8) still publishes into the live register file. That byte must
+        // not overwrite the HDMA-owned pointer, and commit_transfer must not
+        // replace it with the snapshot's drained count either.
+        let mut system = Snes::new(cartridge(&[0x80, 0xFE])); // BRA -2
+        system.reset();
+        system.dma.write(0x4300, 0x40); // indirect HDMA, one byte per line
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x00);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // table at WRAM $7E:0000
+        system.dma.write(0x4307, 0x7E); // indirect bank $7E
+        system.dma.set_hdma_enable(0x01);
+        system.wram[0x0000] = 0x01; // one-line block
+        system.wram[0x0001] = 0x00;
+        system.wram[0x0002] = 0x20; // indirect pointer $2000
+        system.wram[0x0003] = 0x02; // next block two lines
+        system.wram[0x0004] = 0x00;
+        system.wram[0x0005] = 0x30; // next indirect pointer $3000
+        system.wram[0x0006] = 0x00; // end of table
+        system.wram[0x2000] = 0x55;
+        system.wram[0x3000] = 0x66;
+
+        // Run the line-0 HDMA setup so channel 0 has its first block loaded.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        let mut guard = 0;
+        while (system.ppu_hcounter_line != 0 || system.ppu_hcounter < 24) && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.dma.hdma_active_mask(),
+            0x01,
+            "line 0 setup loads the one-line block"
+        );
+        assert_eq!(system.dma.hdma_cursor(0).1, 0x2000);
+        // The line-0 setup cost was already paid by the loop above; clear any
+        // leftover pending payment so it cannot pause the general DMA early.
+        system.hdma_pending_cost = 0;
+        system.hdma_pending_line = 0;
+        system.hdma_pending_mask = 0;
+        system.refresh_done = true;
+        system.refresh_active = false;
+
+        // Line 1, dot 268 (hcounter 1072): whole charge (16) -> 1088,
+        // channel setup (8) -> 1096, first byte (8) -> 1104 with the dot-275
+        // HDMA line trigger inside that step. The second byte then runs from
+        // hcounter 1104 to 1112, age 8 < 16, and finishes the transfer.
+        system.ppu.set_test_position(1, 268);
+        system.ppu_hcounter = 1072;
+        system.ppu_hcounter_line = 1;
+        system.ppu_credit = 0;
+        system.counter_cpu = 0;
+        system.clock = 0;
+        system.hdma_run_done = false;
+        system.dma.write(0x4300, 0x40); // indirect bit for the line reload
+        system.dma.write(0x4301, 0x22); // CGDATA
+        system.dma.write(0x4302, 0x40);
+        system.dma.write(0x4303, 0x00);
+        system.dma.write(0x4304, 0x7E); // WRAM $7E:0040
+        system.dma.write(0x4305, 2); // two bytes: one before the line, one after
+        system.dma.write(0x4306, 0);
+        system.dma.trigger_cycles = 8;
+        system.dma.start(0x01);
+        system.dma_transfer = system.dma.begin_transfer();
+        system.run_dma(0);
+
+        assert_eq!(
+            system.dma.hdma_cursor(0),
+            (0x0006, 0x3000, 2, false),
+            "the line reload advances the HDMA pointer to $3000"
+        );
+        assert_eq!(
+            system.dma.channel(0).size,
+            0x3000,
+            "the age<16 general-DMA byte must not overwrite the HDMA pointer"
+        );
+        assert_eq!(
+            system.dma.channel(0).source,
+            0x0042,
+            "both general-DMA bytes moved"
+        );
+        assert!(
+            system.hdma_pending_cost > 0,
+            "the HDMA cost is still unpaid: the byte landed before the age-16 edge"
+        );
     }
 
     #[test]
@@ -6230,10 +7666,11 @@ mod tests {
         // example during a long general-purpose DMA stall) must both be paid.
         let mut system = Snes::new(cartridge(&[0xDB]));
         system.counter_cpu = 0;
-        system.queue_hdma_pending(24, 5);
-        system.queue_hdma_pending(24, 6);
+        system.queue_hdma_pending(24, 5, 0x01);
+        system.queue_hdma_pending(24, 6, 0x02);
         assert_eq!(system.hdma_pending_cost, 48);
         assert_eq!(system.hdma_pending_line, 6 | HDMA_PENDING_MULTI);
+        assert_eq!(system.hdma_pending_mask, 0x03, "later queues OR the mask");
 
         system.ppu_hcounter = HDMA_RUN_POSITION;
         assert_eq!(system.take_hdma_pending(6), 0, "age 0 must not arm");
@@ -6247,6 +7684,7 @@ mod tests {
         assert_eq!(system.take_hdma_pending(6), 60);
         assert_eq!(system.hdma_pending_cost, 0);
         assert_eq!(system.hdma_pending_line, 0);
+        assert_eq!(system.hdma_pending_mask, 0);
     }
 
     #[test]
@@ -6255,7 +7693,7 @@ mod tests {
         single.smw_calibrated = true;
         single.hdma_phase = 0;
         single.counter_cpu = 0;
-        single.queue_hdma_pending(24, 1);
+        single.queue_hdma_pending(24, 1, 0x01);
         single.ppu_hcounter = HDMA_RUN_POSITION + 14;
         assert_eq!(single.take_hdma_pending(6), 0);
         assert_eq!(
@@ -6268,8 +7706,8 @@ mod tests {
         multi.smw_calibrated = true;
         multi.hdma_phase = 0;
         multi.counter_cpu = 0;
-        multi.queue_hdma_pending(24, 1);
-        multi.queue_hdma_pending(24, 2);
+        multi.queue_hdma_pending(24, 1, 0x01);
+        multi.queue_hdma_pending(24, 2, 0x01);
         multi.ppu_hcounter = HDMA_RUN_POSITION + 14;
         assert_eq!(multi.take_hdma_pending(6), 0);
         assert_eq!(
@@ -6295,6 +7733,7 @@ mod tests {
         system.hdma_run_done = true;
         system.hdma_pending_cost = 24;
         system.hdma_pending_line = 20;
+        system.hdma_pending_mask = 0x10;
         system.ppu_hcounter = HDMA_RUN_POSITION + 14;
         system.refresh_done = true;
         system.refresh_position = 538;
@@ -6305,6 +7744,89 @@ mod tests {
             with_hdma > baseline_units,
             "IdleEdge HDMA clocks must advance the APU peer (baseline {baseline_units}, with HDMA {with_hdma})"
         );
+    }
+
+    #[test]
+    fn hdma_apu_port_writes_reach_the_step_apu_actor() {
+        // N-Warp Daisakusen's SPC polls port 0 for 0xF7, delivered by HDMA
+        // channel 7 (DMAP $04, BBAD $40, A1T $5148, A1B $7E) writing
+        // F7 00 00 7F to $2140-$2143 every visible line. The real APU lives
+        // in the step's actor peer, so HDMA writes must reach it instead of
+        // the placeholder left in `self.apu`.
+        let mut system = Snes::new(cartridge(&[0x80, 0xFE])); // BRA -2
+        system.reset();
+        system.dma.write(0x4370, 0x04); // A->B, direct, mode 4 (4 bytes/line)
+        system.dma.write(0x4371, 0x40); // B-bus $2140
+        system.dma.write(0x4372, 0x48);
+        system.dma.write(0x4373, 0x51); // A-bus $7E:5148
+        system.dma.write(0x4374, 0x7E);
+        system.dma.set_hdma_enable(0x80);
+        // One-line block: F7 00 00 7F, then a zero count ends the table.
+        system.wram[0x5148] = 0x01;
+        system.wram[0x5149..0x514D].copy_from_slice(&[0xF7, 0x00, 0x00, 0x7F]);
+        system.wram[0x514D] = 0x00;
+        // Position just before the hcounter-0 wrap so line 0 runs HDMA setup
+        // and then the visible-line run trigger at dot 276.
+        let line_len = u32::from(system.ppu.line_dots()) * 4;
+        system.clock = 0;
+        system.counter_cpu = 0;
+        system.ppu_hcounter = line_len - 4;
+        system.ppu_hcounter_line = 261;
+        system.refresh_done = true;
+        system.refresh_position = 538;
+        system.hdma_run_done = true;
+        system.hdma_setup_done = true;
+        system.hdma_pending_cost = 0;
+        system.hdma_pending_line = 0;
+        system.hdma_pending_mask = 0;
+        let mut guard = 0;
+        while system.ppu_hcounter_line != 1 && guard < 2000 {
+            system.step();
+            guard += 1;
+        }
+        assert_eq!(
+            system.ppu_hcounter_line, 1,
+            "fixture must step across line 0's HDMA trigger"
+        );
+        assert_eq!(system.apu.apu_port(0), 0xF7);
+        assert_eq!(system.apu.apu_port(1), 0x00);
+        assert_eq!(system.apu.apu_port(2), 0x00);
+        assert_eq!(system.apu.apu_port(3), 0x7F);
+    }
+
+    #[test]
+    fn hdma_peer_writes_apply_in_clock_order_while_parked() {
+        let mut system = Snes::new(cartridge(&[0xDB]));
+        system.reset();
+        let mut actor_coro = crate::apu::new_apu_coroutine();
+        let apu = std::mem::take(&mut system.apu);
+        let mut peer = ApuPeer {
+            coro: &mut actor_coro,
+            apu: Some(Box::new(apu)),
+            waiting: Some(u64::MAX),
+            parked_clocks: 0,
+        };
+        system.hdma_apu_writes.push_back((10, 0, 0x11));
+        system.hdma_apu_writes.push_back((20, 1, 0x22));
+        system.hdma_apu_writes.push_back((25, 0, 0x33));
+        system.hdma_apu_writes.push_back((30, 2, 0x44));
+        let rate = system.region.master_clock();
+        system.advance_peer_with_hdma_writes(&mut peer, 30, 0, rate);
+        assert_eq!(peer.parked_clocks, 30, "every sub-window must accumulate");
+        assert_eq!(peer.apu.as_ref().expect("APU idle").apu_port(0), 0x33);
+        assert_eq!(peer.apu.as_ref().expect("APU idle").apu_port(1), 0x22);
+        assert_eq!(
+            system.hdma_apu_writes.len(),
+            1,
+            "a write at the window end stays buffered for the next window"
+        );
+        assert_eq!(peer.apu.as_ref().expect("APU idle").apu_port(2), 0);
+        system.advance_peer_with_hdma_writes(&mut peer, 10, 30, rate);
+        assert_eq!(peer.parked_clocks, 40);
+        assert_eq!(peer.apu.as_ref().expect("APU idle").apu_port(2), 0x44);
+        assert!(system.hdma_apu_writes.is_empty());
+        system.apu = *peer.apu.take().expect("APU idle");
+        system.apu_actor.0 = Some(actor_coro);
     }
 
     #[test]
@@ -6320,6 +7842,7 @@ mod tests {
         system.nmi_line_clock = 42;
         system.hdma_pending_cost = 55;
         system.hdma_pending_line = 9;
+        system.hdma_pending_mask = 0x05;
         system.hdma_run_done = true;
         system.hdma_phase = 6;
         system.dma_extra_clocks = 77;
@@ -6335,6 +7858,7 @@ mod tests {
         assert_eq!(system.nmi_line_clock, 0);
         assert_eq!(system.hdma_pending_cost, 0);
         assert_eq!(system.hdma_pending_line, 0);
+        assert_eq!(system.hdma_pending_mask, 0);
         assert!(!system.hdma_run_done);
         assert_eq!(system.hdma_phase, 0);
         assert_eq!(system.dma_extra_clocks, 0);
@@ -6404,6 +7928,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6448,6 +7974,8 @@ mod tests {
                 snes_refresh: system.refresh_active,
                 apu: &mut system.apu,
                 ppu: &mut system.ppu,
+                ppu_hcounter: &system.ppu_hcounter,
+                ppu_hcounter_line: &system.ppu_hcounter_line,
                 dma: &mut system.dma,
                 io: &mut system.io,
                 nmi_enable: &mut system.nmi_enable,
@@ -6936,9 +8464,10 @@ mod tests {
             "$4210.r7 must stay 1 for a second read inside the hold"
         );
 
-        // (b) The NMI transition is raised at hcounter 6, six clocks after
-        // the scanline boundary. It is latched into `nmi_pending` on the CPU's
-        // next bus access (ares `lastCycle`), not by the PPU advance itself.
+        // (b) The NMI transition is raised at hcounter 6, four clocks after
+        // the hcounter-2 poll that set the visible latch. It is latched into
+        // `nmi_pending` on the CPU's next bus access (ares `lastCycle`), not
+        // by the PPU advance itself.
         let mut transition_at = None;
         while system.clock < rise + 8 {
             system.advance_peripherals(2);
@@ -6947,11 +8476,42 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(transition_at, Some(rise + 6));
+        assert_eq!(transition_at, Some(rise + 4));
         assert!(!system.cpu.nmi_pending);
         assert_eq!(system.step(), 16, "NOP takes the idleIRQ bus-read cycle");
         assert_eq!(system.cpu.pc, 0x8001, "the pending NMI follows the NOP");
         assert!(system.cpu.nmi_pending);
+    }
+
+    #[test]
+    fn nmi_flag_waits_for_the_hcounter_2_poll() {
+        // ares `nmiPoll` raises the visible `$4210.r7` latch (`nmiLine`) at
+        // the first `hcounter & 2` poll after the line boundary, using
+        // `vcounter(2) >= vdisp`. The line-boundary clock itself is hcounter 0
+        // and must not expose the flag yet.
+        let mut system = Snes::new(cartridge(&[0xEA; 64]));
+        system.reset();
+        let mut prev_line = system.ppu.line();
+        let mut seen = false;
+        for _ in 0..200_000 {
+            system.advance_peripherals(2);
+            let line = system.ppu.line();
+            if line != prev_line && line == system.ppu.vdisp() {
+                assert!(
+                    !system.nmi_flag,
+                    "$4210.r7 must not rise at the line boundary (hcounter 0)"
+                );
+                system.advance_peripherals(2);
+                assert!(
+                    system.nmi_flag,
+                    "$4210.r7 must rise at the hcounter 2 nmiPoll"
+                );
+                seen = true;
+                break;
+            }
+            prev_line = line;
+        }
+        assert!(seen, "never crossed the vblank line boundary");
     }
 
     #[test]
@@ -6991,17 +8551,17 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(system_transition, Some(rise + 6));
+        assert_eq!(system_transition, Some(rise + 4));
         assert_eq!(restored_transition, system_transition);
     }
 
     #[test]
     fn sta_4200_lock_defers_nmi_rising_during_the_instruction() {
         // STA $4200; NOP; NOP. NMI is already enabled and the vblank hold
-        // expires during the STA's opcode/operand fetch, so the NMI line is
-        // pending when the final write sets ares `irqLock`. The transition
-        // must be left unconsumed at that locked boundary, the NOP must execute,
-        // and only then is the NMI taken.
+        // expires during the STA's final write access, after its last-cycle
+        // test but while the write sets ares `irqLock`. The transition must be
+        // left unconsumed at that boundary, the NOP must execute, and only then
+        // is the NMI taken.
         let mut system = Snes::new(cartridge(&[0x8D, 0x00, 0x42, 0xEA, 0xEA, 0xEA]));
         system.reset();
         while !system.ppu.in_vblank() {
@@ -7012,7 +8572,9 @@ mod tests {
         system.cpu.nmi_pending = false;
         system.nmi_lock = false;
         system.nmi_hold = 1;
-        system.nmi_line_clock = system.clock.saturating_sub(4);
+        // Opcode and two address fetches take 24 clocks; the hold expires six
+        // clocks into the final write access that follows them.
+        system.nmi_line_clock = system.clock + 20;
         assert_eq!(system.cpu.pc, 0x8000);
 
         system.step(); // STA $4200

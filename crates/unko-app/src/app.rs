@@ -14,6 +14,7 @@ use unko_nes_api::{
     AudioFilterModel, AudioSource, Cheat, MaskEdges, NesButtons, Overscan, Palette, PortDevice,
     PpuResetBehavior, RamClear, VideoFilter,
 };
+use unko_snes_api::{MouseSensitivity as SnesMouseSensitivity, PortDevice as SnesPortDevice};
 
 use crate::audio::AudioOutput;
 use crate::cheats::{self, CheatEntry};
@@ -261,6 +262,8 @@ pub struct App {
     controller_menu_open: bool,
     controller_menu_index: usize,
     controller_scroll: bool,
+    /// Fractional SNES Mouse movement carried between frames per physical port.
+    snes_mouse_remainder: [Vec2; 2],
     settings_window_shown: bool,
     devices_window_shown: bool,
     cheats_window_shown: bool,
@@ -429,6 +432,7 @@ impl App {
             controller_menu_open: false,
             controller_menu_index: 0,
             controller_scroll: false,
+            snes_mouse_remainder: [Vec2::ZERO; 2],
             settings_window_shown: false,
             devices_window_shown: false,
             cheats_window_shown: false,
@@ -2272,6 +2276,12 @@ impl App {
         let mut gamepads = self.gamepads.take();
         let gamepad_error = self.gamepad_error.clone();
         let mut hotkey_capture = self.hotkey_capture.take();
+        // SNES device changes are refused while a movie records or plays, so
+        // disable the pickers instead of letting the UI attempt one.
+        let movie_locked = self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.movie_recording() || player.movie_playing());
         let mut reset_requested = false;
         let mut layout_reset = false;
         let mut play_reset = false;
@@ -2317,6 +2327,7 @@ impl App {
                                     gamepads.as_mut(),
                                     gamepad_error.as_deref(),
                                     &mut hotkey_capture,
+                                    movie_locked,
                                 ),
                                 Tab::Paths => paths_tab(ui, &mut settings),
                                 Tab::Nes => nes_tab(ui, &mut settings, selected_entry.as_ref()),
@@ -4205,47 +4216,33 @@ impl eframe::App for App {
             .and_then(|gamepads| gamepads.names().iter().position(Option::is_some))
             .map_or(unko_core::InputState::empty(), |slot| polled[slot]);
         self.handle_controller_ui(ctx, ui_pad);
-        let mut routed = [unko_core::InputState::empty(); 4];
-        let mut keyboard_ports = [false; 4];
-        let mut explicit_slots = [false; 4];
-        for (port, input) in inputs.iter().enumerate() {
-            match input {
-                PortInput::Auto => keyboard_ports[port] = port == 0,
-                PortInput::None
-                | PortInput::MouseZapper
-                | PortInput::MousePaddle
-                | PortInput::Mouse => {}
-                PortInput::Keyboard => keyboard_ports[port] = true,
-                PortInput::Gamepad(slot) => {
-                    let slot = (*slot).min(3);
-                    explicit_slots[slot] = true;
-                    if !self.settings.pad_disabled[slot] {
-                        routed[port] = unko_core::InputState::from_bits(
-                            routed[port].bits() | polled[slot].bits(),
-                        );
-                    }
-                }
-            }
-        }
-        // Auto keeps the legacy gamepad matrix; explicit port choices win.
-        for (slot, state) in polled.iter().enumerate() {
-            if self.settings.pad_disabled[slot] || explicit_slots[slot] {
-                continue;
-            }
-            let port = usize::from(self.settings.pad_ports[slot].min(3));
-            if inputs
-                .get(port)
-                .is_some_and(|input| *input == PortInput::Auto)
-            {
-                routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
-            }
-        }
+        let configured_snes_devices = [
+            self.settings.snes_port1_device,
+            self.settings.snes_port2_device,
+        ];
+        let snes_devices = self
+            .player
+            .as_mut()
+            .and_then(|player| accepted_snes_devices(player, configured_snes_devices));
+        let snes_multitap = snes_multitap_layout(
+            snes_devices.is_some(),
+            snes_devices.map_or(SnesPortDevice::Gamepad, |devices| devices[0]),
+            snes_devices.map_or(SnesPortDevice::Gamepad, |devices| devices[1]),
+        );
+        let routing = route_inputs(
+            inputs,
+            &polled,
+            self.settings.pad_ports,
+            self.settings.pad_disabled,
+            self.settings.port_disabled,
+            snes_multitap,
+        );
+        let routed = routing.routed;
+        let physical_routed = routing.physical_routed;
+        let keyboard_ports = routing.keyboard_ports;
         self.input_states = routed;
-        let mut enabled = [true; 4];
-        for port in 0..2 {
-            enabled[port] = !self.settings.port_disabled[port] && inputs[port] != PortInput::None;
-            enabled[port + 2] = enabled[port];
-        }
+        let enabled = routing.enabled;
+        let physical_ports = routing.ports;
         if let Some(audio) = &self.audio {
             let running = self.player.as_ref().is_some_and(|player| {
                 !player.paused && player.speed_percent() == 100 && !player.fast_forward()
@@ -4260,17 +4257,27 @@ impl eframe::App for App {
             for (port, state) in self.input_states.iter().enumerate() {
                 player.set_gamepad(port, *state);
             }
+            for (port, state) in physical_routed.iter().enumerate() {
+                player.set_physical_gamepad(port, *state);
+            }
             player.set_keyboard_ports(keyboard_ports);
             // The two physical ports gate players 1/2 and, for a Four Score,
             // the extra players 3/4 that ride the same ports.
             for (port, enabled) in enabled.iter().enumerate() {
                 player.set_port_enabled(port, *enabled);
             }
+            for (port, enabled) in physical_ports.iter().enumerate() {
+                player.set_physical_port_enabled(port, *enabled);
+            }
             let microphone = self
                 .microphone_input
                 .as_ref()
                 .map_or(self.microphone, MicrophoneInput::active);
             player.set_microphone(microphone);
+            if player.is_snes() {
+                player.set_snes_mouse_sensitivity(0, self.settings.snes_mouse_sensitivity);
+                player.set_snes_mouse_sensitivity(1, self.settings.snes_mouse_sensitivity);
+            }
             player.step(ctx, audio);
         }
 
@@ -4304,45 +4311,61 @@ impl eframe::App for App {
                     (port1, port2)
                 };
             player.set_port_devices(device1, device2);
-            let zapper_port = if enabled[0] && port1 == PortDevice::Zapper {
+            let zapper_port = if physical_ports[0] && port1 == PortDevice::Zapper {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Zapper {
+            } else if physical_ports[1] && port2 == PortDevice::Zapper {
                 Some(1)
             } else {
                 None
             };
-            let paddle_port = if enabled[0] && port1 == PortDevice::Paddle {
+            let paddle_port = if physical_ports[0] && port1 == PortDevice::Paddle {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Paddle {
+            } else if physical_ports[1] && port2 == PortDevice::Paddle {
                 Some(1)
             } else {
                 None
             };
-            let mouse_port = if enabled[0] && port1 == PortDevice::Mouse {
+            let mouse_port = if physical_ports[0] && port1 == PortDevice::Mouse {
                 Some(0)
-            } else if enabled[1] && port2 == PortDevice::Mouse {
+            } else if physical_ports[1] && port2 == PortDevice::Mouse {
                 Some(1)
             } else {
                 None
             };
-            let power_pad_port = if enabled[0]
+            let snes_active = player.is_snes();
+            let snes_devices = player.snes_port_devices();
+            let snes_mouse_ports = snes_pointer_ports(
+                snes_active,
+                snes_devices[0],
+                snes_devices[1],
+                physical_ports,
+                SnesPortDevice::Mouse,
+            );
+            let snes_scope_ports = snes_pointer_ports(
+                snes_active,
+                snes_devices[0],
+                snes_devices[1],
+                physical_ports,
+                SnesPortDevice::SuperScope,
+            );
+            let power_pad_port = if physical_ports[0]
                 && (port1 == PortDevice::PowerPad || port1 == PortDevice::FamilyTrainer)
             {
                 Some(0)
-            } else if enabled[1]
+            } else if physical_ports[1]
                 && (port2 == PortDevice::PowerPad || port2 == PortDevice::FamilyTrainer)
             {
                 Some(1)
             } else {
                 None
             };
-            if enabled[0] && port1 == PortDevice::FamilyKeyboard
-                || enabled[1] && port2 == PortDevice::FamilyKeyboard
+            if physical_ports[0] && port1 == PortDevice::FamilyKeyboard
+                || physical_ports[1] && port2 == PortDevice::FamilyKeyboard
             {
                 player.set_family_keyboard(family_keyboard_matrix(ctx));
             }
-            if enabled[0] && port1 == PortDevice::SuborKeyboard
-                || enabled[1] && port2 == PortDevice::SuborKeyboard
+            if physical_ports[0] && port1 == PortDevice::SuborKeyboard
+                || physical_ports[1] && port2 == PortDevice::SuborKeyboard
             {
                 player.set_subor_keyboard(subor_keyboard_matrix(ctx));
             }
@@ -4363,11 +4386,14 @@ impl eframe::App for App {
                     zapper_port,
                     paddle_port,
                     mouse_port,
+                    snes_mouse_ports,
+                    snes_scope_ports,
                     power_pad_port,
                     input: self.input_states,
                     show_input: self.settings.show_input_display,
                     show_touch: self.settings.show_touch_controls,
                 },
+                &mut self.snes_mouse_remainder,
                 #[cfg(not(target_os = "ios"))]
                 self.gpu_shader.as_ref(),
             );
@@ -4377,6 +4403,31 @@ impl eframe::App for App {
             }
             if let (Some(port), Some((dx, dy, left, right))) = (mouse_port, view.mouse) {
                 player.set_mouse(port, dx, dy, left, right);
+            }
+            // Each selected SNES port accumulates pointer motion independently
+            // so two attached mice or Super Scopes both move.
+            for (port, selected) in snes_mouse_ports.into_iter().enumerate() {
+                if selected {
+                    let (dx, dy, left, right) = view.snes_mouse[port];
+                    player.set_snes_mouse(port, dx, dy, left, right);
+                }
+            }
+            if let Some((x, y, trigger, cursor)) = view.super_scope {
+                for (port, selected) in snes_scope_ports.into_iter().enumerate() {
+                    if selected {
+                        player.set_snes_super_scope(
+                            port,
+                            unko_snes_api::SuperScopeInput {
+                                x,
+                                y,
+                                trigger,
+                                cursor,
+                                turbo: false,
+                                pause: false,
+                            },
+                        );
+                    }
+                }
             }
             if let (Some(port), Some(mask)) = (power_pad_port, view.power_pad) {
                 player.set_power_pad(port, mask);
@@ -4447,13 +4498,13 @@ impl eframe::App for App {
                             }
                             SnesDebugAction::ClearBreaks => player.debug.snes_breaks.clear(),
                             SnesDebugAction::Step => {
-                                player.snes_debug_step();
+                                player.snes_debug_step(ctx);
                                 player.paused = true;
                             }
                             SnesDebugAction::RunToBreakpoint => {
                                 player.paused = true;
                                 player.debug.message =
-                                    match player.snes_run_to_breakpoint(2_000_000) {
+                                    match player.snes_run_to_breakpoint(ctx, 2_000_000) {
                                         Some(address) => format!("stopped at {address:06X}"),
                                         None => "breakpoint not reached".to_owned(),
                                     };
@@ -4954,18 +5005,26 @@ struct ViewportOptions {
     zapper_port: Option<usize>,
     paddle_port: Option<usize>,
     mouse_port: Option<usize>,
+    /// Physical SNES ports with an enabled SNES Mouse; both may be set.
+    snes_mouse_ports: [bool; 2],
+    /// Physical SNES ports with an enabled Super Scope; both may be set.
+    snes_scope_ports: [bool; 2],
     power_pad_port: Option<usize>,
     input: [unko_core::InputState; 4],
     show_input: bool,
     show_touch: bool,
 }
 
-/// Input the viewport produced this frame (touch, paddle or mat).
+/// Input the viewport produced this frame (touch, paddle, mouse, scope or mat).
 struct ViewportInput {
     touch: unko_core::InputState,
     paddle: Option<(u8, bool)>,
-    /// Mouse movement in mickeys (right/up positive) and its two buttons.
+    /// NES mouse movement in mickeys (right/up positive) and its two buttons.
     mouse: Option<(i32, i32, bool, bool)>,
+    /// SNES mouse movement (right/down positive) and its two buttons per port.
+    snes_mouse: [(i32, i32, bool, bool); 2],
+    /// Super Scope crosshair in 256x224 pixels and its trigger/cursor buttons.
+    super_scope: Option<(i16, i16, bool, bool)>,
     power_pad: Option<u16>,
 }
 
@@ -4973,6 +5032,7 @@ fn viewport(
     ctx: &egui::Context,
     player: &mut Player,
     options: &ViewportOptions,
+    snes_mouse_remainder: &mut [Vec2; 2],
     #[cfg(not(target_os = "ios"))] gpu: Option<&crate::gpu_shader::Handle>,
 ) -> ViewportInput {
     let ViewportOptions {
@@ -4989,6 +5049,8 @@ fn viewport(
         zapper_port,
         paddle_port,
         mouse_port,
+        snes_mouse_ports,
+        snes_scope_ports,
         power_pad_port,
         input,
         show_input,
@@ -4999,6 +5061,8 @@ fn viewport(
     let _ = (brightness, sharpness);
     let mut paddle = None;
     let mut mouse = None;
+    let mut snes_mouse = [(0, 0, false, false); 2];
+    let mut super_scope = None;
     let mut power_pad = None;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(Color32::BLACK))
@@ -5049,30 +5113,56 @@ fn viewport(
                     },
                 );
             }
-            if mouse_port.is_some() {
-                // The mouse reports movement since the previous report, so use
-                // egui's per-frame pointer delta rather than an absolute
-                // position. Movement and clicks outside the viewport are
-                // ignored so the surrounding UI stays usable.
-                let inside = ctx
-                    .pointer_latest_pos()
-                    .is_some_and(|position| target.contains(position));
+            if mouse_port.is_some() || snes_mouse_ports.iter().any(|port| *port) {
+                // Mice report movement since the previous report, so use egui's
+                // per-frame pointer delta rather than an absolute position.
+                // Movement and clicks outside the viewport are ignored so the
+                // surrounding UI stays usable.
+                let pointer = ctx.pointer_latest_pos();
                 let (delta, buttons) = ctx.input(|input| {
                     (
                         input.pointer.delta(),
                         (input.pointer.primary_down(), input.pointer.secondary_down()),
                     )
                 });
-                mouse = Some(if inside {
-                    (
-                        delta.x.round() as i32,
-                        -delta.y.round() as i32,
-                        buttons.0,
-                        buttons.1,
-                    )
-                } else {
-                    (0, 0, false, false)
-                });
+                if mouse_port.is_some() {
+                    let inside = pointer.is_some_and(|position| target.contains(position));
+                    mouse = Some(if inside {
+                        (
+                            delta.x.round() as i32,
+                            -delta.y.round() as i32,
+                            buttons.0,
+                            buttons.1,
+                        )
+                    } else {
+                        (0, 0, false, false)
+                    });
+                }
+                for (port, selected) in snes_mouse_ports.into_iter().enumerate() {
+                    if selected {
+                        snes_mouse[port] = snes_mouse_motion(
+                            target,
+                            pointer,
+                            delta,
+                            buttons.0,
+                            buttons.1,
+                            &mut snes_mouse_remainder[port],
+                        );
+                    } else {
+                        snes_mouse_remainder[port] = Vec2::ZERO;
+                    }
+                }
+            } else {
+                *snes_mouse_remainder = [Vec2::ZERO; 2];
+            }
+            if snes_scope_ports.iter().any(|port| *port) {
+                let pointer = ctx.pointer_latest_pos();
+                let (primary, secondary) = ctx
+                    .input(|input| (input.pointer.primary_down(), input.pointer.secondary_down()));
+                let resolution = player.resolution();
+                super_scope = Some(snes_scope_pointer(
+                    target, pointer, primary, secondary, overscan, resolution,
+                ));
             }
             player.set_texture_options(if linear_filter || supersample > 1 {
                 egui::TextureOptions::LINEAR
@@ -5251,7 +5341,87 @@ fn viewport(
         touch,
         paddle,
         mouse,
+        snes_mouse,
+        super_scope,
         power_pad,
+    }
+}
+
+/// Maps a pointer position within `target` to SNES Super Scope pixels in the
+/// emulated display, clamped to the logical frame range.
+///
+/// The viewport texture samples `overscan.visible()` through the UV rect in
+/// the 256x240 source space, so the pointer is mapped through that same
+/// rendered source rect. The logical frame is 256 pixels wide and as many
+/// lines as the current frame (224 or 240; interlaced output is halved).
+fn snes_scope_position(
+    position: egui::Pos2,
+    target: Rect,
+    overscan: Overscan,
+    resolution: (u32, u32),
+) -> (i16, i16) {
+    let width = target.width().max(1.0);
+    let height = target.height().max(1.0);
+    let (vx, vy, vw, vh) = overscan.visible();
+    let logical_height = match resolution.1 {
+        0 => 224,
+        frame_height if frame_height > 240 => frame_height / 2,
+        frame_height => frame_height,
+    };
+    let relative_x = (position.x - target.min.x) / width;
+    let relative_y = (position.y - target.min.y) / height;
+    let source_x = f32::from(vx) + relative_x * f32::from(vw);
+    let source_y = (f32::from(vy) + relative_y * f32::from(vh)) * logical_height as f32 / 240.0;
+    (
+        source_x.clamp(0.0, 255.0) as i16,
+        source_y.clamp(0.0, logical_height as f32 - 1.0) as i16,
+    )
+}
+
+/// Builds the pointer/button part of one Super Scope report frame.
+fn snes_scope_pointer(
+    target: Rect,
+    pointer: Option<egui::Pos2>,
+    primary: bool,
+    secondary: bool,
+    overscan: Overscan,
+    resolution: (u32, u32),
+) -> (i16, i16, bool, bool) {
+    match pointer {
+        Some(position) => {
+            let (x, y) = snes_scope_position(position, target, overscan, resolution);
+            let inside = target.contains(position);
+            (x, y, inside && primary, inside && secondary)
+        }
+        None => {
+            let (x, y) = snes_scope_position(target.center(), target, overscan, resolution);
+            (x, y, false, false)
+        }
+    }
+}
+
+/// Reports SNES Mouse motion (`dx` right, `dy` down) while the pointer is
+/// inside `target`; outside motion and clicks are ignored. Fractional movement
+/// is carried in `remainder` across frames so slow HiDPI motion is not lost.
+fn snes_mouse_motion(
+    target: Rect,
+    pointer: Option<egui::Pos2>,
+    delta: Vec2,
+    primary: bool,
+    secondary: bool,
+    remainder: &mut Vec2,
+) -> (i32, i32, bool, bool) {
+    if pointer.is_some_and(|position| target.contains(position)) {
+        remainder.x += delta.x;
+        remainder.y += delta.y;
+        let dx = remainder.x.trunc();
+        let dy = remainder.y.trunc();
+        remainder.x -= dx;
+        remainder.y -= dy;
+        (dx as i32, dy as i32, primary, secondary)
+    } else {
+        *remainder = Vec2::ZERO;
+        (0, 0, false, false)
     }
 }
 
@@ -6037,6 +6207,7 @@ fn controllers_tab(
     gamepads: Option<&mut Gamepads>,
     gamepad_error: Option<&str>,
     hotkey_capture: &mut Option<HotkeyAction>,
+    movie_locked: bool,
 ) {
     ui.heading("Controllers");
     ui.add_space(8.0);
@@ -6078,6 +6249,9 @@ fn controllers_tab(
             settings.port2_input = PortInput::Auto;
             settings.port1_device = PortDevice::Gamepad;
             settings.port2_device = PortDevice::Gamepad;
+            settings.snes_port1_device = SnesPortDevice::Gamepad;
+            settings.snes_port2_device = SnesPortDevice::Gamepad;
+            settings.snes_mouse_sensitivity = SnesMouseSensitivity::Slow;
             settings.port_disabled = [false; 2];
             settings.pad_disabled = [false; 4];
             settings.pad_ports = [0, 1, 2, 3];
@@ -6152,6 +6326,51 @@ fn controllers_tab(
         ),
         _ => ui.label(""),
     };
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(RichText::new("SNES controller ports").strong());
+    ui.horizontal(|ui| {
+        ui.label("SNES port 1");
+        ui.add_enabled_ui(!movie_locked, |ui| {
+            snes_device_combo(ui, "snes-port1-device", &mut settings.snes_port1_device);
+        });
+        ui.label("SNES port 2");
+        ui.add_enabled_ui(!movie_locked, |ui| {
+            snes_device_combo(ui, "snes-port2-device", &mut settings.snes_port2_device);
+        });
+    });
+    if movie_locked {
+        ui.label(
+            RichText::new("SNES devices cannot change while a movie is recording or playing.")
+                .weak()
+                .small(),
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label("SNES mouse sensitivity");
+        snes_mouse_sensitivity_combo(
+            ui,
+            "snes-mouse-sensitivity",
+            &mut settings.snes_mouse_sensitivity,
+        );
+    });
+    let snes_usage = match (settings.snes_port1_device, settings.snes_port2_device) {
+        (SnesPortDevice::SuperScope, _) | (_, SnesPortDevice::SuperScope) => {
+            "Super Scope: the pointer aims in the viewport; left click fires, right click holds \
+             the cursor button. Enter or gamepad Start pauses, Shift or gamepad Select toggles turbo."
+        }
+        (SnesPortDevice::Mouse, _) | (_, SnesPortDevice::Mouse) => {
+            "SNES Mouse: move and click inside the viewport; motion is relative and follows \
+             the sensitivity setting above."
+        }
+        (SnesPortDevice::SuperMultitap, _) | (_, SnesPortDevice::SuperMultitap) => {
+            "Super Multitap: its four internal pads read logical players 1-4 (keyboard port \
+             selection plus gamepads 1-4)."
+        }
+        _ => "SNES gamepads use the existing keyboard and gamepad mappings.",
+    };
+    ui.label(RichText::new(snes_usage).weak().small());
     ui.add_space(8.0);
     ui.checkbox(&mut settings.gamepad_enabled, "Enable SDL3 gamepads");
     if let Some(gamepads) = gamepads {
@@ -6383,6 +6602,230 @@ fn apply_port_input(settings: &mut Settings, port: usize) {
     }
 }
 
+/// Input routing result for one frame.
+struct InputRouting {
+    routed: [unko_core::InputState; 4],
+    /// Physical-port view: each port is routed from its own input source so
+    /// the other port's Gamepad and Super Scope keep working when a single
+    /// Super Multitap makes all four logical players follow its owning port.
+    physical_routed: [unko_core::InputState; 4],
+    keyboard_ports: [bool; 4],
+    /// Physical port enablement: port is not disabled and has an input
+    /// device. Independent of a Super Multitap's logical players.
+    ports: [bool; 2],
+    enabled: [bool; 4],
+}
+
+/// Applies the configured SNES port devices to the player when a movie does
+/// not own the layout, and returns the layout the player actually accepted.
+///
+/// Netplay coerces peripheral selections to gamepads and a running movie owns
+/// its recorded layout, so routing must follow the accepted layout rather
+/// than the raw settings. `None` for non-SNES titles.
+fn accepted_snes_devices(
+    player: &mut Player,
+    configured: [SnesPortDevice; 2],
+) -> Option<[SnesPortDevice; 2]> {
+    if !player.is_snes() {
+        return None;
+    }
+    // A movie owns the SNES device layout until it stops: playback adopts the
+    // layout restored by the movie state, so pushing the settings cache here
+    // would be refused every frame and would overwrite the playback status
+    // message. The combos are already disabled while a movie runs; the next
+    // frame after it stops pushes the settings again.
+    if !player.movie_recording() && !player.movie_playing() {
+        player.set_snes_port_devices(configured[0], configured[1]);
+    }
+    Some(player.snes_port_devices())
+}
+
+/// Enabled physical SNES ports that should receive the shared pointer report
+/// for `target` (SNES Mouse or Super Scope).
+///
+/// Both ports can carry the same pointing device, so this returns a per-port
+/// selection instead of a single port: a report is dispatched to every selected
+/// port. Disabled ports and non-SNES titles select nothing.
+fn snes_pointer_ports(
+    is_snes: bool,
+    device1: SnesPortDevice,
+    device2: SnesPortDevice,
+    physical_ports: [bool; 2],
+    target: SnesPortDevice,
+) -> [bool; 2] {
+    if !is_snes {
+        return [false; 2];
+    }
+    [
+        physical_ports[0] && device1 == target,
+        physical_ports[1] && device2 == target,
+    ]
+}
+
+/// Super Multitap layout on the two physical SNES controller ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnesMultitapLayout {
+    /// No Super Multitap on either port, or a non-SNES title.
+    None,
+    /// Exactly one Super Multitap on physical port `0` or `1`.
+    Single(usize),
+    /// Both physical ports hold a Super Multitap.
+    Dual,
+}
+
+/// Selects the Super Multitap layout for the accepted SNES device layout.
+fn snes_multitap_layout(
+    is_snes: bool,
+    port1: SnesPortDevice,
+    port2: SnesPortDevice,
+) -> SnesMultitapLayout {
+    if !is_snes {
+        return SnesMultitapLayout::None;
+    }
+    match (
+        port1 == SnesPortDevice::SuperMultitap,
+        port2 == SnesPortDevice::SuperMultitap,
+    ) {
+        (true, false) => SnesMultitapLayout::Single(0),
+        (false, true) => SnesMultitapLayout::Single(1),
+        (true, true) => SnesMultitapLayout::Dual,
+        (false, false) => SnesMultitapLayout::None,
+    }
+}
+
+/// Routes the host inputs to the four logical players.
+///
+/// `inputs` holds the two physical port settings; `pad_ports[slot]` maps a
+/// physical gamepad to a logical player (`0..=3`). The legacy NES behaviour is
+/// preserved: a destination 2/3 only exists when a gamepad is mapped there
+/// (NES Four Score or SNES Super Multitap), and its enabled bit follows the
+/// physical port that carries that logical player.
+///
+/// `snes_multitap` is the SNES Super Multitap layout. A single Super
+/// Multitap reads all four logical players through its owning physical port,
+/// so with one present every logical player is enabled iff that physical port
+/// is, and auto routing consults that port's input setting. With a Super
+/// Multitap on both ports each physical multitap reads the same four shared
+/// logical players, so the logical players stay enabled while either
+/// multitap's physical port is enabled. In either Super Multitap layout each
+/// physical port's host source (Auto keyboard flag and physical view, Keyboard,
+/// explicit Gamepad) counts only while that physical port is enabled, and each
+/// physical multitap is gated by its own port in
+/// `Player::apply_snes_logical_input`. Without a Super Multitap the parity
+/// rule below applies.
+fn route_inputs(
+    inputs: [PortInput; 2],
+    polled: &[unko_core::InputState; 4],
+    pad_ports: [u8; 4],
+    pad_disabled: [bool; 4],
+    port_disabled: [bool; 2],
+    snes_multitap: SnesMultitapLayout,
+) -> InputRouting {
+    let ports = [
+        !port_disabled[0] && inputs[0] != PortInput::None,
+        !port_disabled[1] && inputs[1] != PortInput::None,
+    ];
+    let mut routed = [unko_core::InputState::empty(); 4];
+    let mut physical_routed = [unko_core::InputState::empty(); 4];
+    let mut keyboard_ports = [false; 4];
+    let mut explicit_slots = [false; 4];
+    for (port, input) in inputs.iter().enumerate() {
+        let port_source_on = match snes_multitap {
+            SnesMultitapLayout::Single(_) | SnesMultitapLayout::Dual => ports[port],
+            SnesMultitapLayout::None => true,
+        };
+        match input {
+            PortInput::Auto => {
+                if port_source_on {
+                    keyboard_ports[port] = port == 0;
+                }
+            }
+            PortInput::None
+            | PortInput::MouseZapper
+            | PortInput::MousePaddle
+            | PortInput::Mouse => {}
+            PortInput::Keyboard => {
+                if port_source_on {
+                    keyboard_ports[port] = true;
+                }
+            }
+            PortInput::Gamepad(slot) => {
+                let slot = (*slot).min(3);
+                explicit_slots[slot] = true;
+                if !pad_disabled[slot] && port_source_on {
+                    let state = polled[slot];
+                    routed[port] =
+                        unko_core::InputState::from_bits(routed[port].bits() | state.bits());
+                    physical_routed[port] = unko_core::InputState::from_bits(
+                        physical_routed[port].bits() | state.bits(),
+                    );
+                }
+            }
+        }
+    }
+    // Auto keeps the legacy gamepad matrix; explicit port choices win.
+    // Destinations 2/3 exist for the Four Score / Super Multitap and are
+    // gated by the physical port that owns them (2 rides port 0, 3 rides
+    // port 1), mirroring `enabled[port + 2] = enabled[port]`.
+    for (slot, state) in polled.iter().enumerate() {
+        if pad_disabled[slot] || explicit_slots[slot] {
+            continue;
+        }
+        let port = usize::from(pad_ports[slot].min(3));
+        let logical_auto = match snes_multitap {
+            SnesMultitapLayout::Single(multitap) => inputs[multitap.min(1)] == PortInput::Auto,
+            SnesMultitapLayout::Dual => {
+                (ports[0] && inputs[0] == PortInput::Auto)
+                    || (ports[1] && inputs[1] == PortInput::Auto)
+            }
+            SnesMultitapLayout::None => inputs[port % 2] == PortInput::Auto,
+        };
+        if logical_auto {
+            routed[port] = unko_core::InputState::from_bits(routed[port].bits() | state.bits());
+        }
+        // The physical view always follows each destination's own port
+        // source, ignoring the multitap owner override. With a Super Multitap
+        // (single or dual) a disabled physical port's Auto source is dropped
+        // as well.
+        let physical_auto = match snes_multitap {
+            SnesMultitapLayout::Single(_) | SnesMultitapLayout::Dual => {
+                ports[port % 2] && inputs[port % 2] == PortInput::Auto
+            }
+            SnesMultitapLayout::None => inputs[port % 2] == PortInput::Auto,
+        };
+        if physical_auto {
+            physical_routed[port] =
+                unko_core::InputState::from_bits(physical_routed[port].bits() | state.bits());
+        }
+    }
+    let mut enabled = [true; 4];
+    match snes_multitap {
+        SnesMultitapLayout::Single(multitap) => {
+            // A single Super Multitap reads all four logical players through
+            // its owning physical port, so all four follow that port's state.
+            enabled = [ports[multitap.min(1)]; 4];
+        }
+        SnesMultitapLayout::Dual => {
+            // Both physical ports hold a Super Multitap and each reads all
+            // four shared logical players, gated per physical port when the
+            // multitap slots are applied. Keep the shared logical players
+            // enabled while at least one multitap's physical port is on.
+            enabled = [ports[0] || ports[1]; 4];
+        }
+        SnesMultitapLayout::None => {
+            enabled[..2].copy_from_slice(&ports);
+            enabled[2..].copy_from_slice(&ports);
+        }
+    }
+    InputRouting {
+        routed,
+        physical_routed,
+        keyboard_ports,
+        ports,
+        enabled,
+    }
+}
+
 fn device_label(device: PortDevice) -> &'static str {
     match device {
         PortDevice::Gamepad => "Gamepad",
@@ -6398,6 +6841,70 @@ fn device_label(device: PortDevice) -> &'static str {
         PortDevice::Tape => "Family BASIC data recorder",
         PortDevice::MiraclePiano => "Miracle Piano (MIDI)",
     }
+}
+
+/// Human label for a SNES controller-port device.
+fn snes_device_label(device: SnesPortDevice) -> &'static str {
+    match device {
+        SnesPortDevice::Gamepad => "Gamepad",
+        SnesPortDevice::SuperMultitap => "Super Multitap",
+        SnesPortDevice::Mouse => "SNES Mouse",
+        SnesPortDevice::SuperScope => "Super Scope",
+    }
+}
+
+/// Device picker for one SNES controller port.
+fn snes_device_combo(ui: &mut egui::Ui, id: &str, device: &mut SnesPortDevice) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(snes_device_label(*device))
+        .show_ui(ui, |ui| {
+            for option in [
+                SnesPortDevice::Gamepad,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Mouse,
+                SnesPortDevice::SuperScope,
+            ] {
+                if ui
+                    .selectable_label(*device == option, snes_device_label(option))
+                    .clicked()
+                {
+                    *device = option;
+                }
+            }
+        });
+}
+
+/// Human label for the SNES Mouse sensitivity setting.
+fn snes_mouse_sensitivity_label(sensitivity: SnesMouseSensitivity) -> &'static str {
+    match sensitivity {
+        SnesMouseSensitivity::Slow => "Slow (1x)",
+        SnesMouseSensitivity::Normal => "Normal (1.5x)",
+        SnesMouseSensitivity::Fast => "Fast (2x)",
+    }
+}
+
+/// SNES Mouse sensitivity picker.
+fn snes_mouse_sensitivity_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    sensitivity: &mut SnesMouseSensitivity,
+) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(snes_mouse_sensitivity_label(*sensitivity))
+        .show_ui(ui, |ui| {
+            for option in [
+                SnesMouseSensitivity::Slow,
+                SnesMouseSensitivity::Normal,
+                SnesMouseSensitivity::Fast,
+            ] {
+                if ui
+                    .selectable_label(*sensitivity == option, snes_mouse_sensitivity_label(option))
+                    .clicked()
+                {
+                    *sensitivity = option;
+                }
+            }
+        });
 }
 
 /// Device picker for one controller port.
@@ -6889,6 +7396,704 @@ fn column_cell(entry: &crate::library::GameEntry, bit: u8, played_seconds: u64) 
 mod tests {
     use super::*;
 
+    fn pad(bits: u16) -> unko_core::InputState {
+        unko_core::InputState::from_bits(bits)
+    }
+
+    #[test]
+    fn four_pads_route_to_four_distinct_logical_destinations() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::None,
+        );
+        assert_eq!(routing.routed, polled, "each pad reaches its own player");
+        assert!(routing.enabled.iter().all(|enabled| *enabled));
+
+        // Two pads mapped to the same destination merge (documented behaviour).
+        let merged = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 0, 1, 1],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::None,
+        );
+        assert_eq!(merged.routed[0], pad(0x03));
+        assert_eq!(merged.routed[1], pad(0x0C));
+        assert_eq!(merged.routed[2], pad(0x00));
+        assert_eq!(merged.routed[3], pad(0x00));
+
+        // A disabled physical pad contributes nothing.
+        let disabled = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false, true, false, false],
+            [false; 2],
+            SnesMultitapLayout::None,
+        );
+        assert_eq!(disabled.routed[0], pad(0x01));
+        assert_eq!(disabled.routed[1], pad(0x00));
+        assert_eq!(disabled.routed[2], pad(0x04));
+        assert_eq!(disabled.routed[3], pad(0x08));
+
+        // A disabled physical port silences the destinations that ride it:
+        // destination 0 and 2 follow physical port 1, 1 and 3 follow port 2.
+        let port_off = route_inputs(
+            [PortInput::None, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::None,
+        );
+        assert!(!port_off.enabled[0]);
+        assert!(port_off.enabled[1]);
+        assert!(!port_off.enabled[2], "player 3 rides physical port 1");
+        assert!(port_off.enabled[3], "player 4 rides physical port 2");
+    }
+
+    #[test]
+    fn explicit_port_gamepad_choices_keep_two_port_nes_routing() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        let routing = route_inputs(
+            [PortInput::Gamepad(2), PortInput::Gamepad(3)],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::None,
+        );
+        assert_eq!(routing.routed[0], pad(0x04), "explicit port 1 picks pad 3");
+        assert_eq!(routing.routed[1], pad(0x08), "explicit port 2 picks pad 4");
+        assert_eq!(routing.routed[2], pad(0x00));
+        assert_eq!(routing.routed[3], pad(0x00));
+        assert_eq!(
+            routing.physical_routed[0],
+            pad(0x04),
+            "explicit choices apply to the physical view too"
+        );
+        assert_eq!(routing.physical_routed[1], pad(0x08));
+        assert!(!routing.keyboard_ports.iter().any(|port| *port));
+    }
+
+    #[test]
+    fn snes_single_multitap_enables_all_four_players_from_its_owning_port() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Keyboard on SNES port 0, Auto on SNES port 1 holding the multitap:
+        // all four logical pads route through the multitap's port setting and
+        // stay enabled because that physical port is enabled.
+        let routing = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(routing.routed, polled, "all four pads route");
+        assert_eq!(routing.enabled, [true; 4], "all four players enabled");
+        assert!(routing.keyboard_ports[0], "port 0 keeps keyboard");
+        assert!(!routing.keyboard_ports[1], "Auto on port 1 stays gamepad");
+
+        // Disabling the multitap's physical port silences all four players,
+        // so the multitap's four slots are neutralized.
+        let port_off = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false, true],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(port_off.enabled, [false; 4]);
+        assert_eq!(port_off.routed, polled, "routing is independent of enable");
+
+        // A None input on the multitap's port also disables all four.
+        let none_input = route_inputs(
+            [PortInput::Auto, PortInput::None],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(none_input.enabled, [false; 4]);
+    }
+
+    #[test]
+    fn snes_multitap_keeps_the_other_ports_physical_state_separate() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Port 0 holds the enabled Super Multitap; port 1 is disabled.
+        let multitap_on = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false, true],
+            SnesMultitapLayout::Single(0),
+        );
+        assert_eq!(
+            multitap_on.enabled, [true; 4],
+            "the multitap's four logical pads follow its own port"
+        );
+        assert_eq!(
+            multitap_on.ports,
+            [true, false],
+            "physical port enablement is independent of the multitap owner"
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Mouse,
+                multitap_on.ports,
+                SnesPortDevice::Mouse,
+            ),
+            [false, false],
+            "a disabled Mouse on the other port must not receive pointer input"
+        );
+        // Port 0's multitap is disabled; port 1 is enabled.
+        let multitap_off = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Single(0),
+        );
+        assert_eq!(
+            multitap_off.enabled, [false; 4],
+            "the multitap owner's state still gates its four logical pads"
+        );
+        assert_eq!(
+            multitap_off.ports,
+            [false, true],
+            "the other physical port stays enabled"
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Mouse,
+                multitap_off.ports,
+                SnesPortDevice::Mouse,
+            ),
+            [false, true],
+            "an enabled Mouse on port 1 survives the multitap owner being off"
+        );
+        // The multitap's four logical pads still route and stay enabled when
+        // the other physical port is off.
+        assert_eq!(multitap_on.routed, polled, "all four pads still route");
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::SuperScope,
+                multitap_on.ports,
+                SnesPortDevice::SuperScope,
+            ),
+            [false, false],
+            "a disabled Super Scope on the other port is not selected"
+        );
+    }
+
+    #[test]
+    fn snes_dual_multitap_keeps_shared_logical_players_for_the_enabled_port() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Both ports hold a Super Multitap, Auto/Auto, with physical port 1
+        // disabled: the enabled port 0 multitap reads all four shared logical
+        // players.
+        let port1_off = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false, true],
+            SnesMultitapLayout::Dual,
+        );
+        assert_eq!(port1_off.routed, polled, "all four pads still route");
+        assert_eq!(
+            port1_off.enabled, [true; 4],
+            "the enabled multitap keeps all four shared logical players"
+        );
+        assert_eq!(port1_off.ports, [true, false]);
+
+        // Both physical multitaps disabled neutralizes every logical player.
+        let both_off = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, true],
+            SnesMultitapLayout::Dual,
+        );
+        assert_eq!(both_off.enabled, [false; 4]);
+    }
+
+    #[test]
+    fn snes_dual_multitap_disabled_port_source_stays_off_the_enabled_multitap() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Both ports hold a Super Multitap; physical port 0 is disabled with
+        // Auto while enabled port 1 uses the keyboard. The disabled port's
+        // Auto source must not route gamepads or claim the keyboard flag.
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Keyboard],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Dual,
+        );
+        assert_eq!(
+            routing.keyboard_ports,
+            [false, true, false, false],
+            "only the enabled port's Keyboard sets its keyboard flag"
+        );
+        assert_eq!(
+            routing.routed,
+            [pad(0); 4],
+            "the disabled Auto port routes no gamepad state"
+        );
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0); 4],
+            "the physical view also drops the disabled Auto port"
+        );
+        assert_eq!(
+            routing.enabled, [true; 4],
+            "shared logical players stay enabled while port 1 is on"
+        );
+        assert_eq!(routing.ports, [false, true]);
+
+        // An explicit Gamepad on the disabled port is dropped for both views.
+        let explicit = route_inputs(
+            [PortInput::Gamepad(2), PortInput::Keyboard],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Dual,
+        );
+        assert_eq!(explicit.routed, [pad(0); 4]);
+        assert_eq!(explicit.physical_routed, [pad(0); 4]);
+        assert_eq!(explicit.keyboard_ports, [false, true, false, false]);
+        assert_eq!(explicit.enabled, [true; 4]);
+    }
+
+    #[test]
+    fn snes_single_multitap_disabled_port_source_stays_off_the_enabled_multitap() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        // Single Super Multitap on port 1; physical port 0 is disabled with
+        // Keyboard. The disabled port's Keyboard must not claim its keyboard
+        // flag, while the enabled multitap still routes all four players.
+        let keyboard = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Single(1),
+        );
+        assert!(
+            !keyboard.keyboard_ports[0],
+            "disabled port 0's Keyboard source is dropped"
+        );
+        assert!(!keyboard.keyboard_ports[1]);
+        assert_eq!(keyboard.routed, polled, "Auto on port 1 routes all four");
+        assert_eq!(keyboard.enabled, [true; 4]);
+        assert_eq!(keyboard.ports, [false, true]);
+
+        // Single Super Multitap on port 1; physical port 0 is disabled with an
+        // explicit Gamepad(2) mapped to logical player 1. The disabled port's
+        // explicit Gamepad must not route to logical player 1.
+        let explicit = route_inputs(
+            [PortInput::Gamepad(2), PortInput::Auto],
+            &polled,
+            [1, 2, 0, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(
+            explicit.routed,
+            [pad(0), polled[0], polled[1], polled[3]],
+            "disabled port 0's explicit Gamepad(2) is dropped"
+        );
+        assert_eq!(
+            explicit.physical_routed,
+            [pad(0), polled[0], pad(0), polled[3]],
+            "the physical view also drops the disabled port's source"
+        );
+        assert_eq!(explicit.enabled, [true; 4]);
+
+        // A disabled physical port's Auto source also stays off the physical
+        // view while the enabled multitap keeps routing.
+        let auto = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [true, false],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(auto.routed, polled);
+        assert_eq!(
+            auto.physical_routed,
+            [pad(0), polled[1], pad(0), polled[3]],
+            "disabled port 0's Auto source drops out of the physical view"
+        );
+        assert_eq!(auto.enabled, [true; 4]);
+    }
+
+    #[test]
+    fn snes_pointer_ports_selects_every_matching_enabled_port() {
+        let devices = SnesPortDevice::Mouse;
+        // (a) Mouse on both ports, both enabled: both selected.
+        assert_eq!(
+            snes_pointer_ports(true, devices, devices, [true, true], devices),
+            [true, true]
+        );
+        // (b) Mouse on port 0, Gamepad on port 1.
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                devices,
+                SnesPortDevice::Gamepad,
+                [true, true],
+                devices
+            ),
+            [true, false]
+        );
+        // (c) Mouse on port 1, port 1 disabled.
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::Gamepad,
+                devices,
+                [true, false],
+                devices
+            ),
+            [false, false]
+        );
+        // (d) NES title: no SNES pointer selection.
+        assert_eq!(
+            snes_pointer_ports(false, devices, devices, [true; 2], devices),
+            [false; 2]
+        );
+    }
+
+    #[test]
+    fn snes_pointer_ports_handles_super_scope_symmetrically() {
+        let devices = SnesPortDevice::SuperScope;
+        assert_eq!(
+            snes_pointer_ports(true, devices, devices, [true, true], devices),
+            [true, true]
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                devices,
+                SnesPortDevice::Gamepad,
+                [true, true],
+                devices
+            ),
+            [true, false]
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::Gamepad,
+                devices,
+                [true, false],
+                devices
+            ),
+            [false, false]
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                SnesPortDevice::Gamepad,
+                devices,
+                [false, true],
+                devices
+            ),
+            [false, true]
+        );
+        assert_eq!(
+            snes_pointer_ports(false, devices, devices, [true; 2], devices),
+            [false; 2]
+        );
+    }
+
+    #[test]
+    fn snes_multitap_layout_selector_covers_nes_and_both_ports() {
+        assert_eq!(
+            snes_multitap_layout(true, SnesPortDevice::SuperMultitap, SnesPortDevice::Gamepad),
+            SnesMultitapLayout::Single(0)
+        );
+        assert_eq!(
+            snes_multitap_layout(true, SnesPortDevice::Gamepad, SnesPortDevice::SuperMultitap),
+            SnesMultitapLayout::Single(1)
+        );
+        assert_eq!(
+            snes_multitap_layout(
+                true,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::SuperMultitap
+            ),
+            SnesMultitapLayout::Dual,
+            "both ports hold a multitap"
+        );
+        assert_eq!(
+            snes_multitap_layout(true, SnesPortDevice::Gamepad, SnesPortDevice::Mouse),
+            SnesMultitapLayout::None
+        );
+        assert_eq!(
+            snes_multitap_layout(
+                false,
+                SnesPortDevice::SuperMultitap,
+                SnesPortDevice::Gamepad
+            ),
+            SnesMultitapLayout::None,
+            "NES has no SNES Super Multitap"
+        );
+    }
+
+    #[test]
+    fn nes_four_score_parity_rule_is_unchanged() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        let routing = route_inputs(
+            [PortInput::Gamepad(0), PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::None,
+        );
+        // Physical port 1 carries players 1 and 3, port 2 carries 2 and 4.
+        assert!(routing.enabled[0]);
+        assert!(routing.enabled[1]);
+        assert!(routing.enabled[2]);
+        assert!(routing.enabled[3]);
+        let port_off = route_inputs(
+            [PortInput::Auto, PortInput::None],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::None,
+        );
+        assert_eq!(port_off.enabled, [true, false, true, false]);
+    }
+
+    #[test]
+    fn snes_multitap_physical_routing_uses_each_ports_own_source() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+
+        // Port 0 Gamepad (Auto) with port 1 Super Multitap (Keyboard): the
+        // logical pads follow the multitap owner's Keyboard source and stay
+        // empty, while port 0's own Gamepad keeps its Auto source.
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Keyboard],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(routing.routed, [pad(0); 4]);
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0x01), pad(0), pad(0x04), pad(0)],
+            "port 0's own source feeds the physical view"
+        );
+
+        // Reversed: port 0 Super Multitap (Keyboard) with port 1 Gamepad
+        // (Auto). The logical pads stay empty, but port 1's Gamepad gets its
+        // own Auto source instead of the multitap owner's Keyboard source.
+        let routing = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::Single(0),
+        );
+        assert_eq!(routing.routed, [pad(0); 4]);
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0), pad(0x02), pad(0), pad(0x08)],
+            "port 1's own source feeds the physical view"
+        );
+
+        // The multitap's four logical slots still follow the owner's source.
+        let routing = route_inputs(
+            [PortInput::Keyboard, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::Single(1),
+        );
+        assert_eq!(
+            routing.routed, polled,
+            "logical pads follow the multitap owner's Auto source"
+        );
+        assert_eq!(
+            routing.physical_routed,
+            [pad(0), pad(0x02), pad(0), pad(0x08)],
+            "physical view keeps the parity sources"
+        );
+
+        // Both Auto: the two views agree.
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            SnesMultitapLayout::Single(0),
+        );
+        assert_eq!(routing.routed, polled);
+        assert_eq!(routing.physical_routed, routing.routed);
+    }
+
+    fn snes_lorom() -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        let offset = 0x7FC0;
+        rom[offset..offset + 21].copy_from_slice(b"TEST ROM             ");
+        rom[offset + 0x15] = 0x20;
+        rom[offset + 0x16] = 0x02;
+        rom[offset + 0x17] = 5;
+        rom[offset + 0x18] = 0x03;
+        rom[offset + 0x1A] = 0x01;
+        rom[offset + 0x3C..offset + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let mut source = rom.clone();
+        source[offset + 0x1C..offset + 0x20].fill(0);
+        let base: u32 = source.iter().map(|&b| u32::from(b)).sum();
+        let checksum = ((base + 0x01FE) & 0xFFFF) as u16;
+        rom[offset + 0x1C..offset + 0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        rom[offset + 0x1E..offset + 0x20].copy_from_slice(&checksum.to_le_bytes());
+        rom
+    }
+
+    fn app_snes_test_player(
+        name: &str,
+        port1: SnesPortDevice,
+        port2: SnesPortDevice,
+    ) -> (PathBuf, Player) {
+        let dir = std::env::temp_dir().join(format!("unko-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let rom_path = dir.join("Snes.sfc");
+        std::fs::write(&rom_path, snes_lorom()).expect("rom");
+        let ipl_path = dir.join("ipl.rom");
+        std::fs::write(&ipl_path, [0u8; 64]).expect("ipl");
+        let entries = crate::library::probe_path_any(&rom_path).expect("probe");
+        let settings = Settings {
+            save_dir: dir.join("saves"),
+            snes_ipl: ipl_path,
+            snes_port1_device: port1,
+            snes_port2_device: port2,
+            ..Settings::default()
+        };
+        let player = Player::start_with(&entries[0], &settings, GameProperties::default())
+            .expect("start SNES title");
+        (dir, player)
+    }
+
+    #[test]
+    fn snes_routing_uses_the_accepted_device_layout() {
+        let polled = [pad(0x01), pad(0x02), pad(0x04), pad(0x08)];
+        let configured = [SnesPortDevice::SuperMultitap, SnesPortDevice::Mouse];
+
+        // Settings ask for a Super Multitap and a Mouse, but netplay coerces
+        // the accepted layout to Gamepads.
+        let (dir, mut player) = app_snes_test_player(
+            "accepted-snes-netplay",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        let (transport, _peer) = unko_netplay::channel_pair();
+        player.start_netplay(Box::new(transport), 8);
+        let accepted = accepted_snes_devices(&mut player, configured).expect("SNES layout");
+        assert_eq!(
+            accepted,
+            [SnesPortDevice::Gamepad; 2],
+            "netplay coerces peripherals to Gamepads"
+        );
+        assert_eq!(player.snes_port_devices(), accepted);
+
+        let multitap = snes_multitap_layout(true, accepted[0], accepted[1]);
+        assert_eq!(
+            multitap,
+            SnesMultitapLayout::None,
+            "accepted Gamepads have no multitap"
+        );
+        let routing = route_inputs(
+            [PortInput::Auto, PortInput::Auto],
+            &polled,
+            [0, 1, 2, 3],
+            [false; 4],
+            [false; 2],
+            multitap,
+        );
+        assert_eq!(
+            routing.routed, polled,
+            "local controls keep routing to each player"
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                accepted[0],
+                accepted[1],
+                routing.ports,
+                SnesPortDevice::Mouse
+            ),
+            [false; 2],
+            "coerced Gamepads do not select the Mouse pointer path"
+        );
+        // The raw settings would have selected the multitap and Mouse port.
+        assert_eq!(
+            snes_multitap_layout(true, configured[0], configured[1]),
+            SnesMultitapLayout::Single(0)
+        );
+        assert_eq!(
+            snes_pointer_ports(
+                true,
+                configured[0],
+                configured[1],
+                routing.ports,
+                SnesPortDevice::Mouse
+            ),
+            [false, true]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A running movie owns its recorded Gamepad layout even though the
+        // settings now ask for a Super Multitap and a Mouse.
+        let (dir, mut movie) = app_snes_test_player(
+            "accepted-snes-movie",
+            SnesPortDevice::Gamepad,
+            SnesPortDevice::Gamepad,
+        );
+        movie.start_movie_recording().expect("record");
+        let accepted = accepted_snes_devices(&mut movie, configured).expect("SNES layout");
+        assert_eq!(
+            accepted,
+            [SnesPortDevice::Gamepad; 2],
+            "a movie keeps its recorded layout"
+        );
+        assert_eq!(movie.snes_port_devices(), accepted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn matrix_with(events: Vec<egui::Event>) -> [u8; 9] {
         let ctx = egui::Context::default();
         let modifiers = events
@@ -6949,6 +8154,221 @@ mod tests {
         // "@" is row 1, half 0, third key -> bit 1, plus the 2 key and shift.
         assert_eq!(keys[1] & (1 << 1), 1 << 1);
         assert_eq!(keys[7] & (1 << 4), 1 << 4, "LSHIFT is held");
+    }
+
+    #[test]
+    fn super_scope_pointer_maps_to_256x224_and_clamps() {
+        let target = Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(512.0, 448.0));
+        let normal = Overscan::Normal;
+        let frame = (256, 224);
+        assert_eq!(
+            snes_scope_position(target.min, target, normal, frame),
+            (0, 0)
+        );
+        assert_eq!(
+            snes_scope_position(target.center(), target, normal, frame),
+            (128, 112)
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, normal, frame),
+            (255, 223)
+        );
+        assert_eq!(
+            snes_scope_position(egui::pos2(-10.0, -20.0), target, normal, frame),
+            (0, 0)
+        );
+        assert_eq!(
+            snes_scope_position(egui::pos2(900.0, 900.0), target, normal, frame),
+            (255, 223)
+        );
+
+        // Aspect/integer-scaled viewport rectangles keep the same relative
+        // mapping from the centre to the middle of the 256x224 display.
+        for target in [
+            Rect::from_min_size(egui::pos2(20.0, 30.0), Vec2::new(320.0, 240.0)),
+            Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 900.0)),
+        ] {
+            assert_eq!(
+                snes_scope_position(target.center(), target, normal, frame),
+                (128, 112)
+            );
+        }
+
+        let (x, y, trigger, cursor) =
+            snes_scope_pointer(target, Some(target.center()), true, false, normal, frame);
+        assert_eq!((x, y), (128, 112));
+        assert!(trigger);
+        assert!(!cursor);
+        let (_, _, trigger, cursor) = snes_scope_pointer(
+            target,
+            Some(egui::pos2(-1.0, 10.0)),
+            true,
+            true,
+            normal,
+            frame,
+        );
+        assert!(
+            !trigger && !cursor,
+            "clicks outside the viewport are ignored"
+        );
+        assert_eq!(
+            snes_scope_pointer(target, None, true, true, normal, frame),
+            (128, 112, false, false)
+        );
+    }
+
+    #[test]
+    fn super_scope_pointer_maps_through_borders_overscan() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(480.0, 448.0));
+        let frame = (256, 224);
+        assert_eq!(
+            snes_scope_position(target.min, target, Overscan::Borders, frame),
+            (8, 0),
+            "Borders crop starts at source X=8"
+        );
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Borders, frame),
+            (128, 112)
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, Overscan::Borders, frame),
+            (248, 223)
+        );
+    }
+
+    #[test]
+    fn super_scope_pointer_uses_the_240_line_frame_height() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(512.0, 480.0));
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Normal, (256, 240)),
+            (128, 120),
+            "a 240-line frame centres on Y=120"
+        );
+        assert_eq!(
+            snes_scope_position(target.max, target, Overscan::Normal, (256, 240)),
+            (255, 239)
+        );
+        assert_eq!(
+            snes_scope_position(target.center(), target, Overscan::Normal, (256, 480)),
+            (128, 120),
+            "interlaced 480-line output halves to the 240-line logical height"
+        );
+    }
+
+    #[test]
+    fn snes_mouse_motion_is_relative_inside_the_viewport() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(256.0, 224.0));
+        let mut remainder = Vec2::ZERO;
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                Some(egui::pos2(10.0, 10.0)),
+                Vec2::new(3.4, -2.6),
+                true,
+                false,
+                &mut remainder,
+            ),
+            (3, -2, true, false)
+        );
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                Some(egui::pos2(-1.0, 10.0)),
+                Vec2::new(3.0, 2.0),
+                true,
+                true,
+                &mut remainder,
+            ),
+            (0, 0, false, false)
+        );
+        assert_eq!(remainder, Vec2::ZERO);
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                None,
+                Vec2::new(3.0, 2.0),
+                true,
+                true,
+                &mut remainder,
+            ),
+            (0, 0, false, false)
+        );
+        assert_eq!(remainder, Vec2::ZERO);
+    }
+
+    #[test]
+    fn snes_mouse_motion_carries_fractional_motion_across_frames() {
+        let target = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(256.0, 224.0));
+        let pointer = Some(egui::pos2(10.0, 10.0));
+        let mut remainder = Vec2::ZERO;
+        for frame in 0..3 {
+            assert_eq!(
+                snes_mouse_motion(
+                    target,
+                    pointer,
+                    Vec2::new(0.25, 0.25),
+                    false,
+                    false,
+                    &mut remainder,
+                ),
+                (0, 0, false, false),
+                "frame {frame} must not round the fractional delta up"
+            );
+        }
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                pointer,
+                Vec2::new(0.25, 0.25),
+                false,
+                false,
+                &mut remainder,
+            ),
+            (1, 1, false, false),
+            "four frames of 0.25 logical points accumulate to one count"
+        );
+        assert_eq!(remainder, Vec2::ZERO);
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                pointer,
+                Vec2::new(0.6, -0.6),
+                false,
+                false,
+                &mut remainder,
+            ),
+            (0, 0, false, false),
+            "a fractional delta is carried, not rounded per frame"
+        );
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                pointer,
+                Vec2::new(0.6, -0.6),
+                false,
+                false,
+                &mut remainder,
+            ),
+            (1, -1, false, false),
+            "the carried remainder completes the next count"
+        );
+        assert_eq!(
+            snes_mouse_motion(
+                target,
+                None,
+                Vec2::new(5.0, 5.0),
+                true,
+                true,
+                &mut remainder,
+            ),
+            (0, 0, false, false),
+            "motion outside the viewport is ignored and buttons stay released"
+        );
+        assert_eq!(
+            remainder,
+            Vec2::ZERO,
+            "leaving the viewport drops the carried remainder"
+        );
     }
 
     #[test]

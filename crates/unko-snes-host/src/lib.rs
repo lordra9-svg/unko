@@ -74,6 +74,43 @@ pub enum FirmwareKind {
     NecDsp,
 }
 
+fn port_device(value: unko_snes_api::PortDevice) -> unko_snes::PortDevice {
+    match value {
+        unko_snes_api::PortDevice::Gamepad => unko_snes::PortDevice::Gamepad,
+        unko_snes_api::PortDevice::SuperMultitap => unko_snes::PortDevice::SuperMultitap,
+        unko_snes_api::PortDevice::Mouse => unko_snes::PortDevice::Mouse,
+        unko_snes_api::PortDevice::SuperScope => unko_snes::PortDevice::SuperScope,
+    }
+}
+
+fn api_port_device(value: unko_snes::PortDevice) -> unko_snes_api::PortDevice {
+    match value {
+        unko_snes::PortDevice::Gamepad => unko_snes_api::PortDevice::Gamepad,
+        unko_snes::PortDevice::SuperMultitap => unko_snes_api::PortDevice::SuperMultitap,
+        unko_snes::PortDevice::Mouse => unko_snes_api::PortDevice::Mouse,
+        unko_snes::PortDevice::SuperScope => unko_snes_api::PortDevice::SuperScope,
+    }
+}
+
+fn mouse_sensitivity(value: unko_snes_api::MouseSensitivity) -> unko_snes::MouseSensitivity {
+    match value {
+        unko_snes_api::MouseSensitivity::Slow => unko_snes::MouseSensitivity::Slow,
+        unko_snes_api::MouseSensitivity::Normal => unko_snes::MouseSensitivity::Normal,
+        unko_snes_api::MouseSensitivity::Fast => unko_snes::MouseSensitivity::Fast,
+    }
+}
+
+fn super_scope_input(value: unko_snes_api::SuperScopeInput) -> unko_snes::SuperScopeInput {
+    unko_snes::SuperScopeInput {
+        x: value.x,
+        y: value.y,
+        trigger: value.trigger,
+        cursor: value.cursor,
+        turbo: value.turbo,
+        pause: value.pause,
+    }
+}
+
 /// One emulated SNES.
 pub struct SnesCore {
     system: Option<Snes>,
@@ -133,6 +170,42 @@ impl SnesCore {
                 .map_err(|error| CoreError::Unsupported(error.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Clears host-held input on physical SNES controller port `port`.
+    ///
+    /// Part of the host-side adapter rather than the `SnesCore` trait so the
+    /// cross-system input contract stays unchanged. Used when the desktop
+    /// shell switches devices or reloads a state.
+    pub fn reset_host_input(&mut self, port: usize) {
+        if let Some(system) = self.system.as_mut() {
+            system.reset_host_input(port);
+        }
+    }
+
+    /// Resets physical SNES controller port `port`'s dormant Mouse state to
+    /// the power-on default (no pending/report state, Slow sensitivity).
+    ///
+    /// Part of the host-side adapter rather than the `SnesCore` trait. Used
+    /// at netplay startup so local Mouse preferences do not enter the
+    /// serialized state shared between peers.
+    pub fn normalize_dormant_mouse(&mut self, port: usize) {
+        if let Some(system) = self.system.as_mut() {
+            system.normalize_dormant_mouse(port);
+        }
+    }
+
+    /// Device attached to physical SNES controller port `port` (`0` or `1`).
+    ///
+    /// Part of the host-side adapter rather than the `SnesCore` trait so the
+    /// cross-system input contract stays unchanged. Reports a standard gamepad
+    /// before a cartridge is loaded.
+    #[must_use]
+    pub fn port_device(&self, port: usize) -> unko_snes_api::PortDevice {
+        match self.system.as_ref() {
+            Some(system) => api_port_device(system.port_device(port)),
+            None => unko_snes_api::PortDevice::Gamepad,
+        }
     }
 
     fn machine(&mut self) -> Result<&mut Snes, CoreError> {
@@ -295,6 +368,66 @@ impl unko_snes_api::SnesCore for SnesCore {
 
     fn frame_rate(&self) -> f64 {
         self.region().frame_rate()
+    }
+
+    fn set_port_device(&mut self, port: usize, device: unko_snes_api::PortDevice) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_port_device(port, port_device(device));
+        }
+    }
+
+    fn set_multitap_joypad(&mut self, port: usize, slot: usize, buttons: u16) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_multitap_joypad(port, slot, buttons);
+        }
+    }
+
+    fn set_mouse(&mut self, port: usize, dx: i32, dy: i32, left: bool, right: bool) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_mouse(port, dx, dy, left, right);
+        }
+    }
+
+    fn set_mouse_sensitivity(&mut self, port: usize, sensitivity: unko_snes_api::MouseSensitivity) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_mouse_sensitivity(port, mouse_sensitivity(sensitivity));
+        }
+    }
+
+    fn set_super_scope(&mut self, port: usize, input: unko_snes_api::SuperScopeInput) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_super_scope(port, super_scope_input(input));
+        }
+    }
+
+    fn set_super_scope_position(&mut self, port: usize, x: i16, y: i16) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_super_scope_position(port, x, y);
+        }
+    }
+
+    fn set_super_scope_trigger(&mut self, port: usize, pressed: bool) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_super_scope_trigger(port, pressed);
+        }
+    }
+
+    fn set_super_scope_cursor(&mut self, port: usize, pressed: bool) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_super_scope_cursor(port, pressed);
+        }
+    }
+
+    fn set_super_scope_pause(&mut self, port: usize, pressed: bool) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_super_scope_pause(port, pressed);
+        }
+    }
+
+    fn set_super_scope_turbo(&mut self, port: usize, pressed: bool) {
+        if let Some(system) = self.system.as_mut() {
+            system.set_super_scope_turbo(port, pressed);
+        }
     }
 
     fn debug_supported(&self) -> bool {
@@ -638,5 +771,60 @@ mod tests {
         core.load(&build_lorom(0x8000), &LoadOptions::default())
             .expect("load with IPL");
         assert!(core.run_frame().is_ok());
+    }
+    #[test]
+    fn peripheral_api_passes_through_to_the_core() {
+        use unko_snes_api::SnesCore as _;
+        let mut core = SnesCore::new();
+        core.load(&build_lorom(0x8000), &LoadOptions::default())
+            .expect("load");
+        core.set_port_device(0, unko_snes_api::PortDevice::SuperMultitap);
+        core.set_multitap_joypad(0, 1, 0x8000);
+        core.set_port_device(1, unko_snes_api::PortDevice::SuperScope);
+        core.set_super_scope_position(1, 32, 48);
+        core.set_super_scope_trigger(1, true);
+        let system = core.system.as_ref().expect("loaded");
+        assert_eq!(system.port_device(0), unko_snes::PortDevice::SuperMultitap);
+        assert_eq!(system.multitap_joypad(0, 1), 0x8000);
+        assert_eq!(system.port_device(1), unko_snes::PortDevice::SuperScope);
+        assert_eq!(system.super_scope(1).x, 32);
+        assert_eq!(system.super_scope(1).y, 48);
+        assert!(system.super_scope(1).trigger);
+
+        core.set_port_device(1, unko_snes_api::PortDevice::Mouse);
+        core.set_mouse_sensitivity(1, unko_snes_api::MouseSensitivity::Fast);
+        core.set_mouse(1, 8, 0, true, false);
+        let system = core.system.as_ref().expect("loaded");
+        assert_eq!(system.port_device(1), unko_snes::PortDevice::Mouse);
+        assert_eq!(
+            system.mouse_sensitivity(1),
+            unko_snes::MouseSensitivity::Fast
+        );
+    }
+
+    #[test]
+    fn port_device_getter_reports_the_core_and_state_layout() {
+        use unko_snes_api::SnesCore as _;
+        let mut core = SnesCore::new();
+        assert_eq!(core.port_device(0), unko_snes_api::PortDevice::Gamepad);
+        core.load(&build_lorom(0x8000), &LoadOptions::default())
+            .expect("load");
+        assert_eq!(core.port_device(1), unko_snes_api::PortDevice::Gamepad);
+        core.set_port_device(0, unko_snes_api::PortDevice::SuperMultitap);
+        core.set_port_device(1, unko_snes_api::PortDevice::Mouse);
+        assert_eq!(
+            core.port_device(0),
+            unko_snes_api::PortDevice::SuperMultitap
+        );
+        assert_eq!(core.port_device(1), unko_snes_api::PortDevice::Mouse);
+        // A loaded state restores the recorded layout, which the getter reports.
+        let mut state = Vec::new();
+        core.save_state(&mut state).expect("save");
+        core.set_port_device(0, unko_snes_api::PortDevice::Gamepad);
+        core.load_state(&state).expect("load state");
+        assert_eq!(
+            core.port_device(0),
+            unko_snes_api::PortDevice::SuperMultitap
+        );
     }
 }

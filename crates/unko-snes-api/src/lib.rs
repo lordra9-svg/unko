@@ -144,7 +144,66 @@ pub enum VideoMode {
     Overscan,
 }
 
+/// Device attached to one physical SNES controller port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortDevice {
+    /// Standard SNES gamepad (the default).
+    #[default]
+    Gamepad,
+    /// Super Multitap with four internal gamepads.
+    SuperMultitap,
+    /// SNES Mouse (32-bit serial report).
+    Mouse,
+    /// Super Scope light gun.
+    SuperScope,
+}
+
+/// SNES Mouse sensitivity setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseSensitivity {
+    /// 1x displacement.
+    #[default]
+    Slow,
+    /// 1.5x displacement.
+    Normal,
+    /// 2x displacement.
+    Fast,
+}
+
+/// Super Scope crosshair position and button state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperScopeInput {
+    /// Crosshair X in screen pixels.
+    pub x: i16,
+    /// Crosshair Y in screen pixels.
+    pub y: i16,
+    /// Trigger button.
+    pub trigger: bool,
+    /// Cursor button.
+    pub cursor: bool,
+    /// Turbo switch.
+    pub turbo: bool,
+    /// Pause button.
+    pub pause: bool,
+}
+
+impl Default for SuperScopeInput {
+    fn default() -> Self {
+        Self {
+            x: 128,
+            y: 120,
+            trigger: false,
+            cursor: false,
+            turbo: false,
+            pause: false,
+        }
+    }
+}
+
 /// SNES-specific host controls layered over [`Core`].
+///
+/// Methods with a default are optional for a future SNES core; the accuracy
+/// adapter implements all of them.
 pub trait SnesCore: Core {
     /// The core as the generic trait object (for hosts that store both).
     fn as_core(&mut self) -> &mut dyn Core;
@@ -203,6 +262,43 @@ pub trait SnesCore: Core {
             "single-step is not supported by this core".to_owned(),
         ))
     }
+
+    /// Selects the device attached to physical controller port `port` (`0` or
+    /// `1`). Standard gamepads are the default.
+    fn set_port_device(&mut self, _port: usize, _device: PortDevice) {}
+
+    /// Sets one of a Super Multitap's four internal gamepads.
+    ///
+    /// `port` is the physical port holding the multitap and `slot` is
+    /// `0..=3`. Slots 0/1 are selected by iobit high (power-on default), and
+    /// slots 2/3 by iobit low.
+    fn set_multitap_joypad(&mut self, _port: usize, _slot: usize, _buttons: u16) {}
+
+    /// Adds SNES Mouse motion and buttons since the previous latch.
+    ///
+    /// `dx` is positive right and `dy` positive down.
+    fn set_mouse(&mut self, _port: usize, _dx: i32, _dy: i32, _left: bool, _right: bool) {}
+
+    /// Selects the SNES Mouse sensitivity setting directly.
+    fn set_mouse_sensitivity(&mut self, _port: usize, _sensitivity: MouseSensitivity) {}
+
+    /// Replaces all Super Scope input fields.
+    fn set_super_scope(&mut self, _port: usize, _input: SuperScopeInput) {}
+
+    /// Sets the Super Scope crosshair in screen pixels.
+    fn set_super_scope_position(&mut self, _port: usize, _x: i16, _y: i16) {}
+
+    /// Sets the Super Scope trigger button.
+    fn set_super_scope_trigger(&mut self, _port: usize, _pressed: bool) {}
+
+    /// Sets the Super Scope cursor button.
+    fn set_super_scope_cursor(&mut self, _port: usize, _pressed: bool) {}
+
+    /// Sets the Super Scope pause button.
+    fn set_super_scope_pause(&mut self, _port: usize, _pressed: bool) {}
+
+    /// Sets the Super Scope turbo switch.
+    fn set_super_scope_turbo(&mut self, _port: usize, _pressed: bool) {}
 }
 
 #[cfg(test)]

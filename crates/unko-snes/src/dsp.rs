@@ -119,7 +119,9 @@ impl Default for Echo {
             input: [0; 2],
             output: [0; 2],
             _page: 0,
-            _readonly: true,
+            // ares: `echo = {}` value-initializes _readonly to 0; only the
+            // register-facing `readonly` has a default member initializer of 1.
+            _readonly: false,
             _address: 0,
             _offset: 0,
             _length: 0,
@@ -1340,5 +1342,14 @@ mod tests {
         dsp.write(0x4C, 0xA5);
         dsp.reset();
         assert_eq!(dsp.read(0x4C), 0xA5);
+    }
+
+    #[test]
+    fn echo_readonly_defaults_match_ares() {
+        let dsp = Dsp::new();
+        // ares echo = {} value-initializes _readonly to 0; the register-facing
+        // readonly field has a default member initializer of 1.
+        assert!(!dsp.echo._readonly);
+        assert!(dsp.echo.readonly);
     }
 }

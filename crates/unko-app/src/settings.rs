@@ -11,6 +11,7 @@ use unko_nes_api::{
     AudioFilterModel, AudioSource, MaskEdges, Overscan, Palette, PortDevice, PpuResetBehavior,
     RamClear, VideoFilter,
 };
+use unko_snes_api::{MouseSensitivity as SnesMouseSensitivity, PortDevice as SnesPortDevice};
 
 use crate::gamepad::{button_name, NesButton, PadMapping};
 use crate::paths;
@@ -401,6 +402,12 @@ pub struct Settings {
     pub snes_cx4: PathBuf,
     /// User-supplied NEC DSP program ROM for SNES coprocessor titles.
     pub snes_dsp1: PathBuf,
+    /// Device attached to SNES controller port 1.
+    pub snes_port1_device: SnesPortDevice,
+    /// Device attached to SNES controller port 2.
+    pub snes_port2_device: SnesPortDevice,
+    /// SNES Mouse sensitivity (Slow is the core's power-on 1x default).
+    pub snes_mouse_sensitivity: SnesMouseSensitivity,
     /// FDS transfer-speed multiplier (1, 2, 4 or 8).
     pub fds_speed: u8,
     /// Automatically move to the next FDS side.
@@ -557,6 +564,9 @@ impl Default for Settings {
             snes_ipl: PathBuf::new(),
             snes_cx4: PathBuf::new(),
             snes_dsp1: PathBuf::new(),
+            snes_port1_device: SnesPortDevice::Gamepad,
+            snes_port2_device: SnesPortDevice::Gamepad,
+            snes_mouse_sensitivity: SnesMouseSensitivity::Slow,
             fds_speed: 1,
             fds_auto_side: false,
             region: Region::Auto,
@@ -674,6 +684,15 @@ impl Settings {
                 }
                 "snes_dsp1" => {
                     settings.snes_dsp1 = optional_path(&base, value);
+                }
+                "snes_port1_device" => {
+                    settings.snes_port1_device = parse_snes_port_device(value);
+                }
+                "snes_port2_device" => {
+                    settings.snes_port2_device = parse_snes_port_device(value);
+                }
+                "snes_mouse_sensitivity" => {
+                    settings.snes_mouse_sensitivity = parse_snes_mouse_sensitivity(value);
                 }
                 "fds_speed" => {
                     settings.fds_speed = match value.parse().unwrap_or(1) {
@@ -907,6 +926,9 @@ fds_bios={}
 snes_ipl={}
 snes_cx4={}
 snes_dsp1={}
+snes_port1_device={}
+snes_port2_device={}
+snes_mouse_sensitivity={}
 fds_speed={}
 fds_auto_side={}
 speed_percent={}
@@ -981,6 +1003,9 @@ layout_main={}
             paths::store_relative(&self.snes_ipl, &base),
             paths::store_relative(&self.snes_cx4, &base),
             paths::store_relative(&self.snes_dsp1, &base),
+            snes_port_device_name(self.snes_port1_device),
+            snes_port_device_name(self.snes_port2_device),
+            snes_mouse_sensitivity_name(self.snes_mouse_sensitivity),
             self.fds_speed,
             self.fds_auto_side,
             self.speed_percent,
@@ -1194,6 +1219,40 @@ fn layout_text(layout: Option<[f32; 4]>) -> String {
     layout.map_or_else(String::new, |[x, y, width, height]| {
         format!("{x},{y},{width},{height}")
     })
+}
+
+fn snes_port_device_name(device: SnesPortDevice) -> &'static str {
+    match device {
+        SnesPortDevice::Gamepad => "gamepad",
+        SnesPortDevice::SuperMultitap => "multitap",
+        SnesPortDevice::Mouse => "mouse",
+        SnesPortDevice::SuperScope => "superscope",
+    }
+}
+
+fn parse_snes_port_device(value: &str) -> SnesPortDevice {
+    match value.trim() {
+        "multitap" | "supermultitap" | "super-multitap" => SnesPortDevice::SuperMultitap,
+        "mouse" | "snesmouse" | "snes-mouse" => SnesPortDevice::Mouse,
+        "superscope" | "super-scope" | "scope" => SnesPortDevice::SuperScope,
+        _ => SnesPortDevice::Gamepad,
+    }
+}
+
+fn snes_mouse_sensitivity_name(sensitivity: SnesMouseSensitivity) -> &'static str {
+    match sensitivity {
+        SnesMouseSensitivity::Slow => "slow",
+        SnesMouseSensitivity::Normal => "normal",
+        SnesMouseSensitivity::Fast => "fast",
+    }
+}
+
+fn parse_snes_mouse_sensitivity(value: &str) -> SnesMouseSensitivity {
+    match value.trim() {
+        "normal" | "1.5" => SnesMouseSensitivity::Normal,
+        "fast" | "2" => SnesMouseSensitivity::Fast,
+        _ => SnesMouseSensitivity::Slow,
+    }
 }
 
 fn parse_audio_filter(value: &str) -> AudioFilterModel {
@@ -1411,6 +1470,43 @@ mod tests {
         assert!(text.contains("port1_device=microphone"));
         assert!(text.contains("port2_device=tape"));
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn snes_peripheral_settings_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "unko-settings-snes-devices-{}.conf",
+            std::process::id()
+        ));
+        let settings = Settings {
+            snes_port1_device: SnesPortDevice::SuperMultitap,
+            snes_port2_device: SnesPortDevice::SuperScope,
+            snes_mouse_sensitivity: SnesMouseSensitivity::Fast,
+            ..Settings::default()
+        };
+        settings.save(&path).expect("writes");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains("snes_port1_device=multitap"));
+        assert!(text.contains("snes_port2_device=superscope"));
+        assert!(text.contains("snes_mouse_sensitivity=fast"));
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.snes_port1_device, SnesPortDevice::SuperMultitap);
+        assert_eq!(loaded.snes_port2_device, SnesPortDevice::SuperScope);
+        assert_eq!(loaded.snes_mouse_sensitivity, SnesMouseSensitivity::Fast);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn snes_peripheral_defaults_match_the_core() {
+        let settings = Settings::default();
+        assert_eq!(settings.snes_port1_device, SnesPortDevice::Gamepad);
+        assert_eq!(settings.snes_port2_device, SnesPortDevice::Gamepad);
+        assert_eq!(settings.snes_mouse_sensitivity, SnesMouseSensitivity::Slow);
+        assert_eq!(parse_snes_port_device("unknown"), SnesPortDevice::Gamepad);
+        assert_eq!(
+            parse_snes_mouse_sensitivity("unknown"),
+            SnesMouseSensitivity::Slow
+        );
     }
 
     #[test]

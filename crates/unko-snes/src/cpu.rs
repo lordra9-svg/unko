@@ -75,6 +75,23 @@ pub trait CpuBus {
     fn take_nmi_transition(&mut self) -> bool {
         false
     }
+
+    /// ares `lastCycle()`: test the IRQ transition (`irqTest()`) at the same
+    /// last-cycle point. `idleIRQ()` consults `interruptPending()` right after
+    /// this test, so an IRQ that became visible during the instruction turns
+    /// its idle cycle into a bus read.
+    fn take_irq_transition(&mut self) -> bool {
+        false
+    }
+
+    /// Held IRQ pin level from a coprocessor (ares `r.irq`).
+    ///
+    /// Unlike `take_irq_transition`, which samples the PPU IRQ unit's
+    /// transition, this is a level that stays asserted until the coprocessor
+    /// releases it. `lastCycle` re-samples it at every instruction boundary.
+    fn irq_level(&mut self) -> bool {
+        false
+    }
 }
 
 /// Processor status flags.
@@ -141,7 +158,13 @@ pub struct Cpu {
     /// Stopped (`STP`).
     pub stp: bool,
     /// IRQ input line, active low in hardware terms; `true` means asserted.
+    ///
+    /// This is the held pin level (`set_irq`), not the pending request: the
+    /// request is sampled into `irq_pending` at `lastCycle`.
     pub irq_line: bool,
+    /// Latched IRQ request (ares `status.irqPending`), sampled by `lastCycle`
+    /// while I is clear and dispatched at the next instruction boundary.
+    pub irq_pending: bool,
     /// Latched NMI edge.
     pub nmi_pending: bool,
     /// Total master clocks retired.
@@ -187,6 +210,7 @@ impl Cpu {
             wai: false,
             stp: false,
             irq_line: false,
+            irq_pending: false,
             nmi_pending: false,
             cycles: 0,
             nmi_services: 0,
@@ -244,6 +268,7 @@ impl Cpu {
         self.wai = false;
         self.stp = false;
         self.irq_line = false;
+        self.irq_pending = false;
         self.nmi_pending = false;
         self.mdr = 0;
         let start = self.cycles;
@@ -267,16 +292,11 @@ impl Cpu {
         }
 
         if self.wai {
-            // WAI wakes on either interrupt line even when IRQ is masked; the
-            // masked IRQ is not serviced, but execution resumes.
-            if !(self.nmi_pending || self.irq_line) {
-                self.last_cycle(bus);
-                self.idle(bus);
-                return (self.cycles - start) as u32;
-            }
-            self.wai = false;
-            self.last_cycle(bus);
-            self.idle(bus);
+            // ares `WDC65816::instructionWait`: the loop runs `lastCycle();
+            // idle()` while `r.wai` is set, and once the interrupt test
+            // clears it the loop still finishes that idle and then executes a
+            // final idle before the next instruction is fetched.
+            self.wai_cycle(bus);
             return (self.cycles - start) as u32;
         }
 
@@ -288,7 +308,23 @@ impl Cpu {
             return (self.cycles - start) as u32;
         }
 
+        if self.irq_pending {
+            // ares `CPU::main` dispatches on the latched request alone: the
+            // I flag was already tested by `irqTest()` at the lastCycle that
+            // latched it, so it is not re-checked here and the held input
+            // (`irq_line`) is left untouched.
+            self.irq_pending = false;
+            self.irq_services += 1;
+            let vector = if self.emulation { 0xFFFE } else { 0xFFEE };
+            self.service_interrupt(bus, vector, false);
+            return (self.cycles - start) as u32;
+        }
+
         if self.irq_line && !self.flags.irq_disable {
+            // Legacy direct `set_irq` fallback for callers that skipped a
+            // `lastCycle`. ares `CPU::main` clears only the pending request,
+            // never the held `r.irq` level, so `irq_line` stays asserted until
+            // the caller releases it.
             self.irq_services += 1;
             let vector = if self.emulation { 0xFFFE } else { 0xFFEE };
             self.service_interrupt(bus, vector, false);
@@ -340,7 +376,7 @@ impl Cpu {
     }
 
     fn interrupt_pending(&self) -> bool {
-        self.nmi_pending || (self.irq_line && !self.flags.irq_disable)
+        self.nmi_pending || self.irq_pending || (self.irq_line && !self.flags.irq_disable)
     }
 
     fn normalize_flags(&mut self) {
@@ -395,13 +431,40 @@ impl Cpu {
         bus.idle();
     }
 
-    /// ares `WDC65816::lastCycle()`: test a pending NMI transition at the
-    /// instruction's last-cycle point. Read/idle instructions test before
-    /// their final access; writes test after the final write so a `$4200`
-    /// write's `irq_lock` can defer an edge raised during that instruction.
-    fn last_cycle(&mut self, bus: &mut impl CpuBus) {
+    /// ares `WDC65816::lastCycle()`: test a pending NMI transition (and the IRQ
+    /// transition, ares `irqTest()`) at the instruction's last-cycle point.
+    /// Read, write and modify instructions test before their final bus access
+    /// (ares places `L` before the last read or write), so an edge raised
+    /// during that final write waits for the next instruction.
+    ///
+    /// Returns whether an IRQ was observed at the test, even when masked, so
+    /// `WAI` can wake on a masked IRQ the way ares `irqTest()` clears `r.wai`.
+    fn last_cycle(&mut self, bus: &mut impl CpuBus) -> bool {
         if bus.take_nmi_transition() {
             self.nmi_pending = true;
+        }
+        let irq_transition = bus.take_irq_transition();
+        let irq_level = bus.irq_level();
+        let irq_now = irq_transition || irq_level || self.irq_line;
+        if irq_now && !self.flags.irq_disable {
+            self.irq_pending = true;
+        }
+        irq_now
+    }
+
+    /// One iteration of ares `WDC65816::instructionWait`.
+    ///
+    /// `instructionWait` sets `r.wai`, then loops `lastCycle(); idle()` until
+    /// the interrupt test clears `r.wai`, and finally executes one more
+    /// `idle()`. WAI wakes on either interrupt line even when IRQ is masked;
+    /// the masked IRQ is not serviced, but execution resumes.
+    fn wai_cycle(&mut self, bus: &mut impl CpuBus) {
+        let irq_transition = self.last_cycle(bus);
+        let woke = self.nmi_pending || self.irq_pending || self.irq_line || irq_transition;
+        self.idle(bus);
+        if woke {
+            self.wai = false;
+            self.idle(bus);
         }
     }
 
@@ -581,6 +644,10 @@ impl Cpu {
         self.idle(bus);
         let low_address = self.s.wrapping_add(1);
         let low = self.read(bus, low_address as u32);
+        // ares `instructionPullD`: `L D.h = pullN()` tests lastCycle before
+        // the final stack read, so an NMI edge raised by the preceding DMA
+        // or during the first pull is latched by this instruction.
+        self.last_cycle(bus);
         let high = self.read(bus, low_address.wrapping_add(1) as u32);
         self.s = self.s.wrapping_add(2);
         if self.emulation {
@@ -1261,11 +1328,14 @@ impl Cpu {
             Mode::Direct => {
                 let base = u16::from(self.fetch(bus));
                 self.idle2(bus);
-                self.write_direct(bus, base, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_direct(bus, base, value as u8);
+                } else {
+                    self.write_direct(bus, base, value as u8);
+                    self.last_cycle(bus);
                     self.write_direct(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::DirectX | Mode::DirectY => {
                 let base = u16::from(self.fetch(bus));
@@ -1277,55 +1347,70 @@ impl Cpu {
                 self.idle2(bus);
                 self.idle(bus);
                 let address = base.wrapping_add(index);
-                self.write_direct(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_direct(bus, address, value as u8);
+                } else {
+                    self.write_direct(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write_direct(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::Bank => {
                 let base = self.fetch16(bus);
-                self.write_bank(bus, base, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_bank(bus, base, value as u8);
+                } else {
+                    self.write_bank(bus, base, value as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::BankX | Mode::BankY => {
                 let base = self.fetch16(bus);
                 let index = if mode == Mode::BankX { self.x } else { self.y };
                 self.idle(bus);
                 let address = self.bank_indexed(base, index);
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(
                         bus,
                         address.wrapping_add(1) & 0x00FF_FFFF,
                         (value >> 8) as u8,
                     );
                 }
-                self.last_cycle(bus);
             }
             Mode::Long | Mode::LongX => {
                 let mut address = self.fetch24(bus);
                 if mode == Mode::LongX {
                     address = address.wrapping_add(self.x as u32);
                 }
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::Indirect => {
                 let base = u16::from(self.fetch(bus));
                 self.idle2(bus);
                 let pointer = self.read_direct16(bus, base);
-                self.write_bank(bus, pointer, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_bank(bus, pointer, value as u8);
+                } else {
+                    self.write_bank(bus, pointer, value as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, pointer.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::IndexedIndirect => {
                 let base = u16::from(self.fetch(bus));
@@ -1334,11 +1419,14 @@ impl Cpu {
                 let low = self.read_direct_x(bus, base, self.x, 0);
                 let high = self.read_direct_x(bus, base, self.x, 1);
                 let pointer = u16::from_le_bytes([low, high]);
-                self.write_bank(bus, pointer, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_bank(bus, pointer, value as u8);
+                } else {
+                    self.write_bank(bus, pointer, value as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, pointer.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::IndirectIndexed => {
                 let base = u16::from(self.fetch(bus));
@@ -1346,15 +1434,18 @@ impl Cpu {
                 let pointer = self.read_direct16(bus, base);
                 self.idle(bus);
                 let address = self.bank_indexed(pointer, self.y);
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(
                         bus,
                         address.wrapping_add(1) & 0x00FF_FFFF,
                         (value >> 8) as u8,
                     );
                 }
-                self.last_cycle(bus);
             }
             Mode::IndirectLong | Mode::IndirectLongY => {
                 let base = u16::from(self.fetch(bus));
@@ -1366,20 +1457,26 @@ impl Cpu {
                 if mode == Mode::IndirectLongY {
                     address = address.wrapping_add(self.y as u32);
                 }
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(bus, address.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::Stack => {
                 let base = u16::from(self.fetch(bus));
                 self.idle(bus);
-                self.write_stack(bus, base, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write_stack(bus, base, value as u8);
+                } else {
+                    self.write_stack(bus, base, value as u8);
+                    self.last_cycle(bus);
                     self.write_stack(bus, base.wrapping_add(1), (value >> 8) as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::IndirectStackY => {
                 let base = u16::from(self.fetch(bus));
@@ -1387,15 +1484,18 @@ impl Cpu {
                 let pointer = self.read_stack16(bus, base);
                 self.idle(bus);
                 let address = self.bank_indexed(pointer, self.y);
-                self.write(bus, address, value as u8);
-                if !eight {
+                if eight {
+                    self.last_cycle(bus);
+                    self.write(bus, address, value as u8);
+                } else {
+                    self.write(bus, address, value as u8);
+                    self.last_cycle(bus);
                     self.write(
                         bus,
                         address.wrapping_add(1) & 0x00FF_FFFF,
                         (value >> 8) as u8,
                     );
                 }
-                self.last_cycle(bus);
             }
             Mode::Immediate => unreachable!("immediate write"),
             Mode::Implied => unreachable!("implied write"),
@@ -1426,15 +1526,16 @@ impl Cpu {
                     let value = self.read_direct(bus, base);
                     self.idle(bus);
                     let result = self.apply_modify8(op, value);
+                    self.last_cycle(bus);
                     self.write_direct(bus, base, result);
                 } else {
                     let value = self.read_direct16(bus, base);
                     self.idle(bus);
                     let result = self.apply_modify16(op, value);
                     self.write_direct(bus, base.wrapping_add(1), (result >> 8) as u8);
+                    self.last_cycle(bus);
                     self.write_direct(bus, base, result as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::DirectX => {
                 let base = u16::from(self.fetch(bus));
@@ -1445,15 +1546,16 @@ impl Cpu {
                     let value = self.read_direct(bus, address);
                     self.idle(bus);
                     let result = self.apply_modify8(op, value);
+                    self.last_cycle(bus);
                     self.write_direct(bus, address, result);
                 } else {
                     let value = self.read_direct16(bus, address);
                     self.idle(bus);
                     let result = self.apply_modify16(op, value);
                     self.write_direct(bus, address.wrapping_add(1), (result >> 8) as u8);
+                    self.last_cycle(bus);
                     self.write_direct(bus, address, result as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::Bank => {
                 let base = self.fetch16(bus);
@@ -1461,15 +1563,16 @@ impl Cpu {
                     let value = self.read_bank(bus, base);
                     self.idle(bus);
                     let result = self.apply_modify8(op, value);
+                    self.last_cycle(bus);
                     self.write_bank(bus, base, result);
                 } else {
                     let value = self.read_bank16(bus, base);
                     self.idle(bus);
                     let result = self.apply_modify16(op, value);
                     self.write_bank(bus, base.wrapping_add(1), (result >> 8) as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, base, result as u8);
                 }
-                self.last_cycle(bus);
             }
             Mode::BankX => {
                 let base = self.fetch16(bus);
@@ -1479,15 +1582,16 @@ impl Cpu {
                     let value = self.read_bank(bus, address);
                     self.idle(bus);
                     let result = self.apply_modify8(op, value);
+                    self.last_cycle(bus);
                     self.write_bank(bus, address, result);
                 } else {
                     let value = self.read_bank16(bus, address);
                     self.idle(bus);
                     let result = self.apply_modify16(op, value);
                     self.write_bank(bus, address.wrapping_add(1), (result >> 8) as u8);
+                    self.last_cycle(bus);
                     self.write_bank(bus, address, result as u8);
                 }
-                self.last_cycle(bus);
             }
             _ => unreachable!("invalid modify addressing mode"),
         }
@@ -1830,9 +1934,13 @@ impl Cpu {
             0x09 => self.read_op(bus, ReadOp::Ora, Mode::Immediate),
             0x0A => self.modify_op(bus, ModifyOp::Asl, Mode::Implied),
             0x0B => {
+                // ares `instructionPushD`: `pushN(D.h); L pushN(D.l);` — the
+                // lastCycle between the two pushes, like the push_effective_*
+                // helpers.
                 let d = self.d;
                 self.idle(bus);
                 self.push_n(bus, (d >> 8) as u8);
+                self.last_cycle(bus);
                 self.push_n(bus, d as u8);
                 if self.emulation {
                     self.s = 0x0100 | (self.s & 0x00FF);
@@ -1910,6 +2018,7 @@ impl Cpu {
             0x40 => self.return_interrupt(bus),
             0x41 => self.read_op(bus, ReadOp::Eor, Mode::IndexedIndirect),
             0x42 => {
+                self.last_cycle(bus);
                 self.fetch(bus);
             }
             0x43 => self.read_op(bus, ReadOp::Eor, Mode::Stack),
@@ -2178,8 +2287,7 @@ impl Cpu {
             }
             0xCB => {
                 self.wai = true;
-                self.idle(bus);
-                self.idle(bus);
+                self.wai_cycle(bus);
             }
             0xCC => self.read_index_op(bus, IndexOp::Cpy, Mode::Bank),
             0xCD => self.read_op(bus, ReadOp::Cmp, Mode::Bank),
@@ -2415,5 +2523,300 @@ impl fmt::Display for Cpu {
             self.p(),
             u8::from(self.emulation)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Ram(Vec<u8>);
+
+    impl Ram {
+        fn new(code: &[u8]) -> Self {
+            let mut data = vec![0; 0x1_0000];
+            data[0x8000..0x8000 + code.len()].copy_from_slice(code);
+            Self(data)
+        }
+    }
+
+    impl CpuBus for Ram {
+        fn read(&mut self, address: u32, _mdr: u8) -> u8 {
+            self.0[(address & 0xFFFF) as usize]
+        }
+
+        fn write(&mut self, address: u32, value: u8) {
+            self.0[(address & 0xFFFF) as usize] = value;
+        }
+    }
+
+    fn wai_cpu() -> Cpu {
+        let mut cpu = Cpu::new();
+        cpu.emulation = false;
+        cpu.pc = 0x8000;
+        cpu.pbr = 0;
+        cpu.s = 0x01FF;
+        cpu.flags.irq_disable = true;
+        cpu
+    }
+
+    #[test]
+    fn wai_with_pending_masked_irq_finishes_with_the_loop_and_trailing_idle() {
+        let mut cpu = wai_cpu();
+        let mut ram = Ram::new(&[0xCB, 0xEA]);
+        cpu.set_irq(true);
+        let start = cpu.cycles;
+        cpu.step(&mut ram);
+        // ares `WDC65816::instructionWait`: fetch (6) plus the loop's idle
+        // (6) and the trailing idle (6) before the next instruction.
+        assert_eq!(cpu.cycles - start, 18);
+        assert!(!cpu.wai);
+        assert_eq!(cpu.pc, 0x8001);
+    }
+
+    #[test]
+    fn wai_wait_loop_runs_one_idle_per_iteration_then_two_on_wake() {
+        let mut cpu = wai_cpu();
+        let mut ram = Ram::new(&[0xCB, 0xEA]);
+        let start = cpu.cycles;
+        cpu.step(&mut ram);
+        // Fetch (6) plus one wait-loop iteration's `lastCycle(); idle()` (6).
+        assert_eq!(cpu.cycles - start, 12);
+        assert!(cpu.wai);
+        assert_eq!(cpu.pc, 0x8001);
+
+        cpu.set_irq(true);
+        let start = cpu.cycles;
+        cpu.step(&mut ram);
+        // The iteration that detects the IRQ still runs its idle (6), then the
+        // loop's trailing idle (6) before the next instruction.
+        assert_eq!(cpu.cycles - start, 12);
+        assert!(!cpu.wai);
+        assert_eq!(cpu.pc, 0x8001);
+    }
+
+    /// A bus that raises the NMI transition on the final write of an
+    /// instruction. ares places `L lastCycle()` before the last bus access, so
+    /// a transition raised during that write waits for the next instruction.
+    struct NmiOnWriteBus {
+        data: Vec<u8>,
+        transition: bool,
+    }
+
+    impl NmiOnWriteBus {
+        fn new(code: &[u8]) -> Self {
+            let mut data = vec![0; 0x1_0000];
+            data[0x8000..0x8000 + code.len()].copy_from_slice(code);
+            Self {
+                data,
+                transition: false,
+            }
+        }
+    }
+
+    impl CpuBus for NmiOnWriteBus {
+        fn read(&mut self, address: u32, _mdr: u8) -> u8 {
+            self.data[(address & 0xFFFF) as usize]
+        }
+
+        fn write(&mut self, address: u32, value: u8) {
+            self.data[(address & 0xFFFF) as usize] = value;
+            if address & 0xFFFF == 0x24 {
+                self.transition = true;
+            }
+        }
+
+        fn take_nmi_transition(&mut self) -> bool {
+            std::mem::take(&mut self.transition)
+        }
+    }
+
+    #[test]
+    fn nmi_edge_raised_during_final_write_waits_for_the_next_instruction() {
+        // INC $24 and STA $24 both end with a direct-page write. ares tests
+        // lastCycle before that write, so an edge raised by the write itself
+        // belongs to the next instruction's lastCycle.
+        for program in [
+            [0xE6, 0x24, 0xE6, 0x24, 0xEA],
+            [0x85, 0x24, 0x85, 0x24, 0xEA],
+        ] {
+            let mut cpu = wai_cpu();
+            let mut bus = NmiOnWriteBus::new(&program);
+            cpu.step(&mut bus);
+            assert_eq!(cpu.pc, 0x8002);
+            assert!(
+                !cpu.nmi_pending,
+                "a transition raised by the final write is not seen by that instruction"
+            );
+            cpu.step(&mut bus);
+            assert_eq!(cpu.pc, 0x8004, "the next instruction runs before the NMI");
+            assert!(
+                cpu.nmi_pending,
+                "the next instruction's lastCycle consumes the transition"
+            );
+        }
+    }
+    #[test]
+    fn pld_tests_nmi_transition_before_the_final_pull() {
+        // ares `instructionPullD`: `D.l = pullN(); L D.h = pullN();`. An NMI
+        // transition present at the final-pull lastCycle is latched by the PLD
+        // itself, so the NMI dispatches at the very next instruction boundary.
+        let mut cpu = wai_cpu();
+        let mut bus = NmiOnWriteBus::new(&[0x2B, 0xEA]);
+        bus.data[0x0200] = 0x12;
+        bus.data[0x0201] = 0x34;
+        bus.data[0xFFEA] = 0x00;
+        bus.data[0xFFEB] = 0x90;
+        bus.transition = true;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8001, "PLD executes before the NMI");
+        assert_eq!(cpu.d, 0x3412);
+        assert!(
+            cpu.nmi_pending,
+            "PLD's lastCycle must consume the pending NMI transition"
+        );
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000, "the NMI dispatches before fetching NOP");
+    }
+
+    #[test]
+    fn phd_tests_nmi_transition_before_the_final_push() {
+        // ares `instructionPushD`: `pushN(D.h); L pushN(D.l);`. An NMI
+        // transition present at the point between the two pushes is latched
+        // by the PHD itself, so the NMI dispatches at the very next
+        // instruction boundary rather than after the following NOP.
+        let mut cpu = wai_cpu();
+        cpu.d = 0x3412;
+        cpu.s = 0x0024;
+        let mut bus = NmiOnWriteBus::new(&[0x0B, 0xEA]);
+        bus.data[0xFFEA] = 0x00;
+        bus.data[0xFFEB] = 0x90;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8001, "PHD executes before the NMI");
+        assert_eq!(bus.data[0x0024], 0x34, "PHD pushes D high first");
+        assert_eq!(bus.data[0x0023], 0x12, "PHD pushes D low last");
+        assert!(
+            cpu.nmi_pending,
+            "PHD's lastCycle must consume the pending NMI transition"
+        );
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000, "the NMI dispatches before fetching NOP");
+    }
+
+    #[test]
+    fn irq_transition_at_sei_last_cycle_latches_pending_for_next_step() {
+        // ares `irqTest()` runs at SEI's `idleIRQ` lastCycle, before the
+        // instruction updates P. With I clear at that point, the IRQ request
+        // must be latched and dispatched at the very next instruction
+        // boundary rather than running the following instruction first.
+        let mut cpu = wai_cpu();
+        cpu.flags.irq_disable = false;
+        let mut bus = IrqTransitionBus::new(&[0x78, 0xEA]);
+        cpu.step(&mut bus); // SEI
+        assert_eq!(cpu.pc, 0x8001);
+        assert!(cpu.flags.irq_disable, "SEI sets I");
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000, "the IRQ dispatches before fetching NOP");
+        assert_eq!(cpu.irq_services, 1);
+    }
+
+    #[test]
+    fn wdm_tests_irq_transition_before_the_operand_fetch() {
+        // ares `instructionWDM`: `L lastCycle(); fetch();`. An IRQ transition
+        // visible at WDM's last-cycle point must latch so the interrupt
+        // dispatches at the next instruction boundary rather than running the
+        // following opcode first.
+        let mut cpu = wai_cpu();
+        cpu.flags.irq_disable = false;
+        let mut bus = IrqTransitionBus::new(&[0x42, 0x00, 0xEA]); // WDM $00; NOP
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8002, "WDM fetches its operand");
+        cpu.step(&mut bus);
+        assert_eq!(cpu.irq_services, 1, "the IRQ dispatches at the next step");
+        assert_eq!(cpu.pc, 0x9000, "the IRQ dispatches before fetching NOP");
+    }
+
+    #[test]
+    fn held_irq_line_is_serviced_again_after_rti() {
+        // `set_irq(true)` is a held input level. Dispatching the request must
+        // not release the input: once the handler's RTI clears I, the still
+        // asserted IRQ is serviced again.
+        let mut cpu = wai_cpu();
+        cpu.flags.irq_disable = false;
+        let mut bus = Ram::new(&[0xEA]);
+        bus.0[0x9000] = 0x40; // RTI
+        bus.0[0xFFEE] = 0x00;
+        bus.0[0xFFEF] = 0x90;
+        cpu.set_irq(true);
+        cpu.step(&mut bus); // service IRQ -> $9000
+        assert_eq!(cpu.pc, 0x9000);
+        assert_eq!(cpu.irq_services, 1);
+        cpu.step(&mut bus); // RTI returns to $8000 with I clear
+        assert_eq!(cpu.pc, 0x8000);
+        assert!(!cpu.flags.irq_disable, "RTI restores the cleared I flag");
+        cpu.step(&mut bus); // still-asserted IRQ serviced again
+        assert_eq!(cpu.irq_services, 2);
+        assert_eq!(cpu.pc, 0x9000);
+    }
+
+    struct IrqTransitionBus {
+        data: Vec<u8>,
+        transition: bool,
+    }
+
+    impl IrqTransitionBus {
+        fn new(code: &[u8]) -> Self {
+            let mut data = vec![0; 0x1_0000];
+            data[0x8000..0x8000 + code.len()].copy_from_slice(code);
+            data[0xFFEE] = 0x00;
+            data[0xFFEF] = 0x90;
+            Self {
+                data,
+                transition: true,
+            }
+        }
+    }
+
+    impl CpuBus for IrqTransitionBus {
+        fn read(&mut self, address: u32, _mdr: u8) -> u8 {
+            self.data[(address & 0xFFFF) as usize]
+        }
+
+        fn write(&mut self, address: u32, value: u8) {
+            self.data[(address & 0xFFFF) as usize] = value;
+        }
+
+        fn access_cycles(&mut self, _address: u32) -> u32 {
+            8
+        }
+
+        fn take_irq_transition(&mut self) -> bool {
+            self.transition
+        }
+    }
+
+    #[test]
+    fn irq_transition_visible_at_last_cycle_selects_the_idle_irq_bus_read() {
+        // DEX is an implied/idleIRQ instruction. ares `irqTest()` runs at
+        // `lastCycle()` right before `idleIRQ()`, so an IRQ transition that is
+        // already visible turns the final idle cycle (6 clocks) into a bus
+        // read from PC (8 clocks), and the interrupt is dispatched at the next
+        // instruction boundary.
+        let mut cpu = wai_cpu();
+        cpu.flags.irq_disable = false;
+        cpu.x = 1;
+        let mut bus = IrqTransitionBus::new(&[0xCA, 0xEA]);
+        let start = cpu.cycles;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cycles - start, 16);
+        assert_eq!(cpu.pc, 0x8001);
+        assert_eq!(cpu.x, 0);
+        assert!(
+            cpu.irq_pending,
+            "the IRQ transition must latch a pending request"
+        );
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000);
+        assert_eq!(cpu.irq_services, 1);
     }
 }
