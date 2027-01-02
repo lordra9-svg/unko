@@ -13095,6 +13095,56 @@ mod tests {
     }
 
     #[test]
+    fn dual_multitap_disabled_port_keeps_the_enabled_ports_four_slots() {
+        let (dir, mut active) = snes_test_player(
+            "unko-snes-dual-multitap-enabled-port",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::SuperMultitap,
+        );
+        let (dir_ref, mut reference) = snes_test_player(
+            "unko-snes-dual-multitap-reference",
+            SnesPortDevice::SuperMultitap,
+            SnesPortDevice::SuperMultitap,
+        );
+        let baseline = snes_state(&mut reference);
+        // App routing with both ports holding a Super Multitap and physical
+        // port 1 disabled: all four shared logical players stay enabled and
+        // each physical multitap is gated by its own port.
+        for port in 0..4 {
+            active.set_port_enabled(port, true);
+        }
+        active.set_physical_port_enabled(0, true);
+        active.set_physical_port_enabled(1, false);
+        let logical = [
+            InputState::from_bits(InputState::B),
+            InputState::from_bits(InputState::A),
+            InputState::from_bits(InputState::START),
+            InputState::from_bits(InputState::SELECT),
+        ];
+        for (port, state) in logical.into_iter().enumerate() {
+            active.set_gamepad(port, state);
+        }
+        let ctx = egui::Context::default();
+        active.apply_input(&ctx);
+
+        let mut expected = crate::snes::SnesAdapter::new();
+        Core::load(&mut expected, &snes_lorom(), &LoadOptions::default()).expect("load");
+        Core::load_state(&mut expected, &baseline).expect("state");
+        for (slot, state) in logical.into_iter().enumerate() {
+            expected.snes_set_multitap_joypad(0, slot, crate::snes::logical_to_snes_bits(state));
+            expected.snes_set_multitap_joypad(1, slot, 0);
+        }
+        let mut expected_bytes = Vec::new();
+        Core::save_state(&mut expected, &mut expected_bytes).expect("save");
+        assert!(
+            snes_state(&mut active) == expected_bytes,
+            "the enabled multitap keeps all four slots while the disabled one is neutral"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_ref);
+    }
+
+    #[test]
     fn physical_gamepad_drives_the_other_port_independently_of_logical_pads() {
         let (dir, mut active) = snes_test_player(
             "unko-snes-physical-gamepad",
