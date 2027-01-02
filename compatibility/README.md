@@ -105,9 +105,10 @@ SRAM bank bit mapping fix (`647eeff8`) full rescan9, the 2026-12-23 OAM
 biased-Y + `$213C` actual 2-clock latch + HDMA timing fix (`380157eb`) full
 rescan10, the 2026-12-23 CGRAM low-byte latch fix (`e4cd52c3`) full
 rescan11, the 2026-12-23 GSU RAM 0xFF power-on fix (`3449af71`) full
-rescan12, the 2026-12-24 rescan18 full scan on `9bcbb703` after the
-EVENT-CC92 competition-cart fix `8f24289a` (intermediate rescans 13-17 were
-superseded by rescan18), the 2026-12-24 serial Derby Stallion 96 update
+rescan12, the 2026-12-24 rescan18 full scan on `9bcbb703` (the scan did
+not include the EVENT-CC92 competition-cart fix `8f24289a`; its results were
+merged with that later fix; intermediate rescans 13-17 were superseded by
+rescan18), the 2026-12-24 serial Derby Stallion 96 update
 after the BSC-1A5M-02 3 MiB mapping fix `f704cd45`, the 2026-12-24 serial
 PowerFest 94 update after the EVENT-PF94 board model `680f9acf`, the
 2026-12-24 serial Super Siika update after the ares-performance CGRAM latch fix
