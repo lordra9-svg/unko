@@ -2314,6 +2314,19 @@ impl Apu {
                 dsp_write: None,
             });
         } else {
+            // ares `SMP::step` synchronizes the S-DSP once per instruction
+            // (`SNES_DSP_INSTR_SYNC`). The continuation advanced the S-SMP
+            // clock without draining the S-DSP, so drain it here as the record
+            // pass does, or the DSP stays behind the completed instruction.
+            if dsp_instr_sync() {
+                drain_dsp_to(
+                    &mut self.ram[..],
+                    &mut self.dsp,
+                    &mut self.dsp_clock,
+                    &mut self.samples,
+                    self.smp_clock,
+                );
+            }
             self.instructions += 1;
         }
         if self.debug.enabled && self.debug.trace_recorded {
