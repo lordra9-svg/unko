@@ -441,13 +441,18 @@ impl SuperScopeState {
     }
 
     fn clear_host_input(&mut self) {
-        // The beam history is emulated console state: clearing host input on a
-        // same-device state load must not rewind `previous` to the top of the
-        // frame, which would turn an already-passed crosshair into a phantom
-        // crossing on the next poll.
+        // The beam history and serial progress are emulated console state:
+        // clearing host input on a same-device state load must not rewind
+        // `previous` to the top of the frame (which would turn an
+        // already-passed crosshair into a phantom crossing on the next poll)
+        // or restart the serial report at bit 0.
+        let latched = self.latched;
+        let counter = self.counter;
         let previous = self.previous;
         self.input = SuperScopeInput::DEFAULT;
         self.reset_runtime();
+        self.latched = latched;
+        self.counter = counter;
         self.previous = previous;
     }
 
@@ -1727,6 +1732,24 @@ mod tests {
         assert!(input.cursor);
         strobe(&mut scope);
         assert_eq!(read_serial_bits(&mut scope, 0x4016, 8) as u8, 0x40);
+    }
+
+    #[test]
+    fn reset_host_input_preserves_the_super_scope_serial_position() {
+        let mut io = CpuIo::new();
+        io.set_port_device(1, PortDevice::SuperScope);
+        strobe(&mut io);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4017, 8) as u8,
+            0,
+            "a neutral scope report is eight zero bits"
+        );
+        io.reset_host_input(1);
+        assert_eq!(
+            read_serial_bits(&mut io, 0x4017, 8) as u8,
+            0xFF,
+            "serial progress continues past bit 8 instead of restarting"
+        );
     }
 
     #[test]
