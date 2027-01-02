@@ -153,8 +153,8 @@ instead of the -max_offset boundary) and its skipped final probe window,
 re-measured all 206 rows with numeric audio below 100 at their stored frame
 rules and recovered 92 rows to 100.000 audio (4,095 -> 4,187 exact audio over
 all rows); the subsequent 2026-12-21 to 2026-12-24 full rescans raised exact audio to
-4,277 over all rows (4,275 scored), meeting the 4,250 exact-audio target by 27
-rows, with the remaining 24 audio rows characterised in
+4,277 over all rows (4,275 scored) by rescan18, meeting the 4,250 exact-audio
+target by 27 rows, with the remaining 24 audio rows characterised in
 `docs/plans/snes-zero-triage.md`. The
 2026-12-23 rescan9 after the LoROM/ExLoROM SRAM bank bit mapping fix
 (`647eeff8`) gained Thoroughbred Breeder III (Japan) video 99.608 -> 100.0
