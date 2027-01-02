@@ -216,7 +216,9 @@ the two SNES physical ports and passes them through `SnesAdapter`/`Player`:
   logical bits without a host binding are ignored, so SNES X/Y/L/R are unbound
   in the current desktop UI;
 - Super Multitap slots 0-3 receive the four logical players (keyboard port
-  selection plus gamepads 1-4);
+  selection plus gamepads 1-4); with a Super Multitap on both physical ports
+  each reads the same four logical players and is gated by its own physical
+  port;
 - SNES Mouse uses relative pointer motion and left/right buttons inside the
   viewport with the Slow/Normal/Fast sensitivity setting (default Slow);
 - Super Scope maps the pointer to the 256x224 display (clamped), left click

@@ -202,7 +202,9 @@ between machines; see `docs/platforms.md` for the resolution order and the
   columns.
 - SNES controller ports: Settings -> Controllers selects Gamepad, Super
   Multitap (slots 0-3 read the four logical players from the keyboard port
-  selection and gamepad 1-4 matrix), SNES Mouse (relative pointer motion and
+  selection and gamepad 1-4 matrix; with a Super Multitap on both ports each
+  reads the same four logical players and is gated by its own physical port),
+  SNES Mouse (relative pointer motion and
   left/right buttons inside the viewport; motion accumulates until the core
   latch) or Super Scope per physical SNES port. Standard SNES gamepads keep
   the existing keyboard/gamepad mapping on ports 0/1 and the
